@@ -1,7 +1,10 @@
 // ARM64 Virtual Machine runner: wires Hypervisor.framework, hardware GICv3,
 // FDT, EDK2 flash, PCIe ECAM, VirtIO-PCI devices, PL011 UART, PL031 RTC, and PSCI.
+use std/image
+use std/png
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/ui
 use github.com/xo-lang/visor/virtio
 
 struct HvGuestMem {}
@@ -44,6 +47,11 @@ pub struct UefiConfig {
   pub timeout_ms: Int
   pub trace_mmio: Bool
   pub send_on_prompt: Str
+  pub enable_gpu: Bool
+  pub gui: Bool
+  pub gpu_width: Int
+  pub gpu_height: Int
+  pub screenshot_path: Str
 }
 
 pub enum VmErr {
@@ -162,6 +170,22 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
 
+  var has_gpu = ucfg.enable_gpu || ucfg.gui || ucfg.screenshot_path != ""
+  let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
+  let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
+  var gpu = virtio.virtio_gpu_new(2, gw, gh)
+  var gpu_irq_high = false
+  if has_gpu {
+    pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
+    os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh})")
+  }
+  if ucfg.gui {
+    ui.init("Visor — ARM64", gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
+  }
+  defer {
+    if ucfg.gui { ui.close() }
+  }
+
   var uart_irq_high = false
   var seen_unknown_pages: Set[UInt64] = #{}
   var tx_tail = ""
@@ -172,6 +196,12 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   var running = true
 
   while running {
+    if ucfg.gui && (exits & 255) == 0 {
+      if !ui.poll() {
+        os.stdio.eprintln("\nvisor: window closed by user after ${exits} exits")
+        break
+      }
+    }
     if ucfg.timeout_ms > 0 && (exits & 1023) == 0 {
       let elapsed = os.clock.now().unix_millis() - start_ms
       if elapsed >= ucfg.timeout_ms {
@@ -314,6 +344,22 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                   }
                   None => {}
                 }
+              } else if has_gpu && hit.slot == gpu.pci_slot && hit.bar_idx == 0 {
+                let flushed = gpu.mmio_write(hit.offset, wval, gmem)
+                let lvl = gpu.transport.irq_level()
+                if lvl != gpu_irq_high {
+                  gpu_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(gpu.pci_slot), lvl).ignore_err("gpu irq")
+                }
+                if flushed && ucfg.gui {
+                  match gpu.scanout_resource() {
+                    Some(res) => {
+                      let is_bgra = res.format == virtio.GPU_FMT_B8G8R8A8 || res.format == virtio.GPU_FMT_B8G8R8X8
+                      ui.present(res.pixels, res.width, res.height, is_bgra).ignore_err("present")
+                    }
+                    None => {}
+                  }
+                }
               }
             }
             None => {}
@@ -349,6 +395,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                 if lvl != blk_irq_high {
                   blk_irq_high = lvl
                   hv.gic_set_spi(board.pcie_slot_irq(blk.pci_slot), lvl).ignore_err("blk irq")
+                }
+              } else if has_gpu && hit.slot == gpu.pci_slot && hit.bar_idx == 0 {
+                rval = gpu.mmio_read(hit.offset, da.size)
+                let lvl = gpu.transport.irq_level()
+                if lvl != gpu_irq_high {
+                  gpu_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(gpu.pci_slot), lvl).ignore_err("gpu irq")
                 }
               } else {
                 rval = 0
@@ -389,6 +442,23 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
 
     return Err(VmErr.Guest(msg: "unhandled exception EC=0x${hex64(ec)} ESR=0x${hex64(ex.syndrome)} PA=0x${hex64(ex.pa)} VA=0x${hex64(ex.va)} PC=0x${hex64(cpu.get_reg(hv.REG_PC))}"))
+  }
+
+  if has_gpu {
+    os.stdio.eprintln("visor: virtio-gpu flushes=${gpu.flush_count}, scanout_res=${gpu.scanout_res_id}")
+  }
+  if ucfg.screenshot_path != "" {
+    match gpu.scanout_rgba() {
+      Some((sw, sh, rgba)) => {
+        let img = image.Image{width: sw, height: sh, model: image.Model.NRGBA, pix: rgba, stride: sw * 4}
+        let png_bytes = png.encode(img).map_err(fn(e) { VmErr.Io(msg: "png encode: ${e.display()}") })?
+        os.fs.write(ucfg.screenshot_path, png_bytes).map_err(fn(e) { VmErr.Io(msg: "write screenshot: ${e.display()}") })?
+        os.stdio.eprintln("visor: saved screenshot ${ucfg.screenshot_path} (${sw}x${sh}, ${png_bytes.len()} B)")
+      }
+      None => {
+        os.stdio.eprintln("visor: warning: no active virtio-gpu scanout to save")
+      }
+    }
   }
 
   Ok(())

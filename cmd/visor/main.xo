@@ -125,6 +125,11 @@ fn main(os: Os) ! {
       var timeout_ms = 0
       var trace_mmio = false
       var send_on_prompt = ""
+      var enable_gpu = false
+      var gui = false
+      var gpu_width = 1024
+      var gpu_height = 768
+      var screenshot_path = ""
       var i = 1
       while i < args.len() {
         let a = args[i]
@@ -149,6 +154,23 @@ fn main(os: Os) ! {
         } else if a == "--send" && i + 1 < args.len() {
           send_on_prompt = args[i + 1]
           i = i + 2
+        } else if a == "--gpu" {
+          enable_gpu = true
+          i = i + 1
+        } else if a == "--gui" {
+          gui = true
+          enable_gpu = true
+          i = i + 1
+        } else if a == "--width" && i + 1 < args.len() {
+          gpu_width = parse_int_or(args[i + 1], 1024)
+          i = i + 2
+        } else if a == "--height" && i + 1 < args.len() {
+          gpu_height = parse_int_or(args[i + 1], 768)
+          i = i + 2
+        } else if a == "--screenshot" && i + 1 < args.len() {
+          screenshot_path = args[i + 1]
+          enable_gpu = true
+          i = i + 2
         } else if a == "--trace-mmio" {
           trace_mmio = true
           i = i + 1
@@ -169,6 +191,11 @@ fn main(os: Os) ! {
         timeout_ms: timeout_ms,
         trace_mmio: trace_mmio,
         send_on_prompt: send_on_prompt,
+        enable_gpu: enable_gpu,
+        gui: gui,
+        gpu_width: gpu_width,
+        gpu_height: gpu_height,
+        screenshot_path: screenshot_path,
       }
       vmm.boot_uefi(os, cfg)?
       return Ok(())

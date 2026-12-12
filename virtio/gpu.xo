@@ -1,0 +1,409 @@
+// Modern VirtIO-GPU 2D device (Device ID 16, PCI 0x1050) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.7 (GPU Device).
+// Works with EDK2 VirtioGpuDxe and Windows 11 ARM64 virtio-win viogpudo.
+
+const GPU_CMD_GET_DISPLAY_INFO: UInt32 = 0x0100
+const GPU_CMD_RESOURCE_CREATE_2D: UInt32 = 0x0101
+const GPU_CMD_RESOURCE_UNREF: UInt32 = 0x0102
+const GPU_CMD_SET_SCANOUT: UInt32 = 0x0103
+const GPU_CMD_RESOURCE_FLUSH: UInt32 = 0x0104
+const GPU_CMD_TRANSFER_TO_HOST_2D: UInt32 = 0x0105
+const GPU_CMD_RESOURCE_ATTACH_BACKING: UInt32 = 0x0106
+const GPU_CMD_RESOURCE_DETACH_BACKING: UInt32 = 0x0107
+const GPU_CMD_UPDATE_CURSOR: UInt32 = 0x0300
+const GPU_CMD_MOVE_CURSOR: UInt32 = 0x0301
+
+const GPU_RESP_OK_NODATA: UInt32 = 0x1100
+const GPU_RESP_OK_DISPLAY_INFO: UInt32 = 0x1101
+const GPU_RESP_ERR_UNSPEC: UInt32 = 0x1200
+const GPU_RESP_ERR_INVALID_RESOURCE_ID: UInt32 = 0x1202
+const GPU_RESP_ERR_INVALID_PARAMETER: UInt32 = 0x1205
+
+// VirtIO-GPU 2D formats.
+pub const GPU_FMT_B8G8R8A8: UInt32 = 1
+pub const GPU_FMT_B8G8R8X8: UInt32 = 2
+pub const GPU_FMT_A8R8G8B8: UInt32 = 3
+pub const GPU_FMT_X8R8G8B8: UInt32 = 4
+pub const GPU_FMT_R8G8B8A8: UInt32 = 67
+pub const GPU_FMT_R8G8B8X8: UInt32 = 68
+
+pub struct GpuMemEntry {
+  pub addr: UInt64
+  pub len: UInt32
+}
+
+pub struct GpuResource {
+  pub id: UInt32
+  pub format: UInt32
+  pub width: Int
+  pub height: Int
+  pub backing: List[GpuMemEntry]
+  pub pixels: Bytes // BGRA8/RGBA8 tightly packed, width * height * 4 bytes
+}
+
+pub struct VirtioGpu {
+  pub pci_slot: Int
+  pub display_width: Int
+  pub display_height: Int
+  pub transport: VirtioTransport
+  pub config: Bytes
+  pub resources: Map[UInt32, GpuResource]
+  pub scanout_res_id: UInt32
+  pub flush_count: Int
+}
+
+fn gpu_zero_bytes(n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  var chunk_b = BytesBuilder.with_capacity(4096)
+  for _ in 0..4096 { chunk_b.write_byte(0) }
+  let z4k = chunk_b.freeze()
+  var left = n
+  while left >= 4096 {
+    b.write(z4k)
+    left = left - 4096
+  }
+  for _ in 0..left { b.write_byte(0) }
+  b.freeze()
+}
+
+pub fn virtio_gpu_new(pci_slot: Int, width: Int, height: Int) -> VirtioGpu {
+  // virtio_gpu_config (16 bytes):
+  //   0x00: u32 events_read
+  //   0x04: u32 events_clear
+  //   0x08: u32 num_scanouts = 1
+  //   0x0c: u32 num_capsets = 0
+  var cfg = gpu_zero_bytes(16)
+  cfg.put_le(0x08, 1, 4) // 1 scanout
+
+  VirtioGpu{
+    pci_slot: pci_slot,
+    display_width: width,
+    display_height: height,
+    transport: transport_new(0, 2, 64), // queue 0 = controlq, queue 1 = cursorq
+    config: cfg,
+    resources: {},
+    scanout_res_id: 0,
+    flush_count: 0,
+  }
+}
+
+pub fn (g: VirtioGpu) scanout_resource() -> GpuResource? {
+  if g.scanout_res_id == 0 { return None }
+  g.resources.get(g.scanout_res_id)
+}
+
+pub fn (var g: VirtioGpu) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > g.config.len() { return 0 }
+    var v: UInt64 = 0
+    for i in 0..width {
+      v = v | (UInt64(g.config[off + i]) << UInt64(i * 8))
+    }
+    return v
+  }
+  g.transport.read_common_or_isr(bar_off)
+}
+
+// Processes a VirtIO-GPU BAR0 write. Returns true if a scanout flush occurred.
+pub fn (var g: VirtioGpu) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem) -> Bool uses ffi {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off == 0x04 {
+      // events_clear
+      let cur = Int(g.config[0]) | (Int(g.config[1]) << 8) | (Int(g.config[2]) << 16) | (Int(g.config[3]) << 24)
+      let next = cur & (0xffffffff ^ Int(val & 0xffffffff))
+      g.config.put_le(0x00, next, 4)
+    }
+    return false
+  }
+  match g.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 { return g.process_ctrlq(mem) }
+      if qidx == 1 { return g.process_cursorq(mem) }
+      false
+    }
+    None => false
+  }
+}
+
+fn read_u32_le(b: Bytes, off: Int) -> UInt32 {
+  if off < 0 || off + 4 > b.len() { return 0 }
+  UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+}
+
+fn read_u64_le(b: Bytes, off: Int) -> UInt64 {
+  UInt64(read_u32_le(b, off)) | (UInt64(read_u32_le(b, off + 4)) << 32)
+}
+
+fn make_ctrl_hdr(resp_type: UInt32, flags: UInt32, fence_id: UInt64, ctx_id: UInt32) -> Bytes {
+  var b = BytesBuilder.with_capacity(24)
+  b.write_le(Int(resp_type), 4)
+  b.write_le(Int(flags), 4)
+  b.write_le(Int(fence_id & 0xffffffff), 4)
+  b.write_le(Int((fence_id >> 32) & 0xffffffff), 4)
+  b.write_le(Int(ctx_id), 4)
+  b.write_le(0, 4)
+  b.freeze()
+}
+
+// Copies bytes from a resource's scatter-gather backing pages into `dst` at `[dst_off..]`.
+fn copy_from_backing(backing: List[GpuMemEntry], src_off: UInt64, len: Int, mem: GuestMem) -> Bytes uses ffi {
+  var out = BytesBuilder.with_capacity(len)
+  var pos: UInt64 = 0
+  var need_off = src_off
+  var remaining = len
+  for entry in backing {
+    if remaining <= 0 { break }
+    let elen = UInt64(entry.len)
+    if need_off < pos + elen {
+      let in_entry = need_off - pos
+      let avail = elen - in_entry
+      let take = if UInt64(remaining) < avail { remaining } else { Int(avail) }
+      let chunk = mem.read_bytes(entry.addr + in_entry, take)
+      out.write(chunk)
+      need_off = need_off + UInt64(take)
+      remaining = remaining - take
+    }
+    pos = pos + elen
+  }
+  out.freeze()
+}
+
+fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
+  var q = g.transport.queues[0]
+  var completed = false
+  var flushed = false
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var descs: List[VringDesc] = []
+        var idx = head
+        var guard = 0
+        while guard < 256 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          descs.push(d)
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+
+        // Gather all device-readable (request) descriptors into one contiguous buffer,
+        // and find the first device-writable (response) descriptor.
+        var req_b = BytesBuilder.new()
+        var resp_addr: UInt64 = 0
+        var resp_cap: Int = 0
+        for d in descs {
+          if (d.flags & VRING_DESC_F_WRITE) != 0 {
+            if resp_addr == 0 {
+              resp_addr = d.addr
+              resp_cap = Int(d.len)
+            }
+          } else if d.len > 0 {
+            req_b.write(mem.read_bytes(d.addr, Int(d.len)))
+          }
+        }
+        let req = req_b.freeze()
+        let cmd_type = read_u32_le(req, 0)
+        let cmd_flags = read_u32_le(req, 4)
+        let fence_id = read_u64_le(req, 8)
+        let ctx_id = read_u32_le(req, 16)
+        let resp_flags: UInt32 = if (cmd_flags & 1) != 0 { 1 } else { 0 }
+
+        var resp = make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id)
+
+        if cmd_type == GPU_CMD_GET_DISPLAY_INFO {
+          // 24-byte hdr + 16 * 24-byte virtio_gpu_display_one = 408 bytes.
+          var b = BytesBuilder.with_capacity(408)
+          b.write(make_ctrl_hdr(GPU_RESP_OK_DISPLAY_INFO, resp_flags, fence_id, ctx_id))
+          // Scanout 0: enabled=1, rect=(0, 0, display_width, display_height)
+          b.write_le(0, 4)
+          b.write_le(0, 4)
+          b.write_le(g.display_width, 4)
+          b.write_le(g.display_height, 4)
+          b.write_le(1, 4) // enabled
+          b.write_le(0, 4) // flags
+          // Scanouts 1..15: disabled
+          for _ in 1..16 {
+            for _ in 0..6 { b.write_le(0, 4) }
+          }
+          resp = b.freeze()
+        } else if cmd_type == GPU_CMD_RESOURCE_CREATE_2D {
+          let res_id = read_u32_le(req, 24)
+          let fmt = read_u32_le(req, 28)
+          let w = Int(read_u32_le(req, 32))
+          let h = Int(read_u32_le(req, 36))
+          if res_id == 0 || w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+            resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id)
+          } else {
+            let res = GpuResource{
+              id: res_id,
+              format: fmt,
+              width: w,
+              height: h,
+              backing: [],
+              pixels: gpu_zero_bytes(w * h * 4),
+            }
+            g.resources.put(res_id, res)
+          }
+        } else if cmd_type == GPU_CMD_RESOURCE_UNREF {
+          let res_id = read_u32_le(req, 24)
+          if g.scanout_res_id == res_id { g.scanout_res_id = 0 }
+          g.resources.remove(res_id)
+        } else if cmd_type == GPU_CMD_SET_SCANOUT {
+          let scanout_id = read_u32_le(req, 40)
+          let res_id = read_u32_le(req, 44)
+          if scanout_id == 0 {
+            g.scanout_res_id = res_id
+          }
+        } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
+          let res_id = read_u32_le(req, 24)
+          let nr_entries = Int(read_u32_le(req, 28))
+          match g.resources.get(res_id) {
+            Some(r) => {
+              var entries: List[GpuMemEntry] = []
+              for i in 0..nr_entries {
+                let eo = 32 + i * 16
+                if eo + 12 <= req.len() {
+                  entries.push(GpuMemEntry{
+                    addr: read_u64_le(req, eo),
+                    len: read_u32_le(req, eo + 8),
+                  })
+                }
+              }
+              var nr = r
+              nr.backing = entries
+              g.resources.put(res_id, nr)
+            }
+            None => {
+              resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
+            }
+          }
+        } else if cmd_type == GPU_CMD_RESOURCE_DETACH_BACKING {
+          let res_id = read_u32_le(req, 24)
+          match g.resources.get(res_id) {
+            Some(r) => {
+              var nr = r
+              nr.backing = []
+              g.resources.put(res_id, nr)
+            }
+            None => {
+              resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
+            }
+          }
+        } else if cmd_type == GPU_CMD_TRANSFER_TO_HOST_2D {
+          let rx = Int(read_u32_le(req, 24))
+          let ry = Int(read_u32_le(req, 28))
+          let rw = Int(read_u32_le(req, 32))
+          let rh = Int(read_u32_le(req, 36))
+          let offset = read_u64_le(req, 40)
+          let res_id = read_u32_le(req, 48)
+          match g.resources.get(res_id) {
+            Some(r) => {
+              var nr = r
+              let stride = nr.width * 4
+              // Fast path: full-width transfer (most common in UEFI & viogpudo).
+              if rx == 0 && rw == nr.width && ry >= 0 && ry + rh <= nr.height {
+                let nbytes = rw * rh * 4
+                let data = copy_from_backing(nr.backing, offset, nbytes, mem)
+                if data.len() == nbytes {
+                  nr.pixels.put(ry * stride, data)
+                }
+              } else {
+                // Row-by-row dirty rect transfer.
+                for row in 0..rh {
+                  let y = ry + row
+                  if y < 0 || y >= nr.height { continue }
+                  let row_off = offset + UInt64(row * stride)
+                  let row_bytes = rw * 4
+                  let dst_off = y * stride + rx * 4
+                  if rx >= 0 && rx + rw <= nr.width {
+                    let data = copy_from_backing(nr.backing, row_off, row_bytes, mem)
+                    if data.len() == row_bytes {
+                      nr.pixels.put(dst_off, data)
+                    }
+                  }
+                }
+              }
+              g.resources.put(res_id, nr)
+            }
+            None => {
+              resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
+            }
+          }
+        } else if cmd_type == GPU_CMD_RESOURCE_FLUSH {
+          let res_id = read_u32_le(req, 40)
+          if res_id == g.scanout_res_id && res_id != 0 {
+            g.flush_count = g.flush_count + 1
+            flushed = true
+          }
+        } else {
+          resp = make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id)
+        }
+
+        var written: UInt32 = 0
+        if resp_addr != 0 && resp_cap > 0 {
+          let n = if resp.len() < resp_cap { resp.len() } else { resp_cap }
+          let _ = mem.write_bytes(resp_addr, resp[0..n])
+          written = UInt32(n)
+        }
+        q.push_used(mem, head, written)
+        completed = true
+      }
+    }
+  }
+
+  g.transport.queues[0] = q
+  if completed {
+    g.transport.raise_irq()
+  }
+  flushed
+}
+
+fn (var g: VirtioGpu) process_cursorq(mem: GuestMem) -> Bool uses ffi {
+  var q = g.transport.queues[1]
+  var completed = false
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        q.push_used(mem, head, 0)
+        completed = true
+      }
+    }
+  }
+  g.transport.queues[1] = q
+  if completed {
+    g.transport.raise_irq()
+  }
+  false
+}
+
+// Converts the active scanout resource into an RGBA8 image buffer (for PNG export).
+pub fn (g: VirtioGpu) scanout_rgba() -> (Int, Int, Bytes)? {
+  match g.scanout_resource() {
+    None => None
+    Some(r) => {
+      let npx = r.width * r.height
+      var out = BytesBuilder.with_capacity(npx * 4)
+      let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
+      for i in 0..npx {
+        let o = i * 4
+        if is_bgra {
+          out.write_byte(r.pixels[o + 2]) // R
+          out.write_byte(r.pixels[o + 1]) // G
+          out.write_byte(r.pixels[o + 0]) // B
+          out.write_byte(255)             // A
+        } else {
+          out.write_byte(r.pixels[o + 0])
+          out.write_byte(r.pixels[o + 1])
+          out.write_byte(r.pixels[o + 2])
+          out.write_byte(255)
+        }
+      }
+      Some((r.width, r.height, out.freeze()))
+    }
+  }
+}

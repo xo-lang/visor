@@ -1,0 +1,35 @@
+// Safe Xo bindings over Visor's thin Objective-C AppKit + Metal display shim.
+use c "visor_ui.h" link "libvisorui.dylib" as raw
+
+pub enum UiErr {
+  Failed(msg: Str)
+}
+
+pub fn (e: UiErr) display() -> Str {
+  match e {
+    Failed(msg) => msg
+  }
+}
+
+pub fn init(title: Str, width: Int, height: Int) -> () ! UiErr uses ffi {
+  if raw.vui_init(title, width, height) != 0 {
+    return Err(UiErr.Failed(msg: "vui_init failed"))
+  }
+  Ok(())
+}
+
+pub fn present(pixels: Bytes, width: Int, height: Int, is_bgra: Bool) -> () ! UiErr uses ffi {
+  let flag = if is_bgra { 1 } else { 0 }
+  if raw.vui_present(pixels, width, height, flag) != 0 {
+    return Err(UiErr.Failed(msg: "vui_present failed"))
+  }
+  Ok(())
+}
+
+pub fn poll() -> Bool uses ffi {
+  raw.vui_poll() != 0
+}
+
+pub fn close() uses ffi {
+  raw.vui_close()
+}

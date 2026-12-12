@@ -39,11 +39,14 @@ if [ -n "$FW" ]; then
   hdiutil create -size 4m -fs MS-DOS -volname VISORTEST -srcfolder work/fat_src -format UDTO -o work/test-fat.img >/dev/null 2>&1
   mv work/test-fat.img.cdr work/test-fat.img
 
-  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --timeout-ms 15000 --send "$(printf 'type fs0:\\HELLO.TXT\rreset -s\r')" 2>&1)
+  rm -f work/uefi-screen.png
+  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 15000 --send "$(printf 'type fs0:\\HELLO.TXT\rreset -s\r')" 2>&1)
   echo "$OUT" | grep -q "UEFI Interactive Shell"
   echo "$OUT" | grep -q "Hello from VirtIO-BLK FAT disk inside Visor!"
   echo "$OUT" | grep -q "PSCI SYSTEM_OFF"
-  echo "UEFI boot + VirtIO-BLK FAT mount + PSCI shutdown OK"
+  echo "$OUT" | grep -q "saved screenshot work/uefi-screen.png"
+  test -s work/uefi-screen.png
+  echo "UEFI boot + VirtIO-BLK FAT mount + VirtIO-GPU 2D screenshot + PSCI shutdown OK"
 else
   echo "==> Skipping EDK2 UEFI boot test (edk2-aarch64-code.fd not found)"
 fi
