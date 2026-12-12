@@ -15,14 +15,16 @@ For each item, record:
 
 ## Initial Watchlist (Areas Visor Will Stress-Test First)
 
-0. **Hex/base format specifiers on unsigned integers (`Observed 2026-12-12`):**
+0. **Hex/base format specifiers on unsigned integers (`Observed 2026-12-12`, Xo `#2093`):**
    - *Area:* Language (`XO0180`)
+   - *Tracking:* `xo-lang/xo` task `#2093` (Proposed ADR pending Visor OK)
    - *Symptom / Need:* String interpolation `"0x${pa:x}"` on `UInt64` / `UInt32` fails with `XO0180: a base, sign or zero padding formats an Int; UInt64 may not fit one`. VMM code constantly formats 64-bit physical addresses, ESR syndromes, and system registers (including values with bit 63 set that cannot convert to signed `Int`).
    - *Current Workaround:* Custom `hex64(v: UInt64) -> Str` helper in Visor.
    - *Proposed Xo Improvement:* Allow `:x`, `:X`, `:b`, `:o`, and zero-padding width specs directly on unsigned integer types (`UInt8`..`UInt64`).
 
-0b. **Compiler bug: `var` interface parameter fails SSA verification (`Observed 2026-12-12`, `xo 0.60.0`):**
+0b. **Compiler bug: `var` interface parameter fails SSA verification (`Observed 2026-12-12`, `xo 0.60.0`, Xo `#2092`):**
    - *Area:* Compiler (SSA lowering, `XO1510`)
+   - *Tracking:* `xo-lang/xo` bug `#2092` (reproduced at `e3730447c7`)
    - *Symptom / Need:* Calling `fn foo(var d: BlockBackend)` with a concrete `var disk = mem_disk_new(...)` passes typechecking but fails SSA verification even with `XO_BACKEND_CACHE=off`: `argument has type MemDisk, want xo.iface[BlockBackend]`.
    - *Current Workaround:* Use non-`var` interface parameters (`d: BlockBackend`) with interior `Mutex[T]` or OS handle mutability.
    - *Proposed Xo Improvement:* Either box/unbox concrete `var` arguments at `var` interface call sites in SSA lowering, or reject concrete→`var` interface widening cleanly in typechecking with an actionable diagnostic.
@@ -33,13 +35,14 @@ For each item, record:
 
 2. **C-FFI callbacks & opaque pointers (`Watchlist`):**
    - *Need:* Clean, low-overhead interop between Xo and `hv/` (`Hypervisor.framework`), `ui/` (`NSWindow`/`NSEvent` callbacks), and `tpm/` (`libtpms` state callbacks).
-   - *What to measure:* Ergonomics of passing C function pointers / user-context pointers across `use c` boundaries and pinning OS threads (vCPU threads must stay bound 1:1 to their creating `pthread` for `hv_vcpu_run`!).
+   - *What to measure:* Ergonomics of passing C function pointers / user-context pointers across `use c` boundaries, plus parameter-pairing quirks (see [gotchas/c-ffi-char-ptr-size-pair.md](../gotchas/c-ffi-char-ptr-size-pair.md)).
 
-3. **OS-thread pinning for vCPUs (`Observed 2026-12-12`):**
+3. **OS-thread pinning for vCPUs (`Observed 2026-12-12`, Xo `#2094`):**
    - *Area:* Stdlib (`std/task`) / Runtime
+   - *Tracking:* `xo-lang/xo` task `#2094` (Proposed ADR pending Visor OK)
    - *Symptom / Need:* `Hypervisor.framework` requires `hv_vcpu_create` and `hv_vcpu_run` to run on the same OS thread, and macOS `AppKit` requires OS thread 0. Xo `0.60.0` `std/task` has no `lock_os_thread()` primitive yet.
-   - *Current Workaround:* `hv/visor_hv.c` provides `vhv_vcpu_create_pinned()`, which owns a dedicated `pthread` per vCPU and marshals calls safely from any Xo M:N `scope` task.
-   - *Proposed Xo Improvement:* Add `task.lock_os_thread()` (or a pinned-thread task option) so VMM/GUI loops can bind directly without a C `pthread` mailbox.
+   - *Current Workaround:* `hv/visor_hv.c` provides `vhv_vcpu_create_pinned()`, which owns a dedicated `pthread` per vCPU and marshals calls safely from any Xo M:N `os.tasks.spawn` task.
+   - *Proposed Xo Improvement:* Pin a task to its OS thread (e.g. `task.lock_os_thread()` or a pinned-thread task option) so VMM/GUI loops can bind directly without a C `pthread` mailbox.
 
 4. **Packed binary structs & bitfields (`Watchlist`):**
    - *Need:* Clean construction and parsing of ACPI tables, PCIe config space headers, VirtIO split/packed ring descriptors, xHCI TRBs, and ARM64 ESR_EL2 syndrome bitfields.
