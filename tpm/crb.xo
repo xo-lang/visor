@@ -1,0 +1,190 @@
+// TCG PC Client Platform TPM 2.0 Command Response Buffer (CRB) MMIO device in pure Xo.
+// Spec: TCG PC Client Platform TPM Profile (PTP) Specification, Section 6.5 (CRB).
+// Base: 0x0903_0000, Size: 0x5000 (5 localities x 4 KiB).
+
+pub const TPM_CRB_BASE: UInt64 = 0x09030000
+pub const TPM_CRB_SIZE: UInt64 = 0x5000
+pub const TPM_CRB_CTRL_AREA: UInt64 = 0x09030040
+pub const TPM_CRB_DATA_ADDR: UInt64 = 0x09030080
+pub const TPM_CRB_DATA_SIZE: Int = 0x0f80 // 3968 bytes (0x080..0xfff)
+
+// CRB register offsets within locality 0 (0x000..0x07f).
+const REG_LOC_STATE: UInt64 = 0x00
+const REG_LOC_CTRL: UInt64 = 0x08
+const REG_LOC_STS: UInt64 = 0x0c
+const REG_INTF_ID_LO: UInt64 = 0x30
+const REG_INTF_ID_HI: UInt64 = 0x34
+const REG_CTRL_EXT_LO: UInt64 = 0x38
+const REG_CTRL_EXT_HI: UInt64 = 0x3c
+const REG_CTRL_REQ: UInt64 = 0x40
+const REG_CTRL_STS: UInt64 = 0x44
+const REG_CTRL_CANCEL: UInt64 = 0x48
+const REG_CTRL_START: UInt64 = 0x4c
+const REG_INT_ENABLE: UInt64 = 0x50
+const REG_INT_STS: UInt64 = 0x54
+const REG_CTRL_CMD_SIZE: UInt64 = 0x58
+const REG_CTRL_CMD_LADDR: UInt64 = 0x5c
+const REG_CTRL_CMD_HADDR: UInt64 = 0x60
+const REG_CTRL_RSP_SIZE: UInt64 = 0x64
+const REG_CTRL_RSP_LADDR: UInt64 = 0x68
+const REG_CTRL_RSP_HADDR: UInt64 = 0x6c
+
+// Backend interface so Visor can run SoftTpm2 in pure Xo today and swap in
+// libtpms via a thin C shim for full cryptographic TPM 2.0 compliance.
+pub interface TpmBackend {
+  fn execute(self, cmd: Bytes) -> Bytes
+}
+
+pub struct TpmCrb {
+  pub active_locality: Int // -1 = none, 0..4
+  pub ready: Bool
+  pub cmd_size: UInt32
+  pub cmd_addr: UInt64
+  pub rsp_size: UInt32
+  pub rsp_addr: UInt64
+  pub data_buf: Bytes
+}
+
+fn crb_zero_buf(n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for _ in 0..n { b.write_byte(0) }
+  b.freeze()
+}
+
+pub fn tpm_crb_new() -> TpmCrb {
+  TpmCrb{
+    active_locality: -1,
+    ready: true,
+    cmd_size: UInt32(TPM_CRB_DATA_SIZE),
+    cmd_addr: TPM_CRB_DATA_ADDR,
+    rsp_size: UInt32(TPM_CRB_DATA_SIZE),
+    rsp_addr: TPM_CRB_DATA_ADDR,
+    data_buf: crb_zero_buf(TPM_CRB_DATA_SIZE),
+  }
+}
+
+fn read_le_bytes(b: Bytes, off: Int, width: Int) -> UInt64 {
+  if off < 0 || off + width > b.len() { return 0 }
+  var v: UInt64 = 0
+  for i in 0..width {
+    v = v | (UInt64(b[off + i]) << UInt64(i * 8))
+  }
+  v
+}
+
+pub fn (t: TpmCrb) read(offset: UInt64, width: Int) -> UInt64 {
+  let loc = Int(offset >> 12)
+  let reg = offset & 0xfff
+  if loc < 0 || loc > 4 { return 0 }
+
+  // Data buffer (0x080..0xfff)
+  if reg >= 0x80 && Int(reg - 0x80) + width <= TPM_CRB_DATA_SIZE {
+    return read_le_bytes(t.data_buf, Int(reg - 0x80), width)
+  }
+
+  let loc_state: UInt64 = if t.active_locality >= 0 {
+    // tpmEstablished (bit 0) | locAssigned (bit 1) | activeLocality[4:2] | tpmRegValidSts (bit 7)
+    UInt64(0x83 | ((t.active_locality & 7) << 2))
+  } else {
+    UInt64(0x81) // tpmEstablished | tpmRegValidSts
+  }
+  let loc_sts: UInt64 = if t.active_locality == loc { 1 } else { 0 }
+  // INTF_ID: InterfaceType=1 (CRB), InterfaceVersion=1, CapLocality=1, CapCRBIdleBypass=1,
+  // CapDataXferSizeSupport=3 (64B), CapCRB=1, InterfaceSelector=1 (CRB), VID=0x1014 (IBM/SWTPM)
+  let intf_id_lo: UInt64 = 0x000202b1
+  let intf_id_hi: UInt64 = 0x00001014
+
+  let val32: UInt64 = match reg {
+    0x00 => loc_state
+    0x0c => loc_sts
+    0x30 => intf_id_lo
+    0x34 => intf_id_hi
+    0x38 => 0
+    0x3c => 0
+    0x40 => 0 // CTRL_REQ clears immediately once transition completes
+    0x44 => if t.ready { 0 } else { 2 } // bit 1 = tpmIdle
+    0x48 => 0
+    0x4c => 0 // CTRL_START clears synchronously once command executes
+    0x50 => 0
+    0x54 => 0
+    0x58 => UInt64(t.cmd_size)
+    0x5c => t.cmd_addr & 0xffffffff
+    0x60 => (t.cmd_addr >> 32) & 0xffffffff
+    0x64 => UInt64(t.rsp_size)
+    0x68 => t.rsp_addr & 0xffffffff
+    0x6c => (t.rsp_addr >> 32) & 0xffffffff
+    _ => 0
+  }
+  if width == 8 && reg == 0x30 {
+    return intf_id_lo | (intf_id_hi << 32)
+  }
+  if width == 8 && reg == 0x5c {
+    return t.cmd_addr
+  }
+  if width == 8 && reg == 0x68 {
+    return t.rsp_addr
+  }
+  val32
+}
+
+pub fn (var t: TpmCrb) write(offset: UInt64, width: Int, val: UInt64, backend: TpmBackend) {
+  let loc = Int(offset >> 12)
+  let reg = offset & 0xfff
+  if loc < 0 || loc > 4 { return }
+
+  // Data buffer write (0x080..0xfff)
+  if reg >= 0x80 && Int(reg - 0x80) + width <= TPM_CRB_DATA_SIZE {
+    let boff = Int(reg - 0x80)
+    for i in 0..width {
+      t.data_buf.put_le(boff + i, Int((val >> UInt64(i * 8)) & 0xff), 1)
+    }
+    return
+  }
+
+  match reg {
+    0x08 => {
+      // LOC_CTRL: bit 0 = requestAccess, bit 1 = relinquish
+      if (val & 1) != 0 { t.active_locality = loc }
+      if (val & 2) != 0 && t.active_locality == loc { t.active_locality = -1 }
+    }
+    0x40 => {
+      // CTRL_REQ: bit 0 = cmdReady, bit 1 = goIdle
+      if (val & 1) != 0 { t.ready = true }
+      if (val & 2) != 0 { t.ready = false }
+    }
+    0x4c => {
+      // CTRL_START: bit 0 = start command execution
+      if (val & 1) != 0 {
+        // Read TPM2 command length (big-endian u32 at offset 2 of command buffer).
+        let cmd_len = (Int(t.data_buf[2]) << 24) | (Int(t.data_buf[3]) << 16) | (Int(t.data_buf[4]) << 8) | Int(t.data_buf[5])
+        if cmd_len >= 10 && cmd_len <= TPM_CRB_DATA_SIZE {
+          let cmd = t.data_buf[0..cmd_len].clone()
+          let rsp = backend.execute(cmd)
+          let copy_n = if rsp.len() <= TPM_CRB_DATA_SIZE { rsp.len() } else { TPM_CRB_DATA_SIZE }
+          if copy_n > 0 {
+            t.data_buf.put(0, rsp[0..copy_n])
+          }
+        }
+      }
+    }
+    0x58 => { t.cmd_size = UInt32(val & 0xffffffff) }
+    0x5c => {
+      if width == 8 {
+        t.cmd_addr = val
+      } else {
+        t.cmd_addr = (t.cmd_addr & 0xffffffff00000000) | (val & 0xffffffff)
+      }
+    }
+    0x60 => { t.cmd_addr = (t.cmd_addr & 0xffffffff) | ((val & 0xffffffff) << 32) }
+    0x64 => { t.rsp_size = UInt32(val & 0xffffffff) }
+    0x68 => {
+      if width == 8 {
+        t.rsp_addr = val
+      } else {
+        t.rsp_addr = (t.rsp_addr & 0xffffffff00000000) | (val & 0xffffffff)
+      }
+    }
+    0x6c => { t.rsp_addr = (t.rsp_addr & 0xffffffff) | ((val & 0xffffffff) << 32) }
+    _ => {}
+  }
+}

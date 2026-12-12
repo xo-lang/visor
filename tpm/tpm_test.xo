@@ -1,0 +1,45 @@
+test "tpm crb locality startup capability and pcr extend" {
+  var crb = tpm_crb_new()
+  let backend = soft_tpm2_new()
+
+  // Request locality 0
+  crb.write(0x08, 4, 1, backend)
+  expect((crb.read(0x00, 4) & 0x02) != 0) // locAssigned
+  expect(crb.read(0x0c, 4) == 1)          // granted
+
+  // Send TPM2_Startup(TPM_SU_CLEAR = 0x0000): 80 01  00 00 00 0c  00 00 01 44  00 00
+  var startup = BytesBuilder.new()
+  startup.write_be(0x8001, 2)
+  startup.write_be(12, 4)
+  startup.write_be(0x00000144, 4)
+  startup.write_be(0x0000, 2)
+  let sb = startup.freeze()
+  for i in 0..sb.len() {
+    crb.write(0x80 + UInt64(i), 1, UInt64(sb[i]), backend)
+  }
+  crb.write(0x4c, 4, 1, backend) // CTRL_START
+  // Response: tag=0x8001, len=10, rc=0
+  expect(crb.read(0x80, 1) == 0x80)
+  expect(crb.read(0x81, 1) == 0x01)
+  expect(crb.read(0x89, 1) == 0x00)
+
+  // Test TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, PT_FAMILY_INDICATOR)
+  var getcap = BytesBuilder.new()
+  getcap.write_be(0x8001, 2)
+  getcap.write_be(22, 4)
+  getcap.write_be(0x0000017a, 4)
+  getcap.write_be(0x00000006, 4) // TPM_CAP_TPM_PROPERTIES
+  getcap.write_be(0x00000100, 4) // PT_FAMILY_INDICATOR
+  getcap.write_be(10, 4)
+  let gc = getcap.freeze()
+  for i in 0..gc.len() {
+    crb.write(0x80 + UInt64(i), 1, UInt64(gc[i]), backend)
+  }
+  crb.write(0x4c, 4, 1, backend)
+  let rsp_len = (Int(crb.data_buf[2]) << 24) | (Int(crb.data_buf[3]) << 16) | (Int(crb.data_buf[4]) << 8) | Int(crb.data_buf[5])
+  expect(rsp_len > 20)
+  // First property value is "2.0\0" (0x32 0x2e 0x30 0x00) at offset 23..27
+  expect(crb.data_buf[23] == 0x32)
+  expect(crb.data_buf[24] == 0x2e)
+  expect(crb.data_buf[25] == 0x30)
+}

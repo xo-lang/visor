@@ -264,6 +264,23 @@ fn build_dsdt(cfg: BoardConfig) -> Bytes {
   pci0.write(aml_name("_PRT", aml_package(prt_entries)))
   sb.write(aml_device("PCI0", pci0.freeze()))
 
+  // TPM0 (vTPM 2.0 CRB device: _HID = "MSFT0101", _CRS = 0x0903_0000 size 0x5000)
+  var tpm_crs = BytesBuilder.new()
+  tpm_crs.write_byte(0x86) // Memory32Fixed
+  tpm_crs.write_le(9, 2)
+  tpm_crs.write_byte(1)
+  tpm_crs.write_le(0x09030000, 4)
+  tpm_crs.write_le(0x5000, 4)
+  tpm_crs.write_byte(0x79)
+  tpm_crs.write_byte(0x00)
+
+  var tpm0 = BytesBuilder.new()
+  tpm0.write(aml_name("_HID", aml_str("MSFT0101")))
+  tpm0.write(aml_name("_CID", aml_str("MSFT0101")))
+  tpm0.write(aml_name("_UID", aml_int(1)))
+  tpm0.write(aml_name("_CRS", aml_buffer(tpm_crs.freeze())))
+  sb.write(aml_device("TPM0", tpm0.freeze()))
+
   var scope_op = BytesBuilder.new()
   scope_op.write_byte(0x10) // ScopeOp
   let aml_body = aml_wrap(scope_op.freeze(), sb.freeze())
@@ -430,6 +447,18 @@ fn build_spcr(cfg: BoardConfig) -> Bytes {
   finalize_table(b.freeze())
 }
 
+// TPM2 (Rev 4, 52 bytes): TCG ACPI Table pointing Windows tpm.sys to CRB Control Area.
+fn build_tpm2() -> Bytes {
+  let total = 52
+  var b = BytesBuilder.with_capacity(total)
+  write_acpi_hdr(b, "TPM2", total, 4)
+  b.write_le(0, 2)              // 36..38: Platform Class = 0 (Client)
+  b.write_le(0, 2)              // 38..40: Reserved
+  write_u64_le(b, 0x09030040)   // 40..48: Control Area Physical Address (CRB)
+  b.write_le(7, 4)              // 48..52: Start Method = 7 (Command Response Buffer)
+  finalize_table(b.freeze())
+}
+
 // --- QEMU etc/table-loader entry builders (128 bytes each) ---
 
 fn loader_allocate(file: Str, align: Int, zone: Int) -> Bytes {
@@ -517,9 +546,15 @@ pub fn build_acpi_bundle(cfg: BoardConfig) -> AcpiBundle {
   tbl.write(spcr)
   pad8(tbl)
 
-  // 7. XSDT (entries = FADT, MADT, GTDT, MCFG, SPCR)
+  // 6b. TPM2 (vTPM 2.0 CRB)
+  let tpm2_off = tbl.len()
+  let tpm2 = build_tpm2()
+  tbl.write(tpm2)
+  pad8(tbl)
+
+  // 7. XSDT (entries = FADT, MADT, GTDT, MCFG, SPCR, TPM2)
   let xsdt_off = tbl.len()
-  let entry_offs: List[Int] = [fadt_off, madt_off, gtdt_off, mcfg_off, spcr_off]
+  let entry_offs: List[Int] = [fadt_off, madt_off, gtdt_off, mcfg_off, spcr_off, tpm2_off]
   let xsdt_len = 36 + entry_offs.len() * 8
   var xsdt_b = BytesBuilder.with_capacity(xsdt_len)
   write_acpi_hdr(xsdt_b, "XSDT", xsdt_len, 1)

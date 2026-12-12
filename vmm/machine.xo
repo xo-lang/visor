@@ -4,6 +4,7 @@ use std/image
 use std/png
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/tpm
 use github.com/xo-lang/visor/ui
 use github.com/xo-lang/visor/virtio
 
@@ -147,6 +148,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
 
   var uart = board.pl011_new()
   var rtc = board.pl031_new()
+  var tpm_dev = tpm.tpm_crb_new()
+  let tpm_backend = tpm.soft_tpm2_new()
   var fwcfg = board.fwcfg_new()
   let acpi = board.build_acpi_bundle(bcfg)
   fwcfg.add_file("etc/acpi/tables", acpi.tables)
@@ -343,6 +346,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
             }
             None => {}
           }
+        } else if pa >= tpm.TPM_CRB_BASE && pa < tpm.TPM_CRB_BASE + tpm.TPM_CRB_SIZE {
+          tpm_dev.write(pa - tpm.TPM_CRB_BASE, da.size, wval, tpm_backend)
         } else if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
           flash1.write(pa - bcfg.flash1_base, da.size, wval)
         } else if pa >= bcfg.flash0_base && pa < bcfg.flash0_base + bcfg.flash0_size {
@@ -404,6 +409,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           rval = UInt64(rtc.read(pa - bcfg.rtc_base, os.clock.now().unix()))
         } else if pa >= board.FWCFG_BASE && pa < board.FWCFG_BASE + board.FWCFG_SIZE {
           rval = fwcfg.mmio_read(pa - board.FWCFG_BASE, da.size)
+        } else if pa >= tpm.TPM_CRB_BASE && pa < tpm.TPM_CRB_BASE + tpm.TPM_CRB_SIZE {
+          rval = tpm_dev.read(pa - tpm.TPM_CRB_BASE, da.size)
         } else if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
           rval = flash1.read(pa - bcfg.flash1_base, da.size)
         } else if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {

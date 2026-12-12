@@ -5,8 +5,8 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-echo "==> Unit tests (board, vmm, virtio)"
-xo test ./board ./vmm ./virtio
+echo "==> Unit tests (board, vmm, virtio, tpm)"
+xo test ./board ./vmm ./virtio ./tpm
 
 echo "==> Build visor"
 ./scripts/build.sh

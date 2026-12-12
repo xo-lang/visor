@@ -1,0 +1,210 @@
+// Pure-Xo SoftTpm2 backend implementing core TPM 2.0 commands for bring-up
+// and tests (Startup, SelfTest, Shutdown, GetCapability, GetRandom, PCR Read/Extend).
+// Designed to be swapped with a libtpms C shim for full Windows BitLocker/attestation.
+use std/crypto
+
+const TPM_ST_NO_SESSIONS: Int = 0x8001
+
+const TPM_CC_STARTUP: UInt32 = 0x00000144
+const TPM_CC_SHUTDOWN: UInt32 = 0x00000145
+const TPM_CC_SELF_TEST: UInt32 = 0x00000143
+const TPM_CC_GET_CAPABILITY: UInt32 = 0x0000017a
+const TPM_CC_GET_RANDOM: UInt32 = 0x0000017b
+const TPM_CC_PCR_READ: UInt32 = 0x0000017e
+const TPM_CC_PCR_EXTEND: UInt32 = 0x00000182
+
+const TPM_RC_SUCCESS: Int = 0x00000000
+const TPM_RC_COMMAND_CODE: Int = 0x00000143
+
+const TPM_CAP_PCRS: UInt32 = 0x00000005
+const TPM_CAP_TPM_PROPERTIES: UInt32 = 0x00000006
+const TPM_ALG_SHA256: Int = 0x000b
+
+struct SoftTpmState {
+  started: Bool
+  pcrs: List[Bytes] // 24 SHA-256 PCRs (32 bytes each)
+  prng_ctr: UInt64
+}
+
+pub struct SoftTpm2 {
+  state: Mutex[SoftTpmState]
+}
+
+fn zero32() -> Bytes {
+  var b = BytesBuilder.with_capacity(32)
+  for _ in 0..32 { b.write_byte(0) }
+  b.freeze()
+}
+
+pub fn soft_tpm2_new() -> SoftTpm2 {
+  var pcrs: List[Bytes] = []
+  for _ in 0..24 { pcrs.push(zero32()) }
+  SoftTpm2{
+    state: Mutex.new(SoftTpmState{
+      started: false,
+      pcrs: pcrs,
+      prng_ctr: 1,
+    }),
+  }
+}
+
+fn be_u16(b: Bytes, off: Int) -> UInt16 {
+  if off + 2 > b.len() { return 0 }
+  (UInt16(b[off]) << 8) | UInt16(b[off + 1])
+}
+
+fn be_u32(b: Bytes, off: Int) -> UInt32 {
+  if off + 4 > b.len() { return 0 }
+  (UInt32(b[off]) << 24) | (UInt32(b[off + 1]) << 16) | (UInt32(b[off + 2]) << 8) | UInt32(b[off + 3])
+}
+
+fn simple_rsp(rc: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(10)
+  b.write_be(TPM_ST_NO_SESSIONS, 2)
+  b.write_be(10, 4)
+  b.write_be(rc, 4)
+  b.freeze()
+}
+
+fn wrap_rsp(body: Bytes) -> Bytes {
+  let total = 10 + body.len()
+  var b = BytesBuilder.with_capacity(total)
+  b.write_be(TPM_ST_NO_SESSIONS, 2)
+  b.write_be(total, 4)
+  b.write_be(TPM_RC_SUCCESS, 4)
+  b.write(body)
+  b.freeze()
+}
+
+pub fn (t: SoftTpm2) execute(cmd: Bytes) -> Bytes {
+  if cmd.len() < 10 { return simple_rsp(TPM_RC_COMMAND_CODE) }
+  let cc = be_u32(cmd, 6)
+
+  if cc == TPM_CC_STARTUP {
+    t.state.with(fn(var s) { s.started = true })
+    return simple_rsp(TPM_RC_SUCCESS)
+  }
+  if cc == TPM_CC_SELF_TEST || cc == TPM_CC_SHUTDOWN {
+    return simple_rsp(TPM_RC_SUCCESS)
+  }
+  if cc == TPM_CC_GET_RANDOM {
+    let want = Int(be_u16(cmd, 10))
+    let n = if want > 64 { 64 } else if want < 0 { 0 } else { want }
+    let seed = t.state.with(fn(var s) {
+      s.prng_ctr = s.prng_ctr + 1
+      s.prng_ctr
+    })
+    var out = BytesBuilder.with_capacity(2 + n)
+    out.write_be(n, 2)
+    var left = n
+    var block_idx = 0
+    while left > 0 {
+      var in_b = BytesBuilder.with_capacity(16)
+      in_b.write_be(Int(seed & 0xffffffff), 4)
+      in_b.write_be(block_idx, 4)
+      let digest = crypto.digest(crypto.Hash.Sha256, in_b.freeze())
+      let take = if left < 32 { left } else { 32 }
+      out.write(digest[0..take])
+      left = left - take
+      block_idx = block_idx + 1
+    }
+    return wrap_rsp(out.freeze())
+  }
+  if cc == TPM_CC_GET_CAPABILITY {
+    let cap = be_u32(cmd, 10)
+    let prop = be_u32(cmd, 14)
+    if cap == TPM_CAP_PCRS {
+      // One SHA-256 PCR bank with all 24 PCRs selected (0xff, 0xff, 0xff).
+      var body = BytesBuilder.new()
+      body.write_byte(0) // moreData = NO
+      body.write_be(Int(TPM_CAP_PCRS), 4)
+      body.write_be(1, 4) // count = 1 bank
+      body.write_be(TPM_ALG_SHA256, 2)
+      body.write_byte(3) // sizeOfSelect = 3 bytes (24 PCRs)
+      body.write_byte(0xff)
+      body.write_byte(0xff)
+      body.write_byte(0xff)
+      return wrap_rsp(body.freeze())
+    }
+    if cap == TPM_CAP_TPM_PROPERTIES {
+      var body = BytesBuilder.new()
+      body.write_byte(0) // moreData = NO
+      body.write_be(Int(TPM_CAP_TPM_PROPERTIES), 4)
+      // Return key TPM 2.0 family/spec properties starting at `prop`.
+      let props: List[(UInt32, UInt32)] = [
+        (0x00000100, 0x322e3000), // PT_FAMILY_INDICATOR = "2.0\0"
+        (0x00000101, 0),          // PT_LEVEL = 0
+        (0x00000102, 159),        // PT_REVISION = 1.59
+        (0x00000105, 0x56535200), // PT_MANUFACTURER = "VSR\0"
+        (0x00000112, 24),         // PT_PCR_COUNT = 24
+        (0x00000113, 3),          // PT_PCR_SELECT_MIN = 3
+      ]
+      var matched: List[(UInt32, UInt32)] = []
+      for (k, v) in props {
+        if k >= prop { matched.push((k, v)) }
+      }
+      body.write_be(matched.len(), 4)
+      for (k, v) in matched {
+        body.write_be(Int(k), 4)
+        body.write_be(Int(v), 4)
+      }
+      return wrap_rsp(body.freeze())
+    }
+    var empty_cap = BytesBuilder.new()
+    empty_cap.write_byte(0)
+    empty_cap.write_be(Int(cap), 4)
+    empty_cap.write_be(0, 4)
+    return wrap_rsp(empty_cap.freeze())
+  }
+  if cc == TPM_CC_PCR_READ {
+    // Parse first PCR bank selection and return matching SHA-256 digests.
+    var body = BytesBuilder.new()
+    body.write_be(1, 4) // pcrUpdateCounter
+    if cmd.len() >= 20 {
+      let bank_alg = Int(be_u16(cmd, 14))
+      let sel_sz = Int(cmd[16])
+      var chosen: List[Int] = []
+      if bank_alg == TPM_ALG_SHA256 && sel_sz >= 3 && cmd.len() >= 20 {
+        for p in 0..24 {
+          let bidx = p / 8
+          let bit = p % 8
+          if (Int(cmd[17 + bidx]) & (1 << bit)) != 0 {
+            chosen.push(p)
+          }
+        }
+      }
+      body.write_be(1, 4)
+      body.write_be(TPM_ALG_SHA256, 2)
+      body.write_byte(3)
+      body.write_byte(if cmd.len() >= 18 { cmd[17] } else { 0 })
+      body.write_byte(if cmd.len() >= 19 { cmd[18] } else { 0 })
+      body.write_byte(if cmd.len() >= 20 { cmd[19] } else { 0 })
+      body.write_be(chosen.len(), 4)
+      let pcrs = t.state.with_read(fn(s) { s.pcrs })
+      for p in chosen {
+        body.write_be(32, 2)
+        body.write(pcrs[p])
+      }
+    } else {
+      body.write_be(0, 4)
+      body.write_be(0, 4)
+    }
+    return wrap_rsp(body.freeze())
+  }
+  if cc == TPM_CC_PCR_EXTEND {
+    // Simplified PCR extend: hash(old_pcr || new_digest) for SHA-256 bank.
+    let pcr_idx = Int(be_u32(cmd, 10))
+    if pcr_idx >= 0 && pcr_idx < 24 && cmd.len() >= 32 {
+      let ext = cmd[(cmd.len() - 32)..cmd.len()]
+      t.state.with(fn(var s) {
+        var inp = BytesBuilder.with_capacity(64)
+        inp.write(s.pcrs[pcr_idx])
+        inp.write(ext)
+        s.pcrs[pcr_idx] = crypto.digest(crypto.Hash.Sha256, inp.freeze())
+      })
+    }
+    return simple_rsp(TPM_RC_SUCCESS)
+  }
+
+  simple_rsp(TPM_RC_COMMAND_CODE)
+}
