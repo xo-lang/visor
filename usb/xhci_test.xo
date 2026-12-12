@@ -1,0 +1,158 @@
+// Unit tests for xHCI USB 3.0 Host Controller & HID Keyboard / Absolute Tablet.
+
+struct UsbTestMem {
+  buf: Mutex[Bytes]
+}
+
+fn usb_test_mem_new(size: Int) -> UsbTestMem {
+  var b = BytesBuilder.with_capacity(size)
+  for _ in 0..size { b.write_byte(0) }
+  UsbTestMem{buf: Mutex.new(b.freeze())}
+}
+
+fn (m: UsbTestMem) read_bytes(ipa: UInt64, n: Int) -> Bytes uses ffi {
+  let off = Int(ipa)
+  m.buf.with_read(fn(b) { b[off..(off + n)].clone() })
+}
+
+fn (m: UsbTestMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put(off, data) })
+  true
+}
+
+fn (m: UsbTestMem) read_u16(ipa: UInt64) -> UInt16 uses ffi {
+  let off = Int(ipa)
+  m.buf.with_read(fn(b) { UInt16(b[off]) | (UInt16(b[off + 1]) << 8) })
+}
+
+fn (m: UsbTestMem) read_u32(ipa: UInt64) -> UInt32 uses ffi {
+  let off = Int(ipa)
+  m.buf.with_read(fn(b) {
+    UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+  })
+}
+
+fn (m: UsbTestMem) read_u64(ipa: UInt64) -> UInt64 uses ffi {
+  UInt64(m.read_u32(ipa)) | (UInt64(m.read_u32(ipa + 4)) << 32)
+}
+
+fn (m: UsbTestMem) write_u8(ipa: UInt64, val: UInt8) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put_le(off, Int(val), 1) })
+  true
+}
+
+fn (m: UsbTestMem) write_u16(ipa: UInt64, val: UInt16) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put_le(off, Int(val), 2) })
+  true
+}
+
+fn (m: UsbTestMem) write_u32(ipa: UInt64, val: UInt32) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put_le(off, Int(val), 4) })
+  true
+}
+
+fn write_trb(mem: UsbTestMem, addr: UInt64, param: UInt64, status: UInt32, ctrl: UInt32) uses ffi {
+  let _ = mem.write_u32(addr, UInt32(param & 0xffffffff))
+  let _ = mem.write_u32(addr + 4, UInt32((param >> 32) & 0xffffffff))
+  let _ = mem.write_u32(addr + 8, status)
+  let _ = mem.write_u32(addr + 12, ctrl)
+}
+
+test "xhci enumeration control descriptor read and HID keyboard tablet delivery" {
+  let mem = usb_test_mem_new(0x40000)
+  var x = xhci_new(9)
+
+  // Verify Capability Registers & Extended Cap pointer.
+  expect(x.mmio_read(0x00, 1) == 0x20)
+  expect(x.mmio_read(0x02, 2) == 0x0100)
+  expect(x.mmio_read(0x04, 4) == 0x02000108)
+  expect(x.mmio_read(0x800, 4) == 0x02000002)
+  expect(x.mmio_read(0x808, 4) == 0x00000201)
+
+  // Setup DCBAA @ 0x1000, Command Ring @ 0x2000, ERST @ 0x3000, Event Ring @ 0x4000.
+  let dcbaa: UInt64 = 0x1000
+  let cmd_ring: UInt64 = 0x2000
+  let erst: UInt64 = 0x3000
+  let ev_ring: UInt64 = 0x4000
+  let out_ctx1: UInt64 = 0x5000
+  let in_ctx1: UInt64 = 0x6000
+  let ep0_ring: UInt64 = 0x7000
+  let ep1_ring: UInt64 = 0x8000
+  let data_buf: UInt64 = 0x9000
+
+  let _ = mem.write_u32(erst, UInt32(ev_ring))
+  let _ = mem.write_u32(erst + 8, 32)
+  let _ = mem.write_u32(dcbaa + 8, UInt32(out_ctx1))
+
+  x.mmio_write(0x50, 8, dcbaa, mem)
+  x.mmio_write(0x38, 8, cmd_ring | 1, mem)
+  x.mmio_write(0x58, 4, 8, mem)
+  x.mmio_write(0x1028, 4, 1, mem)
+  x.mmio_write(0x1030, 8, erst, mem)
+  x.mmio_write(0x1038, 8, ev_ring, mem)
+  x.mmio_write(0x1020, 4, 2, mem) // IMAN IE=1
+  x.mmio_write(0x20, 4, 0x05, mem) // RS=1 | INTE=1
+  expect((x.mmio_read(0x24, 4) & 1) == 0)
+
+  // Reset Port 1 (kbd) and verify PED=1 + Port Status Change Event @ ev_ring[0].
+  x.mmio_write(0x420, 4, UInt64((1 << 9) | (1 << 4)), mem)
+  expect((x.mmio_read(0x420, 4) & 2) != 0)
+  expect(x.irq_level())
+  expect(((mem.read_u32(ev_ring + 12) >> 10) & 0x3f) == 34)
+
+  // Command 0: Enable Slot -> ev_ring[1] assigns Slot 1.
+  write_trb(mem, cmd_ring, 0, 0, UInt32((9 << 10) | 1))
+  x.mmio_write(0x2000, 4, 0, mem)
+  let ev1_ctrl = mem.read_u32(ev_ring + 16 + 12)
+  expect(((ev1_ctrl >> 10) & 0x3f) == 33)
+  let slot1 = Int((ev1_ctrl >> 24) & 0xff)
+  expect(slot1 == 1)
+
+  // Command 1: Address Device for Slot 1 on Port 1 with EP0 MaxPacketSize=8 Control EPType=4.
+  let _ = mem.write_u32(in_ctx1 + 32 + 4, UInt32(1 << 16))
+  let _ = mem.write_u32(in_ctx1 + 64 + 4, UInt32(0x00080026))
+  let _ = mem.write_u32(in_ctx1 + 64 + 8, UInt32(ep0_ring | 1))
+  write_trb(mem, cmd_ring + 16, in_ctx1, 0, UInt32((11 << 10) | 1) | (UInt32(slot1) << 24))
+  x.mmio_write(0x2000, 4, 0, mem)
+  expect(((mem.read_u32(out_ctx1 + 12) >> 27) & 0x1f) == 2)
+  expect((mem.read_u32(out_ctx1 + 12) & 0xff) == 1) // DevAddr assigned by xHC
+
+  // Command 2: Configure Endpoint EP1 IN (DCI 3) must preserve EP0 & DevAddr.
+  let _ = mem.write_u32(in_ctx1 + 4, UInt32((1 << 0) | (1 << 3)))
+  let _ = mem.write_u32(in_ctx1 + 64 + 4, 0) // Zero EP0 in InputContext (add_flags bit 1 clear)
+  let _ = mem.write_u32(in_ctx1 + 32 + 3 * 32 + 4, UInt32(0x0008003e))
+  let _ = mem.write_u32(in_ctx1 + 32 + 3 * 32 + 8, UInt32(ep1_ring | 1))
+  write_trb(mem, cmd_ring + 32, in_ctx1, 0, UInt32((12 << 10) | 1) | (UInt32(slot1) << 24))
+  x.mmio_write(0x2000, 4, 0, mem)
+  expect(((mem.read_u32(out_ctx1 + 12) >> 27) & 0x1f) == 3)
+  expect((mem.read_u32(out_ctx1 + 12) & 0xff) == 1)
+  expect(mem.read_u32(out_ctx1 + 32 + 4) == 0x00080026) // EP0 preserved!
+  expect((mem.read_u32(out_ctx1 + 3 * 32) & 7) == 1)     // EP1_IN Running
+
+  // EP0 Control Read with IOC=1 on Setup (EDK2 pattern): GET_DESCRIPTOR (DEVICE, wValue=0x0100, len=18).
+  let setup_param: UInt64 = UInt64(0x80) | (UInt64(0x06) << 8) | (UInt64(0x0100) << 16) | (UInt64(18) << 48)
+  write_trb(mem, ep0_ring, setup_param, 8, UInt32((2 << 10) | (3 << 16) | (1 << 6) | (1 << 5) | 1))
+  write_trb(mem, ep0_ring + 16, data_buf, 18, UInt32((3 << 10) | (1 << 16) | 1))
+  write_trb(mem, ep0_ring + 32, 0, 0, UInt32((4 << 10) | (1 << 5) | 1))
+  x.mmio_write(0x2004, 4, 1, mem)
+  expect(mem.read_bytes(data_buf, 18)[0] == 18)
+  expect(mem.read_bytes(data_buf, 18)[1] == 1)
+  expect(mem.read_u16(data_buf + 8) == 0x0627)
+
+  // Queue EP1 IN Normal TRB and push Left Shift (0x38) + macOS key 'a' (kc=0x00 -> USB HID 0x04).
+  write_trb(mem, ep1_ring, data_buf + 64, 8, UInt32((1 << 10) | (1 << 5) | 1))
+  write_trb(mem, ep1_ring + 16, data_buf + 80, 8, UInt32((1 << 10) | (1 << 5) | 1))
+  x.push_mac_key(0x38, true)
+  x.push_mac_key(0x00, true)
+  x.mmio_write(0x2004, 4, 3, mem)
+  let mod_rep = mem.read_bytes(data_buf + 64, 8)
+  expect(mod_rep[0] == 0x02)
+  let rep = mem.read_bytes(data_buf + 80, 8)
+  expect(rep[0] == 0x02)
+  expect(rep[2] == 0x04)
+  expect(mac_keycode_to_usb_hid(0x24) == 0x28)
+}

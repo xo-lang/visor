@@ -8,6 +8,7 @@ use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/tpm
 use github.com/xo-lang/visor/ui
 use github.com/xo-lang/visor/virtio
+use github.com/xo-lang/visor/usb
 
 struct HvGuestMem {}
 
@@ -162,6 +163,8 @@ struct MachineBus {
   vsock_irq_high: Bool
   fs: virtio.VirtioFs
   fs_irq_high: Bool
+  xhci: usb.XhciController
+  xhci_irq_high: Bool
   online_mask: UInt64
   stop_reason: Str
   seen_unknown_pages: Set[UInt64]
@@ -342,6 +345,13 @@ fn process_mmio_write(
             st.fs_irq_high = lvl
             hv.gic_set_spi(board.pcie_slot_irq(st.fs.pci_slot), lvl).ignore_err("fs irq")
           }
+        } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
+          st.xhci.mmio_write(hit.offset, size, wval, deps.gmem)
+          let lvl = st.xhci.irq_level()
+          if lvl != st.xhci_irq_high {
+            st.xhci_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), lvl).ignore_err("xhci irq")
+          }
         }
       }
       None => {}
@@ -467,6 +477,15 @@ fn process_mmio_read(
           if lvl != st.fs_irq_high {
             st.fs_irq_high = lvl
             hv.gic_set_spi(board.pcie_slot_irq(st.fs.pci_slot), lvl).ignore_err("fs irq")
+          }
+          return rval
+        }
+        if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
+          let rval = st.xhci.mmio_read(hit.offset, size)
+          let lvl = st.xhci.irq_level()
+          if lvl != st.xhci_irq_high {
+            st.xhci_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), lvl).ignore_err("xhci irq")
           }
           return rval
         }
@@ -766,11 +785,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   pcie.add_virtio_pci(5, virtio.VIRTIO_ID_INPUT, 0x090000)
   pcie.add_virtio_pci(6, virtio.VIRTIO_ID_INPUT, 0x098000)
   pcie.add_virtio_pci(7, virtio.VIRTIO_ID_VSOCK, 0x078000)
+  pcie.add_xhci_pci(9)
   let reclaimer = HvPageReclaimer{ram: ram}
   let balloon = virtio.virtio_balloon_new(4)
   let kbd = virtio.virtio_input_new(5, "Visor Keyboard", false)
   let tablet = virtio.virtio_input_new(6, "Visor Tablet", true)
   let vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
+  let xhci = usb.xhci_new(9)
 
   var has_fs = false
   let share_tag = if ucfg.share_tag != "" { ucfg.share_tag } else { "visor" }
@@ -830,6 +851,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     tablet: tablet,
     vsock: vsock,
     fs: fs_dev,
+    xhci: xhci,
     uart_irq_high: false,
     blk_irq_high: false,
     scsi_irq_high: false,
@@ -839,6 +861,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     tablet_irq_high: false,
     vsock_irq_high: false,
     fs_irq_high: false,
+    xhci_irq_high: false,
     online_mask: 1,
     stop_reason: "",
     seen_unknown_pages: #{},
@@ -949,6 +972,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               st.kbd_irq_high = lvl
               hv.gic_set_spi(board.pcie_slot_irq(st.kbd.pci_slot), lvl).ignore_err("kbd irq")
             }
+            st.xhci.push_mac_key(ev.code, ev.value != 0)
+            let _ = st.xhci.flush_hid(deps.gmem)
+            let xlvl = st.xhci.irq_level()
+            if xlvl != st.xhci_irq_high {
+              st.xhci_irq_high = xlvl
+              hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), xlvl).ignore_err("xhci irq")
+            }
           } else if ev.kind == ui.EV_POINTER_MOVE {
             st.tablet.push_event(virtio.EV_ABS, virtio.ABS_X, UInt32(ev.x))
             st.tablet.push_event(virtio.EV_ABS, virtio.ABS_Y, UInt32(ev.y))
@@ -959,6 +989,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               st.tablet_irq_high = lvl
               hv.gic_set_spi(board.pcie_slot_irq(st.tablet.pci_slot), lvl).ignore_err("tablet irq")
             }
+            st.xhci.push_pointer_move(ev.x, ev.y)
+            let _ = st.xhci.flush_hid(deps.gmem)
+            let xlvl = st.xhci.irq_level()
+            if xlvl != st.xhci_irq_high {
+              st.xhci_irq_high = xlvl
+              hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), xlvl).ignore_err("xhci irq")
+            }
           } else if ev.kind == ui.EV_MOUSE_BTN {
             let btn = if ev.code == 1 { virtio.BTN_RIGHT } else { virtio.BTN_LEFT }
             st.tablet.push_event(virtio.EV_KEY, btn, UInt32(ev.value))
@@ -968,6 +1005,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
             if lvl != st.tablet_irq_high {
               st.tablet_irq_high = lvl
               hv.gic_set_spi(board.pcie_slot_irq(st.tablet.pci_slot), lvl).ignore_err("tablet irq")
+            }
+            st.xhci.push_mouse_btn(ev.code == 1, ev.value != 0)
+            let _ = st.xhci.flush_hid(deps.gmem)
+            let xlvl = st.xhci.irq_level()
+            if xlvl != st.xhci_irq_high {
+              st.xhci_irq_high = xlvl
+              hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), xlvl).ignore_err("xhci irq")
             }
           }
         })
@@ -1012,14 +1056,17 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   for t in tasks { t.await }
 
-  let (exits, stop_reason, flush_cnt, scan_id, snap_rgba) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba())
+  let (exits, stop_reason, flush_cnt, scan_id, snap_rgba, xhci_cmds, xhci_xfers) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba(), st.xhci.cmd_count, st.xhci.transfer_count)
   })
   if stop_reason != "" {
     os.stdio.eprintln("\nvisor: stopped (${stop_reason}) after ${exits} exits")
   }
   if first_err != "" {
     return Err(VmErr.Guest(msg: first_err))
+  }
+  if ucfg.trace_mmio {
+    os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}")
   }
   if has_gpu {
     os.stdio.eprintln("visor: virtio-gpu flushes=${flush_cnt}, scanout_res=${scan_id}")

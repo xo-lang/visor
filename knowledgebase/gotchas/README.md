@@ -3,6 +3,7 @@
 One file per gotcha: symptom, cause, and fix or workaround. Mark each entry as `Observed YYYY-MM-DD` (actually hit during development) or `Anticipated` (known in advance from platform specs/research, not yet hit in Visor).
 
 - [c-ffi-char-ptr-size-pair.md](c-ffi-char-ptr-size-pair.md): Observed 2026-12-12 (`xo 0.60.0`): Xo's `use c` collapses `(const char *path, uint64_t size_bytes)` into a single `(ptr, len)` parameter; place unrelated size integers before `const char *` parameters.
+- [edk2-xhci-setup-ioc-and-config-ep.md](edk2-xhci-setup-ioc-and-config-ep.md): Observed 2026-12-12: EDK2 `XhciDxe` requires xHC-assigned `DevAddr` in Output Slot Context, honors `IOC=1` on `TRB_SETUP` for `StartDone`, and leaves `EP0` cleared in `TRB_CONFIG_EP` `InputContext` (`add_flags` bit 1 = 0).
 - [virtio10-subsystem-id-ge-0x40.md](virtio10-subsystem-id-ge-0x40.md): Observed 2026-12-12: EDK2 `Virtio10Dxe` rejects modern VirtIO-PCI devices unless PCI Subsystem Device ID (`0x2E`) is ≥ `0x40` (use `0x1100` like QEMU).
 - [fdt-pcie-interrupt-map-gicv3-parent-addr.md](fdt-pcie-interrupt-map-gicv3-parent-addr.md): Observed 2026-12-12: PCIe `interrupt-map` entries targeting GICv3 (`#address-cells = 2`) must include two zero parent-address cells after `phandle_gic`.
 - [var-interface-param-ssa-bug.md](var-interface-param-ssa-bug.md): Observed 2026-12-12 (`xo 0.60.0`): passing a concrete `var` struct to a `var` interface parameter fails SSA verification (`XO1510`); use non-`var` interface parameters with interior `Mutex`/handle mutability.

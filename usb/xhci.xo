@@ -1,0 +1,1106 @@
+// Minimal xHCI USB Host Controller (PCI class 0x0c0330) + USB HID Boot Keyboard
+// and USB HID Absolute Pointer in pure Xo.
+// Enables inbox keyboard/pointer input in EDK2 (XhciDxe/UsbKbDxe) and Windows 11 ARM64
+// Setup (usbxhci.sys / hidusb.sys) before virtio-win drivers are installed.
+
+use github.com/xo-lang/visor/virtio
+
+// xHCI Capability / Operational / Runtime / Doorbell MMIO layout inside 16 KiB BAR0.
+const XHCI_CAP_LEN: UInt64 = 0x20
+const XHCI_OP_BASE: UInt64 = 0x20
+const XHCI_PORT1_BASE: UInt64 = 0x420
+const XHCI_PORT2_BASE: UInt64 = 0x430
+const XHCI_EXTCAP_BASE: UInt64 = 0x800
+const XHCI_RTS_BASE: UInt64 = 0x1000
+const XHCI_DB_BASE: UInt64 = 0x2000
+
+// USBCMD / USBSTS bits.
+const USBCMD_RS: UInt32 = 1 << 0
+const USBCMD_HCRST: UInt32 = 1 << 1
+const USBCMD_INTE: UInt32 = 1 << 2
+const USBSTS_HCH: UInt32 = 1 << 0
+const USBSTS_EINT: UInt32 = 1 << 3
+const USBSTS_PCD: UInt32 = 1 << 4
+
+// PORTSC bits.
+const PORTSC_CCS: UInt32 = 1 << 0
+const PORTSC_PED: UInt32 = 1 << 1
+const PORTSC_PR: UInt32 = 1 << 4
+const PORTSC_PP: UInt32 = 1 << 9
+const PORTSC_SPEED_FS: UInt32 = 1 << 10 // Full Speed (12 Mbps, USB 2.0)
+const PORTSC_CSC: UInt32 = 1 << 17
+const PORTSC_WRC: UInt32 = 1 << 19
+const PORTSC_PRC: UInt32 = 1 << 21
+const PORTSC_WPR: UInt32 = 1 << 31
+const PORTSC_RW1C_MASK: UInt32 = 0x00fe0000 // CSC..CEC change bits
+
+// TRB types (xHCI Table 6-91).
+const TRB_NORMAL: UInt32 = 1
+const TRB_SETUP: UInt32 = 2
+const TRB_DATA: UInt32 = 3
+const TRB_STATUS: UInt32 = 4
+const TRB_LINK: UInt32 = 6
+const TRB_ENABLE_SLOT: UInt32 = 9
+const TRB_DISABLE_SLOT: UInt32 = 10
+const TRB_ADDRESS_DEVICE: UInt32 = 11
+const TRB_CONFIG_EP: UInt32 = 12
+const TRB_EVAL_CTX: UInt32 = 13
+const TRB_RESET_EP: UInt32 = 14
+const TRB_STOP_EP: UInt32 = 15
+const TRB_SET_TR_DEQUEUE: UInt32 = 16
+const TRB_RESET_DEV: UInt32 = 17
+const TRB_NOOP_CMD: UInt32 = 23
+const TRB_TRANSFER_EVENT: UInt32 = 32
+const TRB_CMD_COMPLETE: UInt32 = 33
+const TRB_PORT_STATUS_CHANGE: UInt32 = 34
+
+const CC_SUCCESS: UInt32 = 1
+const CC_SHORT_PACKET: UInt32 = 13
+
+const MAX_SLOTS: Int = 8
+const PORT_KIND_NONE: Int = 0
+const PORT_KIND_KBD: Int = 1
+const PORT_KIND_TABLET: Int = 2
+
+struct EpRingState {
+  dequeue_ptr: UInt64
+  cycle: UInt32
+}
+
+struct XhciSlotState {
+  enabled: Bool
+  port_num: Int // 1 = kbd, 2 = tablet
+  out_ctx_ptr: UInt64
+  config_val: Int
+  ep0: EpRingState
+  ep1_in: EpRingState // DCI 3
+}
+
+pub struct HidEvent {
+  pub is_tablet: Bool
+  pub report: Bytes // 8 bytes for kbd, 6 bytes for tablet
+}
+
+pub struct XhciController {
+  pub pci_slot: Int
+  usbcmd: UInt32
+  usbsts: UInt32
+  dnctrl: UInt32
+  crcr: UInt64
+  cmd_ptr: UInt64
+  cmd_cycle: UInt32
+  dcbaap: UInt64
+  config: UInt32
+  portsc: List[UInt32] // 2 ports (index 0 = Port 1 kbd, index 1 = Port 2 tablet)
+  iman: UInt32
+  imod: UInt32
+  erstsz: UInt32
+  erstba: UInt64
+  erdp: UInt64
+  ev_ring_base: UInt64
+  ev_ring_size: Int
+  ev_idx: Int
+  ev_cycle: UInt32
+  slots: List[XhciSlotState] // 1-based slot IDs 1..8 (index 0..7)
+  kbd_pending: List[Bytes]
+  kbd_head: Int
+  tablet_pending: List[Bytes]
+  tablet_head: Int
+  // Keyboard report state for tracking currently pressed Boot HID keys (up to 6).
+  kbd_mod: UInt8
+  kbd_keys: List[UInt8]
+  tablet_btns: UInt8
+  tablet_x: Int
+  tablet_y: Int
+  pub cmd_count: Int
+  pub transfer_count: Int
+}
+
+fn empty_slot() -> XhciSlotState {
+  XhciSlotState{
+    enabled: false,
+    port_num: 0,
+    out_ctx_ptr: 0,
+    config_val: 0,
+    ep0: EpRingState{dequeue_ptr: 0, cycle: 1},
+    ep1_in: EpRingState{dequeue_ptr: 0, cycle: 1},
+  }
+}
+
+pub fn xhci_new(pci_slot: Int) -> XhciController {
+  var slots: List[XhciSlotState] = []
+  for _ in 0..MAX_SLOTS {
+    slots.push(empty_slot())
+  }
+  let init_port = PORTSC_CCS | PORTSC_PP | PORTSC_SPEED_FS | PORTSC_CSC | (7 << 5)
+  XhciController{
+    pci_slot: pci_slot,
+    usbcmd: 0,
+    usbsts: USBSTS_HCH,
+    dnctrl: 0,
+    crcr: 0,
+    cmd_ptr: 0,
+    cmd_cycle: 1,
+    dcbaap: 0,
+    config: 0,
+    portsc: [init_port, init_port],
+    iman: 0,
+    imod: 0x00000fa0,
+    erstsz: 0,
+    erstba: 0,
+    erdp: 0,
+    ev_ring_base: 0,
+    ev_ring_size: 0,
+    ev_idx: 0,
+    ev_cycle: 1,
+    slots: slots,
+    kbd_pending: [],
+    kbd_head: 0,
+    tablet_pending: [],
+    tablet_head: 0,
+    kbd_mod: 0,
+    kbd_keys: [],
+    tablet_btns: 0,
+    tablet_x: 0,
+    tablet_y: 0,
+    cmd_count: 0,
+    transfer_count: 0,
+  }
+}
+
+pub fn (x: XhciController) irq_level() -> Bool {
+  ((x.usbcmd & USBCMD_INTE) != 0) && ((x.iman & 0x3) == 0x3)
+}
+
+// Translates a macOS NSEvent hardware keyCode (Carbon Events/HIToolbox ANSI layout)
+// to a USB HID Usage ID (Page 0x07 Keyboard/Keypad). Returns 0 for unmapped/modifier-only.
+pub fn mac_keycode_to_usb_hid(kc: Int) -> UInt8 {
+  match kc {
+    0x00 => 0x04 // a
+    0x0b => 0x05 // b
+    0x08 => 0x06 // c
+    0x02 => 0x07 // d
+    0x0e => 0x08 // e
+    0x03 => 0x09 // f
+    0x05 => 0x0a // g
+    0x04 => 0x0b // h
+    0x22 => 0x0c // i
+    0x26 => 0x0d // j
+    0x28 => 0x0e // k
+    0x25 => 0x0f // l
+    0x2e => 0x10 // m
+    0x2d => 0x11 // n
+    0x1f => 0x12 // o
+    0x23 => 0x13 // p
+    0x0c => 0x14 // q
+    0x0f => 0x15 // r
+    0x01 => 0x16 // s
+    0x11 => 0x17 // t
+    0x20 => 0x18 // u
+    0x09 => 0x19 // v
+    0x0d => 0x1a // w
+    0x07 => 0x1b // x
+    0x10 => 0x1c // y
+    0x06 => 0x1d // z
+    0x12 => 0x1e // 1
+    0x13 => 0x1f // 2
+    0x14 => 0x20 // 3
+    0x15 => 0x21 // 4
+    0x17 => 0x22 // 5
+    0x16 => 0x23 // 6
+    0x1a => 0x24 // 7
+    0x1c => 0x25 // 8
+    0x19 => 0x26 // 9
+    0x1d => 0x27 // 0
+    0x24 => 0x28 // Return
+    0x35 => 0x29 // Escape
+    0x33 => 0x2a // Backspace
+    0x30 => 0x2b // Tab
+    0x31 => 0x2c // Space
+    0x1b => 0x2d // -
+    0x18 => 0x2e // =
+    0x21 => 0x2f // [
+    0x1e => 0x30 // ]
+    0x2a => 0x31 // \
+    0x29 => 0x33 // ;
+    0x27 => 0x34 // '
+    0x32 => 0x35 // `
+    0x2b => 0x36 // ,
+    0x2f => 0x37 // .
+    0x2c => 0x38 // /
+    0x39 => 0x39 // Caps Lock
+    0x7a => 0x3a // F1
+    0x78 => 0x3b // F2
+    0x63 => 0x3c // F3
+    0x76 => 0x3d // F4
+    0x60 => 0x3e // F5
+    0x61 => 0x3f // F6
+    0x62 => 0x40 // F7
+    0x64 => 0x41 // F8
+    0x65 => 0x42 // F9
+    0x6d => 0x43 // F10
+    0x67 => 0x44 // F11
+    0x6f => 0x45 // F12
+    0x75 => 0x4c // Forward Delete
+    0x7c => 0x4f // Right
+    0x7b => 0x50 // Left
+    0x7d => 0x51 // Down
+    0x7e => 0x52 // Up
+    _ => 0
+  }
+}
+
+fn build_kbd_report(mod_mask: UInt8, keys: List[UInt8]) -> Bytes {
+  var b = BytesBuilder.with_capacity(8)
+  b.write_byte(mod_mask)
+  b.write_byte(0)
+  for i in 0..6 {
+    if i < keys.len() { b.write_byte(keys[i]) } else { b.write_byte(0) }
+  }
+  b.freeze()
+}
+
+fn build_tablet_report(btns: UInt8, x: Int, y: Int) -> Bytes {
+  let cx = if x < 0 { 0 } else if x > 32767 { 32767 } else { x }
+  let cy = if y < 0 { 0 } else if y > 32767 { 32767 } else { y }
+  var b = BytesBuilder.with_capacity(6)
+  b.write_byte(btns)
+  b.write_le(cx, 2)
+  b.write_le(cy, 2)
+  b.write_byte(0)
+  b.freeze()
+}
+
+fn mac_keycode_to_hid_mod(kc: Int) -> UInt8 {
+  match kc {
+    0x3b => 0x01 // Left Control
+    0x38 => 0x02 // Left Shift
+    0x3a => 0x04 // Left Option (Alt)
+    0x37 => 0x08 // Left Command (GUI)
+    0x3e => 0x10 // Right Control
+    0x3c => 0x20 // Right Shift
+    0x3d => 0x40 // Right Option (Alt)
+    0x36 => 0x80 // Right Command (GUI)
+    _ => 0
+  }
+}
+
+pub fn (var x: XhciController) push_mac_key(mac_kc: Int, down: Bool) {
+  let mod_bit = mac_keycode_to_hid_mod(mac_kc)
+  if mod_bit != 0 {
+    if down {
+      x.kbd_mod = x.kbd_mod | mod_bit
+    } else {
+      // Clear matching L/R pair bits so modifier state never sticks on mixed releases.
+      let pair = mod_bit | ((mod_bit << 4) & 0xf0) | ((mod_bit >> 4) & 0x0f)
+      x.kbd_mod = x.kbd_mod & (0xff ^ pair)
+    }
+    x.kbd_pending.push(build_kbd_report(x.kbd_mod, x.kbd_keys))
+    return
+  }
+  let usage = mac_keycode_to_usb_hid(mac_kc)
+  if usage == 0 { return }
+  var next_keys: List[UInt8] = []
+  for k in x.kbd_keys {
+    if k != usage { next_keys.push(k) }
+  }
+  if down && next_keys.len() < 6 {
+    next_keys.push(usage)
+  }
+  x.kbd_keys = next_keys
+  x.kbd_pending.push(build_kbd_report(x.kbd_mod, x.kbd_keys))
+}
+
+pub fn (var x: XhciController) push_usb_key(usage: UInt8, down: Bool) {
+  if usage == 0 { return }
+  var next_keys: List[UInt8] = []
+  for k in x.kbd_keys {
+    if k != usage { next_keys.push(k) }
+  }
+  if down && next_keys.len() < 6 {
+    next_keys.push(usage)
+  }
+  x.kbd_keys = next_keys
+  x.kbd_pending.push(build_kbd_report(x.kbd_mod, x.kbd_keys))
+}
+
+pub fn (var x: XhciController) push_pointer_move(nx: Int, ny: Int) {
+  x.tablet_x = nx
+  x.tablet_y = ny
+  x.tablet_pending.push(build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y))
+}
+
+pub fn (var x: XhciController) push_mouse_btn(right_btn: Bool, down: Bool) {
+  let bit: UInt8 = if right_btn { 0x02 } else { 0x01 }
+  if down {
+    x.tablet_btns = x.tablet_btns | bit
+  } else {
+    x.tablet_btns = x.tablet_btns & (0xff ^ bit)
+  }
+  x.tablet_pending.push(build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y))
+}
+
+fn (var x: XhciController) ensure_event_ring(mem: virtio.GuestMem) uses ffi {
+  if x.ev_ring_base == 0 && x.erstba != 0 && x.erstsz > 0 {
+    x.ev_ring_base = mem.read_u64(x.erstba)
+    let sz = Int(mem.read_u32(x.erstba + 8))
+    x.ev_ring_size = if sz > 0 { sz } else { 16 }
+    x.ev_idx = 0
+    x.ev_cycle = 1
+  }
+}
+
+fn write_u64_mem(mem: virtio.GuestMem, addr: UInt64, val: UInt64) uses ffi {
+  let _ = mem.write_u32(addr, UInt32(val & 0xffffffff))
+  let _ = mem.write_u32(addr + 4, UInt32((val >> 32) & 0xffffffff))
+}
+
+fn (var x: XhciController) post_event(mem: virtio.GuestMem, param: UInt64, status: UInt32, ctrl: UInt32) uses ffi {
+  x.ensure_event_ring(mem)
+  if x.ev_ring_base == 0 || x.ev_ring_size <= 0 { return }
+
+  let trb_addr = x.ev_ring_base + UInt64(x.ev_idx) * 16
+  write_u64_mem(mem, trb_addr, param)
+  let _ = mem.write_u32(trb_addr + 8, status)
+  let _ = mem.write_u32(trb_addr + 12, (ctrl & 0xfffffffe) | (x.ev_cycle & 1))
+
+  x.ev_idx = x.ev_idx + 1
+  if x.ev_idx >= x.ev_ring_size {
+    x.ev_idx = 0
+    x.ev_cycle = x.ev_cycle ^ 1
+  }
+  x.usbsts = x.usbsts | USBSTS_EINT
+  x.iman = x.iman | 1 // IP = 1
+}
+
+// Flushes queued HID keyboard and tablet reports into active EP1 IN transfer rings.
+pub fn (var x: XhciController) flush_hid(mem: virtio.GuestMem) -> Bool uses ffi {
+  var delivered = false
+  for si in 0..MAX_SLOTS {
+    let sl = x.slots[si]
+    if !sl.enabled || sl.config_val == 0 || sl.ep1_in.dequeue_ptr == 0 { continue }
+    let slot_id = si + 1
+    if sl.port_num == PORT_KIND_KBD {
+      while x.kbd_head < x.kbd_pending.len() {
+        if !x.try_complete_intr_in(si, slot_id, x.kbd_pending[x.kbd_head], mem) { break }
+        x.kbd_head = x.kbd_head + 1
+        delivered = true
+      }
+      if x.kbd_head >= x.kbd_pending.len() {
+        x.kbd_pending = []
+        x.kbd_head = 0
+      }
+    } else if sl.port_num == PORT_KIND_TABLET {
+      while x.tablet_head < x.tablet_pending.len() {
+        if !x.try_complete_intr_in(si, slot_id, x.tablet_pending[x.tablet_head], mem) { break }
+        x.tablet_head = x.tablet_head + 1
+        delivered = true
+      }
+      if x.tablet_head >= x.tablet_pending.len() {
+        x.tablet_pending = []
+        x.tablet_head = 0
+      }
+    }
+  }
+  delivered
+}
+
+fn (var x: XhciController) try_complete_intr_in(si: Int, slot_id: Int, report: Bytes, mem: virtio.GuestMem) -> Bool uses ffi {
+  var sl = x.slots[si]
+  var ptr = sl.ep1_in.dequeue_ptr
+  var cyc = sl.ep1_in.cycle
+  var guard = 0
+  while guard < 64 && ptr != 0 {
+    guard = guard + 1
+    let param = mem.read_u64(ptr)
+    let status = mem.read_u32(ptr + 8)
+    let ctrl = mem.read_u32(ptr + 12)
+    if (ctrl & 1) != cyc {
+      sl.ep1_in = EpRingState{dequeue_ptr: ptr, cycle: cyc}
+      x.slots[si] = sl
+      return false
+    }
+    let trb_type = (ctrl >> 10) & 0x3f
+    if trb_type == TRB_LINK {
+      if (ctrl & 2) != 0 { cyc = cyc ^ 1 }
+      ptr = param & 0xfffffffffffffff0
+      continue
+    }
+    let req_len = Int(status & 0x1ffff)
+    let n = if report.len() < req_len { report.len() } else { req_len }
+    if n > 0 && param != 0 {
+      let _ = mem.write_bytes(param, report[0..n].clone())
+    }
+    let rem = if req_len > n { req_len - n } else { 0 }
+    x.transfer_count = x.transfer_count + 1
+    let ev_status = (CC_SUCCESS << 24) | UInt32(rem & 0xffffff)
+    let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (UInt32(3) << 16) | (UInt32(slot_id) << 24)
+    x.post_event(mem, ptr, ev_status, ev_ctrl)
+
+    sl.ep1_in = EpRingState{dequeue_ptr: ptr + 16, cycle: cyc}
+    x.slots[si] = sl
+    return true
+  }
+  false
+}
+
+fn (x: XhciController) read_u32_reg(off: UInt64) -> UInt32 {
+  if off < XHCI_OP_BASE {
+    return match off {
+      0x00 => 0x01000020 // HCIVERSION=0x0100, CAPLENGTH=0x20
+      0x04 => 0x02000108 // MaxPorts=2, MaxIntrs=1, MaxSlots=8
+      0x08 => 0x00000000 // IST=0, ERSTMax=0 (1 segment)
+      0x0c => 0x00000000
+      0x10 => (UInt32(XHCI_EXTCAP_BASE >> 2) << 16) | 0x00000001 // xECP=0x200 (0x800), AC64=1
+      0x14 => UInt32(XHCI_DB_BASE)
+      0x18 => UInt32(XHCI_RTS_BASE)
+      0x1c => 0x00000000
+      _ => 0
+    }
+  }
+  if off < XHCI_PORT1_BASE {
+    return match off {
+      0x20 => x.usbcmd
+      0x24 => x.usbsts
+      0x28 => 1 // PAGESIZE = 4 KiB
+      0x34 => x.dnctrl
+      0x38 => 0 // CRCR low reads as 0 (except CRR bit 3)
+      0x3c => 0
+      0x50 => UInt32(x.dcbaap & 0xffffffff)
+      0x54 => UInt32((x.dcbaap >> 32) & 0xffffffff)
+      0x58 => x.config
+      _ => 0
+    }
+  }
+  if off >= XHCI_PORT1_BASE && off < XHCI_PORT1_BASE + 0x20 {
+    let pidx = Int((off - XHCI_PORT1_BASE) / 0x10)
+    let reg = Int((off - XHCI_PORT1_BASE) % 0x10)
+    if reg == 0 && pidx >= 0 && pidx < x.portsc.len() {
+      return x.portsc[pidx]
+    }
+    return 0
+  }
+  if off >= XHCI_EXTCAP_BASE && off < XHCI_EXTCAP_BASE + 0x10 {
+    // USB 2.0 Supported Protocol Extended Capability for Ports 1..2.
+    return match off - XHCI_EXTCAP_BASE {
+      0x00 => 0x02000002 // Rev 02.00, Next=0, CapID=2
+      0x04 => 0x20425355 // "USB "
+      0x08 => 0x00000201 // PortCount=2, PortOffset=1
+      0x0c => 0x00000000 // SlotType=0
+      _ => 0
+    }
+  }
+  if off >= XHCI_RTS_BASE && off < XHCI_DB_BASE {
+    return match off - XHCI_RTS_BASE {
+      0x00 => 0 // MFINDEX
+      0x20 => x.iman
+      0x24 => x.imod
+      0x28 => x.erstsz
+      0x30 => UInt32(x.erstba & 0xffffffff)
+      0x34 => UInt32((x.erstba >> 32) & 0xffffffff)
+      0x38 => UInt32(x.erdp & 0xffffffff)
+      0x3c => UInt32((x.erdp >> 32) & 0xffffffff)
+      _ => 0
+    }
+  }
+  0
+}
+
+pub fn (x: XhciController) mmio_read(bar_off: UInt64, size: Int) -> UInt64 {
+  if size == 8 && (bar_off & 7) == 0 {
+    let lo = UInt64(x.read_u32_reg(bar_off))
+    let hi = UInt64(x.read_u32_reg(bar_off + 4))
+    return lo | (hi << 32)
+  }
+  let aligned = bar_off & 0xfffffffffffffffc
+  let w = x.read_u32_reg(aligned)
+  let shift = UInt64((bar_off & 3) * 8)
+  let mask: UInt64 = match size {
+    1 => 0xff
+    2 => 0xffff
+    4 => 0xffffffff
+    _ => 0xffffffff
+  }
+  (UInt64(w) >> shift) & mask
+}
+
+fn (var x: XhciController) reset_controller() {
+  x.usbcmd = 0
+  x.usbsts = USBSTS_HCH
+  x.dnctrl = 0
+  x.crcr = 0
+  x.cmd_ptr = 0
+  x.cmd_cycle = 1
+  x.dcbaap = 0
+  x.config = 0
+  x.iman = 0
+  x.erstsz = 0
+  x.erstba = 0
+  x.erdp = 0
+  x.ev_ring_base = 0
+  x.ev_ring_size = 0
+  x.ev_idx = 0
+  x.ev_cycle = 1
+  let init_port = PORTSC_CCS | PORTSC_PP | PORTSC_SPEED_FS | PORTSC_CSC | (7 << 5)
+  x.portsc = [init_port, init_port]
+  for i in 0..MAX_SLOTS {
+    x.slots[i] = empty_slot()
+  }
+}
+
+fn (var x: XhciController) write_u32_reg(off: UInt64, w: UInt32, mem: virtio.GuestMem) uses ffi {
+  if off == 0x20 {
+    if (w & USBCMD_HCRST) != 0 {
+      x.reset_controller()
+      return
+    }
+    x.usbcmd = w & (0xffffffff ^ USBCMD_HCRST)
+    if (x.usbcmd & USBCMD_RS) != 0 {
+      x.usbsts = x.usbsts & (0xffffffff ^ USBSTS_HCH)
+    } else {
+      x.usbsts = x.usbsts | USBSTS_HCH
+    }
+    return
+  }
+  if off == 0x24 {
+    // EINT (bit 3) and PCD (bit 4) are RW1C.
+    x.usbsts = x.usbsts & (0xffffffff ^ (w & (USBSTS_EINT | USBSTS_PCD)))
+    return
+  }
+  if off == 0x34 {
+    x.dnctrl = w
+    return
+  }
+  if off == 0x38 {
+    x.crcr = (x.crcr & 0xffffffff00000000) | UInt64(w)
+    x.cmd_ptr = x.crcr & 0xffffffffffffffc0
+    x.cmd_cycle = UInt32(x.crcr & 1)
+    return
+  }
+  if off == 0x3c {
+    x.crcr = (x.crcr & 0xffffffff) | (UInt64(w) << 32)
+    x.cmd_ptr = x.crcr & 0xffffffffffffffc0
+    x.cmd_cycle = UInt32(x.crcr & 1)
+    return
+  }
+  if off == 0x50 {
+    x.dcbaap = (x.dcbaap & 0xffffffff00000000) | UInt64(w & 0xffffffc0)
+    return
+  }
+  if off == 0x54 {
+    x.dcbaap = (x.dcbaap & 0xffffffff) | (UInt64(w) << 32)
+    return
+  }
+  if off == 0x58 {
+    x.config = w & 0xff
+    return
+  }
+  if off >= XHCI_PORT1_BASE && off < XHCI_PORT1_BASE + 0x20 {
+    let pidx = Int((off - XHCI_PORT1_BASE) / 0x10)
+    let reg = Int((off - XHCI_PORT1_BASE) % 0x10)
+    if reg == 0 && pidx >= 0 && pidx < x.portsc.len() {
+      var cur = x.portsc[pidx]
+      // Clear RW1C change bits.
+      cur = cur & (0xffffffff ^ (w & PORTSC_RW1C_MASK))
+      // Clear PED only if software explicitly writes PED=1 without requesting PR/WPR.
+      if (w & PORTSC_PED) != 0 && (w & (PORTSC_PR | PORTSC_WPR)) == 0 {
+        cur = cur & (0xffffffff ^ PORTSC_PED)
+      }
+      if (w & (PORTSC_PR | PORTSC_WPR)) != 0 {
+        // Port Reset completes immediately: enable port, enter U0 (PLS=0), raise PRC.
+        cur = (cur & (0xffffffff ^ (PORTSC_PR | PORTSC_WPR | (0xf << 5)))) | PORTSC_CCS | PORTSC_PED | PORTSC_PP | PORTSC_SPEED_FS | PORTSC_PRC
+        if (w & PORTSC_WPR) != 0 { cur = cur | PORTSC_WRC }
+        x.portsc[pidx] = cur
+        x.usbsts = x.usbsts | USBSTS_PCD
+        let port_id = UInt64(pidx + 1)
+        x.post_event(mem, port_id << 24, CC_SUCCESS << 24, TRB_PORT_STATUS_CHANGE << 10)
+      } else {
+        x.portsc[pidx] = cur
+      }
+    }
+    return
+  }
+  if off >= XHCI_RTS_BASE && off < XHCI_DB_BASE {
+    let roff = off - XHCI_RTS_BASE
+    if roff == 0x20 {
+      // IMAN: bit 0 is RW1C (IP), bit 1 is RW (IE).
+      let next_ip = (x.iman & 1) & (1 ^ (w & 1))
+      x.iman = next_ip | (w & 2)
+    } else if roff == 0x24 {
+      x.imod = w
+    } else if roff == 0x28 {
+      x.erstsz = w & 0xffff
+      x.ev_ring_base = 0
+    } else if roff == 0x30 {
+      x.erstba = (x.erstba & 0xffffffff00000000) | UInt64(w & 0xffffffc0)
+      x.ev_ring_base = 0
+    } else if roff == 0x34 {
+      x.erstba = (x.erstba & 0xffffffff) | (UInt64(w) << 32)
+      x.ev_ring_base = 0
+    } else if roff == 0x38 {
+      // bit 3 = EHB (RW1C)
+      x.erdp = (x.erdp & 0xffffffff00000000) | UInt64(w & 0xfffffff7)
+    } else if roff == 0x3c {
+      x.erdp = (x.erdp & 0xffffffff) | (UInt64(w) << 32)
+    }
+    return
+  }
+  if off >= XHCI_DB_BASE && off < XHCI_DB_BASE + 0x40 {
+    let db_idx = Int((off - XHCI_DB_BASE) / 4)
+    if db_idx == 0 {
+      x.process_cmd_ring(mem)
+    } else if db_idx >= 1 && db_idx <= MAX_SLOTS {
+      let dci = Int(w & 0xff)
+      x.process_slot_doorbell(db_idx, dci, mem)
+    }
+  }
+}
+
+pub fn (var x: XhciController) mmio_write(bar_off: UInt64, size: Int, val: UInt64, mem: virtio.GuestMem) uses ffi {
+  if size == 8 && (bar_off & 7) == 0 {
+    x.write_u32_reg(bar_off, UInt32(val & 0xffffffff), mem)
+    x.write_u32_reg(bar_off + 4, UInt32((val >> 32) & 0xffffffff), mem)
+    return
+  }
+  let aligned = bar_off & 0xfffffffffffffffc
+  let shift = (bar_off & 3) * 8
+  if size == 4 {
+    x.write_u32_reg(aligned, UInt32(val & 0xffffffff), mem)
+  } else {
+    let mask = if size == 1 { UInt32(0xff) } else { UInt32(0xffff) }
+    let cur = x.read_u32_reg(aligned)
+    let cleared = cur & (0xffffffff ^ (mask << UInt32(shift)))
+    let merged = cleared | ((UInt32(val) & mask) << UInt32(shift))
+    x.write_u32_reg(aligned, merged, mem)
+  }
+}
+
+fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
+  var guard = 0
+  while guard < 128 && x.cmd_ptr != 0 {
+    guard = guard + 1
+    let trb_addr = x.cmd_ptr
+    let param = mem.read_u64(trb_addr)
+    let ctrl = mem.read_u32(trb_addr + 12)
+    if (ctrl & 1) != x.cmd_cycle { break }
+
+    let trb_type = (ctrl >> 10) & 0x3f
+    if trb_type == TRB_LINK {
+      if (ctrl & 2) != 0 { x.cmd_cycle = x.cmd_cycle ^ 1 }
+      x.cmd_ptr = param & 0xfffffffffffffff0
+      continue
+    }
+
+    x.cmd_ptr = x.cmd_ptr + 16
+    x.cmd_count = x.cmd_count + 1
+    var comp_slot = Int((ctrl >> 24) & 0xff)
+
+    if trb_type == TRB_ENABLE_SLOT {
+      var found = 0
+      for i in 0..MAX_SLOTS {
+        if !x.slots[i].enabled {
+          x.slots[i] = empty_slot()
+          var sl = x.slots[i]
+          sl.enabled = true
+          x.slots[i] = sl
+          found = i + 1
+          break
+        }
+      }
+      comp_slot = found
+    } else if trb_type == TRB_DISABLE_SLOT {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS {
+        x.slots[comp_slot - 1] = empty_slot()
+      }
+    } else if trb_type == TRB_ADDRESS_DEVICE {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS && param != 0 {
+        let si = comp_slot - 1
+        var sl = x.slots[si]
+        let slot_dw1 = mem.read_u32(param + 32 + 4)
+        let root_port = Int((slot_dw1 >> 16) & 0xff)
+        let ep0_tr = mem.read_u64(param + 64 + 8)
+        sl.port_num = root_port
+        sl.ep0 = EpRingState{dequeue_ptr: ep0_tr & 0xfffffffffffffff0, cycle: UInt32(ep0_tr & 1)}
+        if x.dcbaap != 0 {
+          let out_ctx = mem.read_u64(x.dcbaap + UInt64(comp_slot) * 8)
+          sl.out_ctx_ptr = out_ctx
+          if out_ctx != 0 && (ctrl & (1 << 9)) == 0 {
+            // Copy Slot + EP0 contexts and mark SlotState=Addressed(2), DevAddr=comp_slot, EP0=Running(1).
+            let slot_bytes = mem.read_bytes(param + 32, 64)
+            let _ = mem.write_bytes(out_ctx, slot_bytes)
+            let dw3 = (mem.read_u32(out_ctx + 12) & 0x07ffff00) | (2 << 27) | UInt32(comp_slot & 0xff)
+            let _ = mem.write_u32(out_ctx + 12, dw3)
+            let ep0_dw0 = (mem.read_u32(out_ctx + 32) & 0xfffffff8) | 1
+            let _ = mem.write_u32(out_ctx + 32, ep0_dw0)
+          }
+        }
+        x.slots[si] = sl
+      }
+    } else if trb_type == TRB_EVAL_CTX {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS && param != 0 {
+        let si = comp_slot - 1
+        let sl = x.slots[si]
+        if sl.out_ctx_ptr != 0 {
+          let add_flags = mem.read_u32(param + 4)
+          if (add_flags & 1) != 0 {
+            let slot_dw3 = mem.read_u32(sl.out_ctx_ptr + 12)
+            let slot_bytes = mem.read_bytes(param + 32, 32)
+            let _ = mem.write_bytes(sl.out_ctx_ptr, slot_bytes)
+            // Preserve xHC-assigned DevAddr & SlotState.
+            let next_dw3 = (mem.read_u32(sl.out_ctx_ptr + 12) & 0x07ffff00) | (slot_dw3 & 0xf80000ff)
+            let _ = mem.write_u32(sl.out_ctx_ptr + 12, next_dw3)
+          }
+          if (add_flags & 2) != 0 {
+            let ep0_bytes = mem.read_bytes(param + 64, 32)
+            let _ = mem.write_bytes(sl.out_ctx_ptr + 32, ep0_bytes)
+            let ep0_dw0 = (mem.read_u32(sl.out_ctx_ptr + 32) & 0xfffffff8) | 1
+            let _ = mem.write_u32(sl.out_ctx_ptr + 32, ep0_dw0)
+          }
+        }
+      }
+    } else if trb_type == TRB_CONFIG_EP {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS && param != 0 {
+        let si = comp_slot - 1
+        var sl = x.slots[si]
+        let add_flags = mem.read_u32(param + 4)
+        let drop_flags = mem.read_u32(param)
+        if sl.out_ctx_ptr != 0 {
+          if (add_flags & 1) != 0 {
+            let prev_dw3 = mem.read_u32(sl.out_ctx_ptr + 12)
+            let slot_bytes = mem.read_bytes(param + 32, 32)
+            let _ = mem.write_bytes(sl.out_ctx_ptr, slot_bytes)
+            let next_dw3 = (mem.read_u32(sl.out_ctx_ptr + 12) & 0x07ffff00) | (3 << 27) | (prev_dw3 & 0xff)
+            let _ = mem.write_u32(sl.out_ctx_ptr + 12, next_dw3)
+          } else {
+            let dw3 = (mem.read_u32(sl.out_ctx_ptr + 12) & 0x07ffffff) | (3 << 27)
+            let _ = mem.write_u32(sl.out_ctx_ptr + 12, dw3)
+          }
+          for dci in 1..16 {
+            let mask = UInt32(1) << UInt32(dci)
+            if (add_flags & mask) != 0 {
+              let off = UInt64(dci * 32)
+              let ep_bytes = mem.read_bytes(param + 32 + off, 32)
+              let _ = mem.write_bytes(sl.out_ctx_ptr + off, ep_bytes)
+              let ep_dw0 = (mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8) | 1
+              let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
+            } else if (drop_flags & mask) != 0 {
+              let off = UInt64(dci * 32)
+              let ep_dw0 = mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8
+              let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
+            }
+          }
+        }
+        if (add_flags & (1 << 3)) != 0 {
+          let ep_tr = mem.read_u64(param + 32 + 3 * 32 + 8)
+          sl.ep1_in = EpRingState{dequeue_ptr: ep_tr & 0xfffffffffffffff0, cycle: UInt32(ep_tr & 1)}
+        }
+        sl.config_val = 1
+        x.slots[si] = sl
+      }
+    } else if trb_type == TRB_SET_TR_DEQUEUE {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS {
+        let ep_id = Int((ctrl >> 16) & 0x1f)
+        let si = comp_slot - 1
+        var sl = x.slots[si]
+        let next = EpRingState{dequeue_ptr: param & 0xfffffffffffffff0, cycle: UInt32(param & 1)}
+        if ep_id == 1 {
+          sl.ep0 = next
+        } else if ep_id == 3 {
+          sl.ep1_in = next
+        }
+        x.slots[si] = sl
+      }
+    }
+
+    let ev_ctrl = (TRB_CMD_COMPLETE << 10) | (UInt32(comp_slot) << 24)
+    x.post_event(mem, trb_addr, CC_SUCCESS << 24, ev_ctrl)
+  }
+}
+
+fn usb_str_desc(s: Str) -> Bytes {
+  let raw = s.bytes()
+  let total = 2 + raw.len() * 2
+  var b = BytesBuilder.with_capacity(total)
+  b.write_byte(UInt8(total))
+  b.write_byte(0x03) // STRING descriptor
+  for i in 0..raw.len() {
+    b.write_byte(raw[i])
+    b.write_byte(0)
+  }
+  b.freeze()
+}
+
+fn hid_kbd_report_desc() -> Bytes {
+  // Standard 63-byte Boot Keyboard Report Descriptor (8 bytes input report).
+  let arr: List[Int] = [
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x06, // Usage (Keyboard)
+    0xa1, 0x01, // Collection (Application)
+    0x05, 0x07, //   Usage Page (Keyboard/Keypad)
+    0x19, 0xe0, //   Usage Minimum (224)
+    0x29, 0xe7, //   Usage Maximum (231)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x08, //   Report Count (8)
+    0x81, 0x02, //   Input (Data,Var,Abs)
+    0x95, 0x01, //   Report Count (1)
+    0x75, 0x08, //   Report Size (8)
+    0x81, 0x01, //   Input (Const,Array,Abs)
+    0x95, 0x05, //   Report Count (5)
+    0x75, 0x01, //   Report Size (1)
+    0x05, 0x08, //   Usage Page (LEDs)
+    0x19, 0x01, //   Usage Minimum (1)
+    0x29, 0x05, //   Usage Maximum (5)
+    0x91, 0x02, //   Output (Data,Var,Abs)
+    0x95, 0x01, //   Report Count (1)
+    0x75, 0x03, //   Report Size (3)
+    0x91, 0x01, //   Output (Const)
+    0x95, 0x06, //   Report Count (6)
+    0x75, 0x08, //   Report Size (8)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x65, //   Logical Maximum (101)
+    0x05, 0x07, //   Usage Page (Keyboard/Keypad)
+    0x19, 0x00, //   Usage Minimum (0)
+    0x29, 0x65, //   Usage Maximum (101)
+    0x81, 0x00, //   Input (Data,Array,Abs)
+    0xc0,       // End Collection
+  ]
+  var b = BytesBuilder.with_capacity(arr.len())
+  for v in arr { b.write_byte(UInt8(v)) }
+  b.freeze()
+}
+
+fn hid_tablet_report_desc() -> Bytes {
+  // 52-byte HID Absolute Pointer Report Descriptor (6 bytes: buttons, x_u16, y_u16, pad).
+  let arr: List[Int] = [
+    0x05, 0x01,       // Usage Page (Generic Desktop)
+    0x09, 0x02,       // Usage (Mouse)
+    0xa1, 0x01,       // Collection (Application)
+    0x09, 0x01,       //   Usage (Pointer)
+    0xa1, 0x00,       //   Collection (Physical)
+    0x05, 0x09,       //     Usage Page (Button)
+    0x19, 0x01,       //     Usage Minimum (1)
+    0x29, 0x03,       //     Usage Maximum (3)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x01,       //     Logical Maximum (1)
+    0x95, 0x03,       //     Report Count (3)
+    0x75, 0x01,       //     Report Size (1)
+    0x81, 0x02,       //     Input (Data,Var,Abs)
+    0x95, 0x01,       //     Report Count (1)
+    0x75, 0x05,       //     Report Size (5)
+    0x81, 0x01,       //     Input (Const)
+    0x05, 0x01,       //     Usage Page (Generic Desktop)
+    0x09, 0x30,       //     Usage (X)
+    0x09, 0x31,       //     Usage (Y)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x26, 0xff, 0x7f, //     Logical Maximum (32767)
+    0x75, 0x10,       //     Report Size (16)
+    0x95, 0x02,       //     Report Count (2)
+    0x81, 0x02,       //     Input (Data,Var,Abs)
+    0x95, 0x01,       //     Report Count (1)
+    0x75, 0x08,       //     Report Size (8)
+    0x81, 0x01,       //     Input (Const)
+    0xc0,             //   End Collection
+    0xc0,             // End Collection
+  ]
+  var b = BytesBuilder.with_capacity(arr.len())
+  for v in arr { b.write_byte(UInt8(v)) }
+  b.freeze()
+}
+
+fn usb_device_desc(prod_id: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(18)
+  b.write_byte(18)             // bLength
+  b.write_byte(1)              // bDescriptorType = DEVICE
+  b.write_le(0x0200, 2)        // bcdUSB = 2.00
+  b.write_byte(0)              // bDeviceClass (at interface)
+  b.write_byte(0)              // bDeviceSubClass
+  b.write_byte(0)              // bDeviceProtocol
+  b.write_byte(64)             // bMaxPacketSize0
+  b.write_le(0x0627, 2)        // idVendor = QEMU USB
+  b.write_le(prod_id, 2)       // idProduct
+  b.write_le(0x0100, 2)        // bcdDevice
+  b.write_byte(1)              // iManufacturer
+  b.write_byte(2)              // iProduct
+  b.write_byte(0)              // iSerialNumber
+  b.write_byte(1)              // bNumConfigurations
+  b.freeze()
+}
+
+fn usb_config_desc(is_tablet: Bool) -> Bytes {
+  let rdesc_len = if is_tablet { hid_tablet_report_desc().len() } else { hid_kbd_report_desc().len() }
+  let total_len = 9 + 9 + 9 + 7
+  var b = BytesBuilder.with_capacity(total_len)
+  // Configuration Descriptor (9 B)
+  b.write_byte(9)
+  b.write_byte(2)              // CONFIGURATION
+  b.write_le(total_len, 2)
+  b.write_byte(1)              // bNumInterfaces
+  b.write_byte(1)              // bConfigurationValue
+  b.write_byte(0)
+  b.write_byte(0xa0)           // bmAttributes (Bus powered | Remote wakeup)
+  b.write_byte(50)             // MaxPower (100mA)
+
+  // Interface Descriptor (9 B)
+  b.write_byte(9)
+  b.write_byte(4)              // INTERFACE
+  b.write_byte(0)              // bInterfaceNumber
+  b.write_byte(0)              // bAlternateSetting
+  b.write_byte(1)              // bNumEndpoints
+  b.write_byte(3)              // bInterfaceClass = HID
+  b.write_byte(if is_tablet { 0 } else { 1 }) // SubClass: Boot(1) for keyboard, None(0) for tablet
+  b.write_byte(if is_tablet { 2 } else { 1 }) // Protocol: Keyboard(1), Mouse(2)
+  b.write_byte(0)
+
+  // HID Descriptor (9 B)
+  b.write_byte(9)
+  b.write_byte(0x21)           // HID
+  b.write_le(0x0111, 2)        // bcdHID = 1.11
+  b.write_byte(0)              // bCountryCode
+  b.write_byte(1)              // bNumDescriptors
+  b.write_byte(0x22)           // bDescriptorType = Report
+  b.write_le(rdesc_len, 2)
+
+  // Interrupt IN Endpoint Descriptor (7 B)
+  b.write_byte(7)
+  b.write_byte(5)              // ENDPOINT
+  b.write_byte(0x81)           // EP1 IN
+  b.write_byte(0x03)           // Interrupt
+  b.write_le(if is_tablet { 6 } else { 8 }, 2)
+  b.write_byte(10)             // bInterval = 10ms
+  b.freeze()
+}
+
+fn (x: XhciController) build_control_response(si: Int, bm_req: UInt8, b_req: UInt8, w_val: UInt16, w_len: UInt16) -> Bytes {
+  let sl = x.slots[si]
+  let is_tablet = sl.port_num == PORT_KIND_TABLET
+  if b_req == 0x06 {
+    // GET_DESCRIPTOR
+    let desc_type = Int(w_val >> 8)
+    let desc_idx = Int(w_val & 0xff)
+    if (bm_req & 0x1f) == 0x01 && desc_type == 0x22 {
+      return if is_tablet { hid_tablet_report_desc() } else { hid_kbd_report_desc() }
+    }
+    if (bm_req & 0x1f) == 0x01 && desc_type == 0x21 {
+      return usb_config_desc(is_tablet)[18..27].clone()
+    }
+    if desc_type == 1 {
+      return usb_device_desc(if is_tablet { 0x0002 } else { 0x0001 })
+    }
+    if desc_type == 2 {
+      return usb_config_desc(is_tablet)
+    }
+    if desc_type == 3 {
+      if desc_idx == 0 {
+        var b = BytesBuilder.with_capacity(4)
+        b.write_byte(4)
+        b.write_byte(3)
+        b.write_le(0x0409, 2) // en-US
+        return b.freeze()
+      }
+      if desc_idx == 1 { return usb_str_desc("Visor") }
+      return usb_str_desc(if is_tablet { "Visor USB Tablet" } else { "Visor USB Keyboard" })
+    }
+  } else if b_req == 0x01 && (bm_req & 0x60) == 0x20 {
+    // HID GET_REPORT
+    return if is_tablet {
+      build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y)
+    } else {
+      build_kbd_report(x.kbd_mod, x.kbd_keys)
+    }
+  } else if b_req == 0x08 {
+    // GET_CONFIGURATION
+    var b = BytesBuilder.with_capacity(1)
+    b.write_byte(UInt8(sl.config_val))
+    return b.freeze()
+  } else if b_req == 0x00 {
+    // GET_STATUS
+    var b = BytesBuilder.with_capacity(2)
+    b.write_le(0, 2)
+    return b.freeze()
+  }
+  "".bytes()
+}
+
+fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: virtio.GuestMem) uses ffi {
+  let si = slot_id - 1
+  if si < 0 || si >= MAX_SLOTS || !x.slots[si].enabled { return }
+  if dci == 3 {
+    let _ = x.flush_hid(mem)
+    return
+  }
+  if dci != 1 { return }
+
+  var sl = x.slots[si]
+  var ptr = sl.ep0.dequeue_ptr
+  var cyc = sl.ep0.cycle
+  var setup_bm: UInt8 = 0
+  var setup_breq: UInt8 = 0
+  var setup_wval: UInt16 = 0
+  var setup_wlen: UInt16 = 0
+  var data_buf: UInt64 = 0
+  var data_len = 0
+  var data_dir_in = false
+  var guard = 0
+
+  while guard < 128 && ptr != 0 {
+    guard = guard + 1
+    let cur_trb = ptr
+    let param = mem.read_u64(cur_trb)
+    let status = mem.read_u32(cur_trb + 8)
+    let ctrl = mem.read_u32(cur_trb + 12)
+    if (ctrl & 1) != cyc { break }
+
+    let trb_type = (ctrl >> 10) & 0x3f
+    if trb_type == TRB_LINK {
+      if (ctrl & 2) != 0 { cyc = cyc ^ 1 }
+      ptr = param & 0xfffffffffffffff0
+      continue
+    }
+
+    ptr = ptr + 16
+    if trb_type == TRB_SETUP {
+      setup_bm = UInt8(param & 0xff)
+      setup_breq = UInt8((param >> 8) & 0xff)
+      setup_wval = UInt16((param >> 16) & 0xffff)
+      setup_wlen = UInt16((param >> 48) & 0xffff)
+      data_buf = 0
+      data_len = 0
+      data_dir_in = (setup_bm & 0x80) != 0
+      if (ctrl & (1 << 5)) != 0 {
+        // EDK2 XhcCreateTransferTrb sets IOC=1 on Setup Stage TRB and waits for StartDone.
+        x.post_event(mem, cur_trb, CC_SUCCESS << 24, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
+      }
+    } else if trb_type == TRB_DATA {
+      data_buf = param
+      data_len = Int(status & 0x1ffff)
+      data_dir_in = (ctrl & (1 << 16)) != 0
+      if data_dir_in && data_buf != 0 && data_len > 0 {
+        let resp = x.build_control_response(si, setup_bm, setup_breq, setup_wval, setup_wlen)
+        let n = if resp.len() < data_len { resp.len() } else { data_len }
+        if n > 0 { let _ = mem.write_bytes(data_buf, resp[0..n].clone()) }
+        let rem = data_len - n
+        if (ctrl & (1 << 5)) != 0 || (rem > 0 && (ctrl & (1 << 2)) != 0) {
+          let cc = if rem > 0 { CC_SHORT_PACKET } else { CC_SUCCESS }
+          let ev_status = (cc << 24) | UInt32(rem & 0xffffff)
+          x.post_event(mem, cur_trb, ev_status, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
+        }
+      } else if (ctrl & (1 << 5)) != 0 {
+        x.post_event(mem, cur_trb, CC_SUCCESS << 24, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
+      }
+    } else if trb_type == TRB_STATUS {
+      if setup_breq == 0x09 && (setup_bm & 0x60) == 0 {
+        sl.config_val = Int(setup_wval & 0xff)
+      }
+      x.transfer_count = x.transfer_count + 1
+      if (ctrl & (1 << 5)) != 0 {
+        let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24)
+        x.post_event(mem, cur_trb, CC_SUCCESS << 24, ev_ctrl)
+      }
+    }
+  }
+
+  sl.ep0 = EpRingState{dequeue_ptr: ptr, cycle: cyc}
+  x.slots[si] = sl
+}

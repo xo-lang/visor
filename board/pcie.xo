@@ -148,6 +148,32 @@ pub fn (var b: PcieBus) add_virtio_pci(slot: Int, virtio_dev_id: Int, class_code
   }
 }
 
+// Registers an xHCI USB 3.0 Host Controller (PCI class 0x0c0330) at `slot`.
+// Uses BAR0 (16 KiB 32-bit MMIO) matching standard xHCI Cap/Op/Runtime/Doorbell layout.
+pub fn (var b: PcieBus) add_xhci_pci(slot: Int) {
+  var cfg = zero_bytes(256)
+  cfg.put_le(0x00, 0x1b36, 2) // Vendor: Red Hat / QEMU xHCI
+  cfg.put_le(0x02, 0x000d, 2) // Device: QEMU XHCI Host Controller
+  cfg.put_le(0x04, 0x0000, 2) // Command (guest enables Mem + BusMaster)
+  cfg.put_le(0x06, 0x0000, 2) // Status
+  cfg.put_le(0x08, (0x0c0330 << 8) | 0x01, 4) // Rev 0x01 + Class 0x0c0330 (xHCI)
+  cfg.put_le(0x0e, 0x00, 1)   // Header Type 0
+  cfg.put_le(0x2c, 0x1af4, 2) // Subsystem Vendor ID
+  cfg.put_le(0x2e, 0x1100, 2) // Subsystem Device ID
+  cfg.put_le(0x3c, Int(pcie_slot_irq(slot)), 1) // Interrupt Line
+  cfg.put_le(0x3d, 1, 1)      // Interrupt Pin: INTA#
+
+  var bars = empty_bars()
+  bars[0] = PciBar{size: 0x4000, base: 0, is_64: false, prefetch: false}
+
+  b.devs[slot] = PciDevice{
+    slot: slot,
+    present: true,
+    cfg: cfg,
+    bars: bars,
+  }
+}
+
 fn read_cfg_le(cfg: Bytes, off: Int, width: Int) -> UInt64 {
   if off < 0 || off + width > cfg.len() { return 0 }
   var v: UInt64 = 0

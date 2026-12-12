@@ -151,6 +151,25 @@ int64_t vui_poll(void) {
         vui_event e = {1, (int32_t)ev.keyCode, t == NSEventTypeKeyDown ? 1 : 0, 0, 0};
         push_ev(e);
         continue; // don't trigger macOS system beep on unhandled keyDown
+      } else if (t == NSEventTypeFlagsChanged) {
+        uint16_t kc = ev.keyCode;
+        NSEventModifierFlags flags = ev.modifierFlags;
+        int32_t down = -1;
+        if (kc == 56 || kc == 60) {
+          down = (flags & NSEventModifierFlagShift) != 0 ? 1 : 0;
+        } else if (kc == 59 || kc == 62) {
+          down = (flags & NSEventModifierFlagControl) != 0 ? 1 : 0;
+        } else if (kc == 58 || kc == 61) {
+          down = (flags & NSEventModifierFlagOption) != 0 ? 1 : 0;
+        } else if (kc == 55 || kc == 54) {
+          down = (flags & NSEventModifierFlagCommand) != 0 ? 1 : 0;
+        } else if (kc == 57) {
+          down = (flags & NSEventModifierFlagCapsLock) != 0 ? 1 : 0;
+        }
+        if (down >= 0) {
+          vui_event e = {1, (int32_t)kc, down, 0, 0};
+          push_ev(e);
+        }
       } else if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged ||
                  t == NSEventTypeRightMouseDragged) {
         NSPoint p = ev.locationInWindow;
