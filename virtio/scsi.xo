@@ -1,0 +1,401 @@
+// Modern VirtIO-SCSI Host Adapter (Device ID 8, PCI 0x1048) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.6 (SCSI Host Device).
+// Supports multi-target 512-byte hard disks and 2048-byte ISO-9660/UDF CD-ROMs
+// for EDK2 VirtioScsiDxe and Windows 11 ARM64 virtio-win vioscsi.
+
+const SCSI_S_OK: UInt8 = 0
+const SCSI_S_BAD_TARGET: UInt8 = 3
+
+const SAM_STAT_GOOD: UInt8 = 0x00
+const SAM_STAT_CHECK_CONDITION: UInt8 = 0x02
+
+// Standard SCSI CDB opcodes.
+const CDB_TEST_UNIT_READY: UInt8 = 0x00
+const CDB_REQUEST_SENSE: UInt8 = 0x03
+const CDB_INQUIRY: UInt8 = 0x12
+const CDB_MODE_SENSE_6: UInt8 = 0x1a
+const CDB_START_STOP_UNIT: UInt8 = 0x1b
+const CDB_PREVENT_ALLOW: UInt8 = 0x1e
+const CDB_READ_CAPACITY_10: UInt8 = 0x25
+const CDB_READ_10: UInt8 = 0x28
+const CDB_WRITE_10: UInt8 = 0x2a
+const CDB_SYNC_CACHE_10: UInt8 = 0x35
+const CDB_READ_TOC: UInt8 = 0x43
+const CDB_MODE_SENSE_10: UInt8 = 0x5a
+const CDB_READ_16: UInt8 = 0x88
+const CDB_WRITE_16: UInt8 = 0x8a
+const CDB_SERVICE_ACTION_IN_16: UInt8 = 0x9e
+const CDB_REPORT_LUNS: UInt8 = 0xa0
+
+pub struct ScsiTargetInfo {
+  pub target_id: Int
+  pub is_cdrom: Bool
+  pub read_only: Bool
+  pub block_size: Int
+  pub size_bytes: UInt64
+}
+
+pub struct VirtioScsi {
+  pub pci_slot: Int
+  pub transport: VirtioTransport
+  pub config: Bytes
+  pub targets: List[ScsiTargetInfo]
+}
+
+fn scsi_zero(n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for _ in 0..n { b.write_byte(0) }
+  b.freeze()
+}
+
+pub fn virtio_scsi_new(pci_slot: Int) -> VirtioScsi {
+  // 36-byte virtio_scsi_config:
+  //   0x00: num_queues = 1 (request queues; total vqs = 3: ctrl=0, event=1, req=2)
+  //   0x04: seg_max = 128
+  //   0x08: max_sectors = 2048
+  //   0x0c: cmd_per_lun = 32
+  //   0x10: event_info_size = 0
+  //   0x14: sense_size = 96
+  //   0x18: cdb_size = 32
+  //   0x1c: max_channel = 0 (u16), 0x1e: max_target = 4 (u16)
+  //   0x20: max_lun = 1 (u32)
+  var cfg = scsi_zero(36)
+  cfg.put_le(0x00, 1, 4)
+  cfg.put_le(0x04, 128, 4)
+  cfg.put_le(0x08, 2048, 4)
+  cfg.put_le(0x0c, 32, 4)
+  cfg.put_le(0x10, 0, 4)
+  cfg.put_le(0x14, 96, 4)
+  cfg.put_le(0x18, 32, 4)
+  cfg.put_le(0x1c, 0, 2)
+  cfg.put_le(0x1e, 4, 2)
+  cfg.put_le(0x20, 1, 4)
+
+  VirtioScsi{
+    pci_slot: pci_slot,
+    transport: transport_new(0, 3, 128),
+    config: cfg,
+    targets: [],
+  }
+}
+
+pub fn (var s: VirtioScsi) add_target(target_id: Int, is_cdrom: Bool, read_only: Bool, size_bytes: UInt64) {
+  let bsz = if is_cdrom { 2048 } else { 512 }
+  s.targets.push(ScsiTargetInfo{
+    target_id: target_id,
+    is_cdrom: is_cdrom,
+    read_only: read_only,
+    block_size: bsz,
+    size_bytes: size_bytes,
+  })
+}
+
+fn (s: VirtioScsi) find_target(target_id: Int) -> ScsiTargetInfo? {
+  for t in s.targets {
+    if t.target_id == target_id { return Some(t) }
+  }
+  None
+}
+
+pub fn (var s: VirtioScsi) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > s.config.len() { return 0 }
+    var v: UInt64 = 0
+    for i in 0..width {
+      v = v | (UInt64(s.config[off + i]) << UInt64(i * 8))
+    }
+    return v
+  }
+  s.transport.read_common_or_isr(bar_off)
+}
+
+fn scsi_be16(b: Bytes, off: Int) -> UInt32 {
+  if off + 2 > b.len() { return 0 }
+  (UInt32(b[off]) << 8) | UInt32(b[off + 1])
+}
+
+fn scsi_be32(b: Bytes, off: Int) -> UInt32 {
+  if off + 4 > b.len() { return 0 }
+  (UInt32(b[off]) << 24) | (UInt32(b[off + 1]) << 16) | (UInt32(b[off + 2]) << 8) | UInt32(b[off + 3])
+}
+
+fn scsi_be64(b: Bytes, off: Int) -> UInt64 {
+  (UInt64(scsi_be32(b, off)) << 32) | UInt64(scsi_be32(b, off + 4))
+}
+
+fn build_scsi_resp(response: UInt8, status: UInt8, sense_key: UInt8, asc: UInt8) -> Bytes {
+  // 108-byte virtio_scsi_cmd_resp: sense_len(0..4), resid(4..8), status_qual(8..10),
+  // status(10), response(11), sense(12..108)
+  var r = scsi_zero(108)
+  r.put_le(10, Int(status), 1)
+  r.put_le(11, Int(response), 1)
+  if status == SAM_STAT_CHECK_CONDITION {
+    r.put_le(0, 18, 4) // sense_len = 18
+    r.put_le(12, 0x70, 1) // Current errors, fixed format
+    r.put_le(14, Int(sense_key & 0x0f), 1)
+    r.put_le(19, 10, 1) // Additional sense length
+    r.put_le(24, Int(asc), 1)
+  }
+  r
+}
+
+fn build_inquiry(t: ScsiTargetInfo, cdb: Bytes) -> Bytes {
+  let evpd = (cdb[1] & 1) != 0
+  let page = cdb[2]
+  if evpd {
+    if page == 0x00 {
+      var b = BytesBuilder.new()
+      b.write_byte(if t.is_cdrom { 0x05 } else { 0x00 })
+      b.write_byte(0x00)
+      b.write_byte(0x00)
+      b.write_byte(0x02) // 2 supported VPD pages
+      b.write_byte(0x00)
+      b.write_byte(0x80)
+      return b.freeze()
+    }
+    if page == 0x80 {
+      let ser = "VISOR-SCSI-${t.target_id}".bytes()
+      var b = BytesBuilder.new()
+      b.write_byte(if t.is_cdrom { 0x05 } else { 0x00 })
+      b.write_byte(0x80)
+      b.write_byte(0x00)
+      b.write_byte(UInt8(ser.len()))
+      b.write(ser)
+      return b.freeze()
+    }
+    return scsi_zero(4)
+  }
+
+  // Standard 36-byte INQUIRY response
+  var out = scsi_zero(36)
+  out.put_le(0, if t.is_cdrom { 0x05 } else { 0x00 }, 1) // PDT
+  out.put_le(1, if t.is_cdrom { 0x80 } else { 0x00 }, 1) // RMB
+  out.put_le(2, 0x05, 1) // SPC-3
+  out.put_le(3, 0x02, 1) // Response data format 2
+  out.put_le(4, 31, 1)   // Additional length
+  out.put(8, "VISOR   ".bytes())
+  if t.is_cdrom {
+    out.put(16, "VISOR CD-ROM    ".bytes())
+  } else {
+    out.put(16, "VISOR HARDDISK  ".bytes())
+  }
+  out.put(32, "1.0 ".bytes())
+  out
+}
+
+pub interface ScsiBackendMap {
+  fn read_target(self, target_id: Int, offset: UInt64, n: Int) -> Bytes uses ffi
+  fn write_target(self, target_id: Int, offset: UInt64, data: Bytes) -> Bool uses ffi
+  fn flush_target(self, target_id: Int) -> Bool uses ffi
+}
+
+pub fn (var s: VirtioScsi) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem, backends: ScsiBackendMap) -> Bool uses ffi {
+  match s.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 2 { return s.process_reqq(mem, backends) }
+      if qidx == 0 { return s.drain_trivial_queue(0, mem) }
+      false
+    }
+    None => false
+  }
+}
+
+fn (var s: VirtioScsi) drain_trivial_queue(qidx: Int, mem: GuestMem) -> Bool uses ffi {
+  var q = s.transport.queues[qidx]
+  var done = false
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        q.push_used(mem, head, 0)
+        done = true
+      }
+    }
+  }
+  s.transport.queues[qidx] = q
+  if done { s.transport.raise_irq() }
+  done
+}
+
+fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> Bool uses ffi {
+  var q = s.transport.queues[2]
+  var completed = false
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var descs: List[VringDesc] = []
+        var idx = head
+        var guard = 0
+        while guard < 256 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          descs.push(d)
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+
+        // Split descriptors into device-readable (out: req_hdr + optional data_out)
+        // and device-writable (in: resp_hdr + optional data_in).
+        var out_b = BytesBuilder.new()
+        var in_descs: List[VringDesc] = []
+        for d in descs {
+          if (d.flags & VRING_DESC_F_WRITE) != 0 {
+            in_descs.push(d)
+          } else if d.len > 0 {
+            out_b.write(mem.read_bytes(d.addr, Int(d.len)))
+          }
+        }
+        let out_bytes = out_b.freeze()
+        if out_bytes.len() < 51 || in_descs.len() == 0 {
+          q.push_used(mem, head, 0)
+          completed = true
+          continue
+        }
+
+        let target_id = Int(out_bytes[1])
+        let lun_val = ((Int(out_bytes[2]) & 0x3f) << 8) | Int(out_bytes[3])
+        let cdb = out_bytes[19..51]
+        let data_out = if out_bytes.len() > 51 { out_bytes[51..out_bytes.len()] } else { "".bytes() }
+
+        var resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_GOOD, 0, 0)
+        var data_in = "".bytes()
+
+        match s.find_target(target_id) {
+          None => {
+            resp_hdr = build_scsi_resp(SCSI_S_BAD_TARGET, SAM_STAT_GOOD, 0, 0)
+          }
+          Some(tgt) => {
+            if lun_val != 0 {
+              resp_hdr = build_scsi_resp(SCSI_S_BAD_TARGET, SAM_STAT_GOOD, 0, 0)
+            } else {
+              let op = cdb[0]
+              let bsz = UInt64(tgt.block_size)
+              let num_blocks = if bsz > 0 { tgt.size_bytes / bsz } else { UInt64(0) }
+
+              if op == CDB_TEST_UNIT_READY || op == CDB_START_STOP_UNIT || op == CDB_PREVENT_ALLOW {
+                // Ready
+              } else if op == CDB_INQUIRY {
+                let alloc_len = Int(scsi_be16(cdb, 3))
+                let inq = build_inquiry(tgt, cdb)
+                data_in = if alloc_len > 0 && alloc_len < inq.len() { inq[0..alloc_len] } else { inq }
+              } else if op == CDB_REPORT_LUNS {
+                var b = BytesBuilder.with_capacity(16)
+                b.write_be(8, 4) // 1 LUN = 8 bytes
+                b.write_be(0, 4)
+                b.write_be(0, 8) // LUN 0
+                data_in = b.freeze()
+              } else if op == CDB_READ_CAPACITY_10 {
+                let last_lba: UInt64 = if num_blocks > 0 { num_blocks - 1 } else { UInt64(0) }
+                let lba32: UInt32 = if last_lba > 0xffffffff { 0xffffffff } else { UInt32(last_lba) }
+                var b = BytesBuilder.with_capacity(8)
+                b.write_be(Int(lba32), 4)
+                b.write_be(tgt.block_size, 4)
+                data_in = b.freeze()
+              } else if op == CDB_SERVICE_ACTION_IN_16 && (cdb[1] & 0x1f) == 0x10 {
+                // READ CAPACITY (16)
+                let last_lba: UInt64 = if num_blocks > 0 { num_blocks - 1 } else { UInt64(0) }
+                var b = BytesBuilder.with_capacity(32)
+                b.write_be(Int((last_lba >> 32) & 0xffffffff), 4)
+                b.write_be(Int(last_lba & 0xffffffff), 4)
+                b.write_be(tgt.block_size, 4)
+                for _ in 12..32 { b.write_byte(0) }
+                data_in = b.freeze()
+              } else if op == CDB_READ_10 {
+                let lba = UInt64(scsi_be32(cdb, 2))
+                let cnt = Int(scsi_be16(cdb, 7))
+                let nbytes = cnt * tgt.block_size
+                if nbytes > 0 {
+                  data_in = backends.read_target(target_id, lba * bsz, nbytes)
+                }
+              } else if op == CDB_READ_16 {
+                let lba = scsi_be64(cdb, 2)
+                let cnt = Int(scsi_be32(cdb, 10))
+                let nbytes = cnt * tgt.block_size
+                if nbytes > 0 {
+                  data_in = backends.read_target(target_id, lba * bsz, nbytes)
+                }
+              } else if op == CDB_WRITE_10 || op == CDB_WRITE_16 {
+                if tgt.read_only {
+                  resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x07, 0x27) // DATA PROTECT
+                } else {
+                  let lba = if op == CDB_WRITE_10 { UInt64(scsi_be32(cdb, 2)) } else { scsi_be64(cdb, 2) }
+                  if !backends.write_target(target_id, lba * bsz, data_out) {
+                    resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x03, 0x0c) // WRITE ERROR
+                  }
+                }
+              } else if op == CDB_SYNC_CACHE_10 {
+                let _ = backends.flush_target(target_id)
+              } else if op == CDB_MODE_SENSE_6 {
+                var b = BytesBuilder.with_capacity(4)
+                b.write_byte(3) // mode data length
+                b.write_byte(0)
+                b.write_byte(if tgt.read_only { 0x80 } else { 0x00 })
+                b.write_byte(0)
+                data_in = b.freeze()
+              } else if op == CDB_MODE_SENSE_10 {
+                var b = BytesBuilder.with_capacity(8)
+                b.write_be(6, 2)
+                b.write_byte(0)
+                b.write_byte(if tgt.read_only { 0x80 } else { 0x00 })
+                b.write_be(0, 4)
+                data_in = b.freeze()
+              } else if op == CDB_READ_TOC && tgt.is_cdrom {
+                // Minimal 20-byte TOC: 1 data track starting at LBA 0 + lead-out
+                var b = BytesBuilder.with_capacity(20)
+                b.write_be(18, 2) // data length
+                b.write_byte(1)   // first track
+                b.write_byte(1)   // last track
+                // Track 1
+                b.write_byte(0)
+                b.write_byte(0x14) // ADR=1, Control=4 (data track)
+                b.write_byte(1)
+                b.write_byte(0)
+                b.write_be(0, 4)
+                // Lead-out (0xAA)
+                b.write_byte(0)
+                b.write_byte(0x14)
+                b.write_byte(0xaa)
+                b.write_byte(0)
+                b.write_be(Int(num_blocks & 0xffffffff), 4)
+                data_in = b.freeze()
+              } else if op == CDB_REQUEST_SENSE {
+                var b = scsi_zero(18)
+                b.put_le(0, 0x70, 1)
+                data_in = b
+              } else {
+                resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x05, 0x20) // ILLEGAL REQUEST
+              }
+            }
+          }
+        }
+
+        // Write resp_hdr (108 bytes) followed by data_in across the device-writable descriptors.
+        var full_in = BytesBuilder.with_capacity(resp_hdr.len() + data_in.len())
+        full_in.write(resp_hdr)
+        if data_in.len() > 0 { full_in.write(data_in) }
+        let payload = full_in.freeze()
+
+        var pos = 0
+        for d in in_descs {
+          if pos >= payload.len() { break }
+          let cap = Int(d.len)
+          let rem = payload.len() - pos
+          let take = if rem < cap { rem } else { cap }
+          let _ = mem.write_bytes(d.addr, payload[pos..(pos + take)])
+          pos = pos + take
+        }
+        q.push_used(mem, head, UInt32(pos))
+        completed = true
+      }
+    }
+  }
+
+  s.transport.queues[2] = q
+  if completed {
+    s.transport.raise_irq()
+  }
+  completed
+}

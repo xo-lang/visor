@@ -215,3 +215,72 @@ test "virtio-input delivers keyboard events into eventq" {
   expect(mem.read_u32(0x4004) == 1)
   expect(kbd.transport.irq_level())
 }
+
+struct SingleTargetScsiMap {
+  disk: MemDisk
+}
+
+fn (m: SingleTargetScsiMap) read_target(target_id: Int, offset: UInt64, n: Int) -> Bytes uses ffi {
+  let _ = target_id
+  m.disk.read_at(offset, n)
+}
+
+fn (m: SingleTargetScsiMap) write_target(target_id: Int, offset: UInt64, data: Bytes) -> Bool uses ffi {
+  let _ = target_id
+  m.disk.write_at(offset, data)
+}
+
+fn (m: SingleTargetScsiMap) flush_target(target_id: Int) -> Bool uses ffi {
+  let _ = target_id
+  m.disk.flush()
+}
+
+test "virtio-scsi cdrom inquiry capacity and read10" {
+  let mem = fake_mem_new(0x20000)
+  var raw = BytesBuilder.with_capacity(8192)
+  for _ in 0..8192 { raw.write_byte(0) }
+  var dbytes = raw.freeze()
+  dbytes.put(2048, "VISOR_ISO_2048_OK".bytes())
+  let map = SingleTargetScsiMap{disk: mem_disk_new(dbytes, true)}
+
+  var scsi = virtio_scsi_new(3)
+  scsi.add_target(1, true, true, 8192) // 4 x 2048-byte CD-ROM sectors
+
+  // Configure requestq (queue 2)
+  let _ = scsi.mmio_write(0x16, 2, mem, map)
+  let _ = scsi.mmio_write(0x18, 16, mem, map)
+  let _ = scsi.mmio_write(0x20, 0x1000, mem, map)
+  let _ = scsi.mmio_write(0x28, 0x2000, mem, map)
+  let _ = scsi.mmio_write(0x30, 0x3000, mem, map)
+  let _ = scsi.mmio_write(0x1c, 1, mem, map)
+
+  // Send READ(10) LBA=1, blocks=1 to target 1
+  let _ = mem.write_u8(0x4000, 1)    // lun[0] = 1
+  let _ = mem.write_u8(0x4001, 1)    // target = 1
+  let _ = mem.write_u8(UInt64(0x4000 + 19), 0x28) // CDB READ(10)
+  let _ = mem.write_u8(UInt64(0x4000 + 19 + 5), 1) // LBA = 1
+  let _ = mem.write_u8(UInt64(0x4000 + 19 + 8), 1) // transfer len = 1 sector (2048 B)
+
+  // Desc 0: 51-byte req_hdr (NEXT -> 1)
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 51)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  // Desc 1: 108-byte resp_hdr (WRITE | NEXT -> 2)
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 108)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE | VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x101e, 2)
+  // Desc 2: 2048-byte data_in buffer (WRITE)
+  let _ = mem.write_u32(0x1020, 0x6000)
+  let _ = mem.write_u32(0x1028, 2048)
+  let _ = mem.write_u16(0x102c, VRING_DESC_F_WRITE)
+
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+  // Notify queue 2 @ 0x1000 + 2 * 4 = 0x1008
+  expect(scsi.mmio_write(0x1008, 2, mem, map))
+  expect(mem.read_bytes(0x5000 + 10, 2)[0] == 0) // SAM_STAT_GOOD
+  expect(mem.read_bytes(0x5000 + 10, 2)[1] == 0) // SCSI_S_OK
+  expect(mem.read_bytes(0x6000, 17).to_str_lossy() == "VISOR_ISO_2048_OK")
+}

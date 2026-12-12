@@ -39,11 +39,46 @@ fn (m: HvGuestMem) write_u32(ipa: UInt64, val: UInt32) -> Bool uses ffi {
   }
 }
 
+struct HvScsiBackends {
+  cdrom: hv.FileDisk?
+  virtio_iso: hv.FileDisk?
+}
+
+fn (m: HvScsiBackends) read_target(target_id: Int, offset: UInt64, n: Int) -> Bytes uses ffi {
+  if target_id == 1 {
+    match m.cdrom {
+      Some(fd) => return fd.read_at(offset, n)
+      None => return "".bytes()
+    }
+  }
+  if target_id == 2 {
+    match m.virtio_iso {
+      Some(fd) => return fd.read_at(offset, n)
+      None => return "".bytes()
+    }
+  }
+  "".bytes()
+}
+
+fn (m: HvScsiBackends) write_target(target_id: Int, offset: UInt64, data: Bytes) -> Bool uses ffi {
+  let _ = target_id
+  let _ = offset
+  let _ = data
+  false
+}
+
+fn (m: HvScsiBackends) flush_target(target_id: Int) -> Bool uses ffi {
+  let _ = target_id
+  true
+}
+
 pub struct UefiConfig {
   pub fw_path: Str
   pub vars_path: Str
   pub disk_path: Str
   pub disk_ro: Bool
+  pub cdrom_path: Str
+  pub virtio_iso_path: Str
   pub num_vcpus: Int
   pub ram_mb: Int
   pub timeout_ms: Int
@@ -176,6 +211,38 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   defer {
     match blk_disk_opt {
+      Some(fd) => fd.close().ignore_err("teardown")
+      None => {}
+    }
+  }
+
+  var has_scsi = ucfg.cdrom_path != "" || ucfg.virtio_iso_path != ""
+  var scsi = virtio.virtio_scsi_new(3)
+  var cdrom_opt: hv.FileDisk? = None
+  var viso_opt: hv.FileDisk? = None
+  var scsi_irq_high = false
+  if has_scsi {
+    pcie.add_virtio_pci(3, virtio.VIRTIO_ID_SCSI, 0x010000)
+    if ucfg.cdrom_path != "" {
+      let fd = hv.disk_open(ucfg.cdrom_path, true).map_err(fn(e) { VmErr.Hv(err: e) })?
+      scsi.add_target(1, true, true, fd.size_bytes())
+      cdrom_opt = Some(fd)
+      os.stdio.eprintln("visor: attached virtio-scsi CD-ROM target 1 (${ucfg.cdrom_path}, ${fd.size_bytes()} B)")
+    }
+    if ucfg.virtio_iso_path != "" {
+      let fd = hv.disk_open(ucfg.virtio_iso_path, true).map_err(fn(e) { VmErr.Hv(err: e) })?
+      scsi.add_target(2, true, true, fd.size_bytes())
+      viso_opt = Some(fd)
+      os.stdio.eprintln("visor: attached virtio-scsi CD-ROM target 2 (${ucfg.virtio_iso_path}, ${fd.size_bytes()} B)")
+    }
+  }
+  let scsi_backends = HvScsiBackends{cdrom: cdrom_opt, virtio_iso: viso_opt}
+  defer {
+    match cdrom_opt {
+      Some(fd) => fd.close().ignore_err("teardown")
+      None => {}
+    }
+    match viso_opt {
       Some(fd) => fd.close().ignore_err("teardown")
       None => {}
     }
@@ -400,6 +467,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                     None => {}
                   }
                 }
+              } else if has_scsi && hit.slot == scsi.pci_slot && hit.bar_idx == 0 {
+                let _ = scsi.mmio_write(hit.offset, wval, gmem, scsi_backends)
+                let lvl = scsi.transport.irq_level()
+                if lvl != scsi_irq_high {
+                  scsi_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(scsi.pci_slot), lvl).ignore_err("scsi irq")
+                }
               }
             }
             None => {}
@@ -446,6 +520,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                 if lvl != gpu_irq_high {
                   gpu_irq_high = lvl
                   hv.gic_set_spi(board.pcie_slot_irq(gpu.pci_slot), lvl).ignore_err("gpu irq")
+                }
+              } else if has_scsi && hit.slot == scsi.pci_slot && hit.bar_idx == 0 {
+                rval = scsi.mmio_read(hit.offset, da.size)
+                let lvl = scsi.transport.irq_level()
+                if lvl != scsi_irq_high {
+                  scsi_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(scsi.pci_slot), lvl).ignore_err("scsi irq")
                 }
               } else {
                 rval = 0
