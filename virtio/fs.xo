@@ -1,0 +1,1068 @@
+// Modern VirtIO File System Device (virtio-fs, Device ID 26, PCI 0x105A) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.11 (File System Device) + FUSE 7.31 wire protocol.
+// Backed by capability-confined os.fs.sub(dir) (.read_only() when RO) on macOS,
+// eliminating path-traversal escapes (`..`) at the capability layer.
+
+const FUSE_LOOKUP: UInt32 = 1
+const FUSE_FORGET: UInt32 = 2
+const FUSE_GETATTR: UInt32 = 3
+const FUSE_SETATTR: UInt32 = 4
+const FUSE_MKDIR: UInt32 = 9
+const FUSE_UNLINK: UInt32 = 10
+const FUSE_RMDIR: UInt32 = 11
+const FUSE_RENAME: UInt32 = 12
+const FUSE_OPEN: UInt32 = 14
+const FUSE_READ: UInt32 = 15
+const FUSE_WRITE: UInt32 = 16
+const FUSE_STATFS: UInt32 = 17
+const FUSE_RELEASE: UInt32 = 18
+const FUSE_FSYNC: UInt32 = 20
+const FUSE_FLUSH: UInt32 = 25
+const FUSE_INIT: UInt32 = 26
+const FUSE_OPENDIR: UInt32 = 27
+const FUSE_READDIR: UInt32 = 28
+const FUSE_RELEASEDIR: UInt32 = 29
+const FUSE_FSYNCDIR: UInt32 = 30
+const FUSE_CREATE: UInt32 = 35
+const FUSE_DESTROY: UInt32 = 38
+const FUSE_BATCH_FORGET: UInt32 = 42
+const FUSE_READDIRPLUS: UInt32 = 44
+const FUSE_RENAME2: UInt32 = 45
+
+const FUSE_ROOT_ID: UInt64 = 1
+
+// Positive Linux errno magnitudes (negated in fuse_out_header.error).
+const LINUX_ENOENT: Int = 2
+const LINUX_EIO: Int = 5
+const LINUX_EACCES: Int = 13
+const LINUX_EEXIST: Int = 17
+const LINUX_ENOTDIR: Int = 20
+const LINUX_EISDIR: Int = 21
+const LINUX_EINVAL: Int = 22
+const LINUX_EROFS: Int = 30
+const LINUX_ENOSYS: Int = 38
+const LINUX_ENOTEMPTY: Int = 39
+
+const FATTR_SIZE: UInt32 = 8
+const S_IFDIR: Int = 0x4000
+const S_IFREG: Int = 0x8000
+const DT_DIR: Int = 4
+const DT_REG: Int = 8
+
+pub struct FsNodeStat {
+  pub is_dir: Bool
+  pub size: Int
+  pub mtime_sec: Int
+}
+
+pub struct FsDirItem {
+  pub name: Str
+  pub is_dir: Bool
+  pub size: Int
+  pub mtime_sec: Int
+}
+
+// Capability-confined filesystem backend interface for VirtIO-FS.
+// Non-var interface params avoid Xo's var-interface SSA issue; interior mutability
+// is held inside OS Fs handles or Mutex (MemFsBackend).
+pub interface FsBackend {
+  fn is_read_only(self) -> Bool
+  fn stat_path(self, rel_path: Str) -> FsNodeStat ! FsErr uses fs.read
+  fn read_dir_items(self, rel_path: Str) -> List[FsDirItem] ! FsErr uses fs.read
+  fn read_range(self, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read
+  fn write_range(self, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write
+  fn truncate_file(self, rel_path: Str, size: Int) -> () ! FsErr uses fs.write
+  fn create_file(self, rel_path: Str) -> () ! FsErr uses fs.write
+  fn create_dir(self, rel_path: Str) -> () ! FsErr uses fs.write
+  fn remove_entry(self, rel_path: Str) -> () ! FsErr uses fs.write
+  fn rename_entry(self, old_rel: Str, new_rel: Str) -> () ! FsErr uses fs.write
+  fn stat_fs(self) -> DiskUsage ! FsErr uses fs.read
+}
+
+fn sanitize_rel_path(rel: Str) -> Str? {
+  if rel == "" || rel == "." { return Some(".") }
+  if rel.starts_with("/") || rel.contains("\\") { return None }
+  let parts = rel.split("/")
+  for p in parts {
+    if p == "" || p == "." || p == ".." { return None }
+  }
+  Some(rel)
+}
+
+// Host directory backend backed by capability-confined `os.fs.sub(dir)`.
+pub struct HostFsBackend {
+  root: Fs
+  read_only: Bool
+}
+
+pub fn host_fs_backend_new(root_sub: Fs, read_only: Bool) -> HostFsBackend {
+  let effective = if read_only { root_sub.read_only() } else { root_sub }
+  HostFsBackend{root: effective, read_only: read_only}
+}
+
+pub fn (h: HostFsBackend) is_read_only() -> Bool {
+  h.read_only
+}
+
+pub fn (h: HostFsBackend) stat_path(rel_path: Str) -> FsNodeStat ! FsErr uses fs.read {
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  match h.root.stat(sp)? {
+    Some(fi) => Ok(FsNodeStat{is_dir: fi.is_dir, size: fi.size, mtime_sec: fi.modified.unix()})
+    None => Err(FsErr.NotFound(path: rel_path))
+  }
+}
+
+pub fn (h: HostFsBackend) read_dir_items(rel_path: Str) -> List[FsDirItem] ! FsErr uses fs.read {
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  let entries = h.root.read_dir(sp)?
+  var out: List[FsDirItem] = []
+  for e in entries {
+    out.push(FsDirItem{
+      name: e.name,
+      is_dir: e.is_dir,
+      size: e.size,
+      mtime_sec: e.modified.unix(),
+    })
+  }
+  Ok(out)
+}
+
+pub fn (h: HostFsBackend) read_range(rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  if offset < 0 || max <= 0 { return Ok("".bytes()) }
+  let f = h.root.open(sp)?
+  let chunk = match f.read_at(offset, max) {
+    Ok(Some(b)) => b
+    Ok(None) => "".bytes()
+    Err(e) => {
+      f.close().ignore_err("close")
+      return Err(e)
+    }
+  }
+  f.close().ignore_err("close")
+  Ok(chunk)
+}
+
+pub fn (h: HostFsBackend) write_range(rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write {
+  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  if offset < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative offset")) }
+  let f = h.root.open_rw(sp)?
+  match f.write_at(offset, data) {
+    Ok(_) => {
+      f.close().ignore_err("close")
+      Ok(data.len())
+    }
+    Err(e) => {
+      f.close().ignore_err("close")
+      Err(e)
+    }
+  }
+}
+
+pub fn (h: HostFsBackend) truncate_file(rel_path: Str, size: Int) -> () ! FsErr uses fs.write {
+  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  if size < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative truncate size")) }
+  let f = h.root.open_rw(sp)?
+  match f.truncate(size) {
+    Ok(_) => {
+      f.close().ignore_err("close")
+      Ok(())
+    }
+    Err(e) => {
+      f.close().ignore_err("close")
+      Err(e)
+    }
+  }
+}
+
+pub fn (h: HostFsBackend) create_file(rel_path: Str) -> () ! FsErr uses fs.write {
+  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  let f = h.root.create_new(sp)?
+  f.close().ignore_err("close")
+  Ok(())
+}
+
+pub fn (h: HostFsBackend) create_dir(rel_path: Str) -> () ! FsErr uses fs.write {
+  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  h.root.create_dir_all(sp)
+}
+
+pub fn (h: HostFsBackend) remove_entry(rel_path: Str) -> () ! FsErr uses fs.write {
+  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  h.root.remove(sp)
+}
+
+pub fn (h: HostFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr uses fs.write {
+  if h.read_only { return Err(FsErr.Denied(path: old_rel)) }
+  let so = match sanitize_rel_path(old_rel) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: old_rel))
+  }
+  let sn = match sanitize_rel_path(new_rel) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: new_rel))
+  }
+  h.root.rename(so, sn)
+}
+
+pub fn (h: HostFsBackend) stat_fs() -> DiskUsage ! FsErr uses fs.read {
+  h.root.disk_usage(".")
+}
+
+// Pure-Xo in-memory filesystem backend for deterministic unit tests.
+struct MemFsState {
+  dirs: Set[Str]
+  files: Map[Str, Bytes]
+}
+
+pub struct MemFsBackend {
+  st: Mutex[MemFsState]
+  read_only: Bool
+}
+
+pub fn mem_fs_backend_new(read_only: Bool) -> MemFsBackend {
+  var dirs: Set[Str] = #{}
+  dirs.add(".")
+  MemFsBackend{
+    st: Mutex.new(MemFsState{dirs: dirs, files: {}}),
+    read_only: read_only,
+  }
+}
+
+pub fn (m: MemFsBackend) seed_file(rel_path: Str, data: Bytes) {
+  let sp = sanitize_rel_path(rel_path) ?? "."
+  if sp == "." { return }
+  m.st.with(fn(var s) {
+    s.files[sp] = data
+  })
+}
+
+pub fn (m: MemFsBackend) is_read_only() -> Bool {
+  m.read_only
+}
+
+pub fn (m: MemFsBackend) stat_path(rel_path: Str) -> FsNodeStat ! FsErr uses fs.read {
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  m.st.with_read(fn(s) {
+    if s.dirs.contains(sp) {
+      return Ok(FsNodeStat{is_dir: true, size: 0, mtime_sec: 1700000000})
+    }
+    match s.files.get(sp) {
+      Some(b) => Ok(FsNodeStat{is_dir: false, size: b.len(), mtime_sec: 1700000000})
+      None => Err(FsErr.NotFound(path: rel_path))
+    }
+  })
+}
+
+fn direct_child_name(dir_prefix: Str, candidate: Str) -> Str? {
+  if dir_prefix == "." {
+    if candidate == "." || candidate.contains("/") { return None }
+    return Some(candidate)
+  }
+  let pfx = dir_prefix + "/"
+  if !candidate.starts_with(pfx) { return None }
+  let rest = candidate[pfx.len()..candidate.len()]
+  if rest == "" || rest.contains("/") { return None }
+  Some(rest)
+}
+
+pub fn (m: MemFsBackend) read_dir_items(rel_path: Str) -> List[FsDirItem] ! FsErr uses fs.read {
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  m.st.with_read(fn(s) {
+    if !s.dirs.contains(sp) { return Err(FsErr.NotDir(path: rel_path)) }
+    var out: List[FsDirItem] = []
+    for d in s.dirs {
+      match direct_child_name(sp, d) {
+        Some(cn) => out.push(FsDirItem{name: cn, is_dir: true, size: 0, mtime_sec: 1700000000})
+        None => {}
+      }
+    }
+    for (p, data) in s.files {
+      match direct_child_name(sp, p) {
+        Some(cn) => out.push(FsDirItem{name: cn, is_dir: false, size: data.len(), mtime_sec: 1700000000})
+        None => {}
+      }
+    }
+    Ok(out)
+  })
+}
+
+pub fn (m: MemFsBackend) read_range(rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  if offset < 0 || max <= 0 { return Ok("".bytes()) }
+  m.st.with_read(fn(s) {
+    match s.files.get(sp) {
+      Some(b) => {
+        if offset >= b.len() { return Ok("".bytes()) }
+        let end = if offset + max > b.len() { b.len() } else { offset + max }
+        Ok(b[offset..end].clone())
+      }
+      None => Err(FsErr.NotFound(path: rel_path))
+    }
+  })
+}
+
+pub fn (m: MemFsBackend) write_range(rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write {
+  if m.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  if offset < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative offset")) }
+  m.st.with(fn(var s) {
+    let cur = match s.files.get(sp) {
+      Some(b) => b
+      None => "".bytes()
+    }
+    let need = offset + data.len()
+    let total = if cur.len() > need { cur.len() } else { need }
+    var nb = BytesBuilder.with_capacity(total)
+    for _ in 0..total { nb.write_byte(0) }
+    var buf = nb.freeze()
+    if cur.len() > 0 { buf.put(0, cur) }
+    if data.len() > 0 { buf.put(offset, data) }
+    s.files[sp] = buf
+    Ok(data.len())
+  })
+}
+
+pub fn (m: MemFsBackend) truncate_file(rel_path: Str, size: Int) -> () ! FsErr uses fs.write {
+  if m.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  if size < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative truncate size")) }
+  m.st.with(fn(var s) {
+    let cur = match s.files.get(sp) {
+      Some(b) => b
+      None => return Err(FsErr.NotFound(path: rel_path))
+    }
+    var nb = BytesBuilder.with_capacity(size)
+    let copy_n = if cur.len() < size { cur.len() } else { size }
+    if copy_n > 0 { nb.write(cur[0..copy_n]) }
+    for _ in copy_n..size { nb.write_byte(0) }
+    s.files[sp] = nb.freeze()
+    Ok(())
+  })
+}
+
+pub fn (m: MemFsBackend) create_file(rel_path: Str) -> () ! FsErr uses fs.write {
+  if m.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  m.st.with(fn(var s) {
+    if s.files.contains(sp) || s.dirs.contains(sp) {
+      return Err(FsErr.Exists(path: rel_path))
+    }
+    s.files[sp] = "".bytes()
+    Ok(())
+  })
+}
+
+pub fn (m: MemFsBackend) create_dir(rel_path: Str) -> () ! FsErr uses fs.write {
+  if m.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  m.st.with(fn(var s) {
+    if s.files.contains(sp) || s.dirs.contains(sp) {
+      return Err(FsErr.Exists(path: rel_path))
+    }
+    s.dirs.add(sp)
+    Ok(())
+  })
+}
+
+pub fn (m: MemFsBackend) remove_entry(rel_path: Str) -> () ! FsErr uses fs.write {
+  if m.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  if sp == "." { return Err(FsErr.Denied(path: rel_path)) }
+  m.st.with(fn(var s) {
+    if s.files.contains(sp) {
+      s.files.remove(sp)
+      return Ok(())
+    }
+    if s.dirs.contains(sp) {
+      let pfx = sp + "/"
+      for f in s.files.keys() {
+        if f.starts_with(pfx) { return Err(FsErr.NotEmpty(path: rel_path)) }
+      }
+      for d in s.dirs {
+        if d.starts_with(pfx) { return Err(FsErr.NotEmpty(path: rel_path)) }
+      }
+      s.dirs.remove(sp)
+      return Ok(())
+    }
+    Err(FsErr.NotFound(path: rel_path))
+  })
+}
+
+pub fn (m: MemFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr uses fs.write {
+  if m.read_only { return Err(FsErr.Denied(path: old_rel)) }
+  let so = match sanitize_rel_path(old_rel) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: old_rel))
+  }
+  let sn = match sanitize_rel_path(new_rel) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: new_rel))
+  }
+  m.st.with(fn(var s) {
+    match s.files.get(so) {
+      Some(b) => {
+        s.files.remove(so)
+        s.files[sn] = b
+        return Ok(())
+      }
+      None => Err(FsErr.NotFound(path: old_rel))
+    }
+  })
+}
+
+pub fn (m: MemFsBackend) stat_fs() -> DiskUsage ! FsErr uses fs.read {
+  Ok(DiskUsage{total: 1048576 * 1024, free: 512 * 1024 * 1024, available: 512 * 1024 * 1024, files: 100000, files_free: 90000})
+}
+
+// VirtIO-FS PCI device state.
+pub struct VirtioFs {
+  pub pci_slot: Int
+  pub tag: Str
+  pub transport: VirtioTransport
+  pub config: Bytes
+  inode_to_path: Map[UInt64, Str]
+  path_to_inode: Map[Str, UInt64]
+  next_inode: UInt64
+  handles: Map[UInt64, UInt64]
+  next_fh: UInt64
+  pub request_count: Int
+  pub last_debug: Str
+}
+
+pub fn virtio_fs_new(pci_slot: Int, tag: Str) -> VirtioFs {
+  // virtio_fs_config (40 bytes):
+  //   0x00..0x24: char tag[36] (UTF-8 mount tag, zero-padded)
+  //   0x24..0x28: u32 num_request_queues = 1
+  var b = BytesBuilder.with_capacity(40)
+  for _ in 0..40 { b.write_byte(0) }
+  var cfg = b.freeze()
+  let tbytes = tag.bytes()
+  let n = if tbytes.len() > 36 { 36 } else { tbytes.len() }
+  if n > 0 { cfg.put(0, tbytes[0..n]) }
+  cfg.put_le(36, 1, 4)
+
+  var i2p: Map[UInt64, Str] = {}
+  var p2i: Map[Str, UInt64] = {}
+  i2p[FUSE_ROOT_ID] = "."
+  p2i["."] = FUSE_ROOT_ID
+
+  VirtioFs{
+    pci_slot: pci_slot,
+    tag: tag,
+    transport: transport_new(0, 2, 128), // queue 0 = hiprio, queue 1 = request
+    config: cfg,
+    inode_to_path: i2p,
+    path_to_inode: p2i,
+    next_inode: 2,
+    handles: {},
+    next_fh: 1,
+    request_count: 0,
+    last_debug: "",
+  }
+}
+
+pub fn (var v: VirtioFs) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > v.config.len() { return 0 }
+    var val: UInt64 = 0
+    for i in 0..width {
+      val = val | (UInt64(v.config[off + i]) << UInt64(i * 8))
+    }
+    return val
+  }
+  v.transport.read_common_or_isr(bar_off)
+}
+
+pub fn (var v: VirtioFs) mmio_write(
+  bar_off: UInt64,
+  val: UInt64,
+  mem: GuestMem,
+  backend: FsBackend,
+) -> Bool uses (ffi, fs) {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    return false
+  }
+  match v.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 { return v.process_hiprio(mem) }
+      if qidx == 1 { return v.process_requests(mem, backend) }
+      false
+    }
+    None => false
+  }
+}
+
+fn fs_u32(b: Bytes, off: Int) -> UInt32 {
+  if off < 0 || off + 4 > b.len() { return 0 }
+  UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+}
+
+fn fs_u64(b: Bytes, off: Int) -> UInt64 {
+  UInt64(fs_u32(b, off)) | (UInt64(fs_u32(b, off + 4)) << 32)
+}
+
+fn write_u64_le(var b: BytesBuilder, v: UInt64) {
+  b.write_le(Int(v & 0xffffffff), 4)
+  b.write_le(Int((v >> 32) & 0xffffffff), 4)
+}
+
+fn read_cstr(b: Bytes, start: Int) -> (Str, Int) {
+  if start < 0 || start >= b.len() { return ("", start) }
+  var end = start
+  while end < b.len() && b[end] != 0 {
+    end = end + 1
+  }
+  (b[start..end].to_str_lossy(), end + 1)
+}
+
+fn fs_err_to_errno(e: FsErr) -> Int {
+  match e {
+    NotFound(..) => LINUX_ENOENT
+    Exists(..) => LINUX_EEXIST
+    NotEmpty(..) => LINUX_ENOTEMPTY
+    NotDir(..) => LINUX_ENOTDIR
+    IsDir(..) => LINUX_EISDIR
+    Denied(..) => LINUX_EACCES
+    Io(..) => LINUX_EIO
+    Canceled => LINUX_EIO
+  }
+}
+
+fn fuse_error_reply(unique: UInt64, errno_pos: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(16)
+  b.write_le(16, 4)
+  if errno_pos == 0 {
+    b.write_le(0, 4)
+  } else {
+    let neg = UInt32(0xffffffff) - UInt32(errno_pos - 1)
+    b.write_le(Int(neg), 4)
+  }
+  write_u64_le(b, unique)
+  b.freeze()
+}
+
+fn fuse_ok_reply(unique: UInt64, payload: Bytes) -> Bytes {
+  var b = BytesBuilder.with_capacity(16 + payload.len())
+  b.write_le(16 + payload.len(), 4)
+  b.write_le(0, 4)
+  write_u64_le(b, unique)
+  if payload.len() > 0 { b.write(payload) }
+  b.freeze()
+}
+
+fn write_fuse_attr(var b: BytesBuilder, ino: UInt64, st: FsNodeStat, read_only: Bool) {
+  let size64 = UInt64(if st.size > 0 { st.size } else { 0 })
+  let blocks64 = (size64 + 511) / 512
+  let mtime64 = UInt64(if st.mtime_sec > 0 { st.mtime_sec } else { 0 })
+  let perms = if st.is_dir {
+    if read_only { 0x16d } else { 0x1ed } // 0555 vs 0755
+  } else {
+    if read_only { 0x124 } else { 0x1a4 } // 0444 vs 0644
+  }
+  let mode = (if st.is_dir { S_IFDIR } else { S_IFREG }) | perms
+  let nlink = if st.is_dir { 2 } else { 1 }
+
+  write_u64_le(b, ino)
+  write_u64_le(b, size64)
+  write_u64_le(b, blocks64)
+  write_u64_le(b, mtime64) // atime
+  write_u64_le(b, mtime64) // mtime
+  write_u64_le(b, mtime64) // ctime
+  b.write_le(0, 4)         // atimensec
+  b.write_le(0, 4)         // mtimensec
+  b.write_le(0, 4)         // ctimensec
+  b.write_le(mode, 4)      // mode
+  b.write_le(nlink, 4)     // nlink
+  b.write_le(0, 4)         // uid
+  b.write_le(0, 4)         // gid
+  b.write_le(0, 4)         // rdev
+  b.write_le(4096, 4)      // blksize
+  b.write_le(0, 4)         // flags
+}
+
+fn encode_entry_out(ino: UInt64, st: FsNodeStat, read_only: Bool) -> Bytes {
+  var b = BytesBuilder.with_capacity(128)
+  write_u64_le(b, ino) // nodeid
+  write_u64_le(b, 1)   // generation
+  write_u64_le(b, 1)   // entry_valid
+  write_u64_le(b, 1)   // attr_valid
+  b.write_le(0, 4)     // entry_valid_nsec
+  b.write_le(0, 4)     // attr_valid_nsec
+  write_fuse_attr(b, ino, st, read_only)
+  b.freeze()
+}
+
+fn encode_attr_out(ino: UInt64, st: FsNodeStat, read_only: Bool) -> Bytes {
+  var b = BytesBuilder.with_capacity(104)
+  write_u64_le(b, 1) // attr_valid
+  b.write_le(0, 4)   // attr_valid_nsec
+  b.write_le(0, 4)   // dummy
+  write_fuse_attr(b, ino, st, read_only)
+  b.freeze()
+}
+
+fn (var v: VirtioFs) intern_path(path: Str) -> UInt64 {
+  match v.path_to_inode.get(path) {
+    Some(ino) => ino
+    None => {
+      let ino = v.next_inode
+      v.next_inode = v.next_inode + 1
+      v.path_to_inode[path] = ino
+      v.inode_to_path[ino] = path
+      ino
+    }
+  }
+}
+
+fn parent_of(rel: Str) -> Str {
+  if rel == "." || rel == "" { return "." }
+  let parts = rel.split("/")
+  if parts.len() <= 1 { return "." }
+  var out = parts[0]
+  for i in 1..(parts.len() - 1) {
+    out = out + "/" + parts[i]
+  }
+  out
+}
+
+fn child_join(parent_rel: Str, name: Str) -> Str? {
+  if name == "" || name == "." { return Some(parent_rel) }
+  if name == ".." { return Some(parent_of(parent_rel)) }
+  if name.contains("/") || name.contains("\\") { return None }
+  let joined = if parent_rel == "." || parent_rel == "" { name } else { parent_rel + "/" + name }
+  sanitize_rel_path(joined)
+}
+
+fn read_request_chain(descs: List[VringDesc], mem: GuestMem) -> Bytes uses ffi {
+  var req_b = BytesBuilder.new()
+  for d in descs {
+    if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+      req_b.write(mem.read_bytes(d.addr, Int(d.len)))
+    }
+  }
+  req_b.freeze()
+}
+
+fn write_reply_chain(descs: List[VringDesc], mem: GuestMem, reply: Bytes) -> UInt32 uses ffi {
+  var pos = 0
+  for d in descs {
+    if pos >= reply.len() { break }
+    if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
+      let cap = Int(d.len)
+      let left = reply.len() - pos
+      let take = if left < cap { left } else { cap }
+      let _ = mem.write_bytes(d.addr, reply[pos..pos + take].clone())
+      pos = pos + take
+    }
+  }
+  UInt32(pos)
+}
+
+fn pop_chain(var q: VirtQueue, mem: GuestMem, head: UInt16) -> List[VringDesc] uses ffi {
+  var descs: List[VringDesc] = []
+  var idx = head
+  var guard = 0
+  while guard < 256 {
+    guard = guard + 1
+    let d = q.read_desc(mem, idx)
+    descs.push(d)
+    if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+    idx = d.next
+  }
+  descs
+}
+
+fn (var v: VirtioFs) process_hiprio(mem: GuestMem) -> Bool uses ffi {
+  var q = v.transport.queues[0]
+  var completed = false
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        // FORGET / BATCH_FORGET need no guest-visible reply payload.
+        q.push_used(mem, head, 0)
+        completed = true
+      }
+    }
+  }
+  v.transport.queues[0] = q
+  if completed { v.transport.raise_irq() }
+  completed
+}
+
+fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? uses fs {
+  if req.len() < 40 { return None }
+  let opcode = fs_u32(req, 4)
+  let unique = fs_u64(req, 8)
+  let nodeid = fs_u64(req, 16)
+  v.request_count = v.request_count + 1
+
+  if opcode == FUSE_FORGET || opcode == FUSE_BATCH_FORGET {
+    return None
+  }
+
+  if opcode == FUSE_INIT {
+    let guest_minor = fs_u32(req, 44)
+    let guest_max_ra = fs_u32(req, 48)
+    let guest_flags = fs_u32(req, 52)
+    let minor = if guest_minor < 31 { guest_minor } else { UInt32(31) }
+    let out_flags = guest_flags & UInt32(0x2000) // FUSE_DO_READDIRPLUS
+    var p = BytesBuilder.with_capacity(64)
+    p.write_le(7, 4)                     // major = 7
+    p.write_le(Int(minor), 4)            // minor
+    p.write_le(Int(guest_max_ra), 4)     // max_readahead
+    p.write_le(Int(out_flags), 4)        // flags
+    p.write_le(16, 2)                    // max_background
+    p.write_le(12, 2)                    // congestion_threshold
+    p.write_le(65536, 4)                 // max_write
+    p.write_le(1, 4)                     // time_gran
+    p.write_le(16, 2)                    // max_pages
+    p.write_le(0, 2)                     // map_alignment
+    for _ in 0..8 { p.write_le(0, 4) }   // flags2 + unused[7]
+    return Some(fuse_ok_reply(unique, p.freeze()))
+  }
+
+  if opcode == FUSE_DESTROY {
+    return Some(fuse_error_reply(unique, 0))
+  }
+
+  let dir_or_path = match v.inode_to_path.get(nodeid) {
+    Some(p) => p
+    None => return Some(fuse_error_reply(unique, LINUX_ENOENT))
+  }
+  let ro = backend.is_read_only()
+
+  if opcode == FUSE_LOOKUP {
+    let (name, _) = read_cstr(req, 40)
+    let child_rel = match child_join(dir_or_path, name) {
+      Some(cp) => cp
+      None => return Some(fuse_error_reply(unique, LINUX_EACCES))
+    }
+    match backend.stat_path(child_rel) {
+      Ok(st) => {
+        let ino = v.intern_path(child_rel)
+        return Some(fuse_ok_reply(unique, encode_entry_out(ino, st, ro)))
+      }
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_GETATTR {
+    match backend.stat_path(dir_or_path) {
+      Ok(st) => return Some(fuse_ok_reply(unique, encode_attr_out(nodeid, st, ro)))
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_SETATTR {
+    if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
+    if req.len() < 128 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let valid = fs_u32(req, 40)
+    let new_size = fs_u64(req, 56)
+    if (valid & FATTR_SIZE) != 0 {
+      if let Err(e) = backend.truncate_file(dir_or_path, Int(new_size)) {
+        return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+      }
+    }
+    match backend.stat_path(dir_or_path) {
+      Ok(st) => return Some(fuse_ok_reply(unique, encode_attr_out(nodeid, st, ro)))
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_OPEN || opcode == FUSE_OPENDIR {
+    let fh = v.next_fh
+    v.next_fh = v.next_fh + 1
+    v.handles[fh] = nodeid
+    var p = BytesBuilder.with_capacity(16)
+    write_u64_le(p, fh)
+    p.write_le(0, 4) // open_flags
+    p.write_le(0, 4) // padding
+    return Some(fuse_ok_reply(unique, p.freeze()))
+  }
+
+  if opcode == FUSE_RELEASE || opcode == FUSE_RELEASEDIR {
+    if req.len() >= 48 {
+      let fh = fs_u64(req, 40)
+      v.handles.remove(fh)
+    }
+    return Some(fuse_error_reply(unique, 0))
+  }
+
+  if opcode == FUSE_FLUSH || opcode == FUSE_FSYNC || opcode == FUSE_FSYNCDIR {
+    return Some(fuse_error_reply(unique, 0))
+  }
+
+  if opcode == FUSE_READ {
+    if req.len() < 80 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let offset = fs_u64(req, 48)
+    let size = fs_u32(req, 56)
+    match backend.read_range(dir_or_path, Int(offset), Int(size)) {
+      Ok(data) => return Some(fuse_ok_reply(unique, data))
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_WRITE {
+    if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
+    if req.len() < 80 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let offset = fs_u64(req, 48)
+    let size = Int(fs_u32(req, 56))
+    let avail = req.len() - 80
+    let take = if size < avail { size } else { avail }
+    let payload = if take > 0 { req[80..80 + take].clone() } else { "".bytes() }
+    match backend.write_range(dir_or_path, Int(offset), payload) {
+      Ok(written) => {
+        var p = BytesBuilder.with_capacity(8)
+        p.write_le(written, 4)
+        p.write_le(0, 4)
+        return Some(fuse_ok_reply(unique, p.freeze()))
+      }
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_CREATE {
+    if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
+    if req.len() < 57 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let (name, _) = read_cstr(req, 56)
+    let child_rel = match child_join(dir_or_path, name) {
+      Some(cp) => cp
+      None => return Some(fuse_error_reply(unique, LINUX_EACCES))
+    }
+    if let Err(e) = backend.create_file(child_rel) {
+      return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+    match backend.stat_path(child_rel) {
+      Ok(st) => {
+        let ino = v.intern_path(child_rel)
+        let fh = v.next_fh
+        v.next_fh = v.next_fh + 1
+        v.handles[fh] = ino
+        var p = BytesBuilder.with_capacity(144)
+        p.write(encode_entry_out(ino, st, ro))
+        write_u64_le(p, fh)
+        p.write_le(0, 4)
+        p.write_le(0, 4)
+        return Some(fuse_ok_reply(unique, p.freeze()))
+      }
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_MKDIR {
+    if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
+    if req.len() < 49 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let (name, _) = read_cstr(req, 48)
+    let child_rel = match child_join(dir_or_path, name) {
+      Some(cp) => cp
+      None => return Some(fuse_error_reply(unique, LINUX_EACCES))
+    }
+    if let Err(e) = backend.create_dir(child_rel) {
+      return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+    match backend.stat_path(child_rel) {
+      Ok(st) => {
+        let ino = v.intern_path(child_rel)
+        return Some(fuse_ok_reply(unique, encode_entry_out(ino, st, ro)))
+      }
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_UNLINK || opcode == FUSE_RMDIR {
+    if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
+    let (name, _) = read_cstr(req, 40)
+    let child_rel = match child_join(dir_or_path, name) {
+      Some(cp) => cp
+      None => return Some(fuse_error_reply(unique, LINUX_EACCES))
+    }
+    if let Err(e) = backend.remove_entry(child_rel) {
+      return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+    return Some(fuse_error_reply(unique, 0))
+  }
+
+  if opcode == FUSE_RENAME || opcode == FUSE_RENAME2 {
+    if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
+    let min_hdr = if opcode == FUSE_RENAME2 { 56 } else { 48 }
+    if req.len() < min_hdr { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let newdir_ino = fs_u64(req, 40)
+    let newdir_path = match v.inode_to_path.get(newdir_ino) {
+      Some(p) => p
+      None => return Some(fuse_error_reply(unique, LINUX_ENOENT))
+    }
+    let (old_name, next_off) = read_cstr(req, min_hdr)
+    let (new_name, _) = read_cstr(req, next_off)
+    let old_rel = match child_join(dir_or_path, old_name) {
+      Some(p) => p
+      None => return Some(fuse_error_reply(unique, LINUX_EACCES))
+    }
+    let new_rel = match child_join(newdir_path, new_name) {
+      Some(p) => p
+      None => return Some(fuse_error_reply(unique, LINUX_EACCES))
+    }
+    if let Err(e) = backend.rename_entry(old_rel, new_rel) {
+      return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+    match v.path_to_inode.get(old_rel) {
+      Some(ino) => {
+        v.path_to_inode.remove(old_rel)
+        v.path_to_inode[new_rel] = ino
+        v.inode_to_path[ino] = new_rel
+      }
+      None => {}
+    }
+    return Some(fuse_error_reply(unique, 0))
+  }
+
+  if opcode == FUSE_READDIR || opcode == FUSE_READDIRPLUS {
+    if req.len() < 60 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let offset = Int(fs_u64(req, 48))
+    let max_size = Int(fs_u32(req, 56))
+    let items = match backend.read_dir_items(dir_or_path) {
+      Ok(xs) => xs
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+    let plus = opcode == FUSE_READDIRPLUS
+    var out = BytesBuilder.new()
+    for (idx, it) in items.indexed() {
+      if idx < offset { continue }
+      let child_rel = match child_join(dir_or_path, it.name) {
+        Some(cp) => cp
+        None => continue
+      }
+      let ino = v.intern_path(child_rel)
+      let nbytes = it.name.bytes()
+      let raw_ent = 24 + nbytes.len()
+      let padded = ((raw_ent + 7) / 8) * 8
+      let need = padded + (if plus { 128 } else { 0 })
+      if out.len() + need > max_size { break }
+
+      if plus {
+        let st = FsNodeStat{is_dir: it.is_dir, size: it.size, mtime_sec: it.mtime_sec}
+        out.write(encode_entry_out(ino, st, ro))
+      }
+      write_u64_le(out, ino)
+      write_u64_le(out, UInt64(idx + 1))
+      out.write_le(nbytes.len(), 4)
+      out.write_le(if it.is_dir { DT_DIR } else { DT_REG }, 4)
+      out.write(nbytes)
+      for _ in nbytes.len()..(padded - 24) { out.write_byte(0) }
+    }
+    return Some(fuse_ok_reply(unique, out.freeze()))
+  }
+
+  if opcode == FUSE_STATFS {
+    match backend.stat_fs() {
+      Ok(du) => {
+        let bsize = 4096
+        let blocks = UInt64(if du.total > 0 { du.total / bsize } else { 0 })
+        let bfree = UInt64(if du.free > 0 { du.free / bsize } else { 0 })
+        let bavail = UInt64(if du.available > 0 { du.available / bsize } else { 0 })
+        var p = BytesBuilder.with_capacity(80)
+        write_u64_le(p, blocks)
+        write_u64_le(p, bfree)
+        write_u64_le(p, bavail)
+        write_u64_le(p, UInt64(if du.files > 0 { du.files } else { 0 }))
+        write_u64_le(p, UInt64(if du.files_free > 0 { du.files_free } else { 0 }))
+        p.write_le(bsize, 4) // bsize
+        p.write_le(255, 4)   // namelen
+        p.write_le(bsize, 4) // frsize
+        for _ in 0..7 { p.write_le(0, 4) } // padding + spare[6]
+        return Some(fuse_ok_reply(unique, p.freeze()))
+      }
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  Some(fuse_error_reply(unique, LINUX_ENOSYS))
+}
+
+fn (var v: VirtioFs) process_requests(mem: GuestMem, backend: FsBackend) -> Bool uses (ffi, fs) {
+  var q = v.transport.queues[1]
+  var completed = false
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        let descs = pop_chain(q, mem, head)
+        let req = read_request_chain(descs, mem)
+        let op = if req.len() >= 8 { Int(fs_u32(req, 4)) } else { 0 }
+        let uniq = if req.len() >= 16 { fs_u64(req, 8) } else { UInt64(0) }
+        let written: UInt32 = match v.handle_fuse_req(req, backend) {
+          Some(reply) => {
+            let err_v = if reply.len() >= 8 { Int(fs_u32(reply, 4)) } else { 0 }
+            let wr = write_reply_chain(descs, mem, reply)
+            v.last_debug = "op=${op} uniq=${uniq} reqLen=${req.len()} repLen=${reply.len()} err=${err_v} wr=${wr}"
+            wr
+          }
+          None => {
+            v.last_debug = "op=${op} uniq=${uniq} reqLen=${req.len()} none"
+            0
+          }
+        }
+        q.push_used(mem, head, written)
+        completed = true
+      }
+    }
+  }
+  v.transport.queues[1] = q
+  if completed { v.transport.raise_irq() }
+  completed
+}

@@ -40,25 +40,27 @@ if [ -f /opt/homebrew/share/qemu/edk2-aarch64-code.fd ]; then
 fi
 
 if [ -n "$FW" ]; then
-  echo "==> End-to-end EDK2 ARM64 UEFI + ACPI 2.0 + VirtIO-BLK + VirtIO-SCSI CD-ROM + VirtIO-GPU 2D"
-  mkdir -p work/fat_src work/cd_src
+  echo "==> End-to-end EDK2 ARM64 UEFI + 4-vCPU SMP + ACPI 2.0 + VirtIO-BLK/SCSI/FS/GPU 2D"
+  mkdir -p work/fat_src work/cd_src work/share_src
   printf "Hello from VirtIO-BLK FAT disk inside Visor!\r\n" > work/fat_src/HELLO.TXT
   printf "Hello from VirtIO-SCSI UDF CD-ROM inside Visor!\r\n" > work/cd_src/CDROM.TXT
+  printf "Hello from Mac host via VirtIO-FS!\r\n" > work/share_src/HOST.TXT
   rm -f work/test-fat.img work/test-fat.img.cdr work/test-cd.iso work/uefi-screen.png
   hdiutil create -size 4m -fs MS-DOS -volname VISORTEST -srcfolder work/fat_src -format UDTO -o work/test-fat.img >/dev/null 2>&1
   mv work/test-fat.img.cdr work/test-fat.img
   hdiutil makehybrid -udf -iso -joliet -default-volume-name VISORCD -o work/test-cd.iso work/cd_src >/dev/null 2>&1
 
-  OUT=$(./bin/visor uefi --cpus 4 --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 25000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rreset -s\r')" 2>&1)
+  OUT=$(./bin/visor uefi --cpus 4 --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --share work/share_src:visor:ro --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 25000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rtype fs2:\\HOST.TXT\rreset -s\r')" 2>&1)
   echo "$OUT" | grep -q "CPUs=4"
   echo "$OUT" | grep -q "UEFI Interactive Shell"
   echo "$OUT" | grep -qE "ACPI 2\.0 Table[[:space:]]+00000000[1-9A-Fa-f]"
   echo "$OUT" | grep -q "Hello from VirtIO-BLK FAT disk inside Visor!"
   echo "$OUT" | grep -q "Hello from VirtIO-SCSI UDF CD-ROM inside Visor!"
+  echo "$OUT" | grep -q "Hello from Mac host via VirtIO-FS!"
   echo "$OUT" | grep -q "PSCI SYSTEM_OFF"
   echo "$OUT" | grep -q "saved screenshot work/uefi-screen.png"
   test -s work/uefi-screen.png
-  echo "UEFI boot + ACPI 2.0 + VirtIO-BLK + VirtIO-SCSI CD-ROM + VirtIO-GPU PNG + PSCI OK"
+  echo "UEFI boot + 4-vCPU SMP + ACPI 2.0 + VirtIO-BLK/SCSI/FS + VirtIO-GPU PNG + PSCI OK"
 else
   echo "==> Skipping EDK2 UEFI boot test (edk2-aarch64-code.fd not found)"
 fi

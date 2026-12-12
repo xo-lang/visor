@@ -222,6 +222,31 @@ fn parse_int_or(s: Str, def: Int) -> Int {
   v
 }
 
+fn parse_share_spec(spec: Str) -> (Str, Str, Bool) {
+  let parts = spec.split(":")
+  if parts.len() == 0 { return ("", "visor", false) }
+  var dir = parts[0]
+  var tag = "visor"
+  var ro = false
+  if parts.len() >= 2 && parts[1] != "" {
+    if parts[1] == "ro" && parts.len() == 2 {
+      ro = true
+    } else if parts[1] == "rw" && parts.len() == 2 {
+      ro = false
+    } else {
+      tag = parts[1]
+    }
+  }
+  if parts.len() >= 3 {
+    if parts[2] == "ro" {
+      ro = true
+    } else if parts[2] == "rw" {
+      ro = false
+    }
+  }
+  (dir, tag, ro)
+}
+
 fn main(os: Os) ! {
   let args = os.env.args()
   if args.len() == 0 {
@@ -276,6 +301,9 @@ fn main(os: Os) ! {
       var gpu_width = 1024
       var gpu_height = 768
       var screenshot_path = ""
+      var share_dir = ""
+      var share_tag = "visor"
+      var share_ro = false
       var i = 1
       while i < args.len() {
         let a = args[i]
@@ -326,6 +354,12 @@ fn main(os: Os) ! {
           screenshot_path = args[i + 1]
           enable_gpu = true
           i = i + 2
+        } else if a == "--share" && i + 1 < args.len() {
+          let (sd, st, sr) = parse_share_spec(args[i + 1])
+          share_dir = sd
+          share_tag = st
+          share_ro = sr
+          i = i + 2
         } else if a == "--trace-mmio" {
           trace_mmio = true
           i = i + 1
@@ -354,12 +388,15 @@ fn main(os: Os) ! {
         gpu_width: gpu_width,
         gpu_height: gpu_height,
         screenshot_path: screenshot_path,
+        share_dir: share_dir,
+        share_tag: share_tag,
+        share_ro: share_ro,
       }
       vmm.boot_uefi(os, cfg)?
       return Ok(())
     }
     _ => {
-      os.stdio.println("usage: visor <probe | fdt | uefi --fw PATH [--vars PATH] [--ram-mb 512] [--timeout-ms 0] [--trace-mmio]>")
+      os.stdio.println("usage: visor <probe | smp-probe | create-disk PATH GB | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--gpu] [--gui] [--screenshot PATH]>")
       return Ok(())
     }
   }

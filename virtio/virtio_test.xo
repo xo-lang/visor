@@ -340,3 +340,160 @@ test "virtio-vsock host to guest rx and guest to host tx" {
   expect(pkts.len() == 1)
   expect(pkts[0].payload.to_str_lossy() == "PONG!")
 }
+
+fn write_fuse_hdr(var b: BytesBuilder, total_len: Int, opcode: UInt32, unique: UInt64, nodeid: UInt64) {
+  b.write_le(total_len, 4)
+  b.write_le(Int(opcode), 4)
+  b.write_le(Int(unique & 0xffffffff), 4)
+  b.write_le(Int((unique >> 32) & 0xffffffff), 4)
+  b.write_le(Int(nodeid & 0xffffffff), 4)
+  b.write_le(Int((nodeid >> 32) & 0xffffffff), 4)
+  for _ in 0..4 { b.write_le(0, 4) } // uid, gid, pid, padding
+}
+
+fn run_fs_req(var v: VirtioFs, mem: FakeMem, backend: FsBackend, req: Bytes) -> (Int, UInt32, Bytes) uses (ffi, fs) {
+  let req_addr: UInt64 = 0x10000
+  let resp_addr: UInt64 = 0x14000
+  let _ = mem.write_bytes(req_addr, req)
+  let _ = mem.write_u32(0x4000, UInt32(req_addr))
+  let _ = mem.write_u32(0x4004, 0)
+  let _ = mem.write_u32(0x4008, UInt32(req.len()))
+  let _ = mem.write_u16(0x400c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x400e, 1)
+
+  let _ = mem.write_u32(0x4010, UInt32(resp_addr))
+  let _ = mem.write_u32(0x4014, 0)
+  let _ = mem.write_u32(0x4018, 4096)
+  let _ = mem.write_u16(0x401c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x401e, 0)
+
+  let avail_idx = mem.read_u16(0x5002)
+  let slot = UInt64(avail_idx % 16)
+  let _ = mem.write_u16(0x5004 + slot * 2, 0)
+  let _ = mem.write_u16(0x5002, avail_idx + 1)
+
+  let _ = v.mmio_write(0x1004, 1, mem, backend)
+  let len = mem.read_u32(resp_addr)
+  let err_raw = mem.read_u32(resp_addr + 4)
+  let payload = if len > 16 { mem.read_bytes(resp_addr + 16, Int(len - 16)) } else { "".bytes() }
+  (Int(len), err_raw, payload)
+}
+
+test "virtio-fs config FUSE ops and capability RO confinement" {
+  let mem = fake_mem_new(0x20000)
+  var v = virtio_fs_new(8, "visor")
+  // Verify tag in device config @ 0x3000 + num_request_queues @ 0x3024.
+  expect(v.mmio_read(0x3000, 4) == 0x6f736976) // "viso"
+  expect(v.mmio_read(0x3004, 1) == 0x72)       // 'r'
+  expect(v.mmio_read(0x3024, 4) == 1)
+
+  // Configure queue 1 (requestq).
+  let _ = v.mmio_write(0x16, 1, mem, mem_fs_backend_new(false))
+  let _ = v.mmio_write(0x18, 16, mem, mem_fs_backend_new(false))
+  let _ = v.mmio_write(0x20, 0x4000, mem, mem_fs_backend_new(false))
+  let _ = v.mmio_write(0x28, 0x5000, mem, mem_fs_backend_new(false))
+  let _ = v.mmio_write(0x30, 0x6000, mem, mem_fs_backend_new(false))
+  let _ = v.mmio_write(0x1c, 1, mem, mem_fs_backend_new(false))
+
+  let mfs = mem_fs_backend_new(false)
+  mfs.seed_file("HOST.TXT", "HELLO_VIRTIOFS".bytes())
+
+  // 1. FUSE_INIT (opcode 26) with FUSE_DO_READDIRPLUS (0x2000)
+  var ib = BytesBuilder.new()
+  write_fuse_hdr(ib, 56, 26, 1, 1)
+  ib.write_le(7, 4)
+  ib.write_le(31, 4)
+  ib.write_le(131072, 4)
+  ib.write_le(0x2000, 4)
+  let (ilen, ierr, ipayload) = run_fs_req(v, mem, mfs, ib.freeze())
+  expect(ierr == 0)
+  expect(ilen == 80) // 16 + 64
+  expect(ipayload[0] == 7)
+  expect((Int(ipayload[13]) & 0x20) == 0x20) // 0x2000 echoed in flags
+
+  // 2. FUSE_LOOKUP (opcode 1) for "HOST.TXT"
+  var lb = BytesBuilder.new()
+  write_fuse_hdr(lb, 49, 1, 2, 1)
+  lb.write_str("HOST.TXT")
+  lb.write_byte(0)
+  let (_, lerr, lpayload) = run_fs_req(v, mem, mfs, lb.freeze())
+  expect(lerr == 0)
+  let host_ino = UInt64(lpayload[0]) | (UInt64(lpayload[1]) << 8)
+  expect(host_ino >= 2)
+  expect(lpayload[48] == 14) // attr.size == 14
+
+  // 3. FUSE_READ (opcode 15) on host_ino
+  var rb = BytesBuilder.new()
+  write_fuse_hdr(rb, 80, 15, 3, host_ino)
+  for _ in 0..2 { rb.write_le(0, 4) } // fh
+  for _ in 0..2 { rb.write_le(0, 4) } // offset
+  rb.write_le(14, 4)                  // size
+  for _ in 0..5 { rb.write_le(0, 4) } // flags/lock_owner/pad
+  let (rlen, rerr, rpayload) = run_fs_req(v, mem, mfs, rb.freeze())
+  expect(rerr == 0)
+  expect(rlen == 30)
+  expect(rpayload.to_str_lossy() == "HELLO_VIRTIOFS")
+
+  // 4. FUSE_CREATE + FUSE_WRITE + FUSE_READDIR
+  var cb = BytesBuilder.new()
+  write_fuse_hdr(cb, 65, 35, 4, 1)
+  for _ in 0..4 { cb.write_le(0, 4) }
+  cb.write_str("NEW.TXT")
+  cb.write_byte(0)
+  let (clen, cerr, cpayload) = run_fs_req(v, mem, mfs, cb.freeze())
+  expect(cerr == 0)
+  expect(clen == 160) // 16 + 128 + 16
+  let new_ino = UInt64(cpayload[0])
+
+  var wb = BytesBuilder.new()
+  let wtxt = "XO_FS_WRITE".bytes()
+  write_fuse_hdr(wb, 80 + wtxt.len(), 16, 5, new_ino)
+  for _ in 0..2 { wb.write_le(0, 4) } // fh
+  for _ in 0..2 { wb.write_le(0, 4) } // offset
+  wb.write_le(wtxt.len(), 4)
+  for _ in 0..5 { wb.write_le(0, 4) }
+  wb.write(wtxt)
+  let (_, werr, _) = run_fs_req(v, mem, mfs, wb.freeze())
+  expect(werr == 0)
+  match mfs.read_range("NEW.TXT", 0, 32) {
+    Ok(b) => expect(b.to_str_lossy() == "XO_FS_WRITE")
+    Err(_) => expect(false)
+  }
+
+  // 5. Read-only confinement rejects FUSE_CREATE with -EROFS (0xffffffe2 = -30)
+  let ro_mfs = mem_fs_backend_new(true)
+  var ro_cb = BytesBuilder.new()
+  write_fuse_hdr(ro_cb, 65, 35, 6, 1)
+  for _ in 0..4 { ro_cb.write_le(0, 4) }
+  ro_cb.write_str("NOPE.TXT")
+  ro_cb.write_byte(0)
+  let (_, ro_err, _) = run_fs_req(v, mem, ro_mfs, ro_cb.freeze())
+  expect(ro_err == 0xffffffe2)
+
+  // 6. Verify traversal rejection + FUSE_MKDIR + FUSE_READDIR
+  var mk = BytesBuilder.new()
+  write_fuse_hdr(mk, 53, 9, 7, 1)
+  mk.write_le(0x1ed, 4)
+  mk.write_le(0, 4)
+  mk.write_str("sub")
+  mk.write_byte(0)
+  let (_, mkerr, _) = run_fs_req(v, mem, mfs, mk.freeze())
+  expect(mkerr == 0)
+
+  var trav = BytesBuilder.new()
+  write_fuse_hdr(trav, 54, 1, 8, 1)
+  trav.write_str("a/../b")
+  trav.write_byte(0)
+  let (_, terr, _) = run_fs_req(v, mem, mfs, trav.freeze())
+  expect(terr == 0xfffffff3) // -EACCES (-13)
+
+  var rd = BytesBuilder.new()
+  write_fuse_hdr(rd, 80, 28, 9, 1)
+  for _ in 0..4 { rd.write_le(0, 4) } // fh=0, offset=0
+  rd.write_le(2048, 4)
+  for _ in 0..5 { rd.write_le(0, 4) }
+  let (rdlen, rderr, rdpayload) = run_fs_req(v, mem, mfs, rd.freeze())
+  expect(rderr == 0)
+  expect(rdlen > 16)
+  expect(rdpayload.to_str_lossy().contains("HOST.TXT"))
+}

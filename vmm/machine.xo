@@ -102,6 +102,9 @@ pub struct UefiConfig {
   pub gpu_width: Int
   pub gpu_height: Int
   pub screenshot_path: Str
+  pub share_dir: Str = ""
+  pub share_tag: Str = "visor"
+  pub share_ro: Bool = false
 }
 
 pub enum VmErr {
@@ -157,6 +160,8 @@ struct MachineBus {
   kbd_irq_high: Bool
   tablet_irq_high: Bool
   vsock_irq_high: Bool
+  fs: virtio.VirtioFs
+  fs_irq_high: Bool
   online_mask: UInt64
   stop_reason: Str
   seen_unknown_pages: Set[UInt64]
@@ -178,6 +183,8 @@ struct MachineDeps {
   has_blk: Bool
   has_scsi: Bool
   has_gpu: Bool
+  has_fs: Bool
+  fs_backend: virtio.FsBackend
 }
 
 struct StepOutcome {
@@ -208,7 +215,7 @@ fn process_mmio_write(
   size: Int,
   wval: UInt64,
   pc: UInt64,
-) -> (Bool, Bytes) uses (ffi, clock, stdio) {
+) -> (Bool, Bytes) uses (ffi, fs, clock, stdio) {
   let bcfg = deps.bcfg
   if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
     st.uart.write(pa - bcfg.uart_base, UInt32(wval & 0xffffffff))
@@ -324,6 +331,16 @@ fn process_mmio_write(
           if lvl != st.vsock_irq_high {
             st.vsock_irq_high = lvl
             hv.gic_set_spi(board.pcie_slot_irq(st.vsock.pci_slot), lvl).ignore_err("vsock irq")
+          }
+        } else if deps.has_fs && hit.slot == st.fs.pci_slot && hit.bar_idx == 0 {
+          let did = st.fs.mmio_write(hit.offset, wval, deps.gmem, deps.fs_backend)
+          if deps.ucfg.trace_mmio && did {
+            os.stdio.eprintln("visor: fsFUSE ${st.fs.last_debug}")
+          }
+          let lvl = st.fs.transport.irq_level()
+          if lvl != st.fs_irq_high {
+            st.fs_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.fs.pci_slot), lvl).ignore_err("fs irq")
           }
         }
       }
@@ -444,6 +461,15 @@ fn process_mmio_read(
           }
           return rval
         }
+        if deps.has_fs && hit.slot == st.fs.pci_slot && hit.bar_idx == 0 {
+          let rval = st.fs.mmio_read(hit.offset, size)
+          let lvl = st.fs.transport.irq_level()
+          if lvl != st.fs_irq_high {
+            st.fs_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.fs.pci_slot), lvl).ignore_err("fs irq")
+          }
+          return rval
+        }
         return 0
       }
       None => return 0
@@ -466,7 +492,7 @@ fn handle_vcpu_exit(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   os: Os,
-) -> StepOutcome uses (ffi, clock, stdio, sync) {
+) -> StepOutcome uses (ffi, fs, clock, stdio, sync) {
   if ex.reason == hv.EXIT_CANCELED {
     return StepOutcome{keep_running: true, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: false, err_msg: ""}
   }
@@ -746,6 +772,28 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   let tablet = virtio.virtio_input_new(6, "Visor Tablet", true)
   let vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
 
+  var has_fs = false
+  let share_tag = if ucfg.share_tag != "" { ucfg.share_tag } else { "visor" }
+  let fs_dev = virtio.virtio_fs_new(8, share_tag)
+  var fs_backend: virtio.FsBackend = virtio.mem_fs_backend_new(true)
+  if ucfg.share_dir != "" {
+    let st_opt = os.fs.stat(ucfg.share_dir)
+      .map_err(fn(e) { VmErr.Io(msg: "stat share ${ucfg.share_dir}: ${e.display()}") })?
+    match st_opt {
+      Some(fi) => {
+        if !fi.is_dir {
+          return Err(VmErr.Io(msg: "share path is not a directory: ${ucfg.share_dir}"))
+        }
+      }
+      None => return Err(VmErr.Io(msg: "share directory not found: ${ucfg.share_dir}"))
+    }
+    pcie.add_virtio_pci(8, virtio.VIRTIO_ID_FS, 0x018000)
+    fs_backend = virtio.host_fs_backend_new(os.fs.sub(ucfg.share_dir), ucfg.share_ro)
+    has_fs = true
+    let mode_lbl = if ucfg.share_ro { "ro" } else { "rw" }
+    os.stdio.eprintln("visor: attached virtio-fs at PCI 00:08.0 (${ucfg.share_dir}, tag=${share_tag}, ${mode_lbl})")
+  }
+
   var cpus: List[hv.Vcpu] = []
   defer { destroy_cpus(cpus) }
   var start_chs: List[Chan[(UInt64, UInt64)]] = []
@@ -781,6 +829,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     kbd: kbd,
     tablet: tablet,
     vsock: vsock,
+    fs: fs_dev,
     uart_irq_high: false,
     blk_irq_high: false,
     scsi_irq_high: false,
@@ -789,6 +838,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     kbd_irq_high: false,
     tablet_irq_high: false,
     vsock_irq_high: false,
+    fs_irq_high: false,
     online_mask: 1,
     stop_reason: "",
     seen_unknown_pages: #{},
@@ -809,6 +859,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     has_blk: has_blk,
     has_scsi: has_scsi,
     has_gpu: has_gpu,
+    has_fs: has_fs,
+    fs_backend: fs_backend,
   }
   let stopped = Atomic.new(false)
   let gpu_dirty = Atomic.new(false)
@@ -818,7 +870,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   for id in 0..ncpus {
     let cpu_handle = cpus[id]
     let sch = start_chs[id]
-    let t = os.tasks.spawn(fn() uses (ffi, clock, stdio, sync) {
+    let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync) {
       if id > 0 {
         match sch.recv() {
           Some((entry, ctx)) => {

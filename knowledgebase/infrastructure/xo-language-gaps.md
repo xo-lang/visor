@@ -51,3 +51,7 @@ For each item, record:
 5. **`windows/arm64` cross-compilation & Win32 desktop APIs (`Observed 2026-12-12: pure-Xo cross-compile works; Win32 FFI TBD`):**
    - *Verified:* `xo build --targets=windows/arm64 -o ./bin/visor-agent ./guest/agent` cleanly produces a 2.8 MB native `PE32+ Aarch64` Windows executable directly from macOS with zero Windows SDK or MSVC.
    - *Next to test:* Calling Win32 clipboard, `ChangeDisplaySettingsEx`, `AF_VSOCK` / `viosock`, and Windows Service APIs via `use c` from macOS cross-builds.
+
+6. **`Ok(())` tuple pattern rejected on native backends (`XO1201`) & `Mutex.with` CoW (`Observed 2026-12-12`):**
+   - *Observed:* `match f.truncate(size) { Ok(()) => ... }` passes typechecking and fails `xo build` with `XO1201: not available on the native backends (arm64, amd64, LLVM) yet: this tuple pattern`; workaround is `Ok(_) => ...`.
+   - *Observed:* `Mutex.with(fn(var st) { ... })` holds a backup `pack_orig` reference (`rc >= 2`), causing `Bytes.put*` on large `Bytes` fields inside `Mutex` to trigger full CoW copies (see [mutex-with-cow-large-bytes.md](../gotchas/mutex-with-cow-large-bytes.md)).
