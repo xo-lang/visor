@@ -1,0 +1,90 @@
+// Thin C shim over Apple Hypervisor.framework for Xo's `use c`.
+// All VMM logic lives in Xo; this header only exposes flat C calls and structs.
+#ifndef VISOR_HV_H
+#define VISOR_HV_H
+
+#include <stdint.h>
+
+typedef struct vhv_bytes {
+  const void *p;
+  int64_t n;
+} vhv_bytes;
+
+typedef struct vhv_gic_params {
+  int64_t status;
+  uint64_t dist_size;
+  uint64_t dist_align;
+  uint64_t redist_region_size;
+  uint64_t redist_size;
+  uint64_t redist_align;
+  uint64_t msi_size;
+  uint64_t msi_align;
+  uint32_t spi_base;
+  uint32_t spi_count;
+  uint32_t vtimer_intid;
+  uint32_t ptimer_intid;
+} vhv_gic_params;
+
+typedef struct vhv_exit {
+  int64_t status;
+  uint32_t reason;
+  uint32_t _pad;
+  uint64_t syndrome;
+  uint64_t va;
+  uint64_t pa;
+} vhv_exit;
+
+// Last error message from a failed vhv_* call ("" if none).
+const char *vhv_last_error(void);
+
+// Host page size in bytes (16384 on Apple Silicon).
+int64_t vhv_page_size(void);
+
+// VM lifecycle (0 = success, negative = error).
+int64_t vhv_vm_max_vcpus(void);
+int64_t vhv_vm_create(void);
+int64_t vhv_vm_destroy(void);
+
+// Hardware GICv3 (macOS 15+). Call vhv_gic_create after vhv_vm_create and
+// before any vhv_vcpu_create.
+vhv_gic_params vhv_gic_query(void);
+int64_t vhv_gic_create(uint64_t dist_base, uint64_t redist_base,
+                       uint64_t msi_base, uint32_t msi_intid_base,
+                       uint32_t msi_intid_count);
+int64_t vhv_gic_set_spi(uint32_t intid, int64_t level);
+int64_t vhv_gic_send_msi(uint64_t msi_addr, uint32_t intid);
+int64_t vhv_gic_reset(void);
+
+// Guest memory regions (handles are 1-based; 0 = failure).
+// flags bitmask: 1 = READ, 2 = WRITE, 4 = EXEC.
+int64_t vhv_mem_alloc(uint64_t ipa, uint64_t size, uint32_t flags);
+int64_t vhv_mem_free(int64_t handle);
+int64_t vhv_mem_load_file(int64_t handle, uint64_t offset, const char *path);
+int64_t vhv_mem_write_bytes(int64_t handle, uint64_t offset,
+                            const unsigned char *data, int64_t n);
+vhv_bytes vhv_mem_read_bytes(int64_t handle, uint64_t offset, int64_t n);
+int64_t vhv_mem_write_u32(int64_t handle, uint64_t offset, uint32_t val);
+uint32_t vhv_mem_read_u32(int64_t handle, uint64_t offset);
+int64_t vhv_mem_write_u64(int64_t handle, uint64_t offset, uint64_t val);
+uint64_t vhv_mem_read_u64(int64_t handle, uint64_t offset);
+int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len);
+
+// vCPU lifecycle (handles are 1-based; 0 = failure).
+// Must be called from the OS thread that owns the vCPU.
+int64_t vhv_vcpu_create(void);
+int64_t vhv_vcpu_destroy(int64_t handle);
+vhv_exit vhv_vcpu_run(int64_t handle);
+int64_t vhv_vcpu_exit_one(int64_t handle);
+
+// General registers: 0..30 = X0..X30, 31 = PC, 32 = FPCR, 33 = FPSR, 34 = CPSR.
+uint64_t vhv_vcpu_get_reg(int64_t handle, uint32_t reg);
+int64_t vhv_vcpu_set_reg(int64_t handle, uint32_t reg, uint64_t val);
+
+// System registers: pass Apple hv_sys_reg_t encoding (e.g. 0xc005 = MPIDR_EL1).
+uint64_t vhv_vcpu_get_sys_reg(int64_t handle, uint32_t sys_reg);
+int64_t vhv_vcpu_set_sys_reg(int64_t handle, uint32_t sys_reg, uint64_t val);
+
+int64_t vhv_vcpu_set_vtimer_mask(int64_t handle, int64_t masked);
+uint64_t vhv_vcpu_get_redist_base(int64_t handle);
+
+#endif

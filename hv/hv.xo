@@ -1,0 +1,252 @@
+// Safe Xo bindings over the thin `Hypervisor.framework` C shim.
+use c "visor_hv.h" link "libvisorhv.dylib" as raw
+
+// Memory mapping permission flags.
+pub const MEM_READ: UInt32 = 1
+pub const MEM_WRITE: UInt32 = 2
+pub const MEM_EXEC: UInt32 = 4
+pub const MEM_RWX: UInt32 = 7
+pub const MEM_RX: UInt32 = 5
+
+// General register numbers matching Apple hv_reg_t.
+pub const REG_X0: UInt32 = 0
+pub const REG_X1: UInt32 = 1
+pub const REG_X2: UInt32 = 2
+pub const REG_X3: UInt32 = 3
+pub const REG_X30: UInt32 = 30
+pub const REG_PC: UInt32 = 31
+pub const REG_FPCR: UInt32 = 32
+pub const REG_FPSR: UInt32 = 33
+pub const REG_CPSR: UInt32 = 34
+
+// ARM64 CPSR value for EL1h with DAIF masked (standard reset/boot state).
+pub const CPSR_EL1H: UInt64 = 0x3c5
+
+// Key ARM64 system register encodings (Apple hv_sys_reg_t).
+pub const SYS_MPIDR_EL1: UInt32 = 0xc005
+pub const SYS_ID_AA64MMFR0_EL1: UInt32 = 0xc038
+pub const SYS_SCTLR_EL1: UInt32 = 0xc080
+pub const SYS_ACTLR_EL1: UInt32 = 0xc081
+pub const SYS_SP_EL0: UInt32 = 0xc208
+pub const SYS_VBAR_EL1: UInt32 = 0xc600
+pub const SYS_SP_EL1: UInt32 = 0xe208
+
+// hv_exit_reason_t values.
+pub const EXIT_CANCELED: UInt32 = 0
+pub const EXIT_EXCEPTION: UInt32 = 1
+pub const EXIT_VTIMER_ACTIVATED: UInt32 = 2
+pub const EXIT_UNKNOWN: UInt32 = 3
+
+pub enum HvErr {
+  Failed(msg: Str)
+}
+
+pub fn (e: HvErr) display() -> Str {
+  match e {
+    Failed(msg) => msg
+  }
+}
+
+pub struct GicParams {
+  pub dist_size: UInt64
+  pub dist_align: UInt64
+  pub redist_region_size: UInt64
+  pub redist_size: UInt64
+  pub redist_align: UInt64
+  pub msi_size: UInt64
+  pub msi_align: UInt64
+  pub spi_base: UInt32
+  pub spi_count: UInt32
+  pub vtimer_intid: UInt32
+  pub ptimer_intid: UInt32
+}
+
+pub struct VcpuExit {
+  pub reason: UInt32
+  pub syndrome: UInt64
+  pub va: UInt64
+  pub pa: UInt64
+}
+
+pub struct MemRegion {
+  pub handle: Int
+  pub ipa: UInt64
+  pub size: UInt64
+}
+
+pub struct Vcpu {
+  pub handle: Int
+}
+
+fn last_err(fallback: Str) -> HvErr uses ffi {
+  let s = raw.vhv_last_error()
+  if s == "" { HvErr.Failed(msg: fallback) } else { HvErr.Failed(msg: s) }
+}
+
+pub fn page_size() -> Int uses ffi {
+  raw.vhv_page_size()
+}
+
+pub fn max_vcpus() -> Int ! HvErr uses ffi {
+  let n = raw.vhv_vm_max_vcpus()
+  if n < 0 { return Err(last_err("hv_vm_get_max_vcpu_count failed")) }
+  Ok(n)
+}
+
+pub fn vm_create() -> () ! HvErr uses ffi {
+  if raw.vhv_vm_create() != 0 { return Err(last_err("hv_vm_create failed")) }
+  Ok(())
+}
+
+pub fn vm_destroy() -> () ! HvErr uses ffi {
+  if raw.vhv_vm_destroy() != 0 { return Err(last_err("hv_vm_destroy failed")) }
+  Ok(())
+}
+
+pub fn gic_query() -> GicParams ! HvErr uses ffi {
+  let p = raw.vhv_gic_query()
+  if p.status != 0 { return Err(last_err("vhv_gic_query failed")) }
+  Ok(GicParams{
+    dist_size: p.dist_size,
+    dist_align: p.dist_align,
+    redist_region_size: p.redist_region_size,
+    redist_size: p.redist_size,
+    redist_align: p.redist_align,
+    msi_size: p.msi_size,
+    msi_align: p.msi_align,
+    spi_base: p.spi_base,
+    spi_count: p.spi_count,
+    vtimer_intid: p.vtimer_intid,
+    ptimer_intid: p.ptimer_intid,
+  })
+}
+
+pub fn gic_create(dist_base: UInt64, redist_base: UInt64, msi_base: UInt64, msi_intid_base: UInt32, msi_intid_count: UInt32) -> () ! HvErr uses ffi {
+  if raw.vhv_gic_create(dist_base, redist_base, msi_base, msi_intid_base, msi_intid_count) != 0 {
+    return Err(last_err("hv_gic_create failed"))
+  }
+  Ok(())
+}
+
+pub fn gic_set_spi(intid: UInt32, level: Bool) -> () ! HvErr uses ffi {
+  let lv = if level { 1 } else { 0 }
+  if raw.vhv_gic_set_spi(intid, lv) != 0 {
+    return Err(last_err("hv_gic_set_spi failed"))
+  }
+  Ok(())
+}
+
+pub fn gic_send_msi(msi_addr: UInt64, intid: UInt32) -> () ! HvErr uses ffi {
+  if raw.vhv_gic_send_msi(msi_addr, intid) != 0 {
+    return Err(last_err("hv_gic_send_msi failed"))
+  }
+  Ok(())
+}
+
+pub fn mem_alloc(ipa: UInt64, size: UInt64, flags: UInt32) -> MemRegion ! HvErr uses ffi {
+  let h = raw.vhv_mem_alloc(ipa, size, flags)
+  if h <= 0 { return Err(last_err("vhv_mem_alloc failed")) }
+  Ok(MemRegion{handle: h, ipa: ipa, size: size})
+}
+
+pub fn (m: MemRegion) free() -> () ! HvErr uses ffi {
+  if raw.vhv_mem_free(m.handle) != 0 { return Err(last_err("vhv_mem_free failed")) }
+  Ok(())
+}
+
+pub fn (m: MemRegion) load_file(offset: UInt64, path: Str) -> Int ! HvErr uses ffi {
+  let n = raw.vhv_mem_load_file(m.handle, offset, path)
+  if n < 0 { return Err(last_err("vhv_mem_load_file failed")) }
+  Ok(n)
+}
+
+pub fn (m: MemRegion) write_bytes(offset: UInt64, data: Bytes) -> () ! HvErr uses ffi {
+  if raw.vhv_mem_write_bytes(m.handle, offset, data) < 0 {
+    return Err(last_err("vhv_mem_write_bytes failed"))
+  }
+  Ok(())
+}
+
+pub fn (m: MemRegion) read_bytes(offset: UInt64, n: Int) -> Bytes uses ffi {
+  raw.vhv_mem_read_bytes(m.handle, offset, n)
+}
+
+pub fn (m: MemRegion) write_u32(offset: UInt64, val: UInt32) -> () ! HvErr uses ffi {
+  if raw.vhv_mem_write_u32(m.handle, offset, val) != 0 {
+    return Err(HvErr.Failed(msg: "vhv_mem_write_u32 out of bounds"))
+  }
+  Ok(())
+}
+
+pub fn (m: MemRegion) read_u32(offset: UInt64) -> UInt32 uses ffi {
+  raw.vhv_mem_read_u32(m.handle, offset)
+}
+
+pub fn (m: MemRegion) write_u64(offset: UInt64, val: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_mem_write_u64(m.handle, offset, val) != 0 {
+    return Err(HvErr.Failed(msg: "vhv_mem_write_u64 out of bounds"))
+  }
+  Ok(())
+}
+
+pub fn (m: MemRegion) read_u64(offset: UInt64) -> UInt64 uses ffi {
+  raw.vhv_mem_read_u64(m.handle, offset)
+}
+
+pub fn (m: MemRegion) madvise_dontneed(offset: UInt64, len: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_mem_madvise_dontneed(m.handle, offset, len) != 0 {
+    return Err(last_err("madvise failed"))
+  }
+  Ok(())
+}
+
+pub fn vcpu_create() -> Vcpu ! HvErr uses ffi {
+  let h = raw.vhv_vcpu_create()
+  if h <= 0 { return Err(last_err("hv_vcpu_create failed")) }
+  Ok(Vcpu{handle: h})
+}
+
+pub fn (c: Vcpu) destroy() -> () ! HvErr uses ffi {
+  if raw.vhv_vcpu_destroy(c.handle) != 0 { return Err(last_err("hv_vcpu_destroy failed")) }
+  Ok(())
+}
+
+pub fn (c: Vcpu) run() -> VcpuExit ! HvErr uses ffi {
+  let ex = raw.vhv_vcpu_run(c.handle)
+  if ex.status != 0 { return Err(last_err("hv_vcpu_run failed")) }
+  Ok(VcpuExit{reason: ex.reason, syndrome: ex.syndrome, va: ex.va, pa: ex.pa})
+}
+
+pub fn (c: Vcpu) get_reg(reg: UInt32) -> UInt64 uses ffi {
+  raw.vhv_vcpu_get_reg(c.handle, reg)
+}
+
+pub fn (c: Vcpu) set_reg(reg: UInt32, val: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_vcpu_set_reg(c.handle, reg, val) != 0 {
+    return Err(last_err("hv_vcpu_set_reg failed"))
+  }
+  Ok(())
+}
+
+pub fn (c: Vcpu) get_sys_reg(sys_reg: UInt32) -> UInt64 uses ffi {
+  raw.vhv_vcpu_get_sys_reg(c.handle, sys_reg)
+}
+
+pub fn (c: Vcpu) set_sys_reg(sys_reg: UInt32, val: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_vcpu_set_sys_reg(c.handle, sys_reg, val) != 0 {
+    return Err(last_err("hv_vcpu_set_sys_reg failed"))
+  }
+  Ok(())
+}
+
+pub fn (c: Vcpu) set_vtimer_mask(masked: Bool) -> () ! HvErr uses ffi {
+  let m = if masked { 1 } else { 0 }
+  if raw.vhv_vcpu_set_vtimer_mask(c.handle, m) != 0 {
+    return Err(last_err("hv_vcpu_set_vtimer_mask failed"))
+  }
+  Ok(())
+}
+
+pub fn (c: Vcpu) redist_base() -> UInt64 uses ffi {
+  raw.vhv_vcpu_get_redist_base(c.handle)
+}

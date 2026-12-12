@@ -1,0 +1,521 @@
+#include "visor_hv.h"
+
+#include <Hypervisor/Hypervisor.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <os/object.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define MAX_MEM_REGIONS 64
+#define MAX_VCPUS 64
+
+typedef struct {
+  int used;
+  void *host;
+  uint64_t ipa;
+  uint64_t size;
+  uint32_t flags;
+} mem_region;
+
+typedef struct {
+  int used;
+  hv_vcpu_t vcpu;
+  hv_vcpu_exit_t *exit;
+} vcpu_slot;
+
+static mem_region g_mem[MAX_MEM_REGIONS];
+static vcpu_slot g_vcpu[MAX_VCPUS];
+static _Thread_local char g_err[256];
+
+static void set_err(const char *op, hv_return_t rc) {
+  const char *name = "unknown";
+  switch (rc) {
+    case HV_SUCCESS: name = "HV_SUCCESS"; break;
+    case HV_ERROR: name = "HV_ERROR"; break;
+    case HV_BUSY: name = "HV_BUSY"; break;
+    case HV_BAD_ARGUMENT: name = "HV_BAD_ARGUMENT"; break;
+    case HV_ILLEGAL_GUEST_STATE: name = "HV_ILLEGAL_GUEST_STATE"; break;
+    case HV_NO_RESOURCES: name = "HV_NO_RESOURCES"; break;
+    case HV_NO_DEVICE: name = "HV_NO_DEVICE"; break;
+    case HV_DENIED: name = "HV_DENIED"; break;
+    case HV_UNSUPPORTED: name = "HV_UNSUPPORTED"; break;
+    default: break;
+  }
+  snprintf(g_err, sizeof(g_err), "%s failed: %s (0x%x)", op, name, (unsigned)rc);
+}
+
+static void set_errno_err(const char *op, int e) {
+  snprintf(g_err, sizeof(g_err), "%s failed: %s (errno=%d)", op, strerror(e), e);
+}
+
+const char *vhv_last_error(void) { return g_err; }
+
+int64_t vhv_page_size(void) { return (int64_t)getpagesize(); }
+
+int64_t vhv_vm_max_vcpus(void) {
+  uint32_t n = 0;
+  hv_return_t rc = hv_vm_get_max_vcpu_count(&n);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vm_get_max_vcpu_count", rc);
+    return -1;
+  }
+  return (int64_t)n;
+}
+
+int64_t vhv_vm_create(void) {
+  g_err[0] = '\0';
+  hv_return_t rc = hv_vm_create(NULL);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vm_create", rc);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t vhv_vm_destroy(void) {
+  hv_return_t rc = hv_vm_destroy();
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vm_destroy", rc);
+    return -1;
+  }
+  return 0;
+}
+
+vhv_gic_params vhv_gic_query(void) {
+  vhv_gic_params p;
+  memset(&p, 0, sizeof(p));
+  size_t s = 0;
+  hv_return_t rc;
+
+  if ((rc = hv_gic_get_distributor_size(&s)) != HV_SUCCESS) {
+    set_err("hv_gic_get_distributor_size", rc); p.status = -1; return p;
+  }
+  p.dist_size = (uint64_t)s;
+
+  if ((rc = hv_gic_get_distributor_base_alignment(&s)) != HV_SUCCESS) {
+    set_err("hv_gic_get_distributor_base_alignment", rc); p.status = -1; return p;
+  }
+  p.dist_align = (uint64_t)s;
+
+  if ((rc = hv_gic_get_redistributor_region_size(&s)) != HV_SUCCESS) {
+    set_err("hv_gic_get_redistributor_region_size", rc); p.status = -1; return p;
+  }
+  p.redist_region_size = (uint64_t)s;
+
+  if ((rc = hv_gic_get_redistributor_size(&s)) != HV_SUCCESS) {
+    set_err("hv_gic_get_redistributor_size", rc); p.status = -1; return p;
+  }
+  p.redist_size = (uint64_t)s;
+
+  if ((rc = hv_gic_get_redistributor_base_alignment(&s)) != HV_SUCCESS) {
+    set_err("hv_gic_get_redistributor_base_alignment", rc); p.status = -1; return p;
+  }
+  p.redist_align = (uint64_t)s;
+
+  if ((rc = hv_gic_get_msi_region_size(&s)) != HV_SUCCESS) {
+    set_err("hv_gic_get_msi_region_size", rc); p.status = -1; return p;
+  }
+  p.msi_size = (uint64_t)s;
+
+  if ((rc = hv_gic_get_msi_region_base_alignment(&s)) != HV_SUCCESS) {
+    set_err("hv_gic_get_msi_region_base_alignment", rc); p.status = -1; return p;
+  }
+  p.msi_align = (uint64_t)s;
+
+  if ((rc = hv_gic_get_spi_interrupt_range(&p.spi_base, &p.spi_count)) != HV_SUCCESS) {
+    set_err("hv_gic_get_spi_interrupt_range", rc); p.status = -1; return p;
+  }
+
+  if ((rc = hv_gic_get_intid(HV_GIC_INT_EL1_VIRTUAL_TIMER, &p.vtimer_intid)) != HV_SUCCESS) {
+    p.vtimer_intid = 27;
+  }
+  if ((rc = hv_gic_get_intid(HV_GIC_INT_EL1_PHYSICAL_TIMER, &p.ptimer_intid)) != HV_SUCCESS) {
+    p.ptimer_intid = 30;
+  }
+
+  p.status = 0;
+  return p;
+}
+
+int64_t vhv_gic_create(uint64_t dist_base, uint64_t redist_base,
+                       uint64_t msi_base, uint32_t msi_intid_base,
+                       uint32_t msi_intid_count) {
+  hv_gic_config_t cfg = hv_gic_config_create();
+  if (!cfg) {
+    snprintf(g_err, sizeof(g_err), "hv_gic_config_create returned NULL");
+    return -1;
+  }
+
+  hv_return_t rc;
+  rc = hv_gic_config_set_distributor_base(cfg, dist_base);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_config_set_distributor_base", rc);
+    os_release(cfg);
+    return -1;
+  }
+  rc = hv_gic_config_set_redistributor_base(cfg, redist_base);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_config_set_redistributor_base", rc);
+    os_release(cfg);
+    return -1;
+  }
+  if (msi_base != 0 && msi_intid_count > 0) {
+    rc = hv_gic_config_set_msi_region_base(cfg, msi_base);
+    if (rc != HV_SUCCESS) {
+      set_err("hv_gic_config_set_msi_region_base", rc);
+      os_release(cfg);
+      return -1;
+    }
+    rc = hv_gic_config_set_msi_interrupt_range(cfg, msi_intid_base, msi_intid_count);
+    if (rc != HV_SUCCESS) {
+      set_err("hv_gic_config_set_msi_interrupt_range", rc);
+      os_release(cfg);
+      return -1;
+    }
+  }
+
+  rc = hv_gic_create(cfg);
+  os_release(cfg);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_create", rc);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t vhv_gic_set_spi(uint32_t intid, int64_t level) {
+  hv_return_t rc = hv_gic_set_spi(intid, level != 0);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_set_spi", rc);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t vhv_gic_send_msi(uint64_t msi_addr, uint32_t intid) {
+  hv_return_t rc = hv_gic_send_msi(msi_addr, intid);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_send_msi", rc);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t vhv_gic_reset(void) {
+  hv_return_t rc = hv_gic_reset();
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_reset", rc);
+    return -1;
+  }
+  return 0;
+}
+
+static mem_region *get_mem(int64_t handle) {
+  if (handle < 1 || handle > MAX_MEM_REGIONS) return NULL;
+  mem_region *r = &g_mem[handle - 1];
+  return r->used ? r : NULL;
+}
+
+int64_t vhv_mem_alloc(uint64_t ipa, uint64_t size, uint32_t flags) {
+  int slot = -1;
+  for (int i = 0; i < MAX_MEM_REGIONS; i++) {
+    if (!g_mem[i].used) { slot = i; break; }
+  }
+  if (slot < 0) {
+    snprintf(g_err, sizeof(g_err), "vhv_mem_alloc: region table full");
+    return 0;
+  }
+  void *host = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (host == MAP_FAILED) {
+    set_errno_err("mmap", errno);
+    return 0;
+  }
+  hv_memory_flags_t hv_flags = 0;
+  if (flags & 1) hv_flags |= HV_MEMORY_READ;
+  if (flags & 2) hv_flags |= HV_MEMORY_WRITE;
+  if (flags & 4) hv_flags |= HV_MEMORY_EXEC;
+
+  hv_return_t rc = hv_vm_map(host, ipa, (size_t)size, hv_flags);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vm_map", rc);
+    munmap(host, (size_t)size);
+    return 0;
+  }
+  g_mem[slot].used = 1;
+  g_mem[slot].host = host;
+  g_mem[slot].ipa = ipa;
+  g_mem[slot].size = size;
+  g_mem[slot].flags = flags;
+  return (int64_t)(slot + 1);
+}
+
+int64_t vhv_mem_free(int64_t handle) {
+  mem_region *r = get_mem(handle);
+  if (!r) {
+    snprintf(g_err, sizeof(g_err), "vhv_mem_free: invalid handle %lld", (long long)handle);
+    return -1;
+  }
+  hv_return_t rc = hv_vm_unmap(r->ipa, (size_t)r->size);
+  munmap(r->host, (size_t)r->size);
+  memset(r, 0, sizeof(*r));
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vm_unmap", rc);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t vhv_mem_load_file(int64_t handle, uint64_t offset, const char *path) {
+  mem_region *r = get_mem(handle);
+  if (!r) {
+    snprintf(g_err, sizeof(g_err), "vhv_mem_load_file: invalid handle");
+    return -1;
+  }
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    set_errno_err("open", errno);
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    set_errno_err("fstat", errno);
+    close(fd);
+    return -1;
+  }
+  uint64_t fsize = (uint64_t)st.st_size;
+  if (offset > r->size || fsize > r->size - offset) {
+    snprintf(g_err, sizeof(g_err),
+             "vhv_mem_load_file: file (%llu B) exceeds region at offset %llu",
+             (unsigned long long)fsize, (unsigned long long)offset);
+    close(fd);
+    return -1;
+  }
+  unsigned char *dst = (unsigned char *)r->host + offset;
+  uint64_t done = 0;
+  while (done < fsize) {
+    ssize_t n = read(fd, dst + done, (size_t)(fsize - done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      set_errno_err("read", errno);
+      close(fd);
+      return -1;
+    }
+    if (n == 0) break;
+    done += (uint64_t)n;
+  }
+  close(fd);
+  return (int64_t)done;
+}
+
+int64_t vhv_mem_write_bytes(int64_t handle, uint64_t offset,
+                            const unsigned char *data, int64_t n) {
+  mem_region *r = get_mem(handle);
+  if (!r || n < 0 || offset > r->size || (uint64_t)n > r->size - offset) {
+    snprintf(g_err, sizeof(g_err), "vhv_mem_write_bytes: out of bounds");
+    return -1;
+  }
+  if (n > 0) memcpy((unsigned char *)r->host + offset, data, (size_t)n);
+  return n;
+}
+
+vhv_bytes vhv_mem_read_bytes(int64_t handle, uint64_t offset, int64_t n) {
+  vhv_bytes out = {NULL, 0};
+  mem_region *r = get_mem(handle);
+  if (!r || n <= 0 || offset > r->size || (uint64_t)n > r->size - offset) {
+    return out;
+  }
+  out.p = (const unsigned char *)r->host + offset;
+  out.n = n;
+  return out;
+}
+
+int64_t vhv_mem_write_u32(int64_t handle, uint64_t offset, uint32_t val) {
+  mem_region *r = get_mem(handle);
+  if (!r || offset > r->size || 4 > r->size - offset) return -1;
+  memcpy((unsigned char *)r->host + offset, &val, 4);
+  return 0;
+}
+
+uint32_t vhv_mem_read_u32(int64_t handle, uint64_t offset) {
+  mem_region *r = get_mem(handle);
+  if (!r || offset > r->size || 4 > r->size - offset) return 0;
+  uint32_t val = 0;
+  memcpy(&val, (unsigned char *)r->host + offset, 4);
+  return val;
+}
+
+int64_t vhv_mem_write_u64(int64_t handle, uint64_t offset, uint64_t val) {
+  mem_region *r = get_mem(handle);
+  if (!r || offset > r->size || 8 > r->size - offset) return -1;
+  memcpy((unsigned char *)r->host + offset, &val, 8);
+  return 0;
+}
+
+uint64_t vhv_mem_read_u64(int64_t handle, uint64_t offset) {
+  mem_region *r = get_mem(handle);
+  if (!r || offset > r->size || 8 > r->size - offset) return 0;
+  uint64_t val = 0;
+  memcpy(&val, (unsigned char *)r->host + offset, 8);
+  return val;
+}
+
+int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) {
+  mem_region *r = get_mem(handle);
+  if (!r || offset > r->size || len > r->size - offset) return -1;
+  if (madvise((unsigned char *)r->host + offset, (size_t)len, MADV_DONTNEED) != 0) {
+    set_errno_err("madvise", errno);
+    return -1;
+  }
+  return 0;
+}
+
+static vcpu_slot *get_vcpu(int64_t handle) {
+  if (handle < 1 || handle > MAX_VCPUS) return NULL;
+  vcpu_slot *s = &g_vcpu[handle - 1];
+  return s->used ? s : NULL;
+}
+
+int64_t vhv_vcpu_create(void) {
+  int slot = -1;
+  for (int i = 0; i < MAX_VCPUS; i++) {
+    if (!g_vcpu[i].used) { slot = i; break; }
+  }
+  if (slot < 0) {
+    snprintf(g_err, sizeof(g_err), "vhv_vcpu_create: vcpu table full");
+    return 0;
+  }
+  hv_vcpu_t vcpu = 0;
+  hv_vcpu_exit_t *exit_info = NULL;
+  hv_return_t rc = hv_vcpu_create(&vcpu, &exit_info, NULL);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_create", rc);
+    return 0;
+  }
+  g_vcpu[slot].used = 1;
+  g_vcpu[slot].vcpu = vcpu;
+  g_vcpu[slot].exit = exit_info;
+  return (int64_t)(slot + 1);
+}
+
+int64_t vhv_vcpu_destroy(int64_t handle) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return -1;
+  hv_return_t rc = hv_vcpu_destroy(s->vcpu);
+  memset(s, 0, sizeof(*s));
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_destroy", rc);
+    return -1;
+  }
+  return 0;
+}
+
+vhv_exit vhv_vcpu_run(int64_t handle) {
+  vhv_exit out;
+  memset(&out, 0, sizeof(out));
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) {
+    snprintf(g_err, sizeof(g_err), "vhv_vcpu_run: invalid handle");
+    out.status = -1;
+    return out;
+  }
+  hv_return_t rc = hv_vcpu_run(s->vcpu);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_run", rc);
+    out.status = -1;
+    return out;
+  }
+  out.status = 0;
+  out.reason = (uint32_t)s->exit->reason;
+  if (s->exit->reason == HV_EXIT_REASON_EXCEPTION) {
+    out.syndrome = s->exit->exception.syndrome;
+    out.va = s->exit->exception.virtual_address;
+    out.pa = s->exit->exception.physical_address;
+  }
+  return out;
+}
+
+int64_t vhv_vcpu_exit_one(int64_t handle) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return -1;
+  hv_vcpu_t id = s->vcpu;
+  hv_return_t rc = hv_vcpus_exit(&id, 1);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpus_exit", rc);
+    return -1;
+  }
+  return 0;
+}
+
+uint64_t vhv_vcpu_get_reg(int64_t handle, uint32_t reg) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return 0;
+  uint64_t val = 0;
+  hv_return_t rc = hv_vcpu_get_reg(s->vcpu, (hv_reg_t)reg, &val);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_get_reg", rc);
+    return 0;
+  }
+  return val;
+}
+
+int64_t vhv_vcpu_set_reg(int64_t handle, uint32_t reg, uint64_t val) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return -1;
+  hv_return_t rc = hv_vcpu_set_reg(s->vcpu, (hv_reg_t)reg, val);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_set_reg", rc);
+    return -1;
+  }
+  return 0;
+}
+
+uint64_t vhv_vcpu_get_sys_reg(int64_t handle, uint32_t sys_reg) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return 0;
+  uint64_t val = 0;
+  hv_return_t rc = hv_vcpu_get_sys_reg(s->vcpu, (hv_sys_reg_t)sys_reg, &val);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_get_sys_reg", rc);
+    return 0;
+  }
+  return val;
+}
+
+int64_t vhv_vcpu_set_sys_reg(int64_t handle, uint32_t sys_reg, uint64_t val) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return -1;
+  hv_return_t rc = hv_vcpu_set_sys_reg(s->vcpu, (hv_sys_reg_t)sys_reg, val);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_set_sys_reg", rc);
+    return -1;
+  }
+  return 0;
+}
+
+int64_t vhv_vcpu_set_vtimer_mask(int64_t handle, int64_t masked) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return -1;
+  hv_return_t rc = hv_vcpu_set_vtimer_mask(s->vcpu, masked != 0);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_set_vtimer_mask", rc);
+    return -1;
+  }
+  return 0;
+}
+
+uint64_t vhv_vcpu_get_redist_base(int64_t handle) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return 0;
+  hv_ipa_t addr = 0;
+  hv_return_t rc = hv_gic_get_redistributor_base(s->vcpu, &addr);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_get_redistributor_base", rc);
+    return 0;
+  }
+  return (uint64_t)addr;
+}

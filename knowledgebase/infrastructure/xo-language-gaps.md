@@ -15,6 +15,12 @@ For each item, record:
 
 ## Initial Watchlist (Areas Visor Will Stress-Test First)
 
+0. **Hex/base format specifiers on unsigned integers (`Observed 2026-12-12`):**
+   - *Area:* Language (`XO0180`)
+   - *Symptom / Need:* String interpolation `"0x${pa:x}"` on `UInt64` / `UInt32` fails with `XO0180: a base, sign or zero padding formats an Int; UInt64 may not fit one`. VMM code constantly formats 64-bit physical addresses, ESR syndromes, and system registers (including values with bit 63 set that cannot convert to signed `Int`).
+   - *Current Workaround:* Custom `hex64(v: UInt64) -> Str` helper in Visor.
+   - *Proposed Xo Improvement:* Allow `:x`, `:X`, `:b`, `:o`, and zero-padding width specs directly on unsigned integer types (`UInt8`..`UInt64`).
+
 1. **Low-level memory & MMIO primitives (`Watchlist`):**
    - *Need:* Unaligned/aligned little-endian loads & stores on raw guest RAM pointers, volatile/atomic loads & stores for VirtIO rings (`avail`/`used` descriptor barriers), and `madvise(MADV_DONTNEED / MADV_FREE)` flags in `std/mmap`.
    - *What to measure:* Whether `std/mmap` + raw/atomic primitives compile down to clean single ARM64 instructions under `--backend=llvm` without bounds/RC overhead in hot VirtIO/VM-exit loops.

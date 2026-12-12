@@ -12,10 +12,10 @@ macOS enforces the `com.apple.security.hypervisor` entitlement on every executab
 
 ## Fix / Workaround
 
-Ad-hoc sign the built binary with `entitlements.plist` right after building:
+`xo build` natively supports macOS entitlements in its ad-hoc signature (`--entitlement=KEY`):
 
 ```sh
-codesign --entitlements entitlements.plist --force -s - ./bin/visor
+xo build --entitlement=com.apple.security.hypervisor -o ./bin/visor ./cmd/visor
 ```
 
-Keep a build/test helper script (e.g., `scripts/run.sh`) so developers and agents never accidentally run an unsigned binary against `Hypervisor.framework`.
+For standalone non-Xo test binaries, sign manually with `codesign --entitlements entitlements.plist --force -s - <binary>`. Keep `scripts/build.sh` as the single entry point so developers and agents never run an unsigned binary against `Hypervisor.framework`.

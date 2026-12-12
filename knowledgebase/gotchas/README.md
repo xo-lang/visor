@@ -2,6 +2,7 @@
 
 One file per gotcha: symptom, cause, and fix or workaround. Mark each entry as `Observed YYYY-MM-DD` (actually hit during development) or `Anticipated` (known in advance from platform specs/research, not yet hit in Visor).
 
+- [gicv3-redistributor-region-32mib.md](gicv3-redistributor-region-32mib.md): Observed 2026-12-12: `hv_gic_get_redistributor_region_size()` is 32 MiB (`0x0200_0000`), so placing it at QEMU's `0x080a_0000` overlaps `0x0900_0000` MMIO; place redistributors at `0x0a00_0000`.
 - [actlr-el1-only-bit1-writable.md](actlr-el1-only-bit1-writable.md): Observed 2026-12-12: `hv_vcpu_set_sys_reg(HV_SYS_REG_ACTLR_EL1, ...)` only allows bit 1 (`EnTSO`); any other bit returns `HV_BAD_ARGUMENT` (`0xfae94003`).
 - [entitlement-required-for-hypervisor-framework.md](entitlement-required-for-hypervisor-framework.md): Observed 2026-12-12: `hv_vm_create` requires `com.apple.security.hypervisor`; ad-hoc `codesign -s -` with `entitlements.plist` works locally with no root.
 - [hv-gic-create-order-and-mpidr.md](hv-gic-create-order-and-mpidr.md): Anticipated: `hv_gic_create` must be called after `hv_vm_create` and before any `hv_vcpu_create`, with `MPIDR_EL1` affinity routing and MSI ranges configured up front.

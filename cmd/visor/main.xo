@@ -1,0 +1,131 @@
+// Visor CLI entry point.
+use github.com/xo-lang/visor/hv
+
+const UART_BASE: UInt64 = 0x09000000
+const RAM_BASE: UInt64 = 0x40000000
+const RAM_SIZE: UInt64 = 0x00100000 // 1 MiB for smoke probe
+
+// Format any UInt64 as lowercase hex (Xo's `:x` format specifier only accepts signed Int).
+fn hex64(v: UInt64) -> Str {
+  let digits = "0123456789abcdef".bytes()
+  var buf = BytesBuilder.new()
+  var started = false
+  var shift: UInt64 = 60
+  while true {
+    let nib = Int((v >> shift) & 0xf)
+    if nib != 0 || started || shift == 0 {
+      started = true
+      buf.write_byte(digits[nib])
+    }
+    if shift == 0 { break }
+    shift = shift - 4
+  }
+  buf.freeze().to_str_lossy()
+}
+
+// Runs a tiny ARM64 EL1 guest inside Hypervisor.framework that prints a string
+// to the virtual PL011 MMIO address and exits via HVC #0.
+fn run_probe(os: Os) -> () ! hv.HvErr uses (ffi, stdio) {
+  let page = hv.page_size()
+  let max_c = hv.max_vcpus()?
+  os.stdio.println("visor probe: host page=${page} B, max_vcpus=${max_c}")
+
+  hv.vm_create()?
+  defer { hv.vm_destroy().ignore_err("teardown") }
+
+  let gp = hv.gic_query()?
+  os.stdio.println("GICv3 params: dist=${gp.dist_size} (align ${gp.dist_align}), redist_region=${gp.redist_region_size}, redist=${gp.redist_size} (align ${gp.redist_align}), msi=${gp.msi_size}, spi=${gp.spi_base}..+${gp.spi_count}, vtimer=${gp.vtimer_intid}, ptimer=${gp.ptimer_intid}")
+
+  // Place GIC distributor at 0x0800_0000, MSI at 0x0802_0000, and the 32 MiB
+  // redistributor region at 0x0a00_0000 so it never overlaps 0x0900_0000 MMIO.
+  let dist_base: UInt64 = 0x08000000
+  let redist_base: UInt64 = 0x0a000000
+  let msi_base: UInt64 = 0x08020000
+  let msi_count: UInt32 = if gp.spi_count > 64 { 64 } else { 0 }
+  let msi_base_id: UInt32 = gp.spi_base + 32
+  hv.gic_create(dist_base, redist_base, msi_base, msi_base_id, msi_count)?
+
+  let ram = hv.mem_alloc(RAM_BASE, RAM_SIZE, hv.MEM_RWX)?
+  defer { ram.free().ignore_err("teardown") }
+
+  // Hand-assembled ARM64 EL1 guest:
+  //   x1 = 0x0900_0000 (UART_BASE)
+  //   x2 = 0x4000_0100 (message address in RAM)
+  // loop:
+  //   ldrb w0, [x2], #1      ; 0x38401440
+  //   cbz  w0, done          ; 0x34000060  (+12 bytes -> done)
+  //   str  w0, [x1]          ; 0xb9000020  (triggers MMIO Data Abort!)
+  //   b    loop              ; 0x17fffffd  (-12 bytes -> loop)
+  // done:
+  //   hvc  #0                ; 0xd4000002
+  let code: List[UInt32] = [
+    0x38401440,
+    0x34000060,
+    0xb9000020,
+    0x17fffffd,
+    0xd4000002,
+  ]
+  for i in 0..code.len() {
+    ram.write_u32(UInt64(i * 4), code[i])?
+  }
+
+  let msg = "Hello from ARM64 EL1 guest in Visor!\n\0".bytes()
+  ram.write_bytes(0x100, msg)?
+
+  let cpu = hv.vcpu_create()?
+  defer { cpu.destroy().ignore_err("teardown") }
+
+  cpu.set_reg(hv.REG_CPSR, hv.CPSR_EL1H)?
+  cpu.set_reg(hv.REG_PC, RAM_BASE)?
+  cpu.set_reg(hv.REG_X1, UART_BASE)?
+  cpu.set_reg(hv.REG_X2, RAM_BASE + 0x100)?
+  cpu.set_sys_reg(hv.SYS_MPIDR_EL1, 0)?
+
+  let mmfr0 = cpu.get_sys_reg(hv.SYS_ID_AA64MMFR0_EL1)
+  let rbase = cpu.redist_base()
+  os.stdio.println("vCPU 0 ready: ID_AA64MMFR0_EL1=0x${hex64(mmfr0)}, redist_base=0x${hex64(rbase)}")
+
+  var out = BytesBuilder.new()
+  var steps = 0
+  while steps < 256 {
+    steps = steps + 1
+    let ex = cpu.run()?
+    if ex.reason != hv.EXIT_EXCEPTION {
+      return Err(hv.HvErr.Failed(msg: "unexpected exit reason ${ex.reason}"))
+    }
+    let ec = (ex.syndrome >> 26) & 0x3f
+    if ec == 0x16 {
+      // HVC64: guest finished!
+      break
+    }
+    if ec == 0x24 {
+      // Data Abort from lower EL (MMIO access)
+      let is_write = ((ex.syndrome >> 6) & 1) == 1
+      let srt = UInt32((ex.syndrome >> 16) & 0x1f)
+      if is_write && ex.pa == UART_BASE {
+        let ch = if srt == 31 { UInt8(0) } else { UInt8(cpu.get_reg(srt) & 0xff) }
+        out.write_byte(ch)
+      }
+      // Advance PC past the 4-byte trapping instruction.
+      let pc = cpu.get_reg(hv.REG_PC)
+      cpu.set_reg(hv.REG_PC, pc + 4)?
+    } else {
+      return Err(hv.HvErr.Failed(msg: "unhandled exception EC=0x${hex64(ec)} ESR=0x${hex64(ex.syndrome)} PA=0x${hex64(ex.pa)}"))
+    }
+  }
+
+  let text = out.freeze().to_str_lossy()
+  os.stdio.print("guest serial: ${text}")
+  os.stdio.println("probe OK (${steps} exits)")
+  Ok(())
+}
+
+fn main(os: Os) ! {
+  let args = os.env.args()
+  if args.len() > 0 && args[0] == "probe" {
+    run_probe(os)?
+    return Ok(())
+  }
+  os.stdio.println("usage: visor probe")
+  Ok(())
+}
