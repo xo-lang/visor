@@ -2,6 +2,7 @@
 
 One file per gotcha: symptom, cause, and fix or workaround. Mark each entry as `Observed YYYY-MM-DD` (actually hit during development) or `Anticipated` (known in advance from platform specs/research, not yet hit in Visor).
 
+- [edk2-armvirt-fdt-at-ram-base.md](edk2-armvirt-fdt-at-ram-base.md): Observed 2026-12-12: `edk2-aarch64-code.fd` expects its FDT at `0x4000_0000`, CFI PFlash01 at `0x0400_0000`, and sleeps in-kernel on `WFI` under `hv_gic_create`.
 - [gicv3-redistributor-region-32mib.md](gicv3-redistributor-region-32mib.md): Observed 2026-12-12: `hv_gic_get_redistributor_region_size()` is 32 MiB (`0x0200_0000`), so placing it at QEMU's `0x080a_0000` overlaps `0x0900_0000` MMIO; place redistributors at `0x0a00_0000`.
 - [actlr-el1-only-bit1-writable.md](actlr-el1-only-bit1-writable.md): Observed 2026-12-12: `hv_vcpu_set_sys_reg(HV_SYS_REG_ACTLR_EL1, ...)` only allows bit 1 (`EnTSO`); any other bit returns `HV_BAD_ARGUMENT` (`0xfae94003`).
 - [entitlement-required-for-hypervisor-framework.md](entitlement-required-for-hypervisor-framework.md): Observed 2026-12-12: `hv_vm_create` requires `com.apple.security.hypervisor`; ad-hoc `codesign -s -` with `entitlements.plist` works locally with no root.

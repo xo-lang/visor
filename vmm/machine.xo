@@ -1,0 +1,299 @@
+// ARM64 Virtual Machine runner: wires Hypervisor.framework, hardware GICv3,
+// FDT, EDK2 flash, PL011 UART, PL031 RTC, PSCI, and MMIO exit dispatch.
+use github.com/xo-lang/visor/board
+use github.com/xo-lang/visor/hv
+
+pub struct UefiConfig {
+  pub fw_path: Str
+  pub vars_path: Str
+  pub ram_mb: Int
+  pub timeout_ms: Int
+  pub trace_mmio: Bool
+  pub send_on_prompt: Str
+}
+
+pub enum VmErr {
+  Hv(err: hv.HvErr)
+  Io(msg: Str)
+  Guest(msg: Str)
+}
+
+pub fn (e: VmErr) display() -> Str {
+  match e {
+    Hv(err) => err.display()
+    Io(msg) => msg
+    Guest(msg) => msg
+  }
+}
+
+pub fn hex64(v: UInt64) -> Str {
+  let digits = "0123456789abcdef".bytes()
+  var buf = BytesBuilder.new()
+  var started = false
+  var shift: UInt64 = 60
+  while true {
+    let nib = Int((v >> shift) & 0xf)
+    if nib != 0 || started || shift == 0 {
+      started = true
+      buf.write_byte(digits[nib])
+    }
+    if shift == 0 { break }
+    shift = shift - 4
+  }
+  buf.freeze().to_str_lossy()
+}
+
+fn read_guest_insn(pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt32? uses ffi {
+  if pc >= flash0.ipa && pc + 4 <= flash0.ipa + flash0.size {
+    return Some(flash0.read_u32(pc - flash0.ipa))
+  }
+  if pc >= ram.ipa && pc + 4 <= ram.ipa + ram.size {
+    return Some(ram.read_u32(pc - ram.ipa))
+  }
+  None
+}
+
+// Boots an EDK2 ARM64 UEFI image (e.g. edk2-aarch64-code.fd) to serial output.
+pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio) {
+  let bcfg = board.default_board_config(ucfg.ram_mb)
+
+  hv.vm_create().map_err(fn(e) { VmErr.Hv(err: e) })?
+  defer { hv.vm_destroy().ignore_err("teardown") }
+
+  let gp = hv.gic_query().map_err(fn(e) { VmErr.Hv(err: e) })?
+  let msi_base: UInt64 = 0x08020000
+  let msi_count: UInt32 = if gp.spi_count > 64 { 64 } else { 0 }
+  let msi_base_id: UInt32 = gp.spi_base + 32
+  hv.gic_create(bcfg.gicd_base, bcfg.gicr_base, msi_base, msi_base_id, msi_count)
+    .map_err(fn(e) { VmErr.Hv(err: e) })?
+
+  // Flash 0 (0x0000_0000, 64 MiB): read+execute UEFI firmware code.
+  let flash0 = hv.mem_alloc(bcfg.flash0_base, bcfg.flash0_size, hv.MEM_RX)
+    .map_err(fn(e) { VmErr.Hv(err: e) })?
+  defer { flash0.free().ignore_err("teardown") }
+  let loaded_fw = flash0.load_file(0, ucfg.fw_path)
+    .map_err(fn(e) { VmErr.Hv(err: e) })?
+  os.stdio.eprintln("visor: loaded firmware ${ucfg.fw_path} (${loaded_fw} B) at 0x0")
+
+  // Flash 1 (0x0400_0000, 64 MiB): emulated CFI PFlash01 for UEFI NVRAM vars.
+  var flash1 = board.pflash_new(Int(bcfg.flash1_size))
+  if ucfg.vars_path != "" {
+    let vbytes = os.fs.read(ucfg.vars_path)
+      .map_err(fn(e) { VmErr.Io(msg: "read vars ${ucfg.vars_path}: ${e.display()}") })?
+    flash1.load_initial(vbytes)
+    os.stdio.eprintln("visor: loaded vars ${ucfg.vars_path} (${vbytes.len()} B) at 0x${hex64(bcfg.flash1_base)}")
+  }
+
+  // Sparse Guest RAM (0x4000_0000, ram_mb MiB).
+  let ram = hv.mem_alloc(bcfg.ram_base, bcfg.ram_size, hv.MEM_RWX)
+    .map_err(fn(e) { VmErr.Hv(err: e) })?
+  defer { ram.free().ignore_err("teardown") }
+
+  // Place FDT at start of RAM (0x4000_0000) as required by EDK2 ArmVirtQemu.
+  let dtb = board.build_virt_fdt(bcfg)
+  ram.write_bytes(0, dtb).map_err(fn(e) { VmErr.Hv(err: e) })?
+  os.stdio.eprintln("visor: installed FDT (${dtb.len()} B) at 0x${hex64(bcfg.ram_base)}, RAM=${ucfg.ram_mb} MiB")
+
+  // Create boot vCPU 0.
+  let cpu = hv.vcpu_create().map_err(fn(e) { VmErr.Hv(err: e) })?
+  defer { cpu.destroy().ignore_err("teardown") }
+
+  cpu.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpu.set_reg(hv.REG_PC, bcfg.flash0_base).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpu.set_reg(hv.REG_X0, bcfg.ram_base).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpu.set_sys_reg(hv.SYS_MPIDR_EL1, 0).map_err(fn(e) { VmErr.Hv(err: e) })?
+
+  var uart = board.pl011_new()
+  var rtc = board.pl031_new()
+  var uart_irq_high = false
+  var seen_unknown_pages: Set[UInt64] = #{}
+  var tx_tail = ""
+  var sent_script = ucfg.send_on_prompt == ""
+
+  let start_ms = os.clock.now().unix_millis()
+  var exits = 0
+  var running = true
+
+  while running {
+    if ucfg.timeout_ms > 0 && (exits & 1023) == 0 {
+      let elapsed = os.clock.now().unix_millis() - start_ms
+      if elapsed >= ucfg.timeout_ms {
+        os.stdio.eprintln("\nvisor: timeout (${ucfg.timeout_ms} ms) reached after ${exits} exits (PC=0x${hex64(cpu.get_reg(hv.REG_PC))})")
+        break
+      }
+    }
+
+    exits = exits + 1
+    let ex = cpu.run().map_err(fn(e) { VmErr.Hv(err: e) })?
+
+    if ex.reason == hv.EXIT_CANCELED {
+      continue
+    }
+    if ex.reason == hv.EXIT_VTIMER_ACTIVATED {
+      cpu.set_vtimer_mask(false).map_err(fn(e) { VmErr.Hv(err: e) })?
+      continue
+    }
+    if ex.reason != hv.EXIT_EXCEPTION {
+      return Err(VmErr.Guest(msg: "unexpected exit reason ${ex.reason} at PC=0x${hex64(cpu.get_reg(hv.REG_PC))}"))
+    }
+
+    let ec = exception_class(ex.syndrome)
+    if ec == EC_HVC64 || ec == EC_SMC64 {
+      let fn_id = cpu.get_reg(hv.REG_X0)
+      let arg1 = cpu.get_reg(hv.REG_X1)
+      match handle_psci(fn_id, arg1) {
+        Continue(ret) => {
+          cpu.set_reg(hv.REG_X0, ret).map_err(fn(e) { VmErr.Hv(err: e) })?
+          // On SMC64, PC points at SMC instruction; on HVC64, Hypervisor.framework already advanced PC.
+          if ec == EC_SMC64 {
+            let pc = cpu.get_reg(hv.REG_PC)
+            cpu.set_reg(hv.REG_PC, pc + 4).map_err(fn(e) { VmErr.Hv(err: e) })?
+          }
+        }
+        Shutdown => {
+          os.stdio.eprintln("\nvisor: guest requested PSCI SYSTEM_OFF after ${exits} exits")
+          running = false
+        }
+        Reboot => {
+          os.stdio.eprintln("\nvisor: guest requested PSCI SYSTEM_RESET after ${exits} exits")
+          running = false
+        }
+      }
+      continue
+    }
+
+    if ec == EC_WFX {
+      let pc = cpu.get_reg(hv.REG_PC)
+      cpu.set_reg(hv.REG_PC, pc + 4).map_err(fn(e) { VmErr.Hv(err: e) })?
+      continue
+    }
+
+    if ec == EC_SYSREG {
+      let is_read = (ex.syndrome & 1) == 1
+      let rt = UInt32((ex.syndrome >> 5) & 0x1f)
+      if ucfg.trace_mmio {
+        os.stdio.eprintln("visor: trapped sysreg ESR=0x${hex64(ex.syndrome)} PC=0x${hex64(cpu.get_reg(hv.REG_PC))}")
+      }
+      if is_read && rt != 31 {
+        cpu.set_reg(rt, 0).map_err(fn(e) { VmErr.Hv(err: e) })?
+      }
+      let pc = cpu.get_reg(hv.REG_PC)
+      cpu.set_reg(hv.REG_PC, pc + 4).map_err(fn(e) { VmErr.Hv(err: e) })?
+      continue
+    }
+
+    if ec == EC_DATA_ABORT_LOWER {
+      var da = decode_data_abort(ex.syndrome)
+      var has_wb = false
+      var wb_rn: UInt32 = 0
+      var wb_delta = 0
+
+      if !da.isv {
+        let pc = cpu.get_reg(hv.REG_PC)
+        match read_guest_insn(pc, flash0, ram) {
+          Some(insn) => {
+            let dec = decode_ldst_insn(insn)
+            if !dec.ok {
+              return Err(VmErr.Guest(msg: "unhandled ISV=0 data abort at PC=0x${hex64(pc)} insn=0x${hex64(UInt64(insn))} PA=0x${hex64(ex.pa)} ESR=0x${hex64(ex.syndrome)}"))
+            }
+            da = dec.abort
+            has_wb = dec.has_writeback
+            wb_rn = dec.rn
+            wb_delta = dec.wb_delta
+          }
+          None => {
+            return Err(VmErr.Guest(msg: "ISV=0 data abort at unmapped PC=0x${hex64(pc)} PA=0x${hex64(ex.pa)} ESR=0x${hex64(ex.syndrome)}"))
+          }
+        }
+      }
+
+      let pa = ex.pa
+      if da.is_write {
+        let wval: UInt64 = if da.srt == 31 { 0 } else { cpu.get_reg(da.srt) }
+        if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
+          uart.write(pa - bcfg.uart_base, UInt32(wval & 0xffffffff))
+          let tx = uart.drain_tx()
+          if tx.len() > 0 {
+            os.stdio.write(tx).ignore_err("stdout")
+            if !sent_script {
+              tx_tail = tx_tail + tx.to_str_lossy()
+              if tx_tail.len() > 128 {
+                tx_tail = tx_tail[tx_tail.len() - 128..tx_tail.len()]
+              }
+              if tx_tail.contains("Shell>") {
+                sent_script = true
+                let sbytes = ucfg.send_on_prompt.bytes()
+                for i in 0..sbytes.len() {
+                  uart.push_rx(sbytes[i])
+                }
+              }
+            }
+          }
+          let lvl = uart.irq_level()
+          if lvl != uart_irq_high {
+            uart_irq_high = lvl
+            hv.gic_set_spi(board.PL011_SPI_INTID, lvl).ignore_err("uart irq")
+          }
+        } else if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
+          rtc.write(pa - bcfg.rtc_base, UInt32(wval & 0xffffffff), os.clock.now().unix())
+        } else if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
+          flash1.write(pa - bcfg.flash1_base, da.size, wval)
+        } else if pa >= bcfg.flash0_base && pa < bcfg.flash0_base + bcfg.flash0_size {
+          // Ignore CFI probe writes to read-only code flash 0.
+        } else if ucfg.trace_mmio {
+          let page = pa & 0xfffffffffffff000
+          if !seen_unknown_pages.contains(page) {
+            seen_unknown_pages.add(page)
+            os.stdio.eprintln("visor: unmapped MMIO write PA=0x${hex64(pa)} size=${da.size} val=0x${hex64(wval)} PC=0x${hex64(cpu.get_reg(hv.REG_PC))}")
+          }
+        }
+      } else {
+        var rval: UInt64 = 0
+        if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
+          rval = UInt64(uart.read(pa - bcfg.uart_base))
+          let lvl = uart.irq_level()
+          if lvl != uart_irq_high {
+            uart_irq_high = lvl
+            hv.gic_set_spi(board.PL011_SPI_INTID, lvl).ignore_err("uart irq")
+          }
+        } else if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
+          rval = UInt64(rtc.read(pa - bcfg.rtc_base, os.clock.now().unix()))
+        } else if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
+          rval = flash1.read(pa - bcfg.flash1_base, da.size)
+        } else {
+          rval = 0
+          if ucfg.trace_mmio {
+            let page = pa & 0xfffffffffffff000
+            if !seen_unknown_pages.contains(page) {
+              seen_unknown_pages.add(page)
+              os.stdio.eprintln("visor: unmapped MMIO read PA=0x${hex64(pa)} size=${da.size} PC=0x${hex64(cpu.get_reg(hv.REG_PC))}")
+            }
+          }
+        }
+
+        if da.srt != 31 {
+          let final_val = if da.sign_ext { apply_sign_extend(rval, da.size, da.sf) } else { rval }
+          cpu.set_reg(da.srt, final_val).map_err(fn(e) { VmErr.Hv(err: e) })?
+        }
+      }
+
+      if has_wb {
+        let base_val = cpu.get_reg(wb_rn)
+        let next_val: UInt64 = if wb_delta >= 0 {
+          base_val + UInt64(wb_delta)
+        } else {
+          base_val - UInt64(0 - wb_delta)
+        }
+        cpu.set_reg(wb_rn, next_val).map_err(fn(e) { VmErr.Hv(err: e) })?
+      }
+
+      let pc = cpu.get_reg(hv.REG_PC)
+      cpu.set_reg(hv.REG_PC, pc + 4).map_err(fn(e) { VmErr.Hv(err: e) })?
+      continue
+    }
+
+    return Err(VmErr.Guest(msg: "unhandled exception EC=0x${hex64(ec)} ESR=0x${hex64(ex.syndrome)} PA=0x${hex64(ex.pa)} VA=0x${hex64(ex.va)} PC=0x${hex64(cpu.get_reg(hv.REG_PC))}"))
+  }
+
+  Ok(())
+}

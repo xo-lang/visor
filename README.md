@@ -2,7 +2,7 @@
 
 A fast, memory-efficient **Windows 11 ARM64 desktop virtual machine for macOS (Apple Silicon)** written primarily in **Xo**, using minimal C and Objective-C shims only where Apple's native ABI requires them.
 
-> **Status:** Planning & architecture phase (private repository). See [DESIGN.md](DESIGN.md) for the full plan and [knowledgebase/](knowledgebase/README.md) for architecture decisions, gotchas, and infrastructure notes.
+> **Status:** Stage 1 complete — Visor compiles and boots real EDK2 ARM64 UEFI (`edk2-aarch64-code.fd`) to `UEFI Interactive Shell v2.2`, accepts PL011 serial input via GICv3 SPI 33, and shuts down cleanly via PSCI `SYSTEM_OFF`. See [DESIGN.md](DESIGN.md) for the full roadmap and [knowledgebase/](knowledgebase/README.md) for ADRs, gotchas, and infrastructure notes.
 
 ## Goals
 

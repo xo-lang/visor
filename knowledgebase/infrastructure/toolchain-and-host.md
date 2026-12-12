@@ -7,15 +7,18 @@
 - **Apple Frameworks:** `Hypervisor.framework`, `AppKit`, `Metal`, `QuartzCore` (`CAMetalLayer`), `CoreAudio`, and optionally `vmnet.framework` (Stage 3).
 - **C / Objective-C Compiler:** Apple `clang` (via Xcode / Command Line Tools) for building thin shims in `hv/`, `tpm/`, and `ui/`.
 
-## Codesigning & Entitlements
-
-Every macOS executable that calls `Hypervisor.framework` must be signed with `entitlements.plist` (`com.apple.security.hypervisor`):
+## Build & Test Commands
 
 ```sh
-codesign --entitlements entitlements.plist --force -s - ./bin/visor
+./scripts/build.sh   # Builds hv/libvisorhv.dylib and bin/visor with hypervisor entitlement
+./scripts/test.sh    # Runs xo test, visor probe, dtc FDT validation, and EDK2 UEFI boot + PSCI shutdown
 ```
 
-Local development uses ad-hoc signing (`-s -`). Distribution builds (if ever shipped outside local dev) will require a Developer ID certificate + notarization.
+## Codesigning & Entitlements
+
+`xo build --entitlement=com.apple.security.hypervisor` embeds `com.apple.security.hypervisor` directly in its ad-hoc macOS signature (verified working with no root on macOS 27.2). `scripts/build.sh` uses this automatically.
+
+For standalone non-Xo binaries, sign manually with `codesign --entitlements entitlements.plist --force -s - <binary>`. Distribution builds (if ever shipped outside local dev) will require a Developer ID certificate + notarization.
 
 ## External Artifacts (Stored in Gitignored `work/` or `~/.cache/visor/`)
 
