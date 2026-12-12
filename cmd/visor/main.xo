@@ -119,6 +119,8 @@ fn main(os: Os) ! {
     "uefi" => {
       var fw = ""
       var vars = ""
+      var disk = ""
+      var disk_ro = false
       var ram_mb = 512
       var timeout_ms = 0
       var trace_mmio = false
@@ -132,6 +134,12 @@ fn main(os: Os) ! {
         } else if a == "--vars" && i + 1 < args.len() {
           vars = args[i + 1]
           i = i + 2
+        } else if a == "--disk" && i + 1 < args.len() {
+          disk = args[i + 1]
+          i = i + 2
+        } else if a == "--disk-ro" {
+          disk_ro = true
+          i = i + 1
         } else if a == "--ram-mb" && i + 1 < args.len() {
           ram_mb = parse_int_or(args[i + 1], 512)
           i = i + 2
@@ -155,6 +163,8 @@ fn main(os: Os) ! {
       let cfg = vmm.UefiConfig{
         fw_path: fw,
         vars_path: vars,
+        disk_path: disk,
+        disk_ro: disk_ro,
         ram_mb: ram_mb,
         timeout_ms: timeout_ms,
         trace_mmio: trace_mmio,

@@ -69,6 +69,24 @@ int64_t vhv_mem_write_u64(int64_t handle, uint64_t offset, uint64_t val);
 uint64_t vhv_mem_read_u64(int64_t handle, uint64_t offset);
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len);
 
+// Guest Physical Address (GPA) helpers across all mapped regions (used by VirtIO DMA).
+vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n);
+int64_t vhv_gpa_write(uint64_t ipa, const unsigned char *data, int64_t n);
+uint16_t vhv_gpa_read_u16(uint64_t ipa);
+uint32_t vhv_gpa_read_u32(uint64_t ipa);
+uint64_t vhv_gpa_read_u64(uint64_t ipa);
+int64_t vhv_gpa_write_u8(uint64_t ipa, uint8_t val);
+int64_t vhv_gpa_write_u16(uint64_t ipa, uint16_t val);
+int64_t vhv_gpa_write_u32(uint64_t ipa, uint32_t val);
+
+// Sparse file-backed disk I/O (1-based handle; 0 = failure).
+int64_t vhv_disk_open(const char *path, int64_t read_only);
+int64_t vhv_disk_close(int64_t handle);
+uint64_t vhv_disk_size(int64_t handle);
+vhv_bytes vhv_disk_read(int64_t handle, uint64_t offset, int64_t n);
+int64_t vhv_disk_write(int64_t handle, uint64_t offset, const unsigned char *data, int64_t n);
+int64_t vhv_disk_flush(int64_t handle);
+
 // vCPU lifecycle (handles are 1-based; 0 = failure).
 // Must be called from the OS thread that owns the vCPU.
 int64_t vhv_vcpu_create(void);

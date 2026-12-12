@@ -274,6 +274,47 @@ pub fn build_virt_fdt(cfg: BoardConfig) -> Bytes {
   f.prop_u32("bank-width", 4)
   f.end_node()
 
+  // /pcie@10000000 (generic ECAM PCIe host bridge)
+  f.begin_node("pcie@10000000")
+  f.prop_str("compatible", "pci-host-ecam-generic")
+  f.prop_str("device_type", "pci")
+  f.prop_u32("#address-cells", 3)
+  f.prop_u32("#size-cells", 2)
+  f.prop_u32("#interrupt-cells", 1)
+  f.prop_empty("dma-coherent")
+  f.prop_u32_list("bus-range", [0, 255])
+  f.prop_u64_list("reg", [PCIE_ECAM_BASE, PCIE_ECAM_SIZE])
+  // ranges: <child_hi child_mid child_lo  parent_hi parent_lo  size_hi size_lo>
+  f.prop_u32_list("ranges", [
+    // PIO window (0x0100_0000)
+    0x01000000, 0, 0,  0, UInt32(PCIE_PIO_BASE),  0, UInt32(PCIE_PIO_SIZE),
+    // 32-bit non-prefetchable MMIO window (0x0200_0000), identity mapped
+    0x02000000, 0, UInt32(PCIE_MMIO_BASE),  0, UInt32(PCIE_MMIO_BASE),  0, UInt32(PCIE_MMIO_SIZE),
+  ])
+  // interrupt-map-mask: match dev[1:0] (bits 12:11 of addr_hi = 0x1800) and pin (1..4 = 7)
+  f.prop_u32_list("interrupt-map-mask", [0x1800, 0, 0, 7])
+  // Swizzle 4 dev groups x 4 pins -> GIC SPIs 3, 4, 5, 6 (level-high = 4).
+  // GICv3 has #address-cells = 2 and #interrupt-cells = 3, so each parent entry
+  // carries 2 zero unit-address cells before the 3 GIC interrupt cells.
+  var imap: List[UInt32] = []
+  for dev in 0..4 {
+    for pin in 1..=4 {
+      let spi: UInt32 = 3 + UInt32((dev + pin - 1) & 3)
+      imap.push(UInt32(dev << 11))
+      imap.push(0)
+      imap.push(0)
+      imap.push(UInt32(pin))
+      imap.push(phandle_gic)
+      imap.push(0) // GIC parent addr hi
+      imap.push(0) // GIC parent addr lo
+      imap.push(0) // GIC SPI
+      imap.push(spi)
+      imap.push(4) // level-high
+    }
+  }
+  f.prop_u32_list("interrupt-map", imap)
+  f.end_node()
+
   f.end_node()
   f.finish()
 }

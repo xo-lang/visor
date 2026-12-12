@@ -68,3 +68,38 @@ test "pflash cfi query write and erase" {
   pf.write(0, 4, 0xff)
   expect(pf.read(0x100, 4) == 0xffffffff)
 }
+
+test "pcie ecam enumeration bar sizing and mmio lookup" {
+  var bus = pcie_new()
+  // Slot 0 = Host bridge (vendor 0x1b36)
+  expect(bus.ecam_read(0x00, 2) == 0x1b36)
+  // Empty slot 5 reads all 1s
+  expect(bus.ecam_read(UInt64(5) << 15, 4) == 0xffffffff)
+
+  // Add VirtIO-BLK at slot 1 (0x1af4:0x1042)
+  bus.add_virtio_pci(1, 2, 0x010000)
+  let s1: UInt64 = UInt64(1) << 15
+  expect(bus.ecam_read(s1 + 0x00, 2) == 0x1af4)
+  expect(bus.ecam_read(s1 + 0x02, 2) == 0x1042)
+
+  // Size BAR0 (16 KiB -> mask 0xffffc000)
+  bus.ecam_write(s1 + 0x10, 4, 0xffffffff)
+  expect(bus.ecam_read(s1 + 0x10, 4) == 0xffffc000)
+
+  // Program BAR0 = 0x1000_0000; disabled until Command bit 1 set
+  bus.ecam_write(s1 + 0x10, 4, 0x10000000)
+  match bus.find_bar(0x10001000) {
+    Some(_) => expect(false)
+    None => expect(true)
+  }
+  // Enable Memory Space (bit 1) + Bus Master (bit 2)
+  bus.ecam_write(s1 + 0x04, 2, 0x0006)
+  match bus.find_bar(0x10001000) {
+    Some(hit) => {
+      expect(hit.slot == 1)
+      expect(hit.bar_idx == 0)
+      expect(hit.offset == 0x1000)
+    }
+    None => expect(false)
+  }
+}

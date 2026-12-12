@@ -374,6 +374,209 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) 
   return 0;
 }
 
+static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
+  for (int i = 0; i < MAX_MEM_REGIONS; i++) {
+    mem_region *r = &g_mem[i];
+    if (!r->used) continue;
+    if (ipa >= r->ipa && len <= r->size && (ipa - r->ipa) <= r->size - len) {
+      return (unsigned char *)r->host + (ipa - r->ipa);
+    }
+  }
+  return NULL;
+}
+
+vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n) {
+  vhv_bytes out = {NULL, 0};
+  if (n <= 0) return out;
+  unsigned char *p = resolve_gpa(ipa, (uint64_t)n);
+  if (!p) return out;
+  out.p = p;
+  out.n = n;
+  return out;
+}
+
+int64_t vhv_gpa_write(uint64_t ipa, const unsigned char *data, int64_t n) {
+  if (n < 0) return -1;
+  if (n == 0) return 0;
+  unsigned char *p = resolve_gpa(ipa, (uint64_t)n);
+  if (!p) {
+    snprintf(g_err, sizeof(g_err), "vhv_gpa_write: unmapped GPA 0x%llx len=%lld",
+             (unsigned long long)ipa, (long long)n);
+    return -1;
+  }
+  memcpy(p, data, (size_t)n);
+  return n;
+}
+
+uint16_t vhv_gpa_read_u16(uint64_t ipa) {
+  unsigned char *p = resolve_gpa(ipa, 2);
+  if (!p) return 0;
+  uint16_t v = 0;
+  memcpy(&v, p, 2);
+  return v;
+}
+
+uint32_t vhv_gpa_read_u32(uint64_t ipa) {
+  unsigned char *p = resolve_gpa(ipa, 4);
+  if (!p) return 0;
+  uint32_t v = 0;
+  memcpy(&v, p, 4);
+  return v;
+}
+
+uint64_t vhv_gpa_read_u64(uint64_t ipa) {
+  unsigned char *p = resolve_gpa(ipa, 8);
+  if (!p) return 0;
+  uint64_t v = 0;
+  memcpy(&v, p, 8);
+  return v;
+}
+
+int64_t vhv_gpa_write_u8(uint64_t ipa, uint8_t val) {
+  unsigned char *p = resolve_gpa(ipa, 1);
+  if (!p) return -1;
+  *p = val;
+  return 0;
+}
+
+int64_t vhv_gpa_write_u16(uint64_t ipa, uint16_t val) {
+  unsigned char *p = resolve_gpa(ipa, 2);
+  if (!p) return -1;
+  memcpy(p, &val, 2);
+  return 0;
+}
+
+int64_t vhv_gpa_write_u32(uint64_t ipa, uint32_t val) {
+  unsigned char *p = resolve_gpa(ipa, 4);
+  if (!p) return -1;
+  memcpy(p, &val, 4);
+  return 0;
+}
+
+#define MAX_DISKS 16
+#define DISK_IO_BUF_CAP (1024 * 1024)
+
+typedef struct {
+  int used;
+  int fd;
+  int read_only;
+  uint64_t size;
+  unsigned char *io_buf;
+  size_t io_cap;
+} disk_slot;
+
+static disk_slot g_disks[MAX_DISKS];
+
+static disk_slot *get_disk(int64_t handle) {
+  if (handle < 1 || handle > MAX_DISKS) return NULL;
+  disk_slot *d = &g_disks[handle - 1];
+  return d->used ? d : NULL;
+}
+
+int64_t vhv_disk_open(const char *path, int64_t read_only) {
+  int slot = -1;
+  for (int i = 0; i < MAX_DISKS; i++) {
+    if (!g_disks[i].used) { slot = i; break; }
+  }
+  if (slot < 0) {
+    snprintf(g_err, sizeof(g_err), "vhv_disk_open: disk table full");
+    return 0;
+  }
+  int flags = read_only ? O_RDONLY : O_RDWR;
+  int fd = open(path, flags);
+  if (fd < 0) {
+    set_errno_err("vhv_disk_open", errno);
+    return 0;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    set_errno_err("fstat", errno);
+    close(fd);
+    return 0;
+  }
+  unsigned char *buf = mmap(NULL, DISK_IO_BUF_CAP, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (buf == MAP_FAILED) {
+    set_errno_err("mmap disk buf", errno);
+    close(fd);
+    return 0;
+  }
+  g_disks[slot].used = 1;
+  g_disks[slot].fd = fd;
+  g_disks[slot].read_only = read_only != 0;
+  g_disks[slot].size = (uint64_t)st.st_size;
+  g_disks[slot].io_buf = buf;
+  g_disks[slot].io_cap = DISK_IO_BUF_CAP;
+  return (int64_t)(slot + 1);
+}
+
+int64_t vhv_disk_close(int64_t handle) {
+  disk_slot *d = get_disk(handle);
+  if (!d) return -1;
+  close(d->fd);
+  if (d->io_buf) munmap(d->io_buf, d->io_cap);
+  memset(d, 0, sizeof(*d));
+  return 0;
+}
+
+uint64_t vhv_disk_size(int64_t handle) {
+  disk_slot *d = get_disk(handle);
+  return d ? d->size : 0;
+}
+
+vhv_bytes vhv_disk_read(int64_t handle, uint64_t offset, int64_t n) {
+  vhv_bytes out = {NULL, 0};
+  disk_slot *d = get_disk(handle);
+  if (!d || n <= 0 || (uint64_t)n > d->io_cap || offset > d->size || (uint64_t)n > d->size - offset) {
+    return out;
+  }
+  int64_t done = 0;
+  while (done < n) {
+    ssize_t r = pread(d->fd, d->io_buf + done, (size_t)(n - done), (off_t)(offset + (uint64_t)done));
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      set_errno_err("pread", errno);
+      return out;
+    }
+    if (r == 0) {
+      memset(d->io_buf + done, 0, (size_t)(n - done));
+      break;
+    }
+    done += (int64_t)r;
+  }
+  out.p = d->io_buf;
+  out.n = n;
+  return out;
+}
+
+int64_t vhv_disk_write(int64_t handle, uint64_t offset, const unsigned char *data, int64_t n) {
+  disk_slot *d = get_disk(handle);
+  if (!d || d->read_only || n < 0 || offset > d->size || (uint64_t)n > d->size - offset) {
+    return -1;
+  }
+  int64_t done = 0;
+  while (done < n) {
+    ssize_t w = pwrite(d->fd, data + done, (size_t)(n - done), (off_t)(offset + (uint64_t)done));
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      set_errno_err("pwrite", errno);
+      return -1;
+    }
+    done += (int64_t)w;
+  }
+  return done;
+}
+
+int64_t vhv_disk_flush(int64_t handle) {
+  disk_slot *d = get_disk(handle);
+  if (!d) return -1;
+  if (fsync(d->fd) != 0) {
+    set_errno_err("fsync", errno);
+    return -1;
+  }
+  return 0;
+}
+
 static vcpu_slot *get_vcpu(int64_t handle) {
   if (handle < 1 || handle > MAX_VCPUS) return NULL;
   vcpu_slot *s = &g_vcpu[handle - 1];

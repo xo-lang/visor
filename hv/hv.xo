@@ -200,6 +200,85 @@ pub fn (m: MemRegion) madvise_dontneed(offset: UInt64, len: UInt64) -> () ! HvEr
   Ok(())
 }
 
+pub fn gpa_read(ipa: UInt64, n: Int) -> Bytes uses ffi {
+  raw.vhv_gpa_read(ipa, n)
+}
+
+pub fn gpa_write(ipa: UInt64, data: Bytes) -> () ! HvErr uses ffi {
+  if raw.vhv_gpa_write(ipa, data) < 0 {
+    return Err(last_err("vhv_gpa_write failed"))
+  }
+  Ok(())
+}
+
+pub fn gpa_read_u16(ipa: UInt64) -> UInt16 uses ffi {
+  raw.vhv_gpa_read_u16(ipa)
+}
+
+pub fn gpa_read_u32(ipa: UInt64) -> UInt32 uses ffi {
+  raw.vhv_gpa_read_u32(ipa)
+}
+
+pub fn gpa_read_u64(ipa: UInt64) -> UInt64 uses ffi {
+  raw.vhv_gpa_read_u64(ipa)
+}
+
+pub fn gpa_write_u8(ipa: UInt64, val: UInt8) -> () ! HvErr uses ffi {
+  if raw.vhv_gpa_write_u8(ipa, val) != 0 {
+    return Err(HvErr.Failed(msg: "vhv_gpa_write_u8 unmapped GPA"))
+  }
+  Ok(())
+}
+
+pub fn gpa_write_u16(ipa: UInt64, val: UInt16) -> () ! HvErr uses ffi {
+  if raw.vhv_gpa_write_u16(ipa, val) != 0 {
+    return Err(HvErr.Failed(msg: "vhv_gpa_write_u16 unmapped GPA"))
+  }
+  Ok(())
+}
+
+pub fn gpa_write_u32(ipa: UInt64, val: UInt32) -> () ! HvErr uses ffi {
+  if raw.vhv_gpa_write_u32(ipa, val) != 0 {
+    return Err(HvErr.Failed(msg: "vhv_gpa_write_u32 unmapped GPA"))
+  }
+  Ok(())
+}
+
+pub struct FileDisk {
+  pub handle: Int
+  pub size: UInt64
+  pub read_only: Bool
+}
+
+pub fn disk_open(path: Str, read_only: Bool) -> FileDisk ! HvErr uses ffi {
+  let ro = if read_only { 1 } else { 0 }
+  let h = raw.vhv_disk_open(path, ro)
+  if h <= 0 { return Err(last_err("vhv_disk_open failed")) }
+  let sz = raw.vhv_disk_size(h)
+  Ok(FileDisk{handle: h, size: sz, read_only: read_only})
+}
+
+pub fn (d: FileDisk) close() -> () ! HvErr uses ffi {
+  if raw.vhv_disk_close(d.handle) != 0 { return Err(last_err("vhv_disk_close failed")) }
+  Ok(())
+}
+
+pub fn (d: FileDisk) size_bytes() -> UInt64 {
+  d.size
+}
+
+pub fn (d: FileDisk) read_at(offset: UInt64, n: Int) -> Bytes uses ffi {
+  raw.vhv_disk_read(d.handle, offset, n)
+}
+
+pub fn (d: FileDisk) write_at(offset: UInt64, data: Bytes) -> Bool uses ffi {
+  raw.vhv_disk_write(d.handle, offset, data) == data.len()
+}
+
+pub fn (d: FileDisk) flush() -> Bool uses ffi {
+  raw.vhv_disk_flush(d.handle) == 0
+}
+
 pub fn vcpu_create() -> Vcpu ! HvErr uses ffi {
   let h = raw.vhv_vcpu_create()
   if h <= 0 { return Err(last_err("hv_vcpu_create failed")) }

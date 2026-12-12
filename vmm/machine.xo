@@ -1,11 +1,45 @@
 // ARM64 Virtual Machine runner: wires Hypervisor.framework, hardware GICv3,
-// FDT, EDK2 flash, PL011 UART, PL031 RTC, PSCI, and MMIO exit dispatch.
+// FDT, EDK2 flash, PCIe ECAM, VirtIO-PCI devices, PL011 UART, PL031 RTC, and PSCI.
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/virtio
+
+struct HvGuestMem {}
+
+fn (m: HvGuestMem) read_bytes(ipa: UInt64, n: Int) -> Bytes uses ffi { hv.gpa_read(ipa, n) }
+fn (m: HvGuestMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
+  match hv.gpa_write(ipa, data) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+fn (m: HvGuestMem) read_u16(ipa: UInt64) -> UInt16 uses ffi { hv.gpa_read_u16(ipa) }
+fn (m: HvGuestMem) read_u32(ipa: UInt64) -> UInt32 uses ffi { hv.gpa_read_u32(ipa) }
+fn (m: HvGuestMem) read_u64(ipa: UInt64) -> UInt64 uses ffi { hv.gpa_read_u64(ipa) }
+fn (m: HvGuestMem) write_u8(ipa: UInt64, val: UInt8) -> Bool uses ffi {
+  match hv.gpa_write_u8(ipa, val) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+fn (m: HvGuestMem) write_u16(ipa: UInt64, val: UInt16) -> Bool uses ffi {
+  match hv.gpa_write_u16(ipa, val) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+fn (m: HvGuestMem) write_u32(ipa: UInt64, val: UInt32) -> Bool uses ffi {
+  match hv.gpa_write_u32(ipa, val) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
 
 pub struct UefiConfig {
   pub fw_path: Str
   pub vars_path: Str
+  pub disk_path: Str
+  pub disk_ro: Bool
   pub ram_mb: Int
   pub timeout_ms: Int
   pub trace_mmio: Bool
@@ -105,6 +139,29 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
 
   var uart = board.pl011_new()
   var rtc = board.pl031_new()
+  var pcie = board.pcie_new()
+  let gmem = HvGuestMem{}
+
+  var has_blk = false
+  var blk = virtio.virtio_blk_new(1, 0, true)
+  var blk_disk_opt: hv.FileDisk? = None
+  var blk_irq_high = false
+  if ucfg.disk_path != "" {
+    let fd = hv.disk_open(ucfg.disk_path, ucfg.disk_ro)
+      .map_err(fn(e) { VmErr.Hv(err: e) })?
+    pcie.add_virtio_pci(1, virtio.VIRTIO_ID_BLK, 0x010000)
+    blk = virtio.virtio_blk_new(1, fd.size_bytes(), ucfg.disk_ro)
+    blk_disk_opt = Some(fd)
+    has_blk = true
+    os.stdio.eprintln("visor: attached virtio-blk at PCI 00:01.0 (${ucfg.disk_path}, ${fd.size_bytes()} B)")
+  }
+  defer {
+    match blk_disk_opt {
+      Some(fd) => fd.close().ignore_err("teardown")
+      None => {}
+    }
+  }
+
   var uart_irq_high = false
   var seen_unknown_pages: Set[UInt64] = #{}
   var tx_tail = ""
@@ -240,6 +297,27 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           flash1.write(pa - bcfg.flash1_base, da.size, wval)
         } else if pa >= bcfg.flash0_base && pa < bcfg.flash0_base + bcfg.flash0_size {
           // Ignore CFI probe writes to read-only code flash 0.
+        } else if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
+          pcie.ecam_write(pa - board.PCIE_ECAM_BASE, da.size, wval)
+        } else if pa >= board.PCIE_MMIO_BASE && pa < board.PCIE_MMIO_BASE + board.PCIE_MMIO_SIZE {
+          match pcie.find_bar(pa) {
+            Some(hit) => {
+              if has_blk && hit.slot == blk.pci_slot && hit.bar_idx == 0 {
+                match blk_disk_opt {
+                  Some(fd) => {
+                    let _ = blk.mmio_write(hit.offset, wval, gmem, fd)
+                    let lvl = blk.transport.irq_level()
+                    if lvl != blk_irq_high {
+                      blk_irq_high = lvl
+                      hv.gic_set_spi(board.pcie_slot_irq(blk.pci_slot), lvl).ignore_err("blk irq")
+                    }
+                  }
+                  None => {}
+                }
+              }
+            }
+            None => {}
+          }
         } else if ucfg.trace_mmio {
           let page = pa & 0xfffffffffffff000
           if !seen_unknown_pages.contains(page) {
@@ -260,6 +338,24 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           rval = UInt64(rtc.read(pa - bcfg.rtc_base, os.clock.now().unix()))
         } else if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
           rval = flash1.read(pa - bcfg.flash1_base, da.size)
+        } else if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
+          rval = pcie.ecam_read(pa - board.PCIE_ECAM_BASE, da.size)
+        } else if pa >= board.PCIE_MMIO_BASE && pa < board.PCIE_MMIO_BASE + board.PCIE_MMIO_SIZE {
+          match pcie.find_bar(pa) {
+            Some(hit) => {
+              if has_blk && hit.slot == blk.pci_slot && hit.bar_idx == 0 {
+                rval = blk.mmio_read(hit.offset, da.size)
+                let lvl = blk.transport.irq_level()
+                if lvl != blk_irq_high {
+                  blk_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(blk.pci_slot), lvl).ignore_err("blk irq")
+                }
+              } else {
+                rval = 0
+              }
+            }
+            None => { rval = 0 }
+          }
         } else {
           rval = 0
           if ucfg.trace_mmio {

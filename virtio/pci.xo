@@ -1,0 +1,302 @@
+// Modern VirtIO-PCI 1.0+ transport & split virtqueue in pure Xo.
+// Spec: OASIS VirtIO 1.2, Sections 2.7 (Split Virtqueues) and 4.1 (Virtio Over PCI Bus).
+
+pub const VIRTIO_ID_NET: Int = 1
+pub const VIRTIO_ID_BLK: Int = 2
+pub const VIRTIO_ID_BALLOON: Int = 5
+pub const VIRTIO_ID_SCSI: Int = 8
+pub const VIRTIO_ID_GPU: Int = 16
+pub const VIRTIO_ID_INPUT: Int = 18
+pub const VIRTIO_ID_VSOCK: Int = 19
+pub const VIRTIO_ID_FS: Int = 26
+
+pub const VIRTIO_F_VERSION_1: UInt64 = UInt64(1) << 32
+
+// Descriptor flags.
+pub const VRING_DESC_F_NEXT: UInt16 = 1
+pub const VRING_DESC_F_WRITE: UInt16 = 2
+
+// Memory interface for VirtIO DMA so queues & devices are 100% unit-testable
+// without Hypervisor.framework and bind directly to hv.gpa_* in the real VM.
+pub interface GuestMem {
+  fn read_bytes(self, ipa: UInt64, n: Int) -> Bytes uses ffi
+  fn write_bytes(self, ipa: UInt64, data: Bytes) -> Bool uses ffi
+  fn read_u16(self, ipa: UInt64) -> UInt16 uses ffi
+  fn read_u32(self, ipa: UInt64) -> UInt32 uses ffi
+  fn read_u64(self, ipa: UInt64) -> UInt64 uses ffi
+  fn write_u8(self, ipa: UInt64, val: UInt8) -> Bool uses ffi
+  fn write_u16(self, ipa: UInt64, val: UInt16) -> Bool uses ffi
+  fn write_u32(self, ipa: UInt64, val: UInt32) -> Bool uses ffi
+}
+
+pub struct VringDesc {
+  pub addr: UInt64
+  pub len: UInt32
+  pub flags: UInt16
+  pub next: UInt16
+}
+
+pub struct VirtQueue {
+  pub max_size: UInt16
+  pub size: UInt16
+  pub ready: Bool
+  pub msix_vector: UInt16
+  pub desc_addr: UInt64
+  pub avail_addr: UInt64
+  pub used_addr: UInt64
+  pub last_avail_idx: UInt16
+  pub used_idx: UInt16
+}
+
+pub fn virtqueue_new(max_size: UInt16) -> VirtQueue {
+  VirtQueue{
+    max_size: max_size,
+    size: max_size,
+    ready: false,
+    msix_vector: 0xffff,
+    desc_addr: 0,
+    avail_addr: 0,
+    used_addr: 0,
+    last_avail_idx: 0,
+    used_idx: 0,
+  }
+}
+
+pub fn (q: VirtQueue) read_desc(mem: GuestMem, idx: UInt16) -> VringDesc uses ffi {
+  let base = q.desc_addr + UInt64(idx) * 16
+  VringDesc{
+    addr: mem.read_u64(base),
+    len: mem.read_u32(base + 8),
+    flags: mem.read_u16(base + 12),
+    next: mem.read_u16(base + 14),
+  }
+}
+
+// Pops the next available descriptor chain head index, or None if ring is caught up.
+pub fn (var q: VirtQueue) pop_avail(mem: GuestMem) -> UInt16? uses ffi {
+  if !q.ready || q.size == 0 { return None }
+  let avail_idx = mem.read_u16(q.avail_addr + 2)
+  if q.last_avail_idx == avail_idx {
+    return None
+  }
+  let ring_slot = UInt64(q.last_avail_idx) % UInt64(q.size)
+  let head = mem.read_u16(q.avail_addr + 4 + ring_slot * 2)
+  q.last_avail_idx = q.last_avail_idx + 1
+  Some(head)
+}
+
+// Pushes a completed descriptor chain head + total bytes written into the used ring.
+pub fn (var q: VirtQueue) push_used(mem: GuestMem, head: UInt16, written: UInt32) uses ffi {
+  if !q.ready || q.size == 0 { return }
+  let ring_slot = UInt64(q.used_idx) % UInt64(q.size)
+  let elem = q.used_addr + 4 + ring_slot * 8
+  let _ = mem.write_u32(elem, UInt32(head))
+  let _ = mem.write_u32(elem + 4, written)
+  q.used_idx = q.used_idx + 1
+  let _ = mem.write_u16(q.used_addr + 2, q.used_idx)
+}
+
+// Common Modern VirtIO-PCI transport state (maps to BAR0 0x0000..0x2fff).
+pub struct VirtioTransport {
+  pub device_features: UInt64
+  pub driver_features: UInt64
+  pub device_feature_select: UInt32
+  pub driver_feature_select: UInt32
+  pub msix_config: UInt16
+  pub status: UInt8
+  pub config_gen: UInt8
+  pub queue_select: UInt16
+  pub isr_status: UInt8
+  pub queues: List[VirtQueue]
+}
+
+pub fn transport_new(features: UInt64, num_queues: Int, queue_size: UInt16) -> VirtioTransport {
+  var qs: List[VirtQueue] = []
+  for _ in 0..num_queues {
+    qs.push(virtqueue_new(queue_size))
+  }
+  VirtioTransport{
+    device_features: features | VIRTIO_F_VERSION_1,
+    driver_features: 0,
+    device_feature_select: 0,
+    driver_feature_select: 0,
+    msix_config: 0xffff,
+    status: 0,
+    config_gen: 0,
+    queue_select: 0,
+    isr_status: 0,
+    queues: qs,
+  }
+}
+
+pub fn (var t: VirtioTransport) reset() {
+  t.driver_features = 0
+  t.device_feature_select = 0
+  t.driver_feature_select = 0
+  t.status = 0
+  t.queue_select = 0
+  t.isr_status = 0
+  for i in 0..t.queues.len() {
+    let ms = t.queues[i].max_size
+    t.queues[i] = virtqueue_new(ms)
+  }
+}
+
+pub fn (t: VirtioTransport) irq_level() -> Bool {
+  t.isr_status != 0
+}
+
+pub fn (var t: VirtioTransport) raise_irq() {
+  t.isr_status = t.isr_status | 1
+}
+
+// Reads from BAR0 Common Config (0x0000..0x0fff) or ISR (0x2000..0x2fff).
+pub fn (var t: VirtioTransport) read_common_or_isr(bar_off: UInt64) -> UInt64 {
+  if bar_off >= 0x2000 && bar_off < 0x3000 {
+    // Reading ISR clears it per VirtIO spec 4.1.4.5.
+    let v = UInt64(t.isr_status)
+    t.isr_status = 0
+    return v
+  }
+  let qidx = Int(t.queue_select)
+  let has_q = qidx >= 0 && qidx < t.queues.len()
+  match bar_off {
+    0x00 => UInt64(t.device_feature_select)
+    0x04 => {
+      if t.device_feature_select == 0 {
+        t.device_features & 0xffffffff
+      } else if t.device_feature_select == 1 {
+        (t.device_features >> 32) & 0xffffffff
+      } else {
+        0
+      }
+    }
+    0x08 => UInt64(t.driver_feature_select)
+    0x0c => {
+      if t.driver_feature_select == 0 {
+        t.driver_features & 0xffffffff
+      } else if t.driver_feature_select == 1 {
+        (t.driver_features >> 32) & 0xffffffff
+      } else {
+        0
+      }
+    }
+    0x10 => UInt64(t.msix_config)
+    0x12 => UInt64(t.queues.len())
+    0x14 => UInt64(t.status)
+    0x15 => UInt64(t.config_gen)
+    0x16 => UInt64(t.queue_select)
+    0x18 => if has_q { UInt64(t.queues[qidx].size) } else { 0 }
+    0x1a => if has_q { UInt64(t.queues[qidx].msix_vector) } else { 0xffff }
+    0x1c => if has_q && t.queues[qidx].ready { 1 } else { 0 }
+    0x1e => UInt64(qidx) // queue_notify_off = queue index
+    0x20 => if has_q { t.queues[qidx].desc_addr & 0xffffffff } else { 0 }
+    0x24 => if has_q { (t.queues[qidx].desc_addr >> 32) & 0xffffffff } else { 0 }
+    0x28 => if has_q { t.queues[qidx].avail_addr & 0xffffffff } else { 0 }
+    0x2c => if has_q { (t.queues[qidx].avail_addr >> 32) & 0xffffffff } else { 0 }
+    0x30 => if has_q { t.queues[qidx].used_addr & 0xffffffff } else { 0 }
+    0x34 => if has_q { (t.queues[qidx].used_addr >> 32) & 0xffffffff } else { 0 }
+    _ => 0
+  }
+}
+
+// Writes to BAR0 Common Config (0x0000..0x0fff) or Notify (0x1000..0x1fff).
+// Returns Some(queue_idx) if the guest kicked a virtqueue via Notify.
+pub fn (var t: VirtioTransport) write_common_or_notify(bar_off: UInt64, val: UInt64) -> Int? {
+  if bar_off >= 0x1000 && bar_off < 0x2000 {
+    let qidx = Int((bar_off - 0x1000) / 4)
+    if qidx >= 0 && qidx < t.queues.len() {
+      return Some(qidx)
+    }
+    return None
+  }
+  let qidx = Int(t.queue_select)
+  let has_q = qidx >= 0 && qidx < t.queues.len()
+  match bar_off {
+    0x00 => { t.device_feature_select = UInt32(val & 0xffffffff) }
+    0x08 => { t.driver_feature_select = UInt32(val & 0xffffffff) }
+    0x0c => {
+      if t.driver_feature_select == 0 {
+        t.driver_features = (t.driver_features & 0xffffffff00000000) | (val & 0xffffffff)
+      } else if t.driver_feature_select == 1 {
+        t.driver_features = (t.driver_features & 0xffffffff) | ((val & 0xffffffff) << 32)
+      }
+    }
+    0x10 => { t.msix_config = UInt16(val & 0xffff) }
+    0x14 => {
+      let s = UInt8(val & 0xff)
+      if s == 0 {
+        t.reset()
+      } else {
+        t.status = s
+      }
+    }
+    0x16 => { t.queue_select = UInt16(val & 0xffff) }
+    0x18 => {
+      if has_q {
+        var q = t.queues[qidx]
+        let req = UInt16(val & 0xffff)
+        q.size = if req > q.max_size { q.max_size } else { req }
+        t.queues[qidx] = q
+      }
+    }
+    0x1a => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.msix_vector = UInt16(val & 0xffff)
+        t.queues[qidx] = q
+      }
+    }
+    0x1c => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.ready = (val & 1) == 1
+        t.queues[qidx] = q
+      }
+    }
+    0x20 => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.desc_addr = (q.desc_addr & 0xffffffff00000000) | (val & 0xffffffff)
+        t.queues[qidx] = q
+      }
+    }
+    0x24 => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.desc_addr = (q.desc_addr & 0xffffffff) | ((val & 0xffffffff) << 32)
+        t.queues[qidx] = q
+      }
+    }
+    0x28 => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.avail_addr = (q.avail_addr & 0xffffffff00000000) | (val & 0xffffffff)
+        t.queues[qidx] = q
+      }
+    }
+    0x2c => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.avail_addr = (q.avail_addr & 0xffffffff) | ((val & 0xffffffff) << 32)
+        t.queues[qidx] = q
+      }
+    }
+    0x30 => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.used_addr = (q.used_addr & 0xffffffff00000000) | (val & 0xffffffff)
+        t.queues[qidx] = q
+      }
+    }
+    0x34 => {
+      if has_q {
+        var q = t.queues[qidx]
+        q.used_addr = (q.used_addr & 0xffffffff) | ((val & 0xffffffff) << 32)
+        t.queues[qidx] = q
+      }
+    }
+    _ => {}
+  }
+  None
+}

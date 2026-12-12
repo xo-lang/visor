@@ -1,0 +1,114 @@
+// Pure-Xo unit tests for Modern VirtIO-PCI transport and virtio-blk DMA.
+
+struct FakeMem {
+  buf: Mutex[Bytes]
+}
+
+fn fake_mem_new(size: Int) -> FakeMem {
+  var b = BytesBuilder.with_capacity(size)
+  for _ in 0..size { b.write_byte(0) }
+  FakeMem{buf: Mutex.new(b.freeze())}
+}
+
+fn (m: FakeMem) read_bytes(ipa: UInt64, n: Int) -> Bytes uses ffi {
+  let off = Int(ipa)
+  m.buf.with_read(fn(b) { b[off..(off + n)].clone() })
+}
+
+fn (m: FakeMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put(off, data) })
+  true
+}
+
+fn (m: FakeMem) read_u16(ipa: UInt64) -> UInt16 uses ffi {
+  let off = Int(ipa)
+  m.buf.with_read(fn(b) { UInt16(b[off]) | (UInt16(b[off + 1]) << 8) })
+}
+
+fn (m: FakeMem) read_u32(ipa: UInt64) -> UInt32 uses ffi {
+  let off = Int(ipa)
+  m.buf.with_read(fn(b) {
+    UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+  })
+}
+
+fn (m: FakeMem) read_u64(ipa: UInt64) -> UInt64 uses ffi {
+  UInt64(m.read_u32(ipa)) | (UInt64(m.read_u32(ipa + 4)) << 32)
+}
+
+fn (m: FakeMem) write_u8(ipa: UInt64, val: UInt8) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put_le(off, Int(val), 1) })
+  true
+}
+
+fn (m: FakeMem) write_u16(ipa: UInt64, val: UInt16) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put_le(off, Int(val), 2) })
+  true
+}
+
+fn (m: FakeMem) write_u32(ipa: UInt64, val: UInt32) -> Bool uses ffi {
+  let off = Int(ipa)
+  m.buf.with(fn(var b) { b.put_le(off, Int(val), 4) })
+  true
+}
+
+test "virtio-blk read and write sector via split virtqueue" {
+  let mem = fake_mem_new(0x10000)
+
+  // Prepare 4-sector disk (2048 bytes) with "VISOR_BLK_OK" at sector 1 (offset 512).
+  var raw_disk = BytesBuilder.with_capacity(2048)
+  for _ in 0..2048 { raw_disk.write_byte(0) }
+  var dbytes = raw_disk.freeze()
+  dbytes.put(512, "VISOR_BLK_OK".bytes())
+  var disk = mem_disk_new(dbytes, false)
+
+  var blk = virtio_blk_new(1, 2048, false)
+  // Check capacity = 4 sectors in Device Config @ 0x3000.
+  expect(blk.mmio_read(0x3000, 4) == 4)
+  // Check VIRTIO_F_VERSION_1 in feature page 1.
+  let _ = blk.mmio_write(0x00, 1, mem, disk)
+  expect((blk.mmio_read(0x04, 4) & 1) == 1)
+
+  // Configure queue 0: desc=0x1000, avail=0x2000, used=0x3000, size=16, ready=1.
+  let _ = blk.mmio_write(0x16, 0, mem, disk)
+  let _ = blk.mmio_write(0x18, 16, mem, disk)
+  let _ = blk.mmio_write(0x20, 0x1000, mem, disk)
+  let _ = blk.mmio_write(0x28, 0x2000, mem, disk)
+  let _ = blk.mmio_write(0x30, 0x3000, mem, disk)
+  let _ = blk.mmio_write(0x1c, 1, mem, disk)
+
+  // Build READ request header at 0x4000 (type=0 IN, sector=1).
+  let _ = mem.write_u32(0x4000, 0)
+  let _ = mem.write_u32(0x4008, 1)
+  // Desc 0: header (16 B, NEXT -> 1)
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 16)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  // Desc 1: data buffer at 0x5000 (512 B, WRITE | NEXT -> 2)
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 512)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x101e, 2)
+  // Desc 2: status byte at 0x4100 (1 B, WRITE)
+  let _ = mem.write_u32(0x1020, 0x4100)
+  let _ = mem.write_u32(0x1028, 1)
+  let _ = mem.write_u16(0x102c, VRING_DESC_F_WRITE)
+
+  // Post head 0 to avail ring and kick Notify @ 0x1000.
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+  expect(blk.mmio_write(0x1000, 0, mem, disk))
+
+  // Verify used ring advanced, IRQ asserted, status=0 (OK), and data read matches.
+  expect(mem.read_u16(0x3002) == 1)
+  expect(mem.read_bytes(0x4100, 1)[0] == 0)
+  expect(mem.read_bytes(0x5000, 12).to_str_lossy() == "VISOR_BLK_OK")
+  expect(blk.transport.irq_level())
+  // Reading ISR @ 0x2000 returns 1 and clears IRQ.
+  expect(blk.mmio_read(0x2000, 1) == 1)
+  expect(!blk.transport.irq_level())
+}

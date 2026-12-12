@@ -21,6 +21,12 @@ For each item, record:
    - *Current Workaround:* Custom `hex64(v: UInt64) -> Str` helper in Visor.
    - *Proposed Xo Improvement:* Allow `:x`, `:X`, `:b`, `:o`, and zero-padding width specs directly on unsigned integer types (`UInt8`..`UInt64`).
 
+0b. **Compiler bug: `var` interface parameter fails SSA verification (`Observed 2026-12-12`, `xo 0.60.0`):**
+   - *Area:* Compiler (SSA lowering, `XO1510`)
+   - *Symptom / Need:* Calling `fn foo(var d: BlockBackend)` with a concrete `var disk = mem_disk_new(...)` passes typechecking but fails SSA verification even with `XO_BACKEND_CACHE=off`: `argument has type MemDisk, want xo.iface[BlockBackend]`.
+   - *Current Workaround:* Use non-`var` interface parameters (`d: BlockBackend`) with interior `Mutex[T]` or OS handle mutability.
+   - *Proposed Xo Improvement:* Either box/unbox concrete `var` arguments at `var` interface call sites in SSA lowering, or reject concrete→`var` interface widening cleanly in typechecking with an actionable diagnostic.
+
 1. **Low-level memory & MMIO primitives (`Watchlist`):**
    - *Need:* Unaligned/aligned little-endian loads & stores on raw guest RAM pointers, volatile/atomic loads & stores for VirtIO rings (`avail`/`used` descriptor barriers), and `madvise(MADV_DONTNEED / MADV_FREE)` flags in `std/mmap`.
    - *What to measure:* Whether `std/mmap` + raw/atomic primitives compile down to clean single ARM64 instructions under `--backend=llvm` without bounds/RC overhead in hot VirtIO/VM-exit loops.

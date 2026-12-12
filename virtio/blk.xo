@@ -1,0 +1,208 @@
+// Modern VirtIO Block Device (virtio-blk, Device ID 2) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.2 (Block Device).
+
+const VIRTIO_BLK_F_RO: UInt64 = UInt64(1) << 5
+const VIRTIO_BLK_F_BLK_SIZE: UInt64 = UInt64(1) << 6
+const VIRTIO_BLK_F_FLUSH: UInt64 = UInt64(1) << 9
+
+const VIRTIO_BLK_T_IN: UInt32 = 0
+const VIRTIO_BLK_T_OUT: UInt32 = 1
+const VIRTIO_BLK_T_FLUSH: UInt32 = 4
+const VIRTIO_BLK_T_GET_ID: UInt32 = 8
+
+const VIRTIO_BLK_S_OK: UInt8 = 0
+const VIRTIO_BLK_S_IOERR: UInt8 = 1
+const VIRTIO_BLK_S_UNSUPP: UInt8 = 2
+
+pub interface BlockBackend {
+  fn size_bytes(self) -> UInt64
+  fn read_at(self, offset: UInt64, n: Int) -> Bytes uses ffi
+  fn write_at(self, offset: UInt64, data: Bytes) -> Bool uses ffi
+  fn flush(self) -> Bool uses ffi
+}
+
+// Simple in-memory block backend (great for unit tests and RAM disks).
+pub struct MemDisk {
+  pub data: Mutex[Bytes]
+  pub size: UInt64
+  pub read_only: Bool
+}
+
+pub fn mem_disk_new(data: Bytes, read_only: Bool) -> MemDisk {
+  let n = UInt64(data.len())
+  MemDisk{data: Mutex.new(data), size: n, read_only: read_only}
+}
+
+pub fn (d: MemDisk) size_bytes() -> UInt64 {
+  d.size
+}
+
+pub fn (d: MemDisk) read_at(offset: UInt64, n: Int) -> Bytes uses ffi {
+  let off = Int(offset)
+  if off < 0 || n <= 0 { return "".bytes() }
+  d.data.with_read(fn(b) {
+    if off >= b.len() { return "".bytes() }
+    let end = if off + n > b.len() { b.len() } else { off + n }
+    b[off..end].clone()
+  })
+}
+
+pub fn (d: MemDisk) write_at(offset: UInt64, data: Bytes) -> Bool uses ffi {
+  if d.read_only { return false }
+  let off = Int(offset)
+  if off < 0 { return false }
+  d.data.with(fn(var b) {
+    if off + data.len() > b.len() { return false }
+    b.put(off, data)
+    true
+  })
+}
+
+pub fn (d: MemDisk) flush() -> Bool uses ffi { true }
+
+pub struct VirtioBlk {
+  pub pci_slot: Int
+  pub read_only: Bool
+  pub capacity_sectors: UInt64
+  pub transport: VirtioTransport
+  pub config: Bytes
+}
+
+pub fn virtio_blk_new(pci_slot: Int, size_bytes: UInt64, read_only: Bool) -> VirtioBlk {
+  let sectors = size_bytes / 512
+  var feats = VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH
+  if read_only { feats = feats | VIRTIO_BLK_F_RO }
+
+  // Build 64-byte virtio_blk_config:
+  //   0x00: u64 capacity (in 512-byte sectors)
+  //   0x08: u32 size_max
+  //   0x0c: u32 seg_max
+  //   0x14: u32 blk_size = 512
+  var cfg = BytesBuilder.with_capacity(64)
+  for _ in 0..64 { cfg.write_byte(0) }
+  var cbytes = cfg.freeze()
+  cbytes.put_le(0x00, Int(sectors & 0xffffffff), 4)
+  cbytes.put_le(0x04, Int((sectors >> 32) & 0xffffffff), 4)
+  cbytes.put_le(0x08, 0x100000, 4) // size_max = 1 MiB
+  cbytes.put_le(0x0c, 128, 4)      // seg_max = 128
+  cbytes.put_le(0x14, 512, 4)      // blk_size = 512
+
+  VirtioBlk{
+    pci_slot: pci_slot,
+    read_only: read_only,
+    capacity_sectors: sectors,
+    transport: transport_new(feats, 1, 128),
+    config: cbytes,
+  }
+}
+
+pub fn (var b: VirtioBlk) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > b.config.len() { return 0 }
+    var v: UInt64 = 0
+    for i in 0..width {
+      v = v | (UInt64(b.config[off + i]) << UInt64(i * 8))
+    }
+    return v
+  }
+  b.transport.read_common_or_isr(bar_off)
+}
+
+pub fn (var b: VirtioBlk) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem, disk: BlockBackend) -> Bool uses ffi {
+  match b.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 {
+        return b.process_queue(mem, disk)
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn (var b: VirtioBlk) process_queue(mem: GuestMem, disk: BlockBackend) -> Bool uses ffi {
+  var q = b.transport.queues[0]
+  var completed = false
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        // Collect descriptor chain (bounded to avoid infinite guest loops).
+        var descs: List[VringDesc] = []
+        var idx = head
+        var guard = 0
+        while guard < 256 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          descs.push(d)
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+        if descs.len() < 2 {
+          q.push_used(mem, head, 0)
+          completed = true
+          continue
+        }
+
+        // First descriptor: 16-byte virtio_blk_req header.
+        let hdr_addr = descs[0].addr
+        let req_type = mem.read_u32(hdr_addr)
+        let sector = mem.read_u64(hdr_addr + 8)
+        let status_desc = descs[descs.len() - 1]
+        var status: UInt8 = VIRTIO_BLK_S_OK
+        var written: UInt32 = 1 // includes 1 status byte
+
+        if req_type == VIRTIO_BLK_T_IN {
+          var byte_off = sector * 512
+          for i in 1..(descs.len() - 1) {
+            let d = descs[i]
+            let n = Int(d.len)
+            let chunk = disk.read_at(byte_off, n)
+            if chunk.len() != n || !mem.write_bytes(d.addr, chunk) {
+              status = VIRTIO_BLK_S_IOERR
+              break
+            }
+            byte_off = byte_off + UInt64(n)
+            written = written + d.len
+          }
+        } else if req_type == VIRTIO_BLK_T_OUT {
+          if b.read_only {
+            status = VIRTIO_BLK_S_IOERR
+          } else {
+            var byte_off = sector * 512
+            for i in 1..(descs.len() - 1) {
+              let d = descs[i]
+              let n = Int(d.len)
+              let chunk = mem.read_bytes(d.addr, n)
+              if chunk.len() != n || !disk.write_at(byte_off, chunk) {
+                status = VIRTIO_BLK_S_IOERR
+                break
+              }
+              byte_off = byte_off + UInt64(n)
+            }
+          }
+        } else if req_type == VIRTIO_BLK_T_FLUSH {
+          if !disk.flush() { status = VIRTIO_BLK_S_IOERR }
+        } else if req_type == VIRTIO_BLK_T_GET_ID {
+          if descs.len() >= 3 {
+            let id = "visor-blk-0\0".bytes()
+            let _ = mem.write_bytes(descs[1].addr, id)
+            written = written + UInt32(id.len())
+          }
+        } else {
+          status = VIRTIO_BLK_S_UNSUPP
+        }
+
+        let _ = mem.write_u8(status_desc.addr, status)
+        q.push_used(mem, head, written)
+        completed = true
+      }
+    }
+  }
+  b.transport.queues[0] = q
+  if completed {
+    b.transport.raise_irq()
+  }
+  completed
+}

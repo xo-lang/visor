@@ -1,0 +1,244 @@
+// PCIe ECAM Root Complex emulation in pure Xo.
+// Bus 0, device 0 = PCIe host bridge; devices 1..31 = PCIe endpoints (VirtIO, xHCI, etc.).
+
+pub const PCIE_MMIO_BASE: UInt64 = 0x10000000
+pub const PCIE_MMIO_SIZE: UInt64 = 0x1f000000 // 496 MiB (0x1000_0000 .. 0x2eff_ffff)
+pub const PCIE_PIO_BASE: UInt64 = 0x2f000000
+pub const PCIE_PIO_SIZE: UInt64 = 0x00010000  // 64 KiB
+pub const PCIE_ECAM_BASE: UInt64 = 0x30000000
+pub const PCIE_ECAM_SIZE: UInt64 = 0x10000000 // 256 MiB (256 buses)
+
+// PCI INTx lines map to GIC SPIs 3, 4, 5, 6 (INTIDs 35, 36, 37, 38).
+pub const PCIE_SPI_BASE_INTID: UInt32 = 35
+
+pub struct PciBar {
+  pub size: UInt64   // 0 = unused; power of 2 when present
+  pub base: UInt64   // guest-programmed base address
+  pub is_64: Bool
+  pub prefetch: Bool
+}
+
+pub struct PciDevice {
+  pub slot: Int       // 0..31 on bus 0
+  pub present: Bool
+  pub cfg: Bytes      // 256-byte standard PCI config space
+  pub bars: List[PciBar]
+}
+
+pub struct PcieBus {
+  pub devs: List[PciDevice]
+}
+
+pub struct BarHit {
+  pub slot: Int
+  pub bar_idx: Int
+  pub offset: UInt64
+}
+
+fn zero_bytes(n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for _ in 0..n { b.write_byte(0) }
+  b.freeze()
+}
+
+fn empty_bars() -> List[PciBar] {
+  var out: List[PciBar] = []
+  for _ in 0..6 {
+    out.push(PciBar{size: 0, base: 0, is_64: false, prefetch: false})
+  }
+  out
+}
+
+pub fn pcie_new() -> PcieBus {
+  var devs: List[PciDevice] = []
+  for slot in 0..32 {
+    devs.push(PciDevice{
+      slot: slot,
+      present: false,
+      cfg: zero_bytes(256),
+      bars: empty_bars(),
+    })
+  }
+  var bus = PcieBus{devs: devs}
+  // Install Red Hat / QEMU generic PCIe Host Bridge at 00:00.0.
+  var hb_cfg = zero_bytes(256)
+  hb_cfg.put_le(0x00, 0x1b36, 2) // Vendor: Red Hat
+  hb_cfg.put_le(0x02, 0x0008, 2) // Device: PCIe Host Bridge
+  hb_cfg.put_le(0x04, 0x0007, 2) // Command: IO + Mem + BusMaster
+  hb_cfg.put_le(0x08, (0x060000 << 8) | 0x00, 4) // Rev 0x00 + Class 0x060000 (Host Bridge)
+  hb_cfg.put_le(0x0e, 0x00, 1)   // Header type 0
+  bus.devs[0] = PciDevice{
+    slot: 0,
+    present: true,
+    cfg: hb_cfg,
+    bars: empty_bars(),
+  }
+  bus
+}
+
+// Returns the GIC SPI INTID for a device on bus 0 using standard INTA# swizzling
+// matching the FDT interrupt-map: (slot + pin - 1) % 4, with pin = 1 (INTA#).
+pub fn pcie_slot_irq(slot: Int) -> UInt32 {
+  PCIE_SPI_BASE_INTID + UInt32(slot & 3)
+}
+
+// Registers a Modern VirtIO-PCI 1.0+ device at bus 0, `slot` (1..31).
+// Uses BAR0 (16 KiB 32-bit MMIO) holding Common(0x0000), Notify(0x1000),
+// ISR(0x2000), and Device(0x3000) capability regions.
+pub fn (var b: PcieBus) add_virtio_pci(slot: Int, virtio_dev_id: Int, class_code: Int) {
+  var cfg = zero_bytes(256)
+  let pci_dev_id = 0x1040 + virtio_dev_id
+  cfg.put_le(0x00, 0x1af4, 2)        // Vendor: Red Hat / VirtIO
+  cfg.put_le(0x02, pci_dev_id, 2)    // Device: Modern VirtIO-PCI
+  cfg.put_le(0x04, 0x0000, 2)        // Command (guest enables Mem + BusMaster)
+  cfg.put_le(0x06, 0x0010, 2)        // Status: Capabilities List present (bit 4)
+  cfg.put_le(0x08, (class_code << 8) | 0x01, 4) // Rev 0x01 (VirtIO 1.0+) + ProgIF/Subclass/Class
+  cfg.put_le(0x0e, 0x00, 1)          // Header Type 0
+  cfg.put_le(0x2c, 0x1af4, 2)        // Subsystem Vendor ID
+  cfg.put_le(0x2e, 0x1100, 2)        // Subsystem Device ID (>= 0x40 required by VirtIO 1.0 & EDK2 Virtio10Dxe)
+  cfg.put_le(0x34, 0x40, 1)          // Capabilities Pointer
+  cfg.put_le(0x3c, Int(pcie_slot_irq(slot)), 1) // Interrupt Line
+  cfg.put_le(0x3d, 1, 1)             // Interrupt Pin: INTA#
+
+  // Cap 1 @ 0x40 (len 16, next 0x50): VIRTIO_PCI_CAP_COMMON_CFG (type 1)
+  cfg.put_le(0x40, 0x09, 1)   // cap_vndr = Vendor-Specific
+  cfg.put_le(0x41, 0x50, 1)   // cap_next
+  cfg.put_le(0x42, 16, 1)     // cap_len
+  cfg.put_le(0x43, 1, 1)      // cfg_type = COMMON_CFG
+  cfg.put_le(0x44, 0, 1)      // bar = 0
+  cfg.put_le(0x48, 0x0000, 4) // offset
+  cfg.put_le(0x4c, 0x1000, 4) // length
+
+  // Cap 2 @ 0x50 (len 20, next 0x64): VIRTIO_PCI_CAP_NOTIFY_CFG (type 2)
+  cfg.put_le(0x50, 0x09, 1)
+  cfg.put_le(0x51, 0x64, 1)
+  cfg.put_le(0x52, 20, 1)
+  cfg.put_le(0x53, 2, 1)      // cfg_type = NOTIFY_CFG
+  cfg.put_le(0x54, 0, 1)      // bar = 0
+  cfg.put_le(0x58, 0x1000, 4) // offset
+  cfg.put_le(0x5c, 0x1000, 4) // length
+  cfg.put_le(0x60, 4, 4)      // notify_off_multiplier = 4
+
+  // Cap 3 @ 0x64 (len 16, next 0x74): VIRTIO_PCI_CAP_ISR_CFG (type 3)
+  cfg.put_le(0x64, 0x09, 1)
+  cfg.put_le(0x65, 0x74, 1)
+  cfg.put_le(0x66, 16, 1)
+  cfg.put_le(0x67, 3, 1)      // cfg_type = ISR_CFG
+  cfg.put_le(0x68, 0, 1)      // bar = 0
+  cfg.put_le(0x6c, 0x2000, 4) // offset
+  cfg.put_le(0x70, 0x1000, 4) // length
+
+  // Cap 4 @ 0x74 (len 16, next 0x00): VIRTIO_PCI_CAP_DEVICE_CFG (type 4)
+  cfg.put_le(0x74, 0x09, 1)
+  cfg.put_le(0x75, 0x00, 1)
+  cfg.put_le(0x76, 16, 1)
+  cfg.put_le(0x77, 4, 1)      // cfg_type = DEVICE_CFG
+  cfg.put_le(0x78, 0, 1)      // bar = 0
+  cfg.put_le(0x7c, 0x3000, 4) // offset
+  cfg.put_le(0x80, 0x1000, 4) // length
+
+  var bars = empty_bars()
+  bars[0] = PciBar{size: 0x4000, base: 0, is_64: false, prefetch: false}
+
+  b.devs[slot] = PciDevice{
+    slot: slot,
+    present: true,
+    cfg: cfg,
+    bars: bars,
+  }
+}
+
+fn read_cfg_le(cfg: Bytes, off: Int, width: Int) -> UInt64 {
+  if off < 0 || off + width > cfg.len() { return 0 }
+  var v: UInt64 = 0
+  for i in 0..width {
+    v = v | (UInt64(cfg[off + i]) << UInt64(i * 8))
+  }
+  v
+}
+
+pub fn (b: PcieBus) ecam_read(offset: UInt64, width: Int) -> UInt64 {
+  let bus_num = Int((offset >> 20) & 0xff)
+  let slot = Int((offset >> 15) & 0x1f)
+  let func = Int((offset >> 12) & 0x7)
+  let reg = Int(offset & 0xfff)
+
+  if bus_num != 0 || func != 0 || slot >= b.devs.len() || !b.devs[slot].present {
+    // Unpopulated PCI function reads as all 1s.
+    match width {
+      1 => return 0xff
+      2 => return 0xffff
+      4 => return 0xffffffff
+      _ => return 0xffffffffffffffff
+    }
+  }
+  if reg >= 256 {
+    return 0
+  }
+  read_cfg_le(b.devs[slot].cfg, reg, width)
+}
+
+pub fn (var b: PcieBus) ecam_write(offset: UInt64, width: Int, val: UInt64) {
+  let bus_num = Int((offset >> 20) & 0xff)
+  let slot = Int((offset >> 15) & 0x1f)
+  let func = Int((offset >> 12) & 0x7)
+  let reg = Int(offset & 0xfff)
+
+  if bus_num != 0 || func != 0 || slot >= b.devs.len() || !b.devs[slot].present {
+    return
+  }
+  if reg >= 256 { return }
+
+  var dev = b.devs[slot]
+
+  // Command register (0x04..0x05)
+  if reg == 0x04 && width >= 2 {
+    dev.cfg.put_le(0x04, Int(val & 0x0547), 2)
+    b.devs[slot] = dev
+    return
+  }
+  // Cache line size / latency / interrupt line (0x0c, 0x3c)
+  if reg == 0x0c || reg == 0x3c {
+    for i in 0..width {
+      if reg + i < 256 {
+        dev.cfg.put_le(reg + i, Int((val >> UInt64(i * 8)) & 0xff), 1)
+      }
+    }
+    b.devs[slot] = dev
+    return
+  }
+  // BAR0..BAR5 (0x10..0x27), 32-bit aligned writes
+  if reg >= 0x10 && reg < 0x28 && (reg & 3) == 0 && width == 4 {
+    let bar_idx = (reg - 0x10) / 4
+    var bar = dev.bars[bar_idx]
+    if bar.size == 0 {
+      dev.cfg.put_le(reg, 0, 4)
+    } else {
+      let mask: UInt64 = (UInt64(0xffffffff) ^ (bar.size - 1)) & UInt64(0xffffffff)
+      let type_bits: UInt64 = (if bar.is_64 { UInt64(0x4) } else { UInt64(0x0) }) | (if bar.prefetch { UInt64(0x8) } else { UInt64(0x0) })
+      let programmed = (val & mask) | type_bits
+      bar.base = programmed & mask
+      dev.bars[bar_idx] = bar
+      dev.cfg.put_le(reg, Int(programmed & 0xffffffff), 4)
+    }
+    b.devs[slot] = dev
+    return
+  }
+}
+
+// Resolves a guest physical address against all enabled PCI BARs.
+pub fn (b: PcieBus) find_bar(pa: UInt64) -> BarHit? {
+  for slot in 1..b.devs.len() {
+    let dev = b.devs[slot]
+    if !dev.present { continue }
+    let cmd = read_cfg_le(dev.cfg, 0x04, 2)
+    if (cmd & 0x2) == 0 { continue } // Memory Space Enable bit must be set
+    for bi in 0..dev.bars.len() {
+      let bar = dev.bars[bi]
+      if bar.size > 0 && bar.base != 0 && pa >= bar.base && pa < bar.base + bar.size {
+        return Some(BarHit{slot: slot, bar_idx: bi, offset: pa - bar.base})
+      }
+    }
+  }
+  None
+}

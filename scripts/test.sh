@@ -5,8 +5,8 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-echo "==> Unit tests (board, vmm)"
-xo test ./board ./vmm
+echo "==> Unit tests (board, vmm, virtio)"
+xo test ./board ./vmm ./virtio
 
 echo "==> Build visor"
 ./scripts/build.sh
@@ -16,8 +16,12 @@ echo "==> EL1 Hypervisor.framework probe"
 
 if command -v dtc >/dev/null 2>&1; then
   echo "==> Validate FDT with dtc"
-  ./bin/visor fdt | dtc -I dtb -O dts -o /dev/null
-  echo "dtc validation OK"
+  DTC_ERR=$(./bin/visor fdt | dtc -I dtb -O dts -o /dev/null 2>&1)
+  if [ -n "$DTC_ERR" ]; then
+    echo "$DTC_ERR"
+    exit 1
+  fi
+  echo "dtc validation OK (0 warnings)"
 fi
 
 FW=""
@@ -28,11 +32,18 @@ if [ -f /opt/homebrew/share/qemu/edk2-aarch64-code.fd ]; then
 fi
 
 if [ -n "$FW" ]; then
-  echo "==> End-to-end EDK2 ARM64 UEFI boot -> Shell> ver -> PSCI SYSTEM_OFF"
-  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --timeout-ms 15000 --send "$(printf 'ver\rreset -s\r')" 2>&1)
+  echo "==> End-to-end EDK2 ARM64 UEFI + VirtIO-BLK FAT disk -> Shell> type fs0:\\HELLO.TXT -> PSCI SYSTEM_OFF"
+  mkdir -p work/fat_src
+  printf "Hello from VirtIO-BLK FAT disk inside Visor!\r\n" > work/fat_src/HELLO.TXT
+  rm -f work/test-fat.img work/test-fat.img.cdr
+  hdiutil create -size 4m -fs MS-DOS -volname VISORTEST -srcfolder work/fat_src -format UDTO -o work/test-fat.img >/dev/null 2>&1
+  mv work/test-fat.img.cdr work/test-fat.img
+
+  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --timeout-ms 15000 --send "$(printf 'type fs0:\\HELLO.TXT\rreset -s\r')" 2>&1)
   echo "$OUT" | grep -q "UEFI Interactive Shell"
+  echo "$OUT" | grep -q "Hello from VirtIO-BLK FAT disk inside Visor!"
   echo "$OUT" | grep -q "PSCI SYSTEM_OFF"
-  echo "UEFI boot + shell RX + PSCI shutdown OK"
+  echo "UEFI boot + VirtIO-BLK FAT mount + PSCI shutdown OK"
 else
   echo "==> Skipping EDK2 UEFI boot test (edk2-aarch64-code.fd not found)"
 fi
