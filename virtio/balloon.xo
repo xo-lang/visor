@@ -1,0 +1,112 @@
+// Modern VirtIO Memory Balloon (Device ID 5, PCI 0x1045) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.5 (Traditional Memory Balloon Device).
+// Tracks inflated 4 KiB guest pages and reclaims aligned 16 KiB Apple Silicon host
+// pages via PageReclaimer (backed by madvise(MADV_DONTNEED) in the real VM).
+
+pub interface PageReclaimer {
+  fn reclaim_range(self, gpa: UInt64, len: UInt64) -> Bool uses ffi
+}
+
+pub struct VirtioBalloon {
+  pub pci_slot: Int
+  pub num_pages: UInt32   // Host target (in 4 KiB guest pages)
+  pub actual: UInt32      // Guest-reported inflated 4 KiB pages
+  pub transport: VirtioTransport
+  pub inflated_4k: Set[UInt64]
+  pub reclaimed_16k_count: Int
+}
+
+pub fn virtio_balloon_new(pci_slot: Int) -> VirtioBalloon {
+  VirtioBalloon{
+    pci_slot: pci_slot,
+    num_pages: 0,
+    actual: 0,
+    transport: transport_new(0, 2, 128), // queue 0 = inflateq, queue 1 = deflateq
+    inflated_4k: #{},
+    reclaimed_16k_count: 0,
+  }
+}
+
+pub fn (var b: VirtioBalloon) set_target_pages(num_4k_pages: UInt32) {
+  b.num_pages = num_4k_pages
+  b.transport.config_gen = b.transport.config_gen + 1
+  b.transport.isr_status = b.transport.isr_status | 2 // Configuration change interrupt
+}
+
+pub fn (var b: VirtioBalloon) mmio_read(bar_off: UInt64) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = bar_off - 0x3000
+    if off == 0 { return UInt64(b.num_pages) }
+    if off == 4 { return UInt64(b.actual) }
+    return 0
+  }
+  b.transport.read_common_or_isr(bar_off)
+}
+
+pub fn (var b: VirtioBalloon) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem, reclaimer: PageReclaimer) -> Bool uses ffi {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = bar_off - 0x3000
+    if off == 4 {
+      b.actual = UInt32(val & 0xffffffff)
+    }
+    return false
+  }
+  match b.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 { return b.process_queue(0, true, mem, reclaimer) }
+      if qidx == 1 { return b.process_queue(1, false, mem, reclaimer) }
+      false
+    }
+    None => false
+  }
+}
+
+fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem, reclaimer: PageReclaimer) -> Bool uses ffi {
+  var q = b.transport.queues[qidx]
+  var completed = false
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var idx = head
+        var guard = 0
+        while guard < 256 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          let count = Int(d.len) / 4
+          for i in 0..count {
+            let pfn = UInt64(mem.read_u32(d.addr + UInt64(i * 4)))
+            if inflate {
+              b.inflated_4k.add(pfn)
+              // Apple Silicon host pages are 16 KiB (= four contiguous 4 KiB guest PFNs).
+              // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
+              let base_pfn = pfn & 0xfffffffffffffffc
+              if b.inflated_4k.contains(base_pfn) &&
+                 b.inflated_4k.contains(base_pfn + 1) &&
+                 b.inflated_4k.contains(base_pfn + 2) &&
+                 b.inflated_4k.contains(base_pfn + 3) {
+                let gpa = base_pfn * 4096
+                if reclaimer.reclaim_range(gpa, 16384) {
+                  b.reclaimed_16k_count = b.reclaimed_16k_count + 1
+                }
+              }
+            } else {
+              b.inflated_4k.remove(pfn)
+            }
+          }
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+        q.push_used(mem, head, 0)
+        completed = true
+      }
+    }
+  }
+
+  b.transport.queues[qidx] = q
+  if completed {
+    b.transport.raise_irq()
+  }
+  completed
+}

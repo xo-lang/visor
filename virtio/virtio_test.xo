@@ -146,3 +146,72 @@ test "virtio-gpu 2d display info resource transfer and flush" {
   expect(mem.read_u32(0x5000 + 36) == 480)
   expect(mem.read_u32(0x5000 + 40) == 1)
 }
+
+struct FakeReclaimer {
+  reclaimed: Mutex[List[UInt64]]
+}
+
+fn (r: FakeReclaimer) reclaim_range(gpa: UInt64, len: UInt64) -> Bool uses ffi {
+  let _ = len
+  r.reclaimed.with(fn(var xs) { xs.push(gpa) })
+  true
+}
+
+test "virtio-balloon reclaims aligned 16 KiB Apple Silicon host pages" {
+  let mem = fake_mem_new(0x10000)
+  let rec = FakeReclaimer{reclaimed: Mutex.new([])}
+  var bal = virtio_balloon_new(3)
+
+  // Configure inflate queue (queue 0)
+  let _ = bal.mmio_write(0x16, 0, mem, rec)
+  let _ = bal.mmio_write(0x18, 16, mem, rec)
+  let _ = bal.mmio_write(0x20, 0x1000, mem, rec)
+  let _ = bal.mmio_write(0x28, 0x2000, mem, rec)
+  let _ = bal.mmio_write(0x30, 0x3000, mem, rec)
+  let _ = bal.mmio_write(0x1c, 1, mem, rec)
+
+  // Guest inflates 4 contiguous 4 KiB pages (PFNs 0x40000..0x40003 = 16 KiB @ 0x4000_0000)
+  let _ = mem.write_u32(0x4000, 0x40000)
+  let _ = mem.write_u32(0x4004, 0x40001)
+  let _ = mem.write_u32(0x4008, 0x40002)
+  let _ = mem.write_u32(0x400c, 0x40003)
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 16)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+
+  expect(bal.mmio_write(0x1000, 0, mem, rec))
+  expect(bal.reclaimed_16k_count == 1)
+  let got = rec.reclaimed.with_read(fn(xs) { xs })
+  expect(got.len() == 1)
+  expect(got[0] == 0x40000000)
+}
+
+test "virtio-input delivers keyboard events into eventq" {
+  let mem = fake_mem_new(0x10000)
+  var kbd = virtio_input_new(4, "Visor Keyboard", false)
+  // Query CFG_ID_NAME (select=1)
+  let _ = kbd.mmio_write(0x3000, 1, mem)
+  expect(kbd.mmio_read(0x3002, 1) == 14) // "Visor Keyboard".len()
+
+  // Configure eventq (queue 0) and post one 8-byte writable buffer at 0x4000
+  let _ = kbd.mmio_write(0x16, 0, mem)
+  let _ = kbd.mmio_write(0x18, 16, mem)
+  let _ = kbd.mmio_write(0x20, 0x1000, mem)
+  let _ = kbd.mmio_write(0x28, 0x2000, mem)
+  let _ = kbd.mmio_write(0x30, 0x3000, mem)
+  let _ = kbd.mmio_write(0x1c, 1, mem)
+
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 8)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+
+  kbd.push_event(EV_KEY, 30, 1) // KEY_A press
+  expect(kbd.flush_events(mem))
+  expect(mem.read_u16(0x4000) == EV_KEY)
+  expect(mem.read_u16(0x4002) == 30)
+  expect(mem.read_u32(0x4004) == 1)
+  expect(kbd.transport.irq_level())
+}

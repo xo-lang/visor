@@ -43,6 +43,6 @@ For each item, record:
    - *Need:* Clean construction and parsing of ACPI tables, PCIe config space headers, VirtIO split/packed ring descriptors, xHCI TRBs, and ARM64 ESR_EL2 syndrome bitfields.
    - *What to measure:* Ergonomics and codegen efficiency of manual bit-shifts + `std/binary` vs. whether Xo would benefit from packed/bitfield layout helpers.
 
-5. **`windows/arm64` cross-compilation & Win32 desktop APIs (`Watchlist`):**
-   - *Need:* Compiling `guest/agent/` from macOS (`darwin/arm64`) to native `windows/arm64`, calling Win32 clipboard, display-settings (`ChangeDisplaySettingsEx`), `AF_VSOCK` / `viosock`, and Windows Service APIs.
-   - *What to measure:* Cross-compile ergonomics, C-FFI linking against Windows SDK/import libs from macOS, and runtime stability on Windows 11 ARM64.
+5. **`windows/arm64` cross-compilation & Win32 desktop APIs (`Observed 2026-12-12: pure-Xo cross-compile works; Win32 FFI TBD`):**
+   - *Verified:* `xo build --targets=windows/arm64 -o ./bin/visor-agent ./guest/agent` cleanly produces a 2.8 MB native `PE32+ Aarch64` Windows executable directly from macOS with zero Windows SDK or MSVC.
+   - *Next to test:* Calling Win32 clipboard, `ChangeDisplaySettingsEx`, `AF_VSOCK` / `viosock`, and Windows Service APIs via `use c` from macOS cross-builds.

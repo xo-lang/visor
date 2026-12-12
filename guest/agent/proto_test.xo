@@ -1,0 +1,18 @@
+test "agent protocol roundtrip frames" {
+  let msg = AgentMsg.ResizeDisplay(width: 2560, height: 1600, dpi: 192)
+  let frame = encode_frame(msg)
+  match decode_frame(frame) {
+    Some(AgentMsg.ResizeDisplay(width, height, dpi)) => {
+      expect(width == 2560)
+      expect(height == 1600)
+      expect(dpi == 192)
+    }
+    _ => expect(false)
+  }
+
+  let clip = encode_frame(AgentMsg.SetClipboard(text: "hello from macOS"))
+  match decode_frame(clip) {
+    Some(AgentMsg.SetClipboard(text)) => expect(text == "hello from macOS")
+    _ => expect(false)
+  }
+}

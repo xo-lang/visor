@@ -1,0 +1,21 @@
+// Visor Guest Agent binary (targets windows/arm64 inside the Windows 11 guest).
+// Speaks the shared AgentMsg protocol from proto.xo over virtio-vsock.
+
+fn main(os: Os) ! {
+  let args = os.env.args()
+  if args.len() > 0 && args[0] == "--self-test" {
+    let f = encode_frame(AgentMsg.Ping(seq: 42))
+    match decode_frame(f) {
+      Some(AgentMsg.Ping(seq)) => {
+        os.stdio.println("visor-agent protocol OK (seq=${seq}, frame=${f.len()} B)")
+        return Ok(())
+      }
+      _ => {
+        os.stdio.eprintln("visor-agent self-test failed")
+        os.proc.exit(1)
+      }
+    }
+  }
+  os.stdio.println("visor-agent ready (vsock port ${AGENT_VSOCK_PORT})")
+  Ok(())
+}

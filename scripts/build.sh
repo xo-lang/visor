@@ -16,4 +16,5 @@ clang -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \
 
 mkdir -p "$root/bin"
 xo build --entitlement=com.apple.security.hypervisor -o "$root/bin/visor" "$root/cmd/visor"
-echo "built $root/bin/visor"
+xo build --targets=windows/arm64 -o "$root/bin/visor-agent" "$root/guest/agent"
+echo "built $root/bin/visor and $root/bin/visor-agent.exe"

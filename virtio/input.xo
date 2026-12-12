@@ -1,0 +1,173 @@
+// Modern VirtIO-Input device (Device ID 18, PCI 0x1052) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.8 (Input Device).
+// Supports Linux evdev & Windows virtio-win vioinput keyboard and absolute tablet events.
+
+pub const EV_SYN: UInt16 = 0x00
+pub const EV_KEY: UInt16 = 0x01
+pub const EV_ABS: UInt16 = 0x03
+
+pub const SYN_REPORT: UInt16 = 0
+pub const ABS_X: UInt16 = 0x00
+pub const ABS_Y: UInt16 = 0x01
+pub const BTN_LEFT: UInt16 = 0x110
+pub const BTN_RIGHT: UInt16 = 0x111
+
+// virtio_input_config select values.
+const CFG_UNSET: UInt8 = 0x00
+const CFG_ID_NAME: UInt8 = 0x01
+const CFG_ID_SERIAL: UInt8 = 0x02
+const CFG_ID_DEVIDS: UInt8 = 0x03
+const CFG_EV_BITS: UInt8 = 0x11
+const CFG_ABS_INFO: UInt8 = 0x12
+
+pub struct InputEvent {
+  pub ev_type: UInt16
+  pub code: UInt16
+  pub value: UInt32
+}
+
+pub struct VirtioInput {
+  pub pci_slot: Int
+  pub name: Str
+  pub is_tablet: Bool
+  pub transport: VirtioTransport
+  pub cfg_select: UInt8
+  pub subsel: UInt8
+  pub pending: List[InputEvent]
+  pub pending_head: Int
+}
+
+pub fn virtio_input_new(pci_slot: Int, name: Str, is_tablet: Bool) -> VirtioInput {
+  VirtioInput{
+    pci_slot: pci_slot,
+    name: name,
+    is_tablet: is_tablet,
+    transport: transport_new(0, 2, 64), // queue 0 = eventq, queue 1 = statusq
+    cfg_select: 0,
+    subsel: 0,
+    pending: [],
+    pending_head: 0,
+  }
+}
+
+pub fn (var inp: VirtioInput) push_event(ev_type: UInt16, code: UInt16, value: UInt32) {
+  inp.pending.push(InputEvent{ev_type: ev_type, code: code, value: value})
+}
+
+// Delivers queued input events into guest eventq descriptors if buffers are available.
+pub fn (var inp: VirtioInput) flush_events(mem: GuestMem) -> Bool uses ffi {
+  if inp.pending_head >= inp.pending.len() { return false }
+  var q = inp.transport.queues[0]
+  var delivered = false
+
+  while inp.pending_head < inp.pending.len() {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        let d = q.read_desc(mem, head)
+        if d.len >= 8 {
+          let ev = inp.pending[inp.pending_head]
+          inp.pending_head = inp.pending_head + 1
+          let _ = mem.write_u16(d.addr, ev.ev_type)
+          let _ = mem.write_u16(d.addr + 2, ev.code)
+          let _ = mem.write_u32(d.addr + 4, ev.value)
+          q.push_used(mem, head, 8)
+          delivered = true
+        } else {
+          q.push_used(mem, head, 0)
+        }
+      }
+    }
+  }
+  if inp.pending_head >= inp.pending.len() {
+    inp.pending = []
+    inp.pending_head = 0
+  }
+  inp.transport.queues[0] = q
+  if delivered {
+    inp.transport.raise_irq()
+  }
+  delivered
+}
+
+fn (inp: VirtioInput) build_cfg_response() -> Bytes {
+  // 136-byte virtio_input_config: select(0), subsel(1), size(2), reserved(3..8), payload(8..136)
+  var b = BytesBuilder.with_capacity(136)
+  for _ in 0..136 { b.write_byte(0) }
+  var out = b.freeze()
+  out.put_le(0, Int(inp.cfg_select), 1)
+  out.put_le(1, Int(inp.subsel), 1)
+
+  if inp.cfg_select == CFG_ID_NAME {
+    let nb = inp.name.bytes()
+    let n = if nb.len() < 127 { nb.len() } else { 127 }
+    out.put_le(2, n, 1)
+    if n > 0 { out.put(8, nb[0..n]) }
+  } else if inp.cfg_select == CFG_ID_SERIAL {
+    let sb = "visor-0".bytes()
+    out.put_le(2, sb.len(), 1)
+    out.put(8, sb)
+  } else if inp.cfg_select == CFG_ID_DEVIDS {
+    out.put_le(2, 8, 1)
+    out.put_le(8, 0x06, 2)  // BUS_VIRTUAL
+    out.put_le(10, 0x1af4, 2)
+    out.put_le(12, if inp.is_tablet { 2 } else { 1 }, 2)
+    out.put_le(14, 1, 2)
+  } else if inp.cfg_select == CFG_EV_BITS {
+    if inp.subsel == UInt8(EV_KEY) {
+      if inp.is_tablet {
+        // Advertise BTN_LEFT (0x110) and BTN_RIGHT (0x111) -> byte 34 bits 0,1
+        out.put_le(2, 36, 1)
+        out.put_le(8 + 34, 0x03, 1)
+      } else {
+        // Advertise standard keyboard keys 1..127
+        out.put_le(2, 16, 1)
+        for i in 0..16 { out.put_le(8 + i, 0xff, 1) }
+      }
+    } else if inp.subsel == UInt8(EV_ABS) && inp.is_tablet {
+      // Advertise ABS_X (0) and ABS_Y (1)
+      out.put_le(2, 1, 1)
+      out.put_le(8, 0x03, 1)
+    }
+  } else if inp.cfg_select == CFG_ABS_INFO && inp.is_tablet {
+    if inp.subsel == UInt8(ABS_X) || inp.subsel == UInt8(ABS_Y) {
+      out.put_le(2, 20, 1)
+      out.put_le(8, 0, 4)      // min = 0
+      out.put_le(12, 32767, 4) // max = 32767
+      out.put_le(16, 0, 4)     // fuzz
+      out.put_le(20, 0, 4)     // flat
+      out.put_le(24, 0, 4)     // res
+    }
+  }
+  out
+}
+
+pub fn (var inp: VirtioInput) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    let cfg = inp.build_cfg_response()
+    if off < 0 || off + width > cfg.len() { return 0 }
+    var v: UInt64 = 0
+    for i in 0..width {
+      v = v | (UInt64(cfg[off + i]) << UInt64(i * 8))
+    }
+    return v
+  }
+  inp.transport.read_common_or_isr(bar_off)
+}
+
+pub fn (var inp: VirtioInput) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem) -> Bool uses ffi {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = bar_off - 0x3000
+    if off == 0 { inp.cfg_select = UInt8(val & 0xff) }
+    if off == 1 { inp.subsel = UInt8(val & 0xff) }
+    return false
+  }
+  match inp.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 { return inp.flush_events(mem) }
+      false
+    }
+    None => false
+  }
+}
