@@ -1,0 +1,36 @@
+# Xo Language, Stdlib & Compiler Gaps Tracked by Visor
+
+Visor doubles as a real-world systems-programming stress test for **Xo** (`xo-lang/xo`). Whenever building Visor exposes a missing language feature, stdlib gap, C-FFI ergonomic issue, or compiler/codegen bottleneck, record it here instead of silently hacking around it so additions to Xo can be planned cleanly.
+
+## Format
+
+For each item, record:
+- **Area:** Language / Stdlib / C-FFI / Compiler-LLVM / Cross-Compile (`windows/arm64`)
+- **Status:** `Watchlist` (anticipated area to test) | `Observed YYYY-MM-DD` (confirmed while building Visor) | `Planned` | `Landed in xo vX.Y`
+- **Symptom / Need:** What Visor needed to express or achieve.
+- **Current Workaround:** How Visor handles it today.
+- **Proposed Xo Improvement:** Clean, general addition to Xo (not Visor-specific).
+
+---
+
+## Initial Watchlist (Areas Visor Will Stress-Test First)
+
+1. **Low-level memory & MMIO primitives (`Watchlist`):**
+   - *Need:* Unaligned/aligned little-endian loads & stores on raw guest RAM pointers, volatile/atomic loads & stores for VirtIO rings (`avail`/`used` descriptor barriers), and `madvise(MADV_DONTNEED / MADV_FREE)` flags in `std/mmap`.
+   - *What to measure:* Whether `std/mmap` + raw/atomic primitives compile down to clean single ARM64 instructions under `--backend=llvm` without bounds/RC overhead in hot VirtIO/VM-exit loops.
+
+2. **C-FFI callbacks & opaque pointers (`Watchlist`):**
+   - *Need:* Clean, low-overhead interop between Xo and `hv/` (`Hypervisor.framework`), `ui/` (`NSWindow`/`NSEvent` callbacks), and `tpm/` (`libtpms` state callbacks).
+   - *What to measure:* Ergonomics of passing C function pointers / user-context pointers across `use c` boundaries and pinning OS threads (vCPU threads must stay bound 1:1 to their creating `pthread` for `hv_vcpu_run`!).
+
+3. **OS-thread pinning for vCPUs (`Watchlist`):**
+   - *Need:* Apple's `Hypervisor.framework` strictly requires `hv_vcpu_run` to be called on the **same OS thread** that called `hv_vcpu_create` (migrating a task across Xo's M:N worker pool threads will fail!).
+   - *What to measure:* Whether Xo needs a `task.lock_os_thread()` / dedicated OS thread primitive (like Go's `runtime.LockOSThread`), or if vCPU threads should be spawned in the `hv/` C shim until Xo supports pinned OS threads.
+
+4. **Packed binary structs & bitfields (`Watchlist`):**
+   - *Need:* Clean construction and parsing of ACPI tables, PCIe config space headers, VirtIO split/packed ring descriptors, xHCI TRBs, and ARM64 ESR_EL2 syndrome bitfields.
+   - *What to measure:* Ergonomics and codegen efficiency of manual bit-shifts + `std/binary` vs. whether Xo would benefit from packed/bitfield layout helpers.
+
+5. **`windows/arm64` cross-compilation & Win32 desktop APIs (`Watchlist`):**
+   - *Need:* Compiling `guest/agent/` from macOS (`darwin/arm64`) to native `windows/arm64`, calling Win32 clipboard, display-settings (`ChangeDisplaySettingsEx`), `AF_VSOCK` / `viosock`, and Windows Service APIs.
+   - *What to measure:* Cross-compile ergonomics, C-FFI linking against Windows SDK/import libs from macOS, and runtime stability on Windows 11 ARM64.

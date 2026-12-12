@@ -1,0 +1,9 @@
+# Decisions (ADRs)
+
+Numbered Architecture Decision Records. Add a new `NNNN-short-kebab-title.md` and index it here whenever a significant architectural or design choice is made.
+
+- [0001-name-visor.md](0001-name-visor.md): Accepted (2026-12-12): Name the repository `xo-lang/visor`, CLI `visor`, and macOS app `Visor.app`.
+- [0002-hypervisor-framework-over-virtualization-framework.md](0002-hypervisor-framework-over-virtualization-framework.md): Accepted (2026-12-12): Use macOS `Hypervisor.framework` (+ `hv_gic_create`) rather than `Virtualization.framework` or software CPU emulation.
+- [0003-language-boundary-xo-vs-c-objc.md](0003-language-boundary-xo-vs-c-objc.md): Accepted (2026-12-12): Write VMM core, devices, memory management, and agents in Xo (~85–88%); keep C/Objective-C strictly to thin Apple ABI and C-library shims.
+- [0004-2d-retina-desktop-scope-no-3d-gaming.md](0004-2d-retina-desktop-scope-no-3d-gaming.md): Accepted (2026-12-12): Target a fast 2D Retina desktop (`virtio-gpu` + Metal `CAMetalLayer`); explicitly exclude 3D DirectX gaming/CAD drivers.
+- [0005-dual-target-xo-guest-agent-over-vsock.md](0005-dual-target-xo-guest-agent-over-vsock.md): Accepted (2026-12-12): Build the host and Windows ARM64 guest integration agent from one shared Xo codebase over `virtio-vsock`.

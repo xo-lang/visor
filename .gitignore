@@ -1,0 +1,26 @@
+# Build outputs & caches
+bin/
+build/
+*.dylib
+*.a
+*.o
+*.out
+*.xoraw
+.xo/
+.xo-agentx/
+.DS_Store
+
+# VM artifacts, firmware binaries, OS images, snapshots (never commit)
+work/
+*.iso
+*.img
+*.raw
+*.qcow2
+*.vhdx
+*.vmdk
+*.fd
+*.nvram
+*.vmem
+*.snap
+*.tpm
+*.tpmstate

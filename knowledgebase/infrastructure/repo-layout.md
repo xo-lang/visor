@@ -1,0 +1,19 @@
+# Repository Layout
+
+Planned package layout for `github.com/xo-lang/visor`:
+
+| Path | Language | Stage | Responsibility |
+| --- | --- | --- | --- |
+| `cmd/visor/` | Xo | 1–3 | CLI (`visor run`, `visor create`, `visor snapshot`, `visor exec`) and macOS app entry point. |
+| `hv/` | C shim + Xo bindings (`use c`) | 1 | Minimal flat C wrapper around macOS `Hypervisor.framework` (`hv_vm_*`, `hv_vcpu_*`, `hv_gic_*`). |
+| `vmm/` | Xo | 1–3 | VM lifecycle, vCPU run loops, VM-exit decoding (MMIO/HVC/SMC/PSCI/WFI), memory manager, balloon policy, auto-freeze. |
+| `board/` | Xo | 1–2 | ARM64 virtual board GPA map, EDK2 UEFI flash loader, FDT builder, ACPI table generator, PCIe ECAM, PL011 UART, PL031 RTC. |
+| `tpm/` | Xo + thin `libtpms` C shim | 2 | vTPM 2.0 CRB MMIO register state machine in Xo backed by `libtpms`. |
+| `virtio/` | Xo | 2–3 | Modern VirtIO-PCI transport, split/packed virtqueues, and devices (`scsi`/`blk`, `gpu` 2D, `net`, `fs`, `vsock`, `balloon`, `input`). |
+| `usb/` | Xo | 2 | Minimal xHCI USB controller + HID keyboard/tablet (for inbox Windows Setup input and optional USB audio). |
+| `ui/` | Obj-C shim + Xo bindings (`use c`) | 2–3 | Thin `AppKit` `NSWindow`, Metal `CAMetalLayer` dirty-rect scanout, `NSEvent` forwarding, `CoreAudio`. |
+| `storage/` | Xo | 2–3 | Sparse / APFS-friendly disk images and VM state/memory snapshot serialization. |
+| `guest/agent/` | Xo (`darwin/arm64` + `windows/arm64`) | 3 | Shared typed `virtio-vsock` protocol + Windows 11 ARM64 desktop integration agent. |
+| `scripts/` | Shell | 1–3 | Build, codesign (`entitlements.plist`), firmware fetch, and test helpers. |
+| `knowledgebase/` | Markdown | 1–3 | Durable ADRs (`decisions/`), traps (`gotchas/`), and infra/language-gap notes (`infrastructure/`). |
+| `work/` | Gitignored | 1–3 | Local EDK2 binaries, Windows ISOs, `virtio-win` ISOs, disk images, and test snapshots (never committed). |
