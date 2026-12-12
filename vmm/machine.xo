@@ -147,6 +147,11 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
 
   var uart = board.pl011_new()
   var rtc = board.pl031_new()
+  var fwcfg = board.fwcfg_new()
+  let acpi = board.build_acpi_bundle(bcfg)
+  fwcfg.add_file("etc/acpi/tables", acpi.tables)
+  fwcfg.add_file("etc/acpi/rsdp", acpi.rsdp)
+  fwcfg.add_file("etc/table-loader", acpi.loader)
   var pcie = board.pcie_new()
   let gmem = HvGuestMem{}
 
@@ -323,6 +328,21 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
         } else if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
           rtc.write(pa - bcfg.rtc_base, UInt32(wval & 0xffffffff), os.clock.now().unix())
+        } else if pa >= board.FWCFG_BASE && pa < board.FWCFG_BASE + board.FWCFG_SIZE {
+          match fwcfg.mmio_write(pa - board.FWCFG_BASE, da.size, wval) {
+            Some(dma_gpa) => {
+              let desc = hv.gpa_read(dma_gpa, 16)
+              let res = fwcfg.exec_dma(desc)
+              if ucfg.trace_mmio {
+                os.stdio.eprintln("visor: fw_cfg DMA sel=0x${hex64(UInt64(fwcfg.selector))} write=${res.has_write} len=${res.data.len()} dst=0x${hex64(res.dst_gpa)}")
+              }
+              if res.has_write && res.data.len() > 0 {
+                hv.gpa_write(res.dst_gpa, res.data).ignore_err("fwcfg dma write")
+              }
+              hv.gpa_write_u32(dma_gpa, res.done_control_be).ignore_err("fwcfg dma ctrl")
+            }
+            None => {}
+          }
         } else if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
           flash1.write(pa - bcfg.flash1_base, da.size, wval)
         } else if pa >= bcfg.flash0_base && pa < bcfg.flash0_base + bcfg.flash0_size {
@@ -382,6 +402,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
         } else if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
           rval = UInt64(rtc.read(pa - bcfg.rtc_base, os.clock.now().unix()))
+        } else if pa >= board.FWCFG_BASE && pa < board.FWCFG_BASE + board.FWCFG_SIZE {
+          rval = fwcfg.mmio_read(pa - board.FWCFG_BASE, da.size)
         } else if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
           rval = flash1.read(pa - bcfg.flash1_base, da.size)
         } else if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {

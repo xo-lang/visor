@@ -103,3 +103,27 @@ test "pcie ecam enumeration bar sizing and mmio lookup" {
     None => expect(false)
   }
 }
+
+test "acpi bundle signatures and fw_cfg file directory" {
+  let cfg = default_board_config(512)
+  let acpi = build_acpi_bundle(cfg)
+  expect(acpi.rsdp.len() == 36)
+  expect(acpi.rsdp[0..8].to_str_lossy() == "RSD PTR ")
+  expect(acpi.tables.len() > 512)
+  expect((acpi.loader.len() % 128) == 0)
+  expect(acpi.loader.len() >= 128 * 10)
+
+  var fc = fwcfg_new()
+  fc.add_file("etc/acpi/tables", acpi.tables)
+  fc.add_file("etc/acpi/rsdp", acpi.rsdp)
+  fc.add_file("etc/table-loader", acpi.loader)
+
+  // Signature selector 0x0000 returns "QEMU"
+  let _ = fc.mmio_write(0x08, 2, 0x0000)
+  let sig = fc.mmio_read(0x00, 4)
+  expect(sig == 0x554d4551) // "QEMU" little-endian
+
+  // ID selector 0x0001 (big-endian 0x0100) returns 0x03 (DMA enabled)
+  let _ = fc.mmio_write(0x08, 2, 0x0100)
+  expect(fc.mmio_read(0x00, 4) == 3)
+}

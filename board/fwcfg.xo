@@ -1,0 +1,194 @@
+// QEMU fw_cfg MMIO + DMA interface (qemu,fw-cfg-mmio) in pure Xo.
+// Enables EDK2 ArmVirtQemu's QemuFwCfgAcpiPlatformDxe to load Visor's ACPI tables
+// directly into UEFI ACPI Reclaim Memory with full pointer & checksum patching.
+
+pub const FWCFG_BASE: UInt64 = 0x09020000
+pub const FWCFG_SIZE: UInt64 = 0x18
+
+const FW_CFG_SIGNATURE: UInt16 = 0x0000
+const FW_CFG_ID: UInt16 = 0x0001
+const FW_CFG_FILE_DIR: UInt16 = 0x0019
+const FW_CFG_FILE_FIRST: UInt16 = 0x0020
+
+// DMA control flags (big-endian u32 in guest RAM).
+const DMA_ERROR: UInt32 = 0x01
+const DMA_READ: UInt32 = 0x02
+const DMA_SKIP: UInt32 = 0x04
+const DMA_SELECT: UInt32 = 0x08
+const DMA_WRITE: UInt32 = 0x10
+
+pub struct FwCfgFile {
+  pub name: Str
+  pub selector: UInt16
+  pub data: Bytes
+}
+
+pub struct FwCfg {
+  pub files: List[FwCfgFile]
+  pub selector: UInt16
+  pub offset: Int
+  pub dma_addr_hi: UInt32
+}
+
+pub fn fwcfg_new() -> FwCfg {
+  FwCfg{
+    files: [],
+    selector: 0,
+    offset: 0,
+    dma_addr_hi: 0,
+  }
+}
+
+pub fn (var fc: FwCfg) add_file(name: Str, data: Bytes) {
+  let sel = FW_CFG_FILE_FIRST + UInt16(fc.files.len())
+  fc.files.push(FwCfgFile{name: name, selector: sel, data: data})
+}
+
+fn (fc: FwCfg) build_file_dir() -> Bytes {
+  // Format: u32_be count, followed by count x { u32_be size; u16_be select; u16_be reserved; char name[56]; }
+  var b = BytesBuilder.with_capacity(4 + fc.files.len() * 64)
+  b.write_be(fc.files.len(), 4)
+  for f in fc.files {
+    b.write_be(f.data.len(), 4)
+    b.write_be(Int(f.selector), 2)
+    b.write_be(0, 2)
+    let nb = f.name.bytes()
+    let copy_n = if nb.len() < 55 { nb.len() } else { 55 }
+    if copy_n > 0 {
+      b.write(nb[0..copy_n])
+    }
+    for _ in copy_n..56 {
+      b.write_byte(0)
+    }
+  }
+  b.freeze()
+}
+
+fn (fc: FwCfg) selected_bytes() -> Bytes {
+  if fc.selector == FW_CFG_SIGNATURE {
+    return "QEMU".bytes()
+  }
+  if fc.selector == FW_CFG_ID {
+    // Version 1 (bit 0) + DMA interface enabled (bit 1) = 0x03 (little-endian u32)
+    var b = BytesBuilder.with_capacity(4)
+    b.write_le(3, 4)
+    return b.freeze()
+  }
+  if fc.selector == FW_CFG_FILE_DIR {
+    return fc.build_file_dir()
+  }
+  for f in fc.files {
+    if f.selector == fc.selector {
+      return f.data
+    }
+  }
+  "".bytes()
+}
+
+fn bswap16(v: UInt16) -> UInt16 {
+  ((v & 0xff) << 8) | ((v >> 8) & 0xff)
+}
+
+fn bswap32(v: UInt32) -> UInt32 {
+  ((v & 0xff) << 24) | (((v >> 8) & 0xff) << 16) | (((v >> 16) & 0xff) << 8) | ((v >> 24) & 0xff)
+}
+
+fn bswap64(v: UInt64) -> UInt64 {
+  let lo = UInt64(bswap32(UInt32(v & 0xffffffff)))
+  let hi = UInt64(bswap32(UInt32((v >> 32) & 0xffffffff)))
+  (lo << 32) | hi
+}
+
+// Read from fw_cfg MMIO region (offset 0x00 = data, 0x10 = DMA signature "QEMU CFG").
+pub fn (var fc: FwCfg) mmio_read(offset: UInt64, width: Int) -> UInt64 {
+  if offset == 0x10 && width == 8 {
+    // Big-endian "QEMU CFG" (0x51454d5520434647) in host LE representation:
+    // Guest reads 64-bit value and byte-swaps; QEMU returns 0x47464320554d4551 in memory order.
+    return 0x47464320554d4551
+  }
+  if offset == 0x00 {
+    let data = fc.selected_bytes()
+    var v: UInt64 = 0
+    for i in 0..width {
+      let byte_val: UInt64 = if fc.offset < data.len() { UInt64(data[fc.offset]) } else { 0 }
+      fc.offset = fc.offset + 1
+      v = v | (byte_val << UInt64(i * 8))
+    }
+    return v
+  }
+  0
+}
+
+// Write to fw_cfg MMIO region. Returns Some(dma_gpa) when guest triggers a DMA transfer.
+pub fn (var fc: FwCfg) mmio_write(offset: UInt64, width: Int, val: UInt64) -> UInt64? {
+  if offset == 0x08 && width == 2 {
+    // Selector is written big-endian.
+    fc.selector = bswap16(UInt16(val & 0xffff))
+    fc.offset = 0
+    return None
+  }
+  if offset == 0x10 && width == 8 {
+    // 64-bit big-endian DMA descriptor GPA.
+    return Some(bswap64(val))
+  }
+  if offset == 0x10 && width == 4 {
+    fc.dma_addr_hi = bswap32(UInt32(val & 0xffffffff))
+    return None
+  }
+  if offset == 0x14 && width == 4 {
+    let lo = UInt64(bswap32(UInt32(val & 0xffffffff)))
+    return Some((UInt64(fc.dma_addr_hi) << 32) | lo)
+  }
+  None
+}
+
+// Executes a fw_cfg DMA descriptor given raw 16-byte descriptor bytes from guest RAM.
+// Returns (new_control_be, optional_dst_gpa, optional_data_to_write).
+pub struct DmaResult {
+  pub done_control_be: UInt32
+  pub has_write: Bool
+  pub dst_gpa: UInt64
+  pub data: Bytes
+}
+
+pub fn (var fc: FwCfg) exec_dma(desc16: Bytes) -> DmaResult {
+  if desc16.len() < 16 {
+    return DmaResult{done_control_be: bswap32(DMA_ERROR), has_write: false, dst_gpa: 0, data: "".bytes()}
+  }
+  let ctrl = (UInt32(desc16[0]) << 24) | (UInt32(desc16[1]) << 16) | (UInt32(desc16[2]) << 8) | UInt32(desc16[3])
+  let length = Int((UInt32(desc16[4]) << 24) | (UInt32(desc16[5]) << 16) | (UInt32(desc16[6]) << 8) | UInt32(desc16[7]))
+  let addr_hi = UInt64((UInt32(desc16[8]) << 24) | (UInt32(desc16[9]) << 16) | (UInt32(desc16[10]) << 8) | UInt32(desc16[11]))
+  let addr_lo = UInt64((UInt32(desc16[12]) << 24) | (UInt32(desc16[13]) << 16) | (UInt32(desc16[14]) << 8) | UInt32(desc16[15]))
+  let addr = (addr_hi << 32) | addr_lo
+
+  if (ctrl & DMA_SELECT) != 0 {
+    fc.selector = UInt16((ctrl >> 16) & 0xffff)
+    fc.offset = 0
+  }
+
+  if (ctrl & DMA_SKIP) != 0 {
+    fc.offset = fc.offset + length
+    return DmaResult{done_control_be: 0, has_write: false, dst_gpa: 0, data: "".bytes()}
+  }
+
+  if (ctrl & DMA_READ) != 0 {
+    let src = fc.selected_bytes()
+    var out = BytesBuilder.with_capacity(length)
+    for _ in 0..length {
+      if fc.offset < src.len() {
+        out.write_byte(src[fc.offset])
+      } else {
+        out.write_byte(0)
+      }
+      fc.offset = fc.offset + 1
+    }
+    return DmaResult{done_control_be: 0, has_write: true, dst_gpa: addr, data: out.freeze()}
+  }
+
+  if (ctrl & DMA_WRITE) != 0 {
+    fc.offset = fc.offset + length
+    return DmaResult{done_control_be: 0, has_write: false, dst_gpa: 0, data: "".bytes()}
+  }
+
+  DmaResult{done_control_be: 0, has_write: false, dst_gpa: 0, data: "".bytes()}
+}

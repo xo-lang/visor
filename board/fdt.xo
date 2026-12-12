@@ -267,6 +267,13 @@ pub fn build_virt_fdt(cfg: BoardConfig) -> Bytes {
   f.prop_str("clock-names", "apb_pclk")
   f.end_node()
 
+  // /fw-cfg@9020000 (QEMU fw_cfg MMIO + DMA for EDK2 ACPI table-loader)
+  f.begin_node("fw-cfg@9020000")
+  f.prop_str("compatible", "qemu,fw-cfg-mmio")
+  f.prop_u64_list("reg", [FWCFG_BASE, FWCFG_SIZE])
+  f.prop_empty("dma-coherent")
+  f.end_node()
+
   // /flash@0 (EDK2 code + NVRAM vars)
   f.begin_node("flash@0")
   f.prop_str("compatible", "cfi-flash")

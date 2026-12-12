@@ -40,13 +40,14 @@ if [ -n "$FW" ]; then
   mv work/test-fat.img.cdr work/test-fat.img
 
   rm -f work/uefi-screen.png
-  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 15000 --send "$(printf 'type fs0:\\HELLO.TXT\rreset -s\r')" 2>&1)
+  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 15000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rreset -s\r')" 2>&1)
   echo "$OUT" | grep -q "UEFI Interactive Shell"
+  echo "$OUT" | grep -qE "ACPI 2\.0 Table[[:space:]]+00000000[1-9A-Fa-f]"
   echo "$OUT" | grep -q "Hello from VirtIO-BLK FAT disk inside Visor!"
   echo "$OUT" | grep -q "PSCI SYSTEM_OFF"
   echo "$OUT" | grep -q "saved screenshot work/uefi-screen.png"
   test -s work/uefi-screen.png
-  echo "UEFI boot + VirtIO-BLK FAT mount + VirtIO-GPU 2D screenshot + PSCI shutdown OK"
+  echo "UEFI boot + ACPI 2.0 + VirtIO-BLK FAT + VirtIO-GPU 2D PNG + PSCI shutdown OK"
 else
   echo "==> Skipping EDK2 UEFI boot test (edk2-aarch64-code.fd not found)"
 fi
