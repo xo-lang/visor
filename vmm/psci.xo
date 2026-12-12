@@ -16,20 +16,30 @@ pub const PSCI_RET_INVALID_PARAMS: UInt64 = 0xfffffffffffffffe // -2
 
 pub enum PsciAction {
   Continue(ret: UInt64)
+  CpuOn(target_mpidr: UInt64, entry_addr: UInt64, context_id: UInt64)
+  CpuOff
   Shutdown
   Reboot
 }
 
-pub fn handle_psci(fn_id: UInt64, arg1: UInt64) -> PsciAction {
+pub fn handle_psci(fn_id: UInt64, arg1: UInt64, arg2: UInt64, arg3: UInt64, num_vcpus: Int) -> PsciAction {
   match fn_id {
     0x80000000 => PsciAction.Continue(ret: 0x00010001) // SMCCC 1.1
     0x80000001 => PsciAction.Continue(ret: PSCI_RET_NOT_SUPPORTED)
     0x84000000 => PsciAction.Continue(ret: 0x00010000) // PSCI 1.0
+    0x84000002 => PsciAction.CpuOff
+    0xc4000003 => {
+      if arg1 > 0 && arg1 < UInt64(num_vcpus) {
+        PsciAction.CpuOn(target_mpidr: arg1, entry_addr: arg2, context_id: arg3)
+      } else {
+        PsciAction.Continue(ret: PSCI_RET_INVALID_PARAMS)
+      }
+    }
     0x84000008 => PsciAction.Shutdown
     0x84000009 => PsciAction.Reboot
     0x8400000a => {
       // PSCI_FEATURES
-      let supported = arg1 == PSCI_VERSION || arg1 == PSCI_SYSTEM_OFF || arg1 == PSCI_SYSTEM_RESET || arg1 == PSCI_AFFINITY_INFO_64 || arg1 == PSCI_FEATURES
+      let supported = arg1 == PSCI_VERSION || arg1 == PSCI_CPU_ON_64 || arg1 == PSCI_CPU_OFF || arg1 == PSCI_SYSTEM_OFF || arg1 == PSCI_SYSTEM_RESET || arg1 == PSCI_AFFINITY_INFO_64 || arg1 == PSCI_FEATURES
       if supported { PsciAction.Continue(ret: PSCI_RET_SUCCESS) } else { PsciAction.Continue(ret: PSCI_RET_NOT_SUPPORTED) }
     }
     0xc4000004 => {

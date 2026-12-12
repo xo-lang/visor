@@ -44,6 +44,7 @@ pub struct UefiConfig {
   pub vars_path: Str
   pub disk_path: Str
   pub disk_ro: Bool
+  pub num_vcpus: Int
   pub ram_mb: Int
   pub timeout_ms: Int
   pub trace_mmio: Bool
@@ -98,7 +99,9 @@ fn read_guest_insn(pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt3
 
 // Boots an EDK2 ARM64 UEFI image (e.g. edk2-aarch64-code.fd) to serial output.
 pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio) {
-  let bcfg = board.default_board_config(ucfg.ram_mb)
+  let ncpus = if ucfg.num_vcpus > 0 { ucfg.num_vcpus } else { 1 }
+  var bcfg = board.default_board_config(ucfg.ram_mb)
+  bcfg.num_vcpus = ncpus
 
   hv.vm_create().map_err(fn(e) { VmErr.Hv(err: e) })?
   defer { hv.vm_destroy().ignore_err("teardown") }
@@ -236,14 +239,26 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     if ec == EC_HVC64 || ec == EC_SMC64 {
       let fn_id = cpu.get_reg(hv.REG_X0)
       let arg1 = cpu.get_reg(hv.REG_X1)
-      match handle_psci(fn_id, arg1) {
+      let arg2 = cpu.get_reg(hv.REG_X2)
+      let arg3 = cpu.get_reg(hv.REG_X3)
+      match handle_psci(fn_id, arg1, arg2, arg3, bcfg.num_vcpus) {
         Continue(ret) => {
           cpu.set_reg(hv.REG_X0, ret).map_err(fn(e) { VmErr.Hv(err: e) })?
-          // On SMC64, PC points at SMC instruction; on HVC64, Hypervisor.framework already advanced PC.
           if ec == EC_SMC64 {
             let pc = cpu.get_reg(hv.REG_PC)
             cpu.set_reg(hv.REG_PC, pc + 4).map_err(fn(e) { VmErr.Hv(err: e) })?
           }
+        }
+        CpuOn(target_mpidr, entry_addr, context_id) => {
+          os.stdio.eprintln("visor: PSCI CPU_ON target=${target_mpidr} entry=0x${hex64(entry_addr)} ctx=0x${hex64(context_id)}")
+          cpu.set_reg(hv.REG_X0, PSCI_RET_NOT_SUPPORTED).map_err(fn(e) { VmErr.Hv(err: e) })?
+          if ec == EC_SMC64 {
+            let pc = cpu.get_reg(hv.REG_PC)
+            cpu.set_reg(hv.REG_PC, pc + 4).map_err(fn(e) { VmErr.Hv(err: e) })?
+          }
+        }
+        CpuOff => {
+          running = false
         }
         Shutdown => {
           os.stdio.eprintln("\nvisor: guest requested PSCI SYSTEM_OFF after ${exits} exits")

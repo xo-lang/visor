@@ -87,6 +87,129 @@ fn run_probe(os: Os) -> () ! hv.HvErr uses (ffi, stdio) {
   Ok(())
 }
 
+// Live 2-vCPU SMP probe using pinned Hypervisor.framework threads + Xo `scope`:
+// vCPU 0 invokes PSCI CPU_ON to start vCPU 1 at 0x4000_0200; vCPU 1 runs
+// concurrently on a second Apple Silicon core, writes 0xCAFEBABE to RAM[0x300]
+// and exits via PSCI CPU_OFF; vCPU 0 spins until it observes 0xCAFEBABE, then
+// exits via PSCI SYSTEM_OFF.
+fn run_smp_probe(os: Os) -> () ! hv.HvErr uses (ffi, stdio, sync) {
+  hv.vm_create()?
+  defer { hv.vm_destroy().ignore_err("teardown") }
+
+  let gp = hv.gic_query()?
+  let msi_count: UInt32 = if gp.spi_count > 64 { 64 } else { 0 }
+  hv.gic_create(0x08000000, 0x0a000000, 0x08020000, gp.spi_base + 32, msi_count)?
+
+  let ram = hv.mem_alloc(RAM_BASE, RAM_SIZE, hv.MEM_RWX)?
+  defer { ram.free().ignore_err("teardown") }
+
+  // vCPU 0 @ 0x4000_0000:
+  //   hvc #0              ; 0xd4000002 (X0=PSCI_CPU_ON_64, X1=1, X2=0x40000200, X3=0xcafebabe)
+  // spin:
+  //   ldr w4, [x5]        ; 0xb94000a4 (X5 = 0x40000300)
+  //   cbz w4, spin        ; 0x34ffffe4 (-4 bytes -> spin)
+  //   mov x0, x6          ; 0xaa0603e0 (X6 = PSCI_SYSTEM_OFF)
+  //   hvc #0              ; 0xd4000002
+  let code0: List[UInt32] = [0xd4000002, 0xb94000a4, 0x34ffffe4, 0xaa0603e0, 0xd4000002]
+  for i in 0..code0.len() {
+    ram.write_u32(UInt64(i * 4), code0[i])?
+  }
+
+  // vCPU 1 @ 0x4000_0200:
+  //   (X0 = context_id = 0xcafebabe, X5 = 0x40000300, X6 = PSCI_CPU_OFF)
+  //   str w0, [x5]        ; 0xb90000a0
+  //   dmb ish             ; 0xd5033bbf
+  //   mov x0, x6          ; 0xaa0603e0
+  //   hvc #0              ; 0xd4000002
+  let code1: List[UInt32] = [0xb90000a0, 0xd5033bbf, 0xaa0603e0, 0xd4000002]
+  for i in 0..code1.len() {
+    ram.write_u32(0x200 + UInt64(i * 4), code1[i])?
+  }
+  ram.write_u32(0x300, 0)?
+
+  let cpu0 = hv.vcpu_create_pinned()?
+  defer { cpu0.destroy().ignore_err("teardown") }
+  let cpu1 = hv.vcpu_create_pinned()?
+  defer { cpu1.destroy().ignore_err("teardown") }
+
+  cpu0.set_reg(hv.REG_CPSR, hv.CPSR_EL1H)?
+  cpu0.set_reg(hv.REG_PC, RAM_BASE)?
+  cpu0.set_reg(hv.REG_X0, vmm.PSCI_CPU_ON_64)?
+  cpu0.set_reg(hv.REG_X1, 1)?
+  cpu0.set_reg(hv.REG_X2, RAM_BASE + 0x200)?
+  cpu0.set_reg(hv.REG_X3, 0xcafebabe)?
+  cpu0.set_reg(5, RAM_BASE + 0x300)?
+  cpu0.set_reg(6, vmm.PSCI_SYSTEM_OFF)?
+  cpu0.set_sys_reg(hv.SYS_MPIDR_EL1, 0)?
+
+  cpu1.set_sys_reg(hv.SYS_MPIDR_EL1, 1)?
+
+  let start_ch: Chan[(UInt64, UInt64)] = Chan.new(1)
+  let done_ch: Chan[Bool] = Chan.new(1)
+
+  let t1 = os.tasks.spawn(fn() -> Bool uses (ffi, sync) {
+    match start_ch.recv() {
+      Some((entry, ctx)) => {
+        if cpu1.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).is_err() { done_ch.send(false); return false }
+        if cpu1.set_reg(hv.REG_PC, entry).is_err() { done_ch.send(false); return false }
+        if cpu1.set_reg(hv.REG_X0, ctx).is_err() { done_ch.send(false); return false }
+        if cpu1.set_reg(5, RAM_BASE + 0x300).is_err() { done_ch.send(false); return false }
+        if cpu1.set_reg(6, vmm.PSCI_CPU_OFF).is_err() { done_ch.send(false); return false }
+        match cpu1.run() {
+          Ok(ex) => {
+            let ok = ex.reason == hv.EXIT_EXCEPTION && vmm.exception_class(ex.syndrome) == vmm.EC_HVC64
+            done_ch.send(ok)
+            ok
+          }
+          Err(_) => {
+            done_ch.send(false)
+            false
+          }
+        }
+      }
+      None => false
+    }
+  })
+
+  // Drive vCPU 0
+  var finished = false
+  var steps = 0
+  while !finished && steps < 16 {
+    steps = steps + 1
+    let ex = cpu0.run()?
+    if ex.reason != hv.EXIT_EXCEPTION {
+      return Err(hv.HvErr.Failed(msg: "smp cpu0 unexpected exit ${ex.reason}"))
+    }
+    let ec = vmm.exception_class(ex.syndrome)
+    if ec == vmm.EC_HVC64 {
+      let fn_id = cpu0.get_reg(hv.REG_X0)
+      let a1 = cpu0.get_reg(hv.REG_X1)
+      let a2 = cpu0.get_reg(hv.REG_X2)
+      let a3 = cpu0.get_reg(hv.REG_X3)
+      match vmm.handle_psci(fn_id, a1, a2, a3, 2) {
+        vmm.PsciAction.CpuOn(_, entry_addr, context_id) => {
+          start_ch.send((entry_addr, context_id))
+          cpu0.set_reg(hv.REG_X0, vmm.PSCI_RET_SUCCESS)?
+        }
+        vmm.PsciAction.Shutdown => { finished = true }
+        vmm.PsciAction.Continue(ret) => { cpu0.set_reg(hv.REG_X0, ret)? }
+        vmm.PsciAction.CpuOff | vmm.PsciAction.Reboot => { finished = true }
+      }
+    }
+  }
+  let c1_ok = match done_ch.recv() {
+    Some(b) => b
+    None => false
+  }
+  let _ = t1.await
+  let observed = ram.read_u32(0x300)
+  if !c1_ok || observed != 0xcafebabe {
+    return Err(hv.HvErr.Failed(msg: "smp probe mismatch: c1_ok=${c1_ok} observed=0x${vmm.hex64(UInt64(observed))}"))
+  }
+  os.stdio.println("smp-probe OK: 2 pinned ARM64 vCPUs via PSCI CPU_ON (observed=0x${vmm.hex64(UInt64(observed))}, r0=0x${vmm.hex64(cpu0.redist_base())}, r1=0x${vmm.hex64(cpu1.redist_base())})")
+  Ok(())
+}
+
 fn parse_int_or(s: Str, def: Int) -> Int {
   let b = s.bytes()
   if b.len() == 0 { return def }
@@ -111,6 +234,10 @@ fn main(os: Os) ! {
       run_probe(os)?
       return Ok(())
     }
+    "smp-probe" => {
+      run_smp_probe(os)?
+      return Ok(())
+    }
     "fdt" => {
       let dtb = board.build_virt_fdt(board.default_board_config(512))
       os.stdio.write(dtb)?
@@ -121,6 +248,7 @@ fn main(os: Os) ! {
       var vars = ""
       var disk = ""
       var disk_ro = false
+      var num_vcpus = 1
       var ram_mb = 512
       var timeout_ms = 0
       var trace_mmio = false
@@ -145,6 +273,9 @@ fn main(os: Os) ! {
         } else if a == "--disk-ro" {
           disk_ro = true
           i = i + 1
+        } else if a == "--cpus" && i + 1 < args.len() {
+          num_vcpus = parse_int_or(args[i + 1], 1)
+          i = i + 2
         } else if a == "--ram-mb" && i + 1 < args.len() {
           ram_mb = parse_int_or(args[i + 1], 512)
           i = i + 2
@@ -187,6 +318,7 @@ fn main(os: Os) ! {
         vars_path: vars,
         disk_path: disk,
         disk_ro: disk_ro,
+        num_vcpus: num_vcpus,
         ram_mb: ram_mb,
         timeout_ms: timeout_ms,
         trace_mmio: trace_mmio,

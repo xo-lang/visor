@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/object.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -21,14 +22,41 @@ typedef struct {
   uint32_t flags;
 } mem_region;
 
+typedef enum {
+  VCPU_OP_NONE = 0,
+  VCPU_OP_RUN,
+  VCPU_OP_GET_REG,
+  VCPU_OP_SET_REG,
+  VCPU_OP_GET_SYS_REG,
+  VCPU_OP_SET_SYS_REG,
+  VCPU_OP_SET_VTIMER_MASK,
+  VCPU_OP_GET_REDIST_BASE,
+  VCPU_OP_DESTROY
+} vcpu_op_kind;
+
 typedef struct {
   int used;
+  int pinned;
   hv_vcpu_t vcpu;
   hv_vcpu_exit_t *exit;
+  // Pinned-thread RPC mailbox (used when pinned == 1).
+  pthread_t thread;
+  pthread_mutex_t mu;
+  pthread_cond_t req_cv;
+  pthread_cond_t rsp_cv;
+  int init_done;
+  hv_return_t init_rc;
+  vcpu_op_kind op;
+  uint32_t arg_reg;
+  uint64_t arg_val;
+  uint64_t rsp_val;
+  hv_return_t rsp_rc;
+  vhv_exit rsp_exit;
 } vcpu_slot;
 
 static mem_region g_mem[MAX_MEM_REGIONS];
 static vcpu_slot g_vcpu[MAX_VCPUS];
+static pthread_mutex_t g_vcpu_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local char g_err[256];
 
 static void set_err(const char *op, hv_return_t rc) {
@@ -583,11 +611,119 @@ static vcpu_slot *get_vcpu(int64_t handle) {
   return s->used ? s : NULL;
 }
 
+static void *pinned_vcpu_thread(void *arg) {
+  vcpu_slot *s = (vcpu_slot *)arg;
+  hv_return_t rc = hv_vcpu_create(&s->vcpu, &s->exit, NULL);
+
+  pthread_mutex_lock(&s->mu);
+  s->init_rc = rc;
+  s->init_done = 1;
+  pthread_cond_signal(&s->rsp_cv);
+  if (rc != HV_SUCCESS) {
+    pthread_mutex_unlock(&s->mu);
+    return NULL;
+  }
+
+  for (;;) {
+    while (s->op == VCPU_OP_NONE) {
+      pthread_cond_wait(&s->req_cv, &s->mu);
+    }
+    vcpu_op_kind op = s->op;
+    uint32_t reg = s->arg_reg;
+    uint64_t val = s->arg_val;
+    pthread_mutex_unlock(&s->mu);
+
+    hv_return_t op_rc = HV_SUCCESS;
+    uint64_t out_val = 0;
+    vhv_exit out_exit;
+    memset(&out_exit, 0, sizeof(out_exit));
+
+    switch (op) {
+      case VCPU_OP_RUN: {
+        op_rc = hv_vcpu_run(s->vcpu);
+        if (op_rc == HV_SUCCESS) {
+          out_exit.status = 0;
+          out_exit.reason = (uint32_t)s->exit->reason;
+          if (s->exit->reason == HV_EXIT_REASON_EXCEPTION) {
+            out_exit.syndrome = s->exit->exception.syndrome;
+            out_exit.va = s->exit->exception.virtual_address;
+            out_exit.pa = s->exit->exception.physical_address;
+          }
+        } else {
+          out_exit.status = -1;
+        }
+        break;
+      }
+      case VCPU_OP_GET_REG:
+        op_rc = hv_vcpu_get_reg(s->vcpu, (hv_reg_t)reg, &out_val);
+        break;
+      case VCPU_OP_SET_REG:
+        op_rc = hv_vcpu_set_reg(s->vcpu, (hv_reg_t)reg, val);
+        break;
+      case VCPU_OP_GET_SYS_REG:
+        op_rc = hv_vcpu_get_sys_reg(s->vcpu, (hv_sys_reg_t)reg, &out_val);
+        break;
+      case VCPU_OP_SET_SYS_REG:
+        op_rc = hv_vcpu_set_sys_reg(s->vcpu, (hv_sys_reg_t)reg, val);
+        break;
+      case VCPU_OP_SET_VTIMER_MASK:
+        op_rc = hv_vcpu_set_vtimer_mask(s->vcpu, val != 0);
+        break;
+      case VCPU_OP_GET_REDIST_BASE: {
+        hv_ipa_t addr = 0;
+        op_rc = hv_gic_get_redistributor_base(s->vcpu, &addr);
+        out_val = (uint64_t)addr;
+        break;
+      }
+      case VCPU_OP_DESTROY:
+        op_rc = hv_vcpu_destroy(s->vcpu);
+        pthread_mutex_lock(&s->mu);
+        s->rsp_rc = op_rc;
+        s->op = VCPU_OP_NONE;
+        pthread_cond_signal(&s->rsp_cv);
+        pthread_mutex_unlock(&s->mu);
+        return NULL;
+      default:
+        break;
+    }
+
+    pthread_mutex_lock(&s->mu);
+    s->rsp_rc = op_rc;
+    s->rsp_val = out_val;
+    s->rsp_exit = out_exit;
+    s->op = VCPU_OP_NONE;
+    pthread_cond_signal(&s->rsp_cv);
+  }
+}
+
+static hv_return_t pinned_call(vcpu_slot *s, vcpu_op_kind op, uint32_t reg, uint64_t val,
+                               uint64_t *out_val, vhv_exit *out_exit) {
+  pthread_mutex_lock(&s->mu);
+  s->arg_reg = reg;
+  s->arg_val = val;
+  s->op = op;
+  pthread_cond_signal(&s->req_cv);
+  while (s->op != VCPU_OP_NONE) {
+    pthread_cond_wait(&s->rsp_cv, &s->mu);
+  }
+  hv_return_t rc = s->rsp_rc;
+  if (out_val) *out_val = s->rsp_val;
+  if (out_exit) *out_exit = s->rsp_exit;
+  pthread_mutex_unlock(&s->mu);
+  return rc;
+}
+
 int64_t vhv_vcpu_create(void) {
+  pthread_mutex_lock(&g_vcpu_alloc_mu);
   int slot = -1;
   for (int i = 0; i < MAX_VCPUS; i++) {
-    if (!g_vcpu[i].used) { slot = i; break; }
+    if (!g_vcpu[i].used) {
+      slot = i;
+      g_vcpu[i].used = 1;
+      break;
+    }
   }
+  pthread_mutex_unlock(&g_vcpu_alloc_mu);
   if (slot < 0) {
     snprintf(g_err, sizeof(g_err), "vhv_vcpu_create: vcpu table full");
     return 0;
@@ -596,20 +732,85 @@ int64_t vhv_vcpu_create(void) {
   hv_vcpu_exit_t *exit_info = NULL;
   hv_return_t rc = hv_vcpu_create(&vcpu, &exit_info, NULL);
   if (rc != HV_SUCCESS) {
+    pthread_mutex_lock(&g_vcpu_alloc_mu);
+    g_vcpu[slot].used = 0;
+    pthread_mutex_unlock(&g_vcpu_alloc_mu);
     set_err("hv_vcpu_create", rc);
     return 0;
   }
-  g_vcpu[slot].used = 1;
+  g_vcpu[slot].pinned = 0;
   g_vcpu[slot].vcpu = vcpu;
   g_vcpu[slot].exit = exit_info;
+  return (int64_t)(slot + 1);
+}
+
+int64_t vhv_vcpu_create_pinned(void) {
+  pthread_mutex_lock(&g_vcpu_alloc_mu);
+  int slot = -1;
+  for (int i = 0; i < MAX_VCPUS; i++) {
+    if (!g_vcpu[i].used) {
+      slot = i;
+      memset(&g_vcpu[i], 0, sizeof(g_vcpu[i]));
+      g_vcpu[i].used = 1;
+      g_vcpu[i].pinned = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_vcpu_alloc_mu);
+  if (slot < 0) {
+    snprintf(g_err, sizeof(g_err), "vhv_vcpu_create_pinned: vcpu table full");
+    return 0;
+  }
+  vcpu_slot *s = &g_vcpu[slot];
+  pthread_mutex_init(&s->mu, NULL);
+  pthread_cond_init(&s->req_cv, NULL);
+  pthread_cond_init(&s->rsp_cv, NULL);
+  if (pthread_create(&s->thread, NULL, pinned_vcpu_thread, s) != 0) {
+    pthread_cond_destroy(&s->rsp_cv);
+    pthread_cond_destroy(&s->req_cv);
+    pthread_mutex_destroy(&s->mu);
+    pthread_mutex_lock(&g_vcpu_alloc_mu);
+    s->used = 0;
+    pthread_mutex_unlock(&g_vcpu_alloc_mu);
+    snprintf(g_err, sizeof(g_err), "pthread_create failed");
+    return 0;
+  }
+  pthread_mutex_lock(&s->mu);
+  while (!s->init_done) {
+    pthread_cond_wait(&s->rsp_cv, &s->mu);
+  }
+  hv_return_t rc = s->init_rc;
+  pthread_mutex_unlock(&s->mu);
+  if (rc != HV_SUCCESS) {
+    pthread_join(s->thread, NULL);
+    pthread_cond_destroy(&s->rsp_cv);
+    pthread_cond_destroy(&s->req_cv);
+    pthread_mutex_destroy(&s->mu);
+    pthread_mutex_lock(&g_vcpu_alloc_mu);
+    s->used = 0;
+    pthread_mutex_unlock(&g_vcpu_alloc_mu);
+    set_err("hv_vcpu_create", rc);
+    return 0;
+  }
   return (int64_t)(slot + 1);
 }
 
 int64_t vhv_vcpu_destroy(int64_t handle) {
   vcpu_slot *s = get_vcpu(handle);
   if (!s) return -1;
-  hv_return_t rc = hv_vcpu_destroy(s->vcpu);
+  hv_return_t rc;
+  if (s->pinned) {
+    rc = pinned_call(s, VCPU_OP_DESTROY, 0, 0, NULL, NULL);
+    pthread_join(s->thread, NULL);
+    pthread_cond_destroy(&s->rsp_cv);
+    pthread_cond_destroy(&s->req_cv);
+    pthread_mutex_destroy(&s->mu);
+  } else {
+    rc = hv_vcpu_destroy(s->vcpu);
+  }
+  pthread_mutex_lock(&g_vcpu_alloc_mu);
   memset(s, 0, sizeof(*s));
+  pthread_mutex_unlock(&g_vcpu_alloc_mu);
   if (rc != HV_SUCCESS) {
     set_err("hv_vcpu_destroy", rc);
     return -1;
@@ -624,6 +825,14 @@ vhv_exit vhv_vcpu_run(int64_t handle) {
   if (!s) {
     snprintf(g_err, sizeof(g_err), "vhv_vcpu_run: invalid handle");
     out.status = -1;
+    return out;
+  }
+  if (s->pinned) {
+    hv_return_t rc = pinned_call(s, VCPU_OP_RUN, 0, 0, NULL, &out);
+    if (rc != HV_SUCCESS) {
+      set_err("hv_vcpu_run", rc);
+      out.status = -1;
+    }
     return out;
   }
   hv_return_t rc = hv_vcpu_run(s->vcpu);
@@ -658,7 +867,8 @@ uint64_t vhv_vcpu_get_reg(int64_t handle, uint32_t reg) {
   vcpu_slot *s = get_vcpu(handle);
   if (!s) return 0;
   uint64_t val = 0;
-  hv_return_t rc = hv_vcpu_get_reg(s->vcpu, (hv_reg_t)reg, &val);
+  hv_return_t rc = s->pinned ? pinned_call(s, VCPU_OP_GET_REG, reg, 0, &val, NULL)
+                             : hv_vcpu_get_reg(s->vcpu, (hv_reg_t)reg, &val);
   if (rc != HV_SUCCESS) {
     set_err("hv_vcpu_get_reg", rc);
     return 0;
@@ -669,7 +879,8 @@ uint64_t vhv_vcpu_get_reg(int64_t handle, uint32_t reg) {
 int64_t vhv_vcpu_set_reg(int64_t handle, uint32_t reg, uint64_t val) {
   vcpu_slot *s = get_vcpu(handle);
   if (!s) return -1;
-  hv_return_t rc = hv_vcpu_set_reg(s->vcpu, (hv_reg_t)reg, val);
+  hv_return_t rc = s->pinned ? pinned_call(s, VCPU_OP_SET_REG, reg, val, NULL, NULL)
+                             : hv_vcpu_set_reg(s->vcpu, (hv_reg_t)reg, val);
   if (rc != HV_SUCCESS) {
     set_err("hv_vcpu_set_reg", rc);
     return -1;
@@ -681,7 +892,8 @@ uint64_t vhv_vcpu_get_sys_reg(int64_t handle, uint32_t sys_reg) {
   vcpu_slot *s = get_vcpu(handle);
   if (!s) return 0;
   uint64_t val = 0;
-  hv_return_t rc = hv_vcpu_get_sys_reg(s->vcpu, (hv_sys_reg_t)sys_reg, &val);
+  hv_return_t rc = s->pinned ? pinned_call(s, VCPU_OP_GET_SYS_REG, sys_reg, 0, &val, NULL)
+                             : hv_vcpu_get_sys_reg(s->vcpu, (hv_sys_reg_t)sys_reg, &val);
   if (rc != HV_SUCCESS) {
     set_err("hv_vcpu_get_sys_reg", rc);
     return 0;
@@ -692,7 +904,8 @@ uint64_t vhv_vcpu_get_sys_reg(int64_t handle, uint32_t sys_reg) {
 int64_t vhv_vcpu_set_sys_reg(int64_t handle, uint32_t sys_reg, uint64_t val) {
   vcpu_slot *s = get_vcpu(handle);
   if (!s) return -1;
-  hv_return_t rc = hv_vcpu_set_sys_reg(s->vcpu, (hv_sys_reg_t)sys_reg, val);
+  hv_return_t rc = s->pinned ? pinned_call(s, VCPU_OP_SET_SYS_REG, sys_reg, val, NULL, NULL)
+                             : hv_vcpu_set_sys_reg(s->vcpu, (hv_sys_reg_t)sys_reg, val);
   if (rc != HV_SUCCESS) {
     set_err("hv_vcpu_set_sys_reg", rc);
     return -1;
@@ -703,7 +916,8 @@ int64_t vhv_vcpu_set_sys_reg(int64_t handle, uint32_t sys_reg, uint64_t val) {
 int64_t vhv_vcpu_set_vtimer_mask(int64_t handle, int64_t masked) {
   vcpu_slot *s = get_vcpu(handle);
   if (!s) return -1;
-  hv_return_t rc = hv_vcpu_set_vtimer_mask(s->vcpu, masked != 0);
+  hv_return_t rc = s->pinned ? pinned_call(s, VCPU_OP_SET_VTIMER_MASK, 0, masked ? 1 : 0, NULL, NULL)
+                             : hv_vcpu_set_vtimer_mask(s->vcpu, masked != 0);
   if (rc != HV_SUCCESS) {
     set_err("hv_vcpu_set_vtimer_mask", rc);
     return -1;
@@ -714,11 +928,18 @@ int64_t vhv_vcpu_set_vtimer_mask(int64_t handle, int64_t masked) {
 uint64_t vhv_vcpu_get_redist_base(int64_t handle) {
   vcpu_slot *s = get_vcpu(handle);
   if (!s) return 0;
-  hv_ipa_t addr = 0;
-  hv_return_t rc = hv_gic_get_redistributor_base(s->vcpu, &addr);
+  uint64_t val = 0;
+  hv_return_t rc;
+  if (s->pinned) {
+    rc = pinned_call(s, VCPU_OP_GET_REDIST_BASE, 0, 0, &val, NULL);
+  } else {
+    hv_ipa_t addr = 0;
+    rc = hv_gic_get_redistributor_base(s->vcpu, &addr);
+    val = (uint64_t)addr;
+  }
   if (rc != HV_SUCCESS) {
     set_err("hv_gic_get_redistributor_base", rc);
     return 0;
   }
-  return (uint64_t)addr;
+  return val;
 }

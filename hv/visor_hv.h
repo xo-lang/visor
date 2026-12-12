@@ -88,8 +88,10 @@ int64_t vhv_disk_write(int64_t handle, uint64_t offset, const unsigned char *dat
 int64_t vhv_disk_flush(int64_t handle);
 
 // vCPU lifecycle (handles are 1-based; 0 = failure).
-// Must be called from the OS thread that owns the vCPU.
+// vhv_vcpu_create binds to the calling OS thread; vhv_vcpu_create_pinned spawns
+// a dedicated owning pthread so any Xo M:N worker task can safely drive the vCPU.
 int64_t vhv_vcpu_create(void);
+int64_t vhv_vcpu_create_pinned(void);
 int64_t vhv_vcpu_destroy(int64_t handle);
 vhv_exit vhv_vcpu_run(int64_t handle);
 int64_t vhv_vcpu_exit_one(int64_t handle);

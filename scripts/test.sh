@@ -12,8 +12,9 @@ echo "==> Build visor (darwin/arm64) + visor-agent (windows/arm64)"
 ./scripts/build.sh
 file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
 
-echo "==> EL1 Hypervisor.framework probe"
+echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON probe"
 ./bin/visor probe
+./bin/visor smp-probe
 
 if command -v dtc >/dev/null 2>&1; then
   echo "==> Validate FDT with dtc"

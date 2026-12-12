@@ -35,17 +35,25 @@ test "ldst instruction fallback decoder" {
   expect(!d2.has_writeback)
 }
 
-test "psci basic functions" {
-  match handle_psci(PSCI_VERSION, 0) {
+test "psci basic and smp cpu_on functions" {
+  match handle_psci(PSCI_VERSION, 0, 0, 0, 4) {
     Continue(ret) => expect(ret == 0x00010000)
-    Shutdown | Reboot => expect(false)
+    CpuOn(_, _, _) | CpuOff | Shutdown | Reboot => expect(false)
   }
-  match handle_psci(PSCI_SYSTEM_OFF, 0) {
+  match handle_psci(PSCI_SYSTEM_OFF, 0, 0, 0, 4) {
     Shutdown => expect(true)
-    Continue(_) | Reboot => expect(false)
+    Continue(_) | CpuOn(_, _, _) | CpuOff | Reboot => expect(false)
   }
-  match handle_psci(PSCI_FEATURES, PSCI_SYSTEM_OFF) {
+  match handle_psci(PSCI_FEATURES, PSCI_CPU_ON_64, 0, 0, 4) {
     Continue(ret) => expect(ret == 0)
-    Shutdown | Reboot => expect(false)
+    CpuOn(_, _, _) | CpuOff | Shutdown | Reboot => expect(false)
+  }
+  match handle_psci(PSCI_CPU_ON_64, 1, 0x40001000, 0xdeadbeef, 4) {
+    CpuOn(target_mpidr, entry_addr, context_id) => {
+      expect(target_mpidr == 1)
+      expect(entry_addr == 0x40001000)
+      expect(context_id == 0xdeadbeef)
+    }
+    Continue(_) | CpuOff | Shutdown | Reboot => expect(false)
   }
 }

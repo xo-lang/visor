@@ -35,9 +35,11 @@ For each item, record:
    - *Need:* Clean, low-overhead interop between Xo and `hv/` (`Hypervisor.framework`), `ui/` (`NSWindow`/`NSEvent` callbacks), and `tpm/` (`libtpms` state callbacks).
    - *What to measure:* Ergonomics of passing C function pointers / user-context pointers across `use c` boundaries and pinning OS threads (vCPU threads must stay bound 1:1 to their creating `pthread` for `hv_vcpu_run`!).
 
-3. **OS-thread pinning for vCPUs (`Watchlist`):**
-   - *Need:* Apple's `Hypervisor.framework` strictly requires `hv_vcpu_run` to be called on the **same OS thread** that called `hv_vcpu_create` (migrating a task across Xo's M:N worker pool threads will fail!).
-   - *What to measure:* Whether Xo needs a `task.lock_os_thread()` / dedicated OS thread primitive (like Go's `runtime.LockOSThread`), or if vCPU threads should be spawned in the `hv/` C shim until Xo supports pinned OS threads.
+3. **OS-thread pinning for vCPUs (`Observed 2026-12-12`):**
+   - *Area:* Stdlib (`std/task`) / Runtime
+   - *Symptom / Need:* `Hypervisor.framework` requires `hv_vcpu_create` and `hv_vcpu_run` to run on the same OS thread, and macOS `AppKit` requires OS thread 0. Xo `0.60.0` `std/task` has no `lock_os_thread()` primitive yet.
+   - *Current Workaround:* `hv/visor_hv.c` provides `vhv_vcpu_create_pinned()`, which owns a dedicated `pthread` per vCPU and marshals calls safely from any Xo M:N `scope` task.
+   - *Proposed Xo Improvement:* Add `task.lock_os_thread()` (or a pinned-thread task option) so VMM/GUI loops can bind directly without a C `pthread` mailbox.
 
 4. **Packed binary structs & bitfields (`Watchlist`):**
    - *Need:* Clean construction and parsing of ACPI tables, PCIe config space headers, VirtIO split/packed ring descriptors, xHCI TRBs, and ARM64 ESR_EL2 syndrome bitfields.
