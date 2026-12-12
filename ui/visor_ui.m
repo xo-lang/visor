@@ -26,6 +26,26 @@ static int64_t g_tex_w = 0;
 static int64_t g_tex_h = 0;
 static int64_t g_tex_bgra = 1;
 
+#define VUI_EV_CAP 256
+static vui_event g_evs[VUI_EV_CAP];
+static int g_ev_head = 0;
+static int g_ev_tail = 0;
+
+static void push_ev(vui_event e) {
+  int next = (g_ev_tail + 1) % VUI_EV_CAP;
+  if (next == g_ev_head) return; // drop on overflow
+  g_evs[g_ev_tail] = e;
+  g_ev_tail = next;
+}
+
+vui_event vui_next_event(void) {
+  vui_event empty = {0, 0, 0, 0, 0};
+  if (g_ev_head == g_ev_tail) return empty;
+  vui_event e = g_evs[g_ev_head];
+  g_ev_head = (g_ev_head + 1) % VUI_EV_CAP;
+  return e;
+}
+
 int64_t vui_init(const char *title, int64_t width, int64_t height) {
   @autoreleasepool {
     [NSApplication sharedApplication];
@@ -126,6 +146,30 @@ int64_t vui_poll(void) {
                                     untilDate:[NSDate distantPast]
                                        inMode:NSDefaultRunLoopMode
                                       dequeue:YES]) != nil) {
+      NSEventType t = ev.type;
+      if (t == NSEventTypeKeyDown || t == NSEventTypeKeyUp) {
+        vui_event e = {1, (int32_t)ev.keyCode, t == NSEventTypeKeyDown ? 1 : 0, 0, 0};
+        push_ev(e);
+        continue; // don't trigger macOS system beep on unhandled keyDown
+      } else if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged ||
+                 t == NSEventTypeRightMouseDragged) {
+        NSPoint p = ev.locationInWindow;
+        NSSize sz = g_window.contentView.bounds.size;
+        if (sz.width > 0 && sz.height > 0) {
+          int32_t nx = (int32_t)((p.x / sz.width) * 32767.0);
+          int32_t ny = (int32_t)(((sz.height - p.y) / sz.height) * 32767.0);
+          if (nx < 0) nx = 0; if (nx > 32767) nx = 32767;
+          if (ny < 0) ny = 0; if (ny > 32767) ny = 32767;
+          vui_event e = {2, 0, 0, nx, ny};
+          push_ev(e);
+        }
+      } else if (t == NSEventTypeLeftMouseDown || t == NSEventTypeLeftMouseUp ||
+                 t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) {
+        int32_t btn = (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) ? 1 : 0;
+        int32_t down = (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown) ? 1 : 0;
+        vui_event e = {3, btn, down, 0, 0};
+        push_ev(e);
+      }
       [NSApp sendEvent:ev];
     }
     [NSApp updateWindows];

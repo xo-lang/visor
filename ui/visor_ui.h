@@ -14,9 +14,24 @@ int64_t vui_init(const char *title, int64_t width, int64_t height);
 int64_t vui_present(const unsigned char *pixels, int64_t n,
                     int64_t width, int64_t height, int64_t is_bgra);
 
+// Input event captured from AppKit NSEvent queue.
+// kind: 0 = none, 1 = key (code=macOS keycode, value=1 down / 0 up),
+//       2 = pointer move (x, y in 0..32767 normalized window coords),
+//       3 = mouse button (code=0 left / 1 right, value=1 down / 0 up).
+typedef struct vui_event {
+  int32_t kind;
+  int32_t code;
+  int32_t value;
+  int32_t x;
+  int32_t y;
+} vui_event;
+
 // Pumps pending AppKit events without blocking. Returns 1 while window is open,
 // 0 if the user closed the window.
 int64_t vui_poll(void);
+
+// Pops the next captured keyboard/mouse event (kind == 0 when queue is empty).
+vui_event vui_next_event(void);
 
 // Closes the window and releases Metal resources.
 void vui_close(void);

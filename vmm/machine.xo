@@ -39,6 +39,18 @@ fn (m: HvGuestMem) write_u32(ipa: UInt64, val: UInt32) -> Bool uses ffi {
   }
 }
 
+struct HvPageReclaimer {
+  ram: hv.MemRegion
+}
+
+fn (r: HvPageReclaimer) reclaim_range(gpa: UInt64, len: UInt64) -> Bool uses ffi {
+  if gpa < r.ram.ipa || gpa + len > r.ram.ipa + r.ram.size { return false }
+  match r.ram.madvise_dontneed(gpa - r.ram.ipa, len) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
 struct HvScsiBackends {
   cdrom: hv.FileDisk?
   virtio_iso: hv.FileDisk?
@@ -257,6 +269,22 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
     os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh})")
   }
+
+  // Always attach memory balloon (00:04.0), keyboard (00:05.0), tablet (00:06.0),
+  // and vsock (00:07.0) so Windows guests & visor-agent discover them automatically.
+  pcie.add_virtio_pci(4, virtio.VIRTIO_ID_BALLOON, 0x00ff00)
+  pcie.add_virtio_pci(5, virtio.VIRTIO_ID_INPUT, 0x090000)
+  pcie.add_virtio_pci(6, virtio.VIRTIO_ID_INPUT, 0x098000)
+  pcie.add_virtio_pci(7, virtio.VIRTIO_ID_VSOCK, 0x078000)
+  let reclaimer = HvPageReclaimer{ram: ram}
+  var balloon = virtio.virtio_balloon_new(4)
+  var balloon_irq_high = false
+  var kbd = virtio.virtio_input_new(5, "Visor Keyboard", false)
+  var kbd_irq_high = false
+  var tablet = virtio.virtio_input_new(6, "Visor Tablet", true)
+  var tablet_irq_high = false
+  var vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
+  var vsock_irq_high = false
   if ucfg.gui {
     ui.init("Visor — ARM64", gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
   }
@@ -278,6 +306,41 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       if !ui.poll() {
         os.stdio.eprintln("\nvisor: window closed by user after ${exits} exits")
         break
+      }
+      // Forward macOS keyboard/pointer events into VirtIO-Input queues.
+      while true {
+        let ev = ui.next_event()
+        if ev.kind == ui.EV_NONE { break }
+        if ev.kind == ui.EV_KEY {
+          kbd.push_event(virtio.EV_KEY, UInt16(ev.code & 0xffff), UInt32(ev.value))
+          kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+          let _ = kbd.flush_events(gmem)
+          let lvl = kbd.transport.irq_level()
+          if lvl != kbd_irq_high {
+            kbd_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(kbd.pci_slot), lvl).ignore_err("kbd irq")
+          }
+        } else if ev.kind == ui.EV_POINTER_MOVE {
+          tablet.push_event(virtio.EV_ABS, virtio.ABS_X, UInt32(ev.x))
+          tablet.push_event(virtio.EV_ABS, virtio.ABS_Y, UInt32(ev.y))
+          tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+          let _ = tablet.flush_events(gmem)
+          let lvl = tablet.transport.irq_level()
+          if lvl != tablet_irq_high {
+            tablet_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(tablet.pci_slot), lvl).ignore_err("tablet irq")
+          }
+        } else if ev.kind == ui.EV_MOUSE_BTN {
+          let btn = if ev.code == 1 { virtio.BTN_RIGHT } else { virtio.BTN_LEFT }
+          tablet.push_event(virtio.EV_KEY, btn, UInt32(ev.value))
+          tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+          let _ = tablet.flush_events(gmem)
+          let lvl = tablet.transport.irq_level()
+          if lvl != tablet_irq_high {
+            tablet_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(tablet.pci_slot), lvl).ignore_err("tablet irq")
+          }
+        }
       }
     }
     if ucfg.timeout_ms > 0 && (exits & 1023) == 0 {
@@ -474,6 +537,34 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                   scsi_irq_high = lvl
                   hv.gic_set_spi(board.pcie_slot_irq(scsi.pci_slot), lvl).ignore_err("scsi irq")
                 }
+              } else if hit.slot == balloon.pci_slot && hit.bar_idx == 0 {
+                let _ = balloon.mmio_write(hit.offset, wval, gmem, reclaimer)
+                let lvl = balloon.transport.irq_level()
+                if lvl != balloon_irq_high {
+                  balloon_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(balloon.pci_slot), lvl).ignore_err("balloon irq")
+                }
+              } else if hit.slot == kbd.pci_slot && hit.bar_idx == 0 {
+                let _ = kbd.mmio_write(hit.offset, wval, gmem)
+                let lvl = kbd.transport.irq_level()
+                if lvl != kbd_irq_high {
+                  kbd_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(kbd.pci_slot), lvl).ignore_err("kbd irq")
+                }
+              } else if hit.slot == tablet.pci_slot && hit.bar_idx == 0 {
+                let _ = tablet.mmio_write(hit.offset, wval, gmem)
+                let lvl = tablet.transport.irq_level()
+                if lvl != tablet_irq_high {
+                  tablet_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(tablet.pci_slot), lvl).ignore_err("tablet irq")
+                }
+              } else if hit.slot == vsock.pci_slot && hit.bar_idx == 0 {
+                let _ = vsock.mmio_write(hit.offset, wval, gmem)
+                let lvl = vsock.transport.irq_level()
+                if lvl != vsock_irq_high {
+                  vsock_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(vsock.pci_slot), lvl).ignore_err("vsock irq")
+                }
               }
             }
             None => {}
@@ -527,6 +618,34 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                 if lvl != scsi_irq_high {
                   scsi_irq_high = lvl
                   hv.gic_set_spi(board.pcie_slot_irq(scsi.pci_slot), lvl).ignore_err("scsi irq")
+                }
+              } else if hit.slot == balloon.pci_slot && hit.bar_idx == 0 {
+                rval = balloon.mmio_read(hit.offset)
+                let lvl = balloon.transport.irq_level()
+                if lvl != balloon_irq_high {
+                  balloon_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(balloon.pci_slot), lvl).ignore_err("balloon irq")
+                }
+              } else if hit.slot == kbd.pci_slot && hit.bar_idx == 0 {
+                rval = kbd.mmio_read(hit.offset, da.size)
+                let lvl = kbd.transport.irq_level()
+                if lvl != kbd_irq_high {
+                  kbd_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(kbd.pci_slot), lvl).ignore_err("kbd irq")
+                }
+              } else if hit.slot == tablet.pci_slot && hit.bar_idx == 0 {
+                rval = tablet.mmio_read(hit.offset, da.size)
+                let lvl = tablet.transport.irq_level()
+                if lvl != tablet_irq_high {
+                  tablet_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(tablet.pci_slot), lvl).ignore_err("tablet irq")
+                }
+              } else if hit.slot == vsock.pci_slot && hit.bar_idx == 0 {
+                rval = vsock.mmio_read(hit.offset, da.size)
+                let lvl = vsock.transport.irq_level()
+                if lvl != vsock_irq_high {
+                  vsock_irq_high = lvl
+                  hv.gic_set_spi(board.pcie_slot_irq(vsock.pci_slot), lvl).ignore_err("vsock irq")
                 }
               } else {
                 rval = 0

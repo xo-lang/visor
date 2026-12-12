@@ -26,8 +26,26 @@ pub fn present(pixels: Bytes, width: Int, height: Int, is_bgra: Bool) -> () ! Ui
   Ok(())
 }
 
+pub const EV_NONE: Int = 0
+pub const EV_KEY: Int = 1
+pub const EV_POINTER_MOVE: Int = 2
+pub const EV_MOUSE_BTN: Int = 3
+
+pub struct UiEvent {
+  pub kind: Int
+  pub code: Int
+  pub value: Int
+  pub x: Int
+  pub y: Int
+}
+
 pub fn poll() -> Bool uses ffi {
   raw.vui_poll() != 0
+}
+
+pub fn next_event() -> UiEvent uses ffi {
+  let e = raw.vui_next_event()
+  UiEvent{kind: Int(e.kind), code: Int(e.code), value: Int(e.value), x: Int(e.x), y: Int(e.y)}
 }
 
 pub fn close() uses ffi {

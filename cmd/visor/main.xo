@@ -238,6 +238,22 @@ fn main(os: Os) ! {
       run_smp_probe(os)?
       return Ok(())
     }
+    "create-disk" => {
+      if args.len() < 3 {
+        os.stdio.eprintln("usage: visor create-disk PATH SIZE_GB")
+        os.proc.exit(2)
+      }
+      let path = args[1]
+      let gb = parse_int_or(args[2], 0)
+      if gb <= 0 {
+        os.stdio.eprintln("error: SIZE_GB must be a positive integer")
+        os.proc.exit(2)
+      }
+      let bytes = UInt64(gb) * 1024 * 1024 * 1024
+      hv.disk_create_sparse(path, bytes)?
+      os.stdio.println("created sparse disk ${path} (${gb} GiB)")
+      return Ok(())
+    }
     "fdt" => {
       let dtb = board.build_virt_fdt(board.default_board_config(512))
       os.stdio.write(dtb)?

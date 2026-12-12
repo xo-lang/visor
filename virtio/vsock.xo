@@ -1,0 +1,283 @@
+// Modern VirtIO-VSOCK device (Device ID 19, PCI 0x1053) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.10 (Socket Device).
+// Connects macOS Visor host directly to the Windows 11 ARM64 `visor-agent.exe`
+// using the shared `guest/agent` protocol (CID 2 = host, CID 3 = guest).
+
+pub const VSOCK_CID_HOST: UInt64 = 2
+pub const VSOCK_CID_GUEST: UInt64 = 3
+
+const VSOCK_TYPE_STREAM: UInt16 = 1
+
+pub const VSOCK_OP_REQUEST: UInt16 = 1
+pub const VSOCK_OP_RESPONSE: UInt16 = 2
+pub const VSOCK_OP_RST: UInt16 = 3
+pub const VSOCK_OP_SHUTDOWN: UInt16 = 4
+pub const VSOCK_OP_RW: UInt16 = 5
+pub const VSOCK_OP_CREDIT_UPDATE: UInt16 = 6
+pub const VSOCK_OP_CREDIT_REQUEST: UInt16 = 7
+
+const VSOCK_HDR_LEN: Int = 44
+const VSOCK_BUF_ALLOC: UInt32 = 65536
+
+pub struct VsockPacket {
+  pub src_cid: UInt64
+  pub dst_cid: UInt64
+  pub src_port: UInt32
+  pub dst_port: UInt32
+  pub op: UInt16
+  pub flags: UInt32
+  pub payload: Bytes
+}
+
+pub struct VirtioVsock {
+  pub pci_slot: Int
+  pub guest_cid: UInt64
+  pub transport: VirtioTransport
+  pub config: Bytes
+  pub rx_pending: List[VsockPacket]
+  pub rx_head: Int
+  pub tx_received: List[VsockPacket]
+  pub host_fwd_cnt: UInt32
+}
+
+pub fn virtio_vsock_new(pci_slot: Int, guest_cid: UInt64) -> VirtioVsock {
+  var cfg_b = BytesBuilder.with_capacity(8)
+  cfg_b.write_le(Int(guest_cid & 0xffffffff), 4)
+  cfg_b.write_le(Int((guest_cid >> 32) & 0xffffffff), 4)
+  VirtioVsock{
+    pci_slot: pci_slot,
+    guest_cid: guest_cid,
+    transport: transport_new(0, 3, 64), // queue 0 = rx, queue 1 = tx, queue 2 = event
+    config: cfg_b.freeze(),
+    rx_pending: [],
+    rx_head: 0,
+    tx_received: [],
+    host_fwd_cnt: 0,
+  }
+}
+
+pub fn (var v: VirtioVsock) enqueue_rx(pkt: VsockPacket) {
+  v.rx_pending.push(pkt)
+}
+
+pub fn (var v: VirtioVsock) host_connect(host_port: UInt32, guest_port: UInt32) {
+  v.enqueue_rx(VsockPacket{
+    src_cid: VSOCK_CID_HOST,
+    dst_cid: v.guest_cid,
+    src_port: host_port,
+    dst_port: guest_port,
+    op: VSOCK_OP_REQUEST,
+    flags: 0,
+    payload: "".bytes(),
+  })
+}
+
+pub fn (var v: VirtioVsock) host_send(host_port: UInt32, guest_port: UInt32, data: Bytes) {
+  v.enqueue_rx(VsockPacket{
+    src_cid: VSOCK_CID_HOST,
+    dst_cid: v.guest_cid,
+    src_port: host_port,
+    dst_port: guest_port,
+    op: VSOCK_OP_RW,
+    flags: 0,
+    payload: data,
+  })
+}
+
+pub fn (var v: VirtioVsock) drain_tx() -> List[VsockPacket] {
+  let out = v.tx_received
+  v.tx_received = []
+  out
+}
+
+fn encode_vsock_hdr(pkt: VsockPacket, fwd_cnt: UInt32) -> Bytes {
+  var b = BytesBuilder.with_capacity(VSOCK_HDR_LEN)
+  b.write_le(Int(pkt.src_cid & 0xffffffff), 4)
+  b.write_le(Int((pkt.src_cid >> 32) & 0xffffffff), 4)
+  b.write_le(Int(pkt.dst_cid & 0xffffffff), 4)
+  b.write_le(Int((pkt.dst_cid >> 32) & 0xffffffff), 4)
+  b.write_le(Int(pkt.src_port), 4)
+  b.write_le(Int(pkt.dst_port), 4)
+  b.write_le(pkt.payload.len(), 4)
+  b.write_le(Int(VSOCK_TYPE_STREAM), 2)
+  b.write_le(Int(pkt.op), 2)
+  b.write_le(Int(pkt.flags), 4)
+  b.write_le(Int(VSOCK_BUF_ALLOC), 4)
+  b.write_le(Int(fwd_cnt), 4)
+  b.freeze()
+}
+
+fn vsock_u16(b: Bytes, off: Int) -> UInt16 {
+  UInt16(b[off]) | (UInt16(b[off + 1]) << 8)
+}
+
+fn vsock_u32(b: Bytes, off: Int) -> UInt32 {
+  UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+}
+
+fn vsock_u64(b: Bytes, off: Int) -> UInt64 {
+  UInt64(vsock_u32(b, off)) | (UInt64(vsock_u32(b, off + 4)) << 32)
+}
+
+pub fn (var v: VirtioVsock) flush_rx(mem: GuestMem) -> Bool uses ffi {
+  if v.rx_head >= v.rx_pending.len() { return false }
+  var q = v.transport.queues[0]
+  var delivered = false
+
+  while v.rx_head < v.rx_pending.len() {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var descs: List[VringDesc] = []
+        var idx = head
+        var guard = 0
+        while guard < 64 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          descs.push(d)
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+        let pkt = v.rx_pending[v.rx_head]
+        v.rx_head = v.rx_head + 1
+
+        var full = BytesBuilder.with_capacity(VSOCK_HDR_LEN + pkt.payload.len())
+        full.write(encode_vsock_hdr(pkt, v.host_fwd_cnt))
+        if pkt.payload.len() > 0 { full.write(pkt.payload) }
+        let frame = full.freeze()
+
+        var pos = 0
+        for d in descs {
+          if pos >= frame.len() { break }
+          let cap = Int(d.len)
+          let rem = frame.len() - pos
+          let take = if rem < cap { rem } else { cap }
+          let _ = mem.write_bytes(d.addr, frame[pos..(pos + take)])
+          pos = pos + take
+        }
+        q.push_used(mem, head, UInt32(pos))
+        delivered = true
+      }
+    }
+  }
+
+  if v.rx_head >= v.rx_pending.len() {
+    v.rx_pending = []
+    v.rx_head = 0
+  }
+  v.transport.queues[0] = q
+  if delivered { v.transport.raise_irq() }
+  delivered
+}
+
+fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
+  var q = v.transport.queues[1]
+  var completed = false
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var raw_b = BytesBuilder.new()
+        var idx = head
+        var guard = 0
+        while guard < 64 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          if d.len > 0 {
+            raw_b.write(mem.read_bytes(d.addr, Int(d.len)))
+          }
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+        let raw = raw_b.freeze()
+        if raw.len() >= VSOCK_HDR_LEN {
+          let src_cid = vsock_u64(raw, 0)
+          let dst_cid = vsock_u64(raw, 8)
+          let src_port = vsock_u32(raw, 16)
+          let dst_port = vsock_u32(raw, 20)
+          let plen = Int(vsock_u32(raw, 24))
+          let op = vsock_u16(raw, 30)
+          let flags = vsock_u32(raw, 32)
+          let end = if VSOCK_HDR_LEN + plen <= raw.len() { VSOCK_HDR_LEN + plen } else { raw.len() }
+          let payload = if end > VSOCK_HDR_LEN { raw[VSOCK_HDR_LEN..end].clone() } else { "".bytes() }
+
+          if op == VSOCK_OP_RW {
+            v.host_fwd_cnt = v.host_fwd_cnt + UInt32(payload.len())
+            v.tx_received.push(VsockPacket{
+              src_cid: src_cid,
+              dst_cid: dst_cid,
+              src_port: src_port,
+              dst_port: dst_port,
+              op: op,
+              flags: flags,
+              payload: payload,
+            })
+          } else if op == VSOCK_OP_CREDIT_REQUEST {
+            v.enqueue_rx(VsockPacket{
+              src_cid: VSOCK_CID_HOST,
+              dst_cid: v.guest_cid,
+              src_port: dst_port,
+              dst_port: src_port,
+              op: VSOCK_OP_CREDIT_UPDATE,
+              flags: 0,
+              payload: "".bytes(),
+            })
+          } else if op == VSOCK_OP_REQUEST {
+            // Auto-accept guest connections to host listener ports.
+            v.enqueue_rx(VsockPacket{
+              src_cid: VSOCK_CID_HOST,
+              dst_cid: v.guest_cid,
+              src_port: dst_port,
+              dst_port: src_port,
+              op: VSOCK_OP_RESPONSE,
+              flags: 0,
+              payload: "".bytes(),
+            })
+          } else {
+            v.tx_received.push(VsockPacket{
+              src_cid: src_cid,
+              dst_cid: dst_cid,
+              src_port: src_port,
+              dst_port: dst_port,
+              op: op,
+              flags: flags,
+              payload: payload,
+            })
+          }
+        }
+        q.push_used(mem, head, 0)
+        completed = true
+      }
+    }
+  }
+
+  v.transport.queues[1] = q
+  if completed { v.transport.raise_irq() }
+  let _ = v.flush_rx(mem)
+  completed
+}
+
+pub fn (var v: VirtioVsock) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > v.config.len() { return 0 }
+    var res: UInt64 = 0
+    for i in 0..width {
+      res = res | (UInt64(v.config[off + i]) << UInt64(i * 8))
+    }
+    return res
+  }
+  v.transport.read_common_or_isr(bar_off)
+}
+
+pub fn (var v: VirtioVsock) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem) -> Bool uses ffi {
+  match v.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 { return v.flush_rx(mem) }
+      if qidx == 1 { return v.process_tx(mem) }
+      false
+    }
+    None => false
+  }
+}

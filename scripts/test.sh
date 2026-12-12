@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs Visor unit tests, EL1 Hypervisor.framework probe, FDT dtc check, and
-# (if EDK2 ARM64 UEFI firmware is installed) an end-to-end UEFI shell + PSCI shutdown test.
+# Runs Visor unit tests, darwin/arm64 + windows/arm64 builds, EL1 + 2-vCPU SMP probes,
+# sparse disk creation, FDT dtc validation, and end-to-end EDK2 UEFI boot verification.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -15,6 +15,12 @@ file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
 echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON probe"
 ./bin/visor probe
 ./bin/visor smp-probe
+
+echo "==> Sparse disk creation test (64 GiB)"
+mkdir -p work
+rm -f work/sparse64.img
+./bin/visor create-disk work/sparse64.img 64
+rm -f work/sparse64.img
 
 if command -v dtc >/dev/null 2>&1; then
   echo "==> Validate FDT with dtc"
@@ -34,22 +40,24 @@ if [ -f /opt/homebrew/share/qemu/edk2-aarch64-code.fd ]; then
 fi
 
 if [ -n "$FW" ]; then
-  echo "==> End-to-end EDK2 ARM64 UEFI + VirtIO-BLK FAT disk -> Shell> type fs0:\\HELLO.TXT -> PSCI SYSTEM_OFF"
-  mkdir -p work/fat_src
+  echo "==> End-to-end EDK2 ARM64 UEFI + ACPI 2.0 + VirtIO-BLK + VirtIO-SCSI CD-ROM + VirtIO-GPU 2D"
+  mkdir -p work/fat_src work/cd_src
   printf "Hello from VirtIO-BLK FAT disk inside Visor!\r\n" > work/fat_src/HELLO.TXT
-  rm -f work/test-fat.img work/test-fat.img.cdr
+  printf "Hello from VirtIO-SCSI UDF CD-ROM inside Visor!\r\n" > work/cd_src/CDROM.TXT
+  rm -f work/test-fat.img work/test-fat.img.cdr work/test-cd.iso work/uefi-screen.png
   hdiutil create -size 4m -fs MS-DOS -volname VISORTEST -srcfolder work/fat_src -format UDTO -o work/test-fat.img >/dev/null 2>&1
   mv work/test-fat.img.cdr work/test-fat.img
+  hdiutil makehybrid -udf -iso -joliet -default-volume-name VISORCD -o work/test-cd.iso work/cd_src >/dev/null 2>&1
 
-  rm -f work/uefi-screen.png
-  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 15000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rreset -s\r')" 2>&1)
+  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 15000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rreset -s\r')" 2>&1)
   echo "$OUT" | grep -q "UEFI Interactive Shell"
   echo "$OUT" | grep -qE "ACPI 2\.0 Table[[:space:]]+00000000[1-9A-Fa-f]"
   echo "$OUT" | grep -q "Hello from VirtIO-BLK FAT disk inside Visor!"
+  echo "$OUT" | grep -q "Hello from VirtIO-SCSI UDF CD-ROM inside Visor!"
   echo "$OUT" | grep -q "PSCI SYSTEM_OFF"
   echo "$OUT" | grep -q "saved screenshot work/uefi-screen.png"
   test -s work/uefi-screen.png
-  echo "UEFI boot + ACPI 2.0 + VirtIO-BLK FAT + VirtIO-GPU 2D PNG + PSCI shutdown OK"
+  echo "UEFI boot + ACPI 2.0 + VirtIO-BLK + VirtIO-SCSI CD-ROM + VirtIO-GPU PNG + PSCI OK"
 else
   echo "==> Skipping EDK2 UEFI boot test (edk2-aarch64-code.fd not found)"
 fi

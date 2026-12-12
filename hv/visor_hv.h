@@ -86,6 +86,7 @@ uint64_t vhv_disk_size(int64_t handle);
 vhv_bytes vhv_disk_read(int64_t handle, uint64_t offset, int64_t n);
 int64_t vhv_disk_write(int64_t handle, uint64_t offset, const unsigned char *data, int64_t n);
 int64_t vhv_disk_flush(int64_t handle);
+int64_t vhv_disk_create_sparse(uint64_t size_bytes, const char *path);
 
 // vCPU lifecycle (handles are 1-based; 0 = failure).
 // vhv_vcpu_create binds to the calling OS thread; vhv_vcpu_create_pinned spawns

@@ -279,6 +279,13 @@ pub fn (d: FileDisk) flush() -> Bool uses ffi {
   raw.vhv_disk_flush(d.handle) == 0
 }
 
+pub fn disk_create_sparse(path: Str, size_bytes: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_disk_create_sparse(size_bytes, path) != 0 {
+    return Err(last_err("vhv_disk_create_sparse failed"))
+  }
+  Ok(())
+}
+
 pub fn vcpu_create() -> Vcpu ! HvErr uses ffi {
   let h = raw.vhv_vcpu_create()
   if h <= 0 { return Err(last_err("hv_vcpu_create failed")) }
