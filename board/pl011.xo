@@ -30,7 +30,7 @@ const INT_TX: UInt32 = 0x20
 pub struct Pl011 {
   rx: List[UInt8]
   rx_head: Int
-  tx: BytesBuilder
+  tx: List[UInt8]
   rsr: UInt32
   ilpr: UInt32
   ibrd: UInt32
@@ -47,7 +47,7 @@ pub fn pl011_new() -> Pl011 {
   Pl011{
     rx: [],
     rx_head: 0,
-    tx: BytesBuilder.new(),
+    tx: [],
     rsr: 0,
     ilpr: 0,
     ibrd: 0,
@@ -72,9 +72,10 @@ pub fn (u: Pl011) irq_level() -> Bool {
 
 pub fn (var u: Pl011) drain_tx() -> Bytes {
   if u.tx.len() == 0 { return "".bytes() }
-  let out = u.tx.freeze()
-  u.tx = BytesBuilder.new()
-  out
+  var b = BytesBuilder.with_capacity(u.tx.len())
+  b.write_list(u.tx, 0, u.tx.len())
+  u.tx = []
+  b.freeze()
 }
 
 pub fn (var u: Pl011) read(offset: UInt64) -> UInt32 {
@@ -124,7 +125,7 @@ pub fn (var u: Pl011) read(offset: UInt64) -> UInt32 {
 pub fn (var u: Pl011) write(offset: UInt64, val: UInt32) {
   match offset {
     0x000 => {
-      u.tx.write_byte(UInt8(val & 0xff))
+      u.tx.push(UInt8(val & 0xff))
       u.ris = u.ris | INT_TX
     }
     0x004 => { u.rsr = 0 }

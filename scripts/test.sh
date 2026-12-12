@@ -49,7 +49,8 @@ if [ -n "$FW" ]; then
   mv work/test-fat.img.cdr work/test-fat.img
   hdiutil makehybrid -udf -iso -joliet -default-volume-name VISORCD -o work/test-cd.iso work/cd_src >/dev/null 2>&1
 
-  OUT=$(./bin/visor uefi --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 15000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rreset -s\r')" 2>&1)
+  OUT=$(./bin/visor uefi --cpus 4 --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 25000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rreset -s\r')" 2>&1)
+  echo "$OUT" | grep -q "CPUs=4"
   echo "$OUT" | grep -q "UEFI Interactive Shell"
   echo "$OUT" | grep -qE "ACPI 2\.0 Table[[:space:]]+00000000[1-9A-Fa-f]"
   echo "$OUT" | grep -q "Hello from VirtIO-BLK FAT disk inside Visor!"

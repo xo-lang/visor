@@ -67,6 +67,18 @@ test "pflash cfi query write and erase" {
   pf.write(0x100, 4, 0xd0)
   pf.write(0, 4, 0xff)
   expect(pf.read(0x100, 4) == 0xffffffff)
+
+  // CFI buffered write (0xe8): read XSR ready (0x00800080), write N-1, write N words, confirm 0xd0
+  pf.write(0x200, 4, 0x00e800e8)
+  expect(pf.read(0x200, 4) == 0x00800080)
+  pf.write(0x200, 4, 0x00010001) // count - 1 = 1 -> 2 words
+  pf.write(0x200, 4, 0xdeadbeef)
+  pf.write(0x204, 4, 0xcafebabe)
+  pf.write(0x200, 4, 0x00d000d0)
+  expect(pf.read(0x200, 4) == 0x00800080)
+  pf.write(0, 4, 0x00ff00ff)
+  expect(pf.read(0x200, 4) == 0xdeadbeef)
+  expect(pf.read(0x204, 4) == 0xcafebabe)
 }
 
 test "pcie ecam enumeration bar sizing and mmio lookup" {
