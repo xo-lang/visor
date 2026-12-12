@@ -1,0 +1,41 @@
+// ARM PSCI 1.0 & SMCCC 1.1 handler in pure Xo.
+
+pub const SMCCC_VERSION: UInt64 = 0x80000000
+pub const SMCCC_ARCH_FEATURES: UInt64 = 0x80000001
+pub const PSCI_VERSION: UInt64 = 0x84000000
+pub const PSCI_CPU_OFF: UInt64 = 0x84000002
+pub const PSCI_CPU_ON_64: UInt64 = 0xc4000003
+pub const PSCI_AFFINITY_INFO_64: UInt64 = 0xc4000004
+pub const PSCI_SYSTEM_OFF: UInt64 = 0x84000008
+pub const PSCI_SYSTEM_RESET: UInt64 = 0x84000009
+pub const PSCI_FEATURES: UInt64 = 0x8400000a
+
+pub const PSCI_RET_SUCCESS: UInt64 = 0
+pub const PSCI_RET_NOT_SUPPORTED: UInt64 = 0xffffffffffffffff // -1
+pub const PSCI_RET_INVALID_PARAMS: UInt64 = 0xfffffffffffffffe // -2
+
+pub enum PsciAction {
+  Continue(ret: UInt64)
+  Shutdown
+  Reboot
+}
+
+pub fn handle_psci(fn_id: UInt64, arg1: UInt64) -> PsciAction {
+  match fn_id {
+    0x80000000 => PsciAction.Continue(ret: 0x00010001) // SMCCC 1.1
+    0x80000001 => PsciAction.Continue(ret: PSCI_RET_NOT_SUPPORTED)
+    0x84000000 => PsciAction.Continue(ret: 0x00010000) // PSCI 1.0
+    0x84000008 => PsciAction.Shutdown
+    0x84000009 => PsciAction.Reboot
+    0x8400000a => {
+      // PSCI_FEATURES
+      let supported = arg1 == PSCI_VERSION || arg1 == PSCI_SYSTEM_OFF || arg1 == PSCI_SYSTEM_RESET || arg1 == PSCI_AFFINITY_INFO_64 || arg1 == PSCI_FEATURES
+      if supported { PsciAction.Continue(ret: PSCI_RET_SUCCESS) } else { PsciAction.Continue(ret: PSCI_RET_NOT_SUPPORTED) }
+    }
+    0xc4000004 => {
+      // AFFINITY_INFO: CPU 0 is ON (0), others OFF (1)
+      if arg1 == 0 { PsciAction.Continue(ret: 0) } else { PsciAction.Continue(ret: 1) }
+    }
+    _ => PsciAction.Continue(ret: PSCI_RET_NOT_SUPPORTED)
+  }
+}

@@ -1,0 +1,142 @@
+// ARM PrimeCell PL011 UART emulation in pure Xo.
+// Register map: ARM DDI 0183G (PL011 Technical Reference Manual).
+
+pub const PL011_SIZE: UInt64 = 0x1000
+pub const PL011_SPI_INTID: UInt32 = 33 // SPI 1
+
+const UARTDR: UInt64 = 0x000
+const UARTRSR: UInt64 = 0x004
+const UARTFR: UInt64 = 0x018
+const UARTILPR: UInt64 = 0x020
+const UARTIBRD: UInt64 = 0x024
+const UARTFBRD: UInt64 = 0x028
+const UARTLCR_H: UInt64 = 0x02c
+const UARTCR: UInt64 = 0x030
+const UARTIFLS: UInt64 = 0x034
+const UARTIMSC: UInt64 = 0x038
+const UARTRIS: UInt64 = 0x03c
+const UARTMIS: UInt64 = 0x040
+const UARTICR: UInt64 = 0x044
+const UARTDMACR: UInt64 = 0x048
+
+// Flag register bits.
+const FR_RXFE: UInt32 = 0x10 // Receive FIFO empty
+const FR_TXFE: UInt32 = 0x80 // Transmit FIFO empty
+
+// Interrupt bits.
+const INT_RX: UInt32 = 0x10
+const INT_TX: UInt32 = 0x20
+
+pub struct Pl011 {
+  rx: List[UInt8]
+  rx_head: Int
+  tx: BytesBuilder
+  rsr: UInt32
+  ilpr: UInt32
+  ibrd: UInt32
+  fbrd: UInt32
+  lcr_h: UInt32
+  cr: UInt32
+  ifls: UInt32
+  imsc: UInt32
+  ris: UInt32
+  dmacr: UInt32
+}
+
+pub fn pl011_new() -> Pl011 {
+  Pl011{
+    rx: [],
+    rx_head: 0,
+    tx: BytesBuilder.new(),
+    rsr: 0,
+    ilpr: 0,
+    ibrd: 0,
+    fbrd: 0,
+    lcr_h: 0,
+    cr: 0x0300, // TXE | RXE reset default
+    ifls: 0x12,
+    imsc: 0,
+    ris: 0,
+    dmacr: 0,
+  }
+}
+
+pub fn (var u: Pl011) push_rx(b: UInt8) {
+  u.rx.push(b)
+  u.ris = u.ris | INT_RX
+}
+
+pub fn (u: Pl011) irq_level() -> Bool {
+  (u.ris & u.imsc) != 0
+}
+
+pub fn (var u: Pl011) drain_tx() -> Bytes {
+  if u.tx.len() == 0 { return "".bytes() }
+  let out = u.tx.freeze()
+  u.tx = BytesBuilder.new()
+  out
+}
+
+pub fn (var u: Pl011) read(offset: UInt64) -> UInt32 {
+  match offset {
+    0x000 => {
+      if u.rx_head < u.rx.len() {
+        let ch = UInt32(u.rx[u.rx_head])
+        u.rx_head = u.rx_head + 1
+        if u.rx_head >= u.rx.len() {
+          u.rx = []
+          u.rx_head = 0
+          u.ris = u.ris & (0xffffffff ^ INT_RX)
+        }
+        ch
+      } else {
+        0
+      }
+    }
+    0x004 => u.rsr
+    0x018 => {
+      let mut_fr = if u.rx_head >= u.rx.len() { FR_TXFE | FR_RXFE } else { FR_TXFE }
+      mut_fr
+    }
+    0x020 => u.ilpr
+    0x024 => u.ibrd
+    0x028 => u.fbrd
+    0x02c => u.lcr_h
+    0x030 => u.cr
+    0x034 => u.ifls
+    0x038 => u.imsc
+    0x03c => u.ris
+    0x040 => u.ris & u.imsc
+    0x048 => u.dmacr
+    // ARM PrimeCell PL011 Peripheral ID & PrimeCell ID registers
+    0xfe0 => 0x11
+    0xfe4 => 0x10
+    0xfe8 => 0x14
+    0xfec => 0x00
+    0xff0 => 0x0d
+    0xff4 => 0xf0
+    0xff8 => 0x05
+    0xffc => 0xb1
+    _ => 0
+  }
+}
+
+pub fn (var u: Pl011) write(offset: UInt64, val: UInt32) {
+  match offset {
+    0x000 => {
+      u.tx.write_byte(UInt8(val & 0xff))
+      u.ris = u.ris | INT_TX
+    }
+    0x004 => { u.rsr = 0 }
+    0x020 => { u.ilpr = val & 0xff }
+    0x024 => { u.ibrd = val & 0xffff }
+    0x028 => { u.fbrd = val & 0x3f }
+    0x02c => { u.lcr_h = val & 0xff }
+    0x030 => { u.cr = val & 0xffff }
+    0x034 => { u.ifls = val & 0x3f }
+    0x038 => { u.imsc = val & 0x7ff }
+    0x044 => { u.ris = u.ris & (0xffffffff ^ (val & 0x7ff)) }
+    0x048 => { u.dmacr = val & 0x7 }
+    _ => {}
+  }
+}

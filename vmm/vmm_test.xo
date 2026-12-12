@@ -1,0 +1,51 @@
+test "esr data abort decode and sign extend" {
+  // EC=0x24, ISV=1, SAS=2 (4 bytes), SSE=0, SRT=3, SF=0, WNR=1
+  let esr: UInt64 = (UInt64(0x24) << 26) | (UInt64(1) << 24) | (UInt64(2) << 22) | (UInt64(3) << 16) | (UInt64(1) << 6)
+  expect(exception_class(esr) == EC_DATA_ABORT_LOWER)
+  let da = decode_data_abort(esr)
+  expect(da.isv)
+  expect(da.size == 4)
+  expect(!da.sign_ext)
+  expect(da.srt == 3)
+  expect(!da.sf)
+  expect(da.is_write)
+
+  expect(apply_sign_extend(0x80, 1, true) == 0xffffffffffffff80)
+  expect(apply_sign_extend(0x80, 1, false) == 0xffffff80)
+  expect(apply_sign_extend(0x7f, 1, true) == 0x7f)
+}
+
+test "ldst instruction fallback decoder" {
+  // ldrb w0, [x2], #1  -> 0x38401440 (post-index +1, size=1, read, rt=0, rn=2)
+  let d = decode_ldst_insn(0x38401440)
+  expect(d.ok)
+  expect(!d.abort.is_write)
+  expect(d.abort.size == 1)
+  expect(d.abort.srt == 0)
+  expect(d.has_writeback)
+  expect(d.rn == 2)
+  expect(d.wb_delta == 1)
+
+  // str w0, [x1] -> 0xb9000020 (unsigned imm, size=4, write, rt=0, rn=1)
+  let d2 = decode_ldst_insn(0xb9000020)
+  expect(d2.ok)
+  expect(d2.abort.is_write)
+  expect(d2.abort.size == 4)
+  expect(d2.abort.srt == 0)
+  expect(!d2.has_writeback)
+}
+
+test "psci basic functions" {
+  match handle_psci(PSCI_VERSION, 0) {
+    Continue(ret) => expect(ret == 0x00010000)
+    Shutdown | Reboot => expect(false)
+  }
+  match handle_psci(PSCI_SYSTEM_OFF, 0) {
+    Shutdown => expect(true)
+    Continue(_) | Reboot => expect(false)
+  }
+  match handle_psci(PSCI_FEATURES, PSCI_SYSTEM_OFF) {
+    Continue(ret) => expect(ret == 0)
+    Shutdown | Reboot => expect(false)
+  }
+}

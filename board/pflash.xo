@@ -1,0 +1,194 @@
+// Minimal Intel/CFI PFlash01 emulation for UEFI NVRAM flash (Flash 1, 64 MiB).
+// Keeps UEFI variable storage (edk2-arm-vars.fd) clean and writable in memory.
+
+const MODE_READ_ARRAY: Int = 0
+const MODE_READ_STATUS: Int = 1
+const MODE_READ_QUERY: Int = 2
+const MODE_READ_ID: Int = 3
+const MODE_WRITE_SINGLE: Int = 4
+const MODE_BLOCK_ERASE: Int = 5
+const MODE_WRITE_BUF_COUNT: Int = 6
+const MODE_WRITE_BUF_DATA: Int = 7
+const MODE_WRITE_BUF_CONFIRM: Int = 8
+
+const SECTOR_SIZE: Int = 0x40000 // 256 KiB sectors (matches QEMU virt pflash)
+
+pub struct PFlash {
+  pub size: Int
+  data: Bytes
+  mode: Int
+  status: UInt8
+  buf_remaining: Int
+}
+
+pub fn pflash_new(size: Int) -> PFlash {
+  var b = BytesBuilder.with_capacity(size)
+  // Unprogrammed NOR flash reads as 0xFF.
+  var chunk = BytesBuilder.with_capacity(4096)
+  for _ in 0..4096 {
+    chunk.write_byte(0xff)
+  }
+  let ff = chunk.freeze()
+  var left = size
+  while left >= 4096 {
+    b.write(ff)
+    left = left - 4096
+  }
+  for _ in 0..left {
+    b.write_byte(0xff)
+  }
+  PFlash{
+    size: size,
+    data: b.freeze(),
+    mode: MODE_READ_ARRAY,
+    status: 0x80, // Ready
+    buf_remaining: 0,
+  }
+}
+
+pub fn (var p: PFlash) load_initial(bytes: Bytes) {
+  let n = if bytes.len() < p.size { bytes.len() } else { p.size }
+  if n > 0 {
+    p.data.put(0, bytes[0..n])
+  }
+}
+
+fn cfi_query_byte(word_off: Int, size: Int) -> UInt8 {
+  let num_sectors = size / SECTOR_SIZE
+  match word_off {
+    0x10 => 0x51 // 'Q'
+    0x11 => 0x52 // 'R'
+    0x12 => 0x59 // 'Y'
+    0x13 => 0x01 // Primary command set: Intel/Sharp Extended (0x0001)
+    0x14 => 0x00
+    0x15 => 0x31 // Primary extended table offset
+    0x16 => 0x00
+    0x1b => 0x45 // Vcc min
+    0x1c => 0x55 // Vcc max
+    0x27 => {
+      // Device size = 2^n bytes (64 MiB -> 26)
+      var n = 0
+      var s = size
+      while s > 1 {
+        s = s >> 1
+        n = n + 1
+      }
+      UInt8(n)
+    }
+    0x28 => 0x02 // Flash device interface: x16/x32
+    0x29 => 0x00
+    0x2a => 0x0a // Max buffer write bytes = 2^10 = 1024
+    0x2b => 0x00
+    0x2c => 0x01 // Number of erase block regions = 1
+    0x2d => UInt8((num_sectors - 1) & 0xff)
+    0x2e => UInt8(((num_sectors - 1) >> 8) & 0xff)
+    0x2f => UInt8((SECTOR_SIZE / 256) & 0xff)
+    0x30 => UInt8(((SECTOR_SIZE / 256) >> 8) & 0xff)
+    _ => 0x00
+  }
+}
+
+pub fn (p: PFlash) read(offset: UInt64, width: Int) -> UInt64 {
+  let off = Int(offset)
+  if off < 0 || off + width > p.size { return 0 }
+  if p.mode == MODE_READ_ARRAY {
+    var v: UInt64 = 0
+    for i in 0..width {
+      v = v | (UInt64(p.data[off + i]) << UInt64(i * 8))
+    }
+    return v
+  }
+  if p.mode == MODE_READ_STATUS {
+    let s = UInt64(p.status)
+    return s | (s << 16)
+  }
+  if p.mode == MODE_READ_QUERY {
+    // Bank-width=4 (two 16-bit chips interleaved or 32-bit word addressed at offset >> 2).
+    let q = UInt64(cfi_query_byte(off >> 2, p.size))
+    return q | (q << 16)
+  }
+  if p.mode == MODE_READ_ID {
+    let idx = off >> 2
+    let id: UInt64 = if idx == 0 { 0x89 } else if idx == 1 { 0x18 } else { 0 }
+    return id | (id << 16)
+  }
+  0
+}
+
+pub fn (var p: PFlash) write(offset: UInt64, width: Int, val: UInt64) {
+  let off = Int(offset)
+  if off < 0 || off + width > p.size { return }
+  let cmd = Int(val & 0xff)
+
+  if p.mode == MODE_WRITE_SINGLE {
+    for i in 0..width {
+      let b = UInt8((val >> UInt64(i * 8)) & 0xff)
+      // NOR flash write clears bits (AND with existing byte).
+      let cur = p.data[off + i]
+      p.data.put_le(off + i, Int(cur & b), 1)
+    }
+    p.status = 0x80
+    p.mode = MODE_READ_STATUS
+    return
+  }
+
+  if p.mode == MODE_BLOCK_ERASE {
+    if cmd == 0xd0 {
+      let base = (off / SECTOR_SIZE) * SECTOR_SIZE
+      var chunk = BytesBuilder.with_capacity(4096)
+      for _ in 0..4096 { chunk.write_byte(0xff) }
+      let ff = chunk.freeze()
+      var pos = base
+      while pos < base + SECTOR_SIZE && pos + 4096 <= p.size {
+        p.data.put(pos, ff)
+        pos = pos + 4096
+      }
+    }
+    p.status = 0x80
+    p.mode = MODE_READ_STATUS
+    return
+  }
+
+  if p.mode == MODE_WRITE_BUF_COUNT {
+    p.buf_remaining = cmd + 1
+    p.mode = MODE_WRITE_BUF_DATA
+    return
+  }
+
+  if p.mode == MODE_WRITE_BUF_DATA {
+    for i in 0..width {
+      let b = UInt8((val >> UInt64(i * 8)) & 0xff)
+      let cur = p.data[off + i]
+      p.data.put_le(off + i, Int(cur & b), 1)
+    }
+    p.buf_remaining = p.buf_remaining - 1
+    if p.buf_remaining <= 0 {
+      p.mode = MODE_WRITE_BUF_CONFIRM
+    }
+    return
+  }
+
+  if p.mode == MODE_WRITE_BUF_CONFIRM {
+    p.status = 0x80
+    p.mode = MODE_READ_STATUS
+    return
+  }
+
+  match cmd {
+    0xff => { p.mode = MODE_READ_ARRAY }
+    0x70 => { p.mode = MODE_READ_STATUS }
+    0x50 => {
+      p.status = 0x80
+      p.mode = MODE_READ_ARRAY
+    }
+    0x98 => { p.mode = MODE_READ_QUERY }
+    0x90 => { p.mode = MODE_READ_ID }
+    0x10 | 0x40 => { p.mode = MODE_WRITE_SINGLE }
+    0x20 => { p.mode = MODE_BLOCK_ERASE }
+    0xe8 => {
+      p.status = 0x80
+      p.mode = MODE_WRITE_BUF_COUNT
+    }
+    _ => { p.mode = MODE_READ_ARRAY }
+  }
+}

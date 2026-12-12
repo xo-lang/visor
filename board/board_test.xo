@@ -1,0 +1,70 @@
+test "fdt header magic and sizes" {
+  let cfg = default_board_config(256)
+  let dtb = build_virt_fdt(cfg)
+  expect(dtb.len() > 256)
+  // FDT_MAGIC = 0xd00dfeed big-endian
+  expect(dtb[0] == 0xd0)
+  expect(dtb[1] == 0x0d)
+  expect(dtb[2] == 0xfe)
+  expect(dtb[3] == 0xed)
+  // totalsize at offset 4 matches dtb.len()
+  let total = (Int(dtb[4]) << 24) | (Int(dtb[5]) << 16) | (Int(dtb[6]) << 8) | Int(dtb[7])
+  expect(total == dtb.len())
+}
+
+test "pl011 tx rx and primecell ids" {
+  var u = pl011_new()
+  // PrimeCell IDs
+  expect(u.read(0xfe0) == 0x11)
+  expect(u.read(0xff0) == 0x0d)
+  expect(u.read(0xff4) == 0xf0)
+  expect(u.read(0xff8) == 0x05)
+  expect(u.read(0xffc) == 0xb1)
+
+  // TX writes accumulate and drain cleanly
+  u.write(0x000, 0x48) // 'H'
+  u.write(0x000, 0x69) // 'i'
+  expect(u.drain_tx().to_str_lossy() == "Hi")
+  expect(u.drain_tx().len() == 0)
+
+  // RX FIFO and interrupt mask
+  expect((u.read(0x018) & 0x10) != 0) // RXFE set
+  u.write(0x038, 0x10) // enable RX interrupt
+  expect(!u.irq_level())
+  u.push_rx(0x41) // 'A'
+  expect(u.irq_level())
+  expect((u.read(0x018) & 0x10) == 0) // RXFE clear
+  expect(u.read(0x000) == 0x41)
+  expect(!u.irq_level())
+}
+
+test "pl031 rtc read and load" {
+  var r = pl031_new()
+  expect(r.read(0xfe0, 0) == 0x31)
+  expect(r.read(0x000, 1700000000) == 1700000000)
+  r.write(0x008, 1700000100, 1700000000)
+  expect(r.read(0x000, 1700000005) == 1700000105)
+}
+
+test "pflash cfi query write and erase" {
+  var pf = pflash_new(0x80000) // 512 KiB (2 sectors)
+  // Default erased flash is 0xFF
+  expect(pf.read(0, 4) == 0xffffffff)
+  // CFI Query mode returns 'Q', 'R', 'Y'
+  pf.write(0, 4, 0x98)
+  expect((pf.read(0x10 * 4, 4) & 0xff) == 0x51)
+  expect((pf.read(0x11 * 4, 4) & 0xff) == 0x52)
+  expect((pf.read(0x12 * 4, 4) & 0xff) == 0x59)
+  // Back to read array
+  pf.write(0, 4, 0xff)
+  // Single word program
+  pf.write(0x100, 4, 0x40)
+  pf.write(0x100, 4, 0x12345678)
+  pf.write(0, 4, 0xff)
+  expect(pf.read(0x100, 4) == 0x12345678)
+  // Sector erase restores 0xFFFFFFFF
+  pf.write(0x100, 4, 0x20)
+  pf.write(0x100, 4, 0xd0)
+  pf.write(0, 4, 0xff)
+  expect(pf.read(0x100, 4) == 0xffffffff)
+}

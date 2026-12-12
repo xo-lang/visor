@@ -1,0 +1,279 @@
+// Flattened Device Tree (DTB / FDT v17) binary builder in pure Xo.
+// Spec: Devicetree Specification v0.4, Section 5 (Flattened Devicetree Format).
+
+const FDT_MAGIC: Int = 0xd00dfeed
+const FDT_VERSION: Int = 17
+const FDT_LAST_COMP_VERSION: Int = 16
+
+const FDT_BEGIN_NODE: Int = 1
+const FDT_END_NODE: Int = 2
+const FDT_PROP: Int = 3
+const FDT_END: Int = 9
+
+pub struct FdtBuilder {
+  structs: BytesBuilder
+  strings: BytesBuilder
+  str_offsets: Map[Str, Int]
+}
+
+pub fn fdt_new() -> FdtBuilder {
+  FdtBuilder{
+    structs: BytesBuilder.new(),
+    strings: BytesBuilder.new(),
+    str_offsets: {},
+  }
+}
+
+fn align4(var b: BytesBuilder) {
+  while (b.len() & 3) != 0 {
+    b.write_byte(0)
+  }
+}
+
+fn (var f: FdtBuilder) intern_str(name: Str) -> Int {
+  match f.str_offsets.get(name) {
+    Some(off) => off
+    None => {
+      let off = f.strings.len()
+      f.strings.write_str(name)
+      f.strings.write_byte(0)
+      f.str_offsets.put(name, off)
+      off
+    }
+  }
+}
+
+pub fn (var f: FdtBuilder) begin_node(name: Str) {
+  f.structs.write_be(FDT_BEGIN_NODE, 4)
+  f.structs.write_str(name)
+  f.structs.write_byte(0)
+  align4(f.structs)
+}
+
+pub fn (var f: FdtBuilder) end_node() {
+  f.structs.write_be(FDT_END_NODE, 4)
+}
+
+pub fn (var f: FdtBuilder) prop_bytes(name: Str, data: Bytes) {
+  let nameoff = f.intern_str(name)
+  f.structs.write_be(FDT_PROP, 4)
+  f.structs.write_be(data.len(), 4)
+  f.structs.write_be(nameoff, 4)
+  f.structs.write(data)
+  align4(f.structs)
+}
+
+pub fn (var f: FdtBuilder) prop_empty(name: Str) {
+  f.prop_bytes(name, "".bytes())
+}
+
+pub fn (var f: FdtBuilder) prop_str(name: Str, val: Str) {
+  var b = BytesBuilder.new()
+  b.write_str(val)
+  b.write_byte(0)
+  f.prop_bytes(name, b.freeze())
+}
+
+pub fn (var f: FdtBuilder) prop_str_list(name: Str, vals: List[Str]) {
+  var b = BytesBuilder.new()
+  for s in vals {
+    b.write_str(s)
+    b.write_byte(0)
+  }
+  f.prop_bytes(name, b.freeze())
+}
+
+pub fn (var f: FdtBuilder) prop_u32(name: Str, val: UInt32) {
+  var b = BytesBuilder.new()
+  b.write_be(Int(val), 4)
+  f.prop_bytes(name, b.freeze())
+}
+
+pub fn (var f: FdtBuilder) prop_u32_list(name: Str, vals: List[UInt32]) {
+  var b = BytesBuilder.new()
+  for v in vals {
+    b.write_be(Int(v), 4)
+  }
+  f.prop_bytes(name, b.freeze())
+}
+
+pub fn (var f: FdtBuilder) prop_u64_list(name: Str, vals: List[UInt64]) {
+  var b = BytesBuilder.new()
+  for v in vals {
+    // Write high 32 bits then low 32 bits so bit-63 values never overflow Int.
+    b.write_be(Int((v >> 32) & 0xffffffff), 4)
+    b.write_be(Int(v & 0xffffffff), 4)
+  }
+  f.prop_bytes(name, b.freeze())
+}
+
+pub fn (var f: FdtBuilder) finish() -> Bytes {
+  f.structs.write_be(FDT_END, 4)
+  let struct_bytes = f.structs.freeze()
+  let string_bytes = f.strings.freeze()
+
+  // Header is 40 bytes, followed by 8-byte aligned mem_rsvmap (16 zero bytes).
+  let rsv_off = 48
+  let rsv_size = 16
+  let struct_off = rsv_off + rsv_size
+  let string_off = struct_off + struct_bytes.len()
+  let total_size = string_off + string_bytes.len()
+
+  var out = BytesBuilder.with_capacity(total_size)
+  out.write_be(FDT_MAGIC, 4)
+  out.write_be(total_size, 4)
+  out.write_be(struct_off, 4)
+  out.write_be(string_off, 4)
+  out.write_be(rsv_off, 4)
+  out.write_be(FDT_VERSION, 4)
+  out.write_be(FDT_LAST_COMP_VERSION, 4)
+  out.write_be(0, 4) // boot_cpuid_phys
+  out.write_be(string_bytes.len(), 4)
+  out.write_be(struct_bytes.len(), 4)
+  // Pad header 40 -> 48
+  out.write_be(0, 8)
+  // Empty memory reservation block terminator (addr=0, size=0)
+  out.write_be(0, 8)
+  out.write_be(0, 8)
+  out.write(struct_bytes)
+  out.write(string_bytes)
+  out.freeze()
+}
+
+pub struct BoardConfig {
+  pub num_vcpus: Int
+  pub ram_base: UInt64
+  pub ram_size: UInt64
+  pub gicd_base: UInt64
+  pub gicd_size: UInt64
+  pub gicr_base: UInt64
+  pub gicr_size: UInt64
+  pub uart_base: UInt64
+  pub rtc_base: UInt64
+  pub flash0_base: UInt64
+  pub flash0_size: UInt64
+  pub flash1_base: UInt64
+  pub flash1_size: UInt64
+}
+
+pub fn default_board_config(ram_mb: Int) -> BoardConfig {
+  BoardConfig{
+    num_vcpus: 1,
+    ram_base: 0x40000000,
+    ram_size: UInt64(ram_mb) * 1024 * 1024,
+    gicd_base: 0x08000000,
+    gicd_size: 0x00010000,
+    gicr_base: 0x0a000000,
+    gicr_size: 0x02000000,
+    uart_base: 0x09000000,
+    rtc_base: 0x09010000,
+    flash0_base: 0x00000000,
+    flash0_size: 0x04000000,
+    flash1_base: 0x04000000,
+    flash1_size: 0x04000000,
+  }
+}
+
+// Builds the ARM64 virt FDT expected by EDK2 ArmVirtQemu.
+pub fn build_virt_fdt(cfg: BoardConfig) -> Bytes {
+  let phandle_gic: UInt32 = 1
+  let phandle_clk: UInt32 = 2
+
+  var f = fdt_new()
+  f.begin_node("")
+  f.prop_u32("#address-cells", 2)
+  f.prop_u32("#size-cells", 2)
+  f.prop_str("compatible", "linux,dummy-virt")
+  f.prop_u32("interrupt-parent", phandle_gic)
+
+  // /chosen
+  f.begin_node("chosen")
+  f.prop_str("stdout-path", "/pl011@9000000")
+  f.end_node()
+
+  // /memory@40000000
+  f.begin_node("memory@40000000")
+  f.prop_str("device_type", "memory")
+  f.prop_u64_list("reg", [cfg.ram_base, cfg.ram_size])
+  f.end_node()
+
+  // /cpus
+  f.begin_node("cpus")
+  f.prop_u32("#address-cells", 1)
+  f.prop_u32("#size-cells", 0)
+  for i in 0..cfg.num_vcpus {
+    f.begin_node("cpu@${i}")
+    f.prop_str("device_type", "cpu")
+    f.prop_str("compatible", "arm,arm-v8")
+    f.prop_str("enable-method", "psci")
+    f.prop_u32("reg", UInt32(i))
+    f.end_node()
+  }
+  f.end_node()
+
+  // /psci
+  f.begin_node("psci")
+  f.prop_str_list("compatible", ["arm,psci-1.0", "arm,psci-0.2", "arm,psci"])
+  f.prop_str("method", "hvc")
+  f.end_node()
+
+  // /intc@8000000 (GICv3)
+  f.begin_node("intc@8000000")
+  f.prop_str("compatible", "arm,gic-v3")
+  f.prop_u32("#interrupt-cells", 3)
+  f.prop_u32("#address-cells", 2)
+  f.prop_u32("#size-cells", 2)
+  f.prop_empty("interrupt-controller")
+  f.prop_u32("phandle", phandle_gic)
+  f.prop_u64_list("reg", [cfg.gicd_base, cfg.gicd_size, cfg.gicr_base, cfg.gicr_size])
+  f.end_node()
+
+  // /timer (ARMv8 Generic Timer: PPIs 13, 14, 11, 10 -> INTIDs 29, 30, 27, 26)
+  f.begin_node("timer")
+  f.prop_str("compatible", "arm,armv8-timer")
+  f.prop_empty("always-on")
+  f.prop_u32_list("interrupts", [
+    1, 13, 0x04, // Secure EL1 physical timer (INTID 29)
+    1, 14, 0x04, // Non-secure EL1 physical timer (INTID 30)
+    1, 11, 0x04, // Virtual timer (INTID 27)
+    1, 10, 0x04, // Hypervisor timer (INTID 26)
+  ])
+  f.end_node()
+
+  // /apb-pclk (24 MHz fixed clock for PL011 and PL031)
+  f.begin_node("apb-pclk")
+  f.prop_str("compatible", "fixed-clock")
+  f.prop_u32("#clock-cells", 0)
+  f.prop_u32("clock-frequency", 24000000)
+  f.prop_str("clock-output-names", "clk24mhz")
+  f.prop_u32("phandle", phandle_clk)
+  f.end_node()
+
+  // /pl011@9000000 (UART0, SPI 1 = INTID 33)
+  f.begin_node("pl011@9000000")
+  f.prop_str_list("compatible", ["arm,pl011", "arm,primecell"])
+  f.prop_u64_list("reg", [cfg.uart_base, 0x1000])
+  f.prop_u32_list("interrupts", [0, 1, 4])
+  f.prop_u32_list("clocks", [phandle_clk, phandle_clk])
+  f.prop_str_list("clock-names", ["uartclk", "apb_pclk"])
+  f.end_node()
+
+  // /pl031@9010000 (RTC, SPI 2 = INTID 34)
+  f.begin_node("pl031@9010000")
+  f.prop_str_list("compatible", ["arm,pl031", "arm,primecell"])
+  f.prop_u64_list("reg", [cfg.rtc_base, 0x1000])
+  f.prop_u32_list("interrupts", [0, 2, 4])
+  f.prop_u32_list("clocks", [phandle_clk])
+  f.prop_str("clock-names", "apb_pclk")
+  f.end_node()
+
+  // /flash@0 (EDK2 code + NVRAM vars)
+  f.begin_node("flash@0")
+  f.prop_str("compatible", "cfi-flash")
+  f.prop_u64_list("reg", [cfg.flash0_base, cfg.flash0_size, cfg.flash1_base, cfg.flash1_size])
+  f.prop_u32("bank-width", 4)
+  f.end_node()
+
+  f.end_node()
+  f.finish()
+}

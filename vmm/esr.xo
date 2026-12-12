@@ -1,0 +1,131 @@
+// ARM64 ESR_EL2 exception syndrome decoding in pure Xo.
+
+pub const EC_WFX: UInt64 = 0x01
+pub const EC_HVC64: UInt64 = 0x16
+pub const EC_SMC64: UInt64 = 0x17
+pub const EC_SYSREG: UInt64 = 0x18
+pub const EC_DATA_ABORT_LOWER: UInt64 = 0x24
+
+pub struct DataAbort {
+  pub isv: Bool      // Instruction Syndrome Valid
+  pub size: Int      // Access width in bytes (1, 2, 4, or 8)
+  pub sign_ext: Bool // Sign-extend loaded value
+  pub srt: UInt32    // Transfer register 0..30, or 31 (XZR/WZR)
+  pub sf: Bool       // 64-bit register (true) vs 32-bit (false)
+  pub is_write: Bool // Write (true) vs Read (false)
+}
+
+pub fn exception_class(esr: UInt64) -> UInt64 {
+  (esr >> 26) & 0x3f
+}
+
+pub fn decode_data_abort(esr: UInt64) -> DataAbort {
+  let isv = ((esr >> 24) & 1) == 1
+  let sas = Int((esr >> 22) & 3)
+  let size = 1 << sas
+  let sign_ext = ((esr >> 21) & 1) == 1
+  let srt = UInt32((esr >> 16) & 0x1f)
+  let sf = ((esr >> 15) & 1) == 1
+  let is_write = ((esr >> 6) & 1) == 1
+  DataAbort{
+    isv: isv,
+    size: size,
+    sign_ext: sign_ext,
+    srt: srt,
+    sf: sf,
+    is_write: is_write,
+  }
+}
+
+// Sign-extends a loaded MMIO value of `size` bytes (1, 2, or 4) to 64 or 32 bits.
+pub fn apply_sign_extend(val: UInt64, size: Int, sf: Bool) -> UInt64 {
+  let extended: UInt64 = match size {
+    1 => {
+      let b = val & 0xff
+      if (b & 0x80) != 0 { b | 0xffffffffffffff00 } else { b }
+    }
+    2 => {
+      let h = val & 0xffff
+      if (h & 0x8000) != 0 { h | 0xffffffffffff0000 } else { h }
+    }
+    4 => {
+      let w = val & 0xffffffff
+      if (w & 0x80000000) != 0 { w | 0xffffffff00000000 } else { w }
+    }
+    _ => val
+  }
+  if sf { extended } else { extended & 0xffffffff }
+}
+
+// Decodes a single-register ARM64 load/store instruction word when ESR.ISV == 0
+// (e.g. post-index / pre-index writeback instructions used by UEFI memcpy).
+// Returns (DataAbort, writeback_rn_opt, writeback_delta).
+pub struct DecodedInsn {
+  pub ok: Bool
+  pub abort: DataAbort
+  pub has_writeback: Bool
+  pub rn: UInt32
+  pub wb_delta: Int
+}
+
+pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
+  let empty = DecodedInsn{
+    ok: false,
+    abort: DataAbort{isv: false, size: 4, sign_ext: false, srt: 31, sf: false, is_write: false},
+    has_writeback: false,
+    rn: 0,
+    wb_delta: 0,
+  }
+  // Check single-register Load/Store (op0 bits [29:28] == 0b11, bits [27:25] == 0b100, bit 26 == 0).
+  let v = (insn >> 26) & 1
+  let op1 = (insn >> 27) & 7
+  if v != 0 || op1 != 7 {
+    return empty
+  }
+  let size_bits = Int((insn >> 30) & 3)
+  let opc = Int((insn >> 22) & 3)
+  let rt = insn & 0x1f
+  let rn = (insn >> 5) & 0x1f
+  let bit24 = (insn >> 24) & 1
+  let bit21 = (insn >> 21) & 1
+  let subop = (insn >> 10) & 3
+
+  let is_write = opc == 0
+  let sign_ext = opc >= 2
+  let sf = (size_bits == 3) || (opc == 2)
+  let size = 1 << size_bits
+
+  // Unsigned immediate offset (bit24 == 1): no writeback.
+  if bit24 == 1 {
+    return DecodedInsn{
+      ok: true,
+      abort: DataAbort{isv: true, size: size, sign_ext: sign_ext, srt: rt, sf: sf, is_write: is_write},
+      has_writeback: false,
+      rn: rn,
+      wb_delta: 0,
+    }
+  }
+  // Immediate post-index (subop == 1) or pre-index (subop == 3), bit21 == 0.
+  if bit21 == 0 && (subop == 1 || subop == 3) {
+    let raw9 = Int((insn >> 12) & 0x1ff)
+    let imm9 = if (raw9 & 0x100) != 0 { raw9 - 512 } else { raw9 }
+    return DecodedInsn{
+      ok: true,
+      abort: DataAbort{isv: true, size: size, sign_ext: sign_ext, srt: rt, sf: sf, is_write: is_write},
+      has_writeback: true,
+      rn: rn,
+      wb_delta: imm9,
+    }
+  }
+  // Unscaled immediate (subop == 0, bit21 == 0): no writeback.
+  if bit21 == 0 && subop == 0 {
+    return DecodedInsn{
+      ok: true,
+      abort: DataAbort{isv: true, size: size, sign_ext: sign_ext, srt: rt, sf: sf, is_write: is_write},
+      has_writeback: false,
+      rn: rn,
+      wb_delta: 0,
+    }
+  }
+  empty
+}
