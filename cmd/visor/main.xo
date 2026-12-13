@@ -718,7 +718,7 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
 
 fn main(os: Os) ! {
   let args = os.env.args()
-  if args.len() == 0 {
+  if args.len() == 0 || (args.len() == 1 && args[0].starts_with("-psn_")) {
     vmm.run_manager_ui(os, "")?
     return Ok(())
   }

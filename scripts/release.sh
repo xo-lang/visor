@@ -1,0 +1,76 @@
+#!/bin/bash
+# release.sh: build, package, optionally Developer-ID sign + notarize, and optionally
+# publish a Visor release using the same signing env vars as xo-lang/xo.
+#
+# Examples:
+#   ./scripts/release.sh v0.1.0
+#   XO_SIGN_IDENTITY="Developer ID Application: ..." XO_NOTARY_PROFILE="xo-notary" \
+#     ./scripts/release.sh v0.1.0 --sign --notarize --publish
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [ $# -lt 1 ]; then
+  echo "usage: release.sh <vX.Y.Z> [--sign] [--notarize] [--publish]" >&2
+  exit 2
+fi
+
+tag="$1"
+shift
+version="${tag#v}"
+do_sign=0
+do_notarize=0
+do_publish=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sign) do_sign=1; shift ;;
+    --notarize) do_sign=1; do_notarize=1; shift ;;
+    --publish) do_publish=1; shift ;;
+    *) echo "release.sh: unknown flag $1" >&2; exit 2 ;;
+  esac
+done
+
+dist="$root/build/release-$tag"
+rm -rf "$dist"
+mkdir -p "$dist"
+
+"$root/scripts/build.sh"
+"$root/scripts/package-app.sh" --version "$version" --out "$dist"
+
+app="$dist/Visor.app"
+app_zip="$dist/Visor-${tag}-darwin-arm64.zip"
+
+if [ "$do_sign" -eq 1 ]; then
+  if [ "$do_notarize" -eq 1 ]; then
+    "$root/scripts/sign-macos.sh" --notarize --zip "$app_zip" "$app"
+  else
+    "$root/scripts/sign-macos.sh" --zip "$app_zip" "$app"
+  fi
+else
+  ditto -c -k --keepParent "$app" "$app_zip"
+fi
+
+# Also emit a relocatable CLI tarball containing the exact signed binaries from Visor.app.
+cli_stage="$dist/visor-${tag}-darwin-arm64"
+mkdir -p "$cli_stage/bin" "$cli_stage/Frameworks"
+cp -p "$app/Contents/MacOS/visor" "$cli_stage/bin/visor"
+cp -p "$app/Contents/MacOS/visor-ui" "$cli_stage/bin/visor-ui"
+cp -p "$app/Contents/Frameworks/libvisorhv.dylib" "$cli_stage/Frameworks/libvisorhv.dylib"
+cp -p "$app/Contents/Frameworks/libvisorui.dylib" "$cli_stage/Frameworks/libvisorui.dylib"
+if [ -f "$app/Contents/Resources/visor-agent.exe" ]; then
+  cp -p "$app/Contents/Resources/visor-agent.exe" "$cli_stage/bin/visor-agent.exe"
+fi
+cp -p "$root/LICENSE" "$root/README.md" "$root/MANUAL.md" "$cli_stage/"
+
+cli_tar="$dist/visor-${tag}-darwin-arm64.tar.gz"
+tar -C "$dist" -czf "$cli_tar" "visor-${tag}-darwin-arm64"
+
+(cd "$dist" && shasum -a 256 "Visor-${tag}-darwin-arm64.zip" "visor-${tag}-darwin-arm64.tar.gz" > SHA256SUMS)
+cat "$dist/SHA256SUMS"
+
+if [ "$do_publish" -eq 1 ]; then
+  gh release create "$tag" \
+    "$app_zip" "$cli_tar" "$dist/SHA256SUMS" \
+    --title "Visor $tag" \
+    --generate-notes
+fi

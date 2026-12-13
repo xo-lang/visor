@@ -321,10 +321,29 @@ Mouse coordinates use normalized absolute tablet units `0..32767`.
 
 ---
 
-## 11. Testing & Verification
+## 11. Testing, Packaging & Signed Releases
 
 Run the complete test suite (unit tests across all packages, `darwin/arm64` + `windows/arm64` builds, EL1/SMP/snapshot/NAT probes, 64 GiB sparse + APFS CoW disk test, `.visorvm` CLI lifecycle, `dtc` FDT validation, and 4-vCPU EDK2 UEFI end-to-end boot):
 
 ```sh
 ./scripts/test.sh
 ```
+
+### Packaging `Visor.app` & Signed Releases
+
+Build a self-contained, relocatable `build/Visor.app` bundle (with `@executable_path/../Frameworks/libvisor*.dylib` and `com.apple.security.hypervisor`):
+
+```sh
+./scripts/build.sh
+./scripts/package-app.sh --version 0.1.0
+```
+
+Sign, notarize, staple, and publish a release using the same macOS Developer ID & notary credentials as `xo-lang/xo`:
+
+```sh
+XO_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
+XO_NOTARY_PROFILE="your-notary-profile" \
+  ./scripts/release.sh v0.1.0 --sign --notarize --publish
+```
+
+Tagging `v*` on GitHub also triggers `.github/workflows/release.yml`, which automatically signs and notarizes when `XO_SIGN_IDENTITY`, `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` are set as repository/org secrets (and falls back to ad-hoc signing otherwise).
