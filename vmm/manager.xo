@@ -59,7 +59,7 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
     return Err(VmErr.Io(msg: "visor-ui helper not found at ${ui_bin}; run ./scripts/build.sh"))
   }
 
-  let defs = detect_host_defaults(os, lib_dir)
+  let defs_mu = Mutex.new(detect_host_defaults(os, lib_dir))
   let ui_child = os.proc.cmd(ui_bin, ["--manager", lib_dir]).spawn()
     .map_err(fn(e) { VmErr.Io(msg: "spawn ${ui_bin} --manager: ${e.display()}") })?
 
@@ -69,7 +69,8 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
   let ui_done = Atomic.new(false)
 
   // Send initial VM list + host defaults.
-  push_manager_state(ui_child, os, lib_dir, defs, true, "Ready (${lib_dir})")
+  let init_defs = defs_mu.with_read(fn(d) { d })
+  push_manager_state(ui_child, os, lib_dir, init_defs, true, "Ready (${lib_dir})")
 
   // Background status refresher: re-pushes VM list every 1.5s while open so VMs started
   // or closed directly from their window immediately reflect in the sidebar.
@@ -87,12 +88,13 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
       let sig = sb.freeze().to_str_lossy()
       if sig != prev_sig {
         prev_sig = sig
+        let cur_defs = defs_mu.with_read(fn(d) { d })
         ui_mu.with(fn(var _) {
           let resp = ManagerResp{
             ok: true,
             event: "state",
             message: "",
-            defaults: defs,
+            defaults: cur_defs,
             vms: vms,
           }
           ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("poll ui")
@@ -106,6 +108,7 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
       Ok(Some(raw_line)) => {
         let line = raw_line.trim()
         if line == "" { continue }
+        let defs = defs_mu.with_read(fn(d) { d })
         match json.decode_str[ManagerReq](line) {
           Err(e) => {
             ui_mu.with(fn(var _) {
@@ -268,6 +271,40 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
               if req.bundle_dir != "" {
                 os.proc.cmd("/usr/bin/open", ["-R", req.bundle_dir]).run().ignore_err("reveal in Finder")
               }
+            } else if req.action == "pull_firmware" {
+              let _ = os.tasks.spawn_background(fn() uses (fs, proc, clock, env, sync) {
+                match pull_uefi_firmware(os, lib_dir) {
+                  Ok(res) => {
+                    let fresh_defs = detect_host_defaults(os, lib_dir)
+                    defs_mu.with(fn(var d) { d = fresh_defs })
+                    let vms = list_vm_bundles(os.fs, lib_dir)
+                    let resp = ManagerResp{
+                      ok: true,
+                      event: "firmware_pulled",
+                      message: "Downloaded latest UEFI firmware (${res.package_name}) to ${lib_dir}",
+                      defaults: fresh_defs,
+                      vms: vms,
+                    }
+                    ui_mu.with(fn(var _) {
+                      ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write fw pulled")
+                    })
+                  }
+                  Err(e) => {
+                    let cur_defs = defs_mu.with_read(fn(d) { d })
+                    let vms = list_vm_bundles(os.fs, lib_dir)
+                    let resp = ManagerResp{
+                      ok: false,
+                      event: "firmware_pulled",
+                      message: "Firmware download failed: ${e.display()}",
+                      defaults: cur_defs,
+                      vms: vms,
+                    }
+                    ui_mu.with(fn(var _) {
+                      ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write fw err")
+                    })
+                  }
+                }
+              })
             }
           }
         }

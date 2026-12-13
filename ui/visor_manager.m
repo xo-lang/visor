@@ -122,7 +122,9 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 // General tab fields
 @property (nonatomic, strong) NSTextField *nameField;
 @property (nonatomic, strong) NSPopUpButton *presetPopup;
+@property (nonatomic, strong) NSTextField *bootModeLabel;
 @property (nonatomic, strong) NSPopUpButton *bootModePopup;
+@property (nonatomic, strong) NSView *generalLowerSection;
 @property (nonatomic, strong) NSTextField *cpusField;
 @property (nonatomic, strong) NSStepper *cpusStepper;
 @property (nonatomic, strong) NSTextField *ramField;
@@ -132,7 +134,12 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSButton *gpuCheck;
 @property (nonatomic, strong) NSButton *audioCheck;
 
-// Boot & Storage tab fields
+// Boot & Storage tab containers & fields
+@property (nonatomic, strong) NSView *uefiSection;
+@property (nonatomic, strong) NSView *linuxSection;
+@property (nonatomic, strong) NSView *disksSection;
+@property (nonatomic, strong) NSView *virtioRow;
+@property (nonatomic, strong) NSButton *downloadFwBtn;
 @property (nonatomic, strong) NSTextField *fwField;
 @property (nonatomic, strong) NSTextField *varsField;
 @property (nonatomic, strong) NSTextField *kernelField;
@@ -148,13 +155,16 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSTextField *shareTagField;
 @property (nonatomic, strong) NSButton *shareRoCheck;
 @property (nonatomic, strong) NSPopUpButton *netModePopup;
+@property (nonatomic, strong) NSView *netPolicySection;
 @property (nonatomic, strong) NSTextField *netAllowField;
 @property (nonatomic, strong) NSTextField *netDenyField;
 
 // Efficiency & Debug tab fields
 @property (nonatomic, strong) NSTextField *idleFreezeField;
 @property (nonatomic, strong) NSButton *balloonAutoCheck;
+@property (nonatomic, strong) NSView *manualBalloonRow;
 @property (nonatomic, strong) NSTextField *balloonTargetField;
+@property (nonatomic, strong) NSView *diagSection;
 @property (nonatomic, strong) NSButton *traceMmioCheck;
 @property (nonatomic, strong) NSTextField *bundlePathField;
 @end
@@ -218,6 +228,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [fileMenu addItemWithTitle:@"Show in Finder" action:@selector(revealVM:) keyEquivalent:@""];
   [fileMenu addItem:[NSMenuItem separatorItem]];
   [fileMenu addItemWithTitle:@"Refresh Library" action:@selector(refreshLibrary:) keyEquivalent:@"l"];
+  [fileMenu addItemWithTitle:@"Download Latest UEFI Firmware…" action:@selector(downloadFirmware:) keyEquivalent:@""];
   [fileMenu addItemWithTitle:@"Delete VM…" action:@selector(deleteVM:) keyEquivalent:@""];
   fileItem.submenu = fileMenu;
 
@@ -250,12 +261,15 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [v addSubview:make_label(@"OS Preset:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
   self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 220, 26) pullsDown:NO];
   [self.presetPopup addItemsWithTitles:@[@"Windows 11 ARM64", @"Linux (UEFI)", @"Linux (Direct Kernel)"]];
+  self.presetPopup.target = self;
+  self.presetPopup.action = @selector(presetChanged:);
   [v addSubview:self.presetPopup];
   NSButton *applyPresetBtn = make_button(@"Apply Preset Defaults", NSMakeRect(fx + 230, y, 165, 26), self, @selector(applyPresetDefaults:));
   [v addSubview:applyPresetBtn];
   y += rh;
 
-  [v addSubview:make_label(@"Boot Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.bootModeLabel = make_label(@"Boot Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil);
+  [v addSubview:self.bootModeLabel];
   self.bootModePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 220, 26) pullsDown:NO];
   [self.bootModePopup addItemsWithTitles:@[@"UEFI Firmware (uefi)", @"Direct Linux Kernel (linux)"]];
   self.bootModePopup.target = self;
@@ -263,140 +277,165 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [v addSubview:self.bootModePopup];
   y += rh + 8;
 
-  [v addSubview:make_label(@"vCPUs:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.cpusField = make_field(NSMakeRect(fx, y, 70, 24), @"4");
-  [v addSubview:self.cpusField];
-  self.cpusStepper = [[NSStepper alloc] initWithFrame:NSMakeRect(fx + 74, y, 19, 24)];
+  FlippedView *lower = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 260)];
+  CGFloat ly = 0;
+
+  [lower addSubview:make_label(@"vCPUs:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.cpusField = make_field(NSMakeRect(fx, ly, 70, 24), @"4");
+  [lower addSubview:self.cpusField];
+  self.cpusStepper = [[NSStepper alloc] initWithFrame:NSMakeRect(fx + 74, ly, 19, 24)];
   self.cpusStepper.minValue = 1;
   self.cpusStepper.maxValue = 16;
   self.cpusStepper.increment = 1;
   self.cpusStepper.integerValue = 4;
   self.cpusStepper.target = self;
   self.cpusStepper.action = @selector(cpusStepperChanged:);
-  [v addSubview:self.cpusStepper];
-  y += rh;
+  [lower addSubview:self.cpusStepper];
+  ly += rh;
 
-  [v addSubview:make_label(@"Memory (MiB):", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.ramField = make_field(NSMakeRect(fx, y, 100, 24), @"4096");
-  [v addSubview:self.ramField];
+  [lower addSubview:make_label(@"Memory (MiB):", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.ramField = make_field(NSMakeRect(fx, ly, 100, 24), @"4096");
+  [lower addSubview:self.ramField];
   NSArray<NSNumber *> *ramPresets = @[@1024, @2048, @4096, @8192];
   CGFloat rx = fx + 112;
   for (NSNumber *mb in ramPresets) {
-    NSButton *b = make_button([NSString stringWithFormat:@"%@ GiB", @(mb.integerValue / 1024)], NSMakeRect(rx, y - 1, 64, 26), self, @selector(quickRam:));
+    NSButton *b = make_button([NSString stringWithFormat:@"%@ GiB", @(mb.integerValue / 1024)], NSMakeRect(rx, ly - 1, 64, 26), self, @selector(quickRam:));
     b.tag = mb.integerValue;
-    [v addSubview:b];
+    [lower addSubview:b];
     rx += 70;
   }
-  y += rh + 8;
+  ly += rh + 8;
 
-  [v addSubview:make_label(@"Display Size:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.widthField = make_field(NSMakeRect(fx, y, 74, 24), @"1280");
-  [v addSubview:self.widthField];
-  [v addSubview:make_label(@"×", NSMakeRect(fx + 80, y + 3, 16, 20), NO, nil)];
-  self.heightField = make_field(NSMakeRect(fx + 96, y, 74, 24), @"800");
-  [v addSubview:self.heightField];
-  NSButton *r1 = make_button(@"1280×800", NSMakeRect(fx + 180, y - 1, 84, 26), self, @selector(quickRes:));
+  [lower addSubview:make_label(@"Display Size:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.widthField = make_field(NSMakeRect(fx, ly, 74, 24), @"1280");
+  [lower addSubview:self.widthField];
+  [lower addSubview:make_label(@"×", NSMakeRect(fx + 80, ly + 3, 16, 20), NO, nil)];
+  self.heightField = make_field(NSMakeRect(fx + 96, ly, 74, 24), @"800");
+  [lower addSubview:self.heightField];
+  NSButton *r1 = make_button(@"1280×800", NSMakeRect(fx + 180, ly - 1, 84, 26), self, @selector(quickRes:));
   r1.tag = (1280 << 16) | 800;
-  [v addSubview:r1];
-  NSButton *r2 = make_button(@"1440×900", NSMakeRect(fx + 270, y - 1, 84, 26), self, @selector(quickRes:));
+  [lower addSubview:r1];
+  NSButton *r2 = make_button(@"1440×900", NSMakeRect(fx + 270, ly - 1, 84, 26), self, @selector(quickRes:));
   r2.tag = (1440 << 16) | 900;
-  [v addSubview:r2];
-  NSButton *r3 = make_button(@"1920×1080", NSMakeRect(fx + 360, y - 1, 90, 26), self, @selector(quickRes:));
+  [lower addSubview:r2];
+  NSButton *r3 = make_button(@"1920×1080", NSMakeRect(fx + 360, ly - 1, 90, 26), self, @selector(quickRes:));
   r3.tag = (1920 << 16) | 1080;
-  [v addSubview:r3];
-  y += rh + 10;
+  [lower addSubview:r3];
+  ly += rh + 10;
 
-  self.guiCheck = make_checkbox(@"Open native macOS GUI window (--gui)", NSMakeRect(fx, y, 360, 22));
-  [v addSubview:self.guiCheck];
-  y += 28;
-  self.gpuCheck = make_checkbox(@"Enable VirtIO-GPU 2D display (--gpu)", NSMakeRect(fx, y, 360, 22));
-  [v addSubview:self.gpuCheck];
-  y += 28;
-  self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, y, 360, 22));
-  [v addSubview:self.audioCheck];
+  self.guiCheck = make_checkbox(@"Open native macOS GUI window (--gui)", NSMakeRect(fx, ly, 360, 22));
+  [lower addSubview:self.guiCheck];
+  ly += 28;
+  self.gpuCheck = make_checkbox(@"Enable VirtIO-GPU 2D display (--gpu)", NSMakeRect(fx, ly, 360, 22));
+  [lower addSubview:self.gpuCheck];
+  ly += 28;
+  self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, ly, 360, 22));
+  [lower addSubview:self.audioCheck];
+
+  self.generalLowerSection = lower;
+  [v addSubview:lower];
 
   return v;
 }
 
 - (NSView *)buildBootStorageTab {
   FlippedView *v = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, 680, 500)];
-  CGFloat y = 14;
   CGFloat lx = 16, lw = 132, fx = 156, fw = 392, bx = 556, bw = 82, rh = 32;
 
-  [v addSubview:make_label(@"UEFI Boot", NSMakeRect(lx, y, 200, 18), YES, [NSColor secondaryLabelColor])];
-  y += 22;
+  // --- UEFI Boot Section (shown for Windows 11 & Linux UEFI) ---
+  FlippedView *uefi = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 14, 680, 94)];
+  CGFloat uy = 0;
+  [uefi addSubview:make_label(@"UEFI Boot", NSMakeRect(lx, uy, 200, 18), YES, [NSColor secondaryLabelColor])];
+  uy += 22;
 
-  [v addSubview:make_label(@"UEFI Firmware:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.fwField = make_field(NSMakeRect(fx, y, fw, 24), @"/opt/homebrew/share/qemu/edk2-aarch64-code.fd");
-  [v addSubview:self.fwField];
-  NSButton *bFw = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  [uefi addSubview:make_label(@"UEFI Firmware:", NSMakeRect(lx, uy + 3, lw, 20), NO, nil)];
+  self.fwField = make_field(NSMakeRect(fx, uy, fw - 102, 24), @"~/Visor/AAVMF_CODE.ms.fd (click Download… to fetch latest)");
+  [uefi addSubview:self.fwField];
+  self.downloadFwBtn = make_button(@"Download…", NSMakeRect(fx + fw - 96, uy - 1, 96, 26), self, @selector(downloadFirmware:));
+  [uefi addSubview:self.downloadFwBtn];
+  NSButton *bFw = make_button(@"Browse…", NSMakeRect(bx, uy - 1, bw, 26), self, @selector(browseFile:));
   bFw.tag = 1;
-  [v addSubview:bFw];
-  y += rh;
+  [uefi addSubview:bFw];
+  uy += rh;
 
-  [v addSubview:make_label(@"UEFI Vars:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.varsField = make_field(NSMakeRect(fx, y, fw, 24), @"vars.fd (relative to bundle or absolute path)");
-  [v addSubview:self.varsField];
-  NSButton *bVars = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  [uefi addSubview:make_label(@"UEFI Vars:", NSMakeRect(lx, uy + 3, lw, 20), NO, nil)];
+  self.varsField = make_field(NSMakeRect(fx, uy, fw, 24), @"vars.fd (relative to bundle or absolute path)");
+  [uefi addSubview:self.varsField];
+  NSButton *bVars = make_button(@"Browse…", NSMakeRect(bx, uy - 1, bw, 26), self, @selector(browseFile:));
   bVars.tag = 2;
-  [v addSubview:bVars];
-  y += rh + 8;
+  [uefi addSubview:bVars];
+  self.uefiSection = uefi;
+  [v addSubview:uefi];
 
-  [v addSubview:make_label(@"Direct Linux Kernel Boot (no UEFI required)", NSMakeRect(lx, y, 360, 18), YES, [NSColor secondaryLabelColor])];
-  y += 22;
+  // --- Direct Linux Kernel Boot Section (shown only for Linux Direct Kernel) ---
+  FlippedView *lin = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 14, 680, 126)];
+  CGFloat ly = 0;
+  [lin addSubview:make_label(@"Direct Linux Kernel Boot (no UEFI required)", NSMakeRect(lx, ly, 360, 18), YES, [NSColor secondaryLabelColor])];
+  ly += 22;
 
-  [v addSubview:make_label(@"Kernel Image:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.kernelField = make_field(NSMakeRect(fx, y, fw, 24), @"ARM64 Image, Image.gz, or EFI zboot (vmlinuz)");
-  [v addSubview:self.kernelField];
-  NSButton *bKernel = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  [lin addSubview:make_label(@"Kernel Image:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.kernelField = make_field(NSMakeRect(fx, ly, fw, 24), @"ARM64 Image, Image.gz, or EFI zboot (vmlinuz)");
+  [lin addSubview:self.kernelField];
+  NSButton *bKernel = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
   bKernel.tag = 3;
-  [v addSubview:bKernel];
-  y += rh;
+  [lin addSubview:bKernel];
+  ly += rh;
 
-  [v addSubview:make_label(@"Initrd / Initramfs:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.initrdField = make_field(NSMakeRect(fx, y, fw, 24), @"Optional initramfs / initrd path");
-  [v addSubview:self.initrdField];
-  NSButton *bInitrd = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  [lin addSubview:make_label(@"Initrd / Initramfs:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.initrdField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional initramfs / initrd path");
+  [lin addSubview:self.initrdField];
+  NSButton *bInitrd = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
   bInitrd.tag = 4;
-  [v addSubview:bInitrd];
-  y += rh;
+  [lin addSubview:bInitrd];
+  ly += rh;
 
-  [v addSubview:make_label(@"Kernel Cmdline:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.cmdlineField = make_field(NSMakeRect(fx, y, fw + bw + 8, 24), @"console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000");
-  [v addSubview:self.cmdlineField];
-  y += rh + 10;
+  [lin addSubview:make_label(@"Kernel Cmdline:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.cmdlineField = make_field(NSMakeRect(fx, ly, fw + bw + 8, 24), @"console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000");
+  [lin addSubview:self.cmdlineField];
+  self.linuxSection = lin;
+  [v addSubview:lin];
 
-  [v addSubview:make_label(@"Disks & Media", NSMakeRect(lx, y, 200, 18), YES, [NSColor secondaryLabelColor])];
-  y += 22;
+  // --- Disks & Media Section (dynamically repositioned below active boot section) ---
+  FlippedView *disks = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 118, 680, 180)];
+  CGFloat dy = 0;
+  [disks addSubview:make_label(@"Disks & Media", NSMakeRect(lx, dy, 200, 18), YES, [NSColor secondaryLabelColor])];
+  dy += 22;
 
-  [v addSubview:make_label(@"Primary Disk:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.diskField = make_field(NSMakeRect(fx, y, fw - 114, 24), @"disk.img");
-  [v addSubview:self.diskField];
-  NSButton *bCreateDisk = make_button(@"Create Sparse…", NSMakeRect(fx + fw - 108, y - 1, 108, 26), self, @selector(createSparseDisk:));
-  [v addSubview:bCreateDisk];
-  NSButton *bDisk = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  [disks addSubview:make_label(@"Primary Disk:", NSMakeRect(lx, dy + 3, lw, 20), NO, nil)];
+  self.diskField = make_field(NSMakeRect(fx, dy, fw - 114, 24), @"disk.img");
+  [disks addSubview:self.diskField];
+  NSButton *bCreateDisk = make_button(@"Create Sparse…", NSMakeRect(fx + fw - 108, dy - 1, 108, 26), self, @selector(createSparseDisk:));
+  [disks addSubview:bCreateDisk];
+  NSButton *bDisk = make_button(@"Browse…", NSMakeRect(bx, dy - 1, bw, 26), self, @selector(browseFile:));
   bDisk.tag = 5;
-  [v addSubview:bDisk];
-  y += 28;
+  [disks addSubview:bDisk];
+  dy += 28;
 
-  self.diskRoCheck = make_checkbox(@"Mount primary disk read-only (--disk-ro)", NSMakeRect(fx, y, 320, 22));
-  [v addSubview:self.diskRoCheck];
-  y += 28;
+  self.diskRoCheck = make_checkbox(@"Mount primary disk read-only (--disk-ro)", NSMakeRect(fx, dy, 320, 22));
+  [disks addSubview:self.diskRoCheck];
+  dy += 28;
 
-  [v addSubview:make_label(@"CD-ROM ISO:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.cdromField = make_field(NSMakeRect(fx, y, fw, 24), @"Optional installer or live ISO");
-  [v addSubview:self.cdromField];
-  NSButton *bCd = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  [disks addSubview:make_label(@"CD-ROM ISO:", NSMakeRect(lx, dy + 3, lw, 20), NO, nil)];
+  self.cdromField = make_field(NSMakeRect(fx, dy, fw, 24), @"Optional installer or live ISO");
+  [disks addSubview:self.cdromField];
+  NSButton *bCd = make_button(@"Browse…", NSMakeRect(bx, dy - 1, bw, 26), self, @selector(browseFile:));
   bCd.tag = 6;
-  [v addSubview:bCd];
-  y += rh;
+  [disks addSubview:bCd];
+  dy += rh;
 
-  [v addSubview:make_label(@"VirtIO Driver ISO:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.virtioIsoField = make_field(NSMakeRect(fx, y, fw, 24), @"Optional virtio-win ISO for Windows guests");
-  [v addSubview:self.virtioIsoField];
-  NSButton *bVio = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  // VirtIO Driver ISO row (shown only for Windows guests)
+  FlippedView *vrow = [[FlippedView alloc] initWithFrame:NSMakeRect(0, dy, 680, 32)];
+  [vrow addSubview:make_label(@"VirtIO Driver ISO:", NSMakeRect(lx, 3, lw, 20), NO, nil)];
+  self.virtioIsoField = make_field(NSMakeRect(fx, 0, fw, 24), @"Optional virtio-win ISO for Windows guests");
+  [vrow addSubview:self.virtioIsoField];
+  NSButton *bVio = make_button(@"Browse…", NSMakeRect(bx, -1, bw, 26), self, @selector(browseFile:));
   bVio.tag = 7;
-  [v addSubview:bVio];
+  [vrow addSubview:bVio];
+  self.virtioRow = vrow;
+  [disks addSubview:vrow];
+
+  self.disksSection = disks;
+  [v addSubview:disks];
 
   return v;
 }
@@ -429,17 +468,21 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [v addSubview:make_label(@"Network Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
   self.netModePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 200, 26) pullsDown:NO];
   [self.netModePopup addItemsWithTitles:@[@"NAT (Userspace)", @"None (Airgapped)"]];
+  self.netModePopup.target = self;
+  self.netModePopup.action = @selector(netModeChanged:);
   [v addSubview:self.netModePopup];
   y += rh;
 
-  [v addSubview:make_label(@"Allowed Hosts:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.netAllowField = make_field(NSMakeRect(fx, y, fw + bw + 8, 24), @"Optional comma-separated allowlist (e.g. github.com, *.ubuntu.com)");
-  [v addSubview:self.netAllowField];
-  y += rh;
+  FlippedView *netPol = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 74)];
+  [netPol addSubview:make_label(@"Allowed Hosts:", NSMakeRect(lx, 3, lw, 20), NO, nil)];
+  self.netAllowField = make_field(NSMakeRect(fx, 0, fw + bw + 8, 24), @"Optional comma-separated allowlist (e.g. github.com, *.ubuntu.com)");
+  [netPol addSubview:self.netAllowField];
 
-  [v addSubview:make_label(@"Denied Hosts:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.netDenyField = make_field(NSMakeRect(fx, y, fw + bw + 8, 24), @"Optional comma-separated denylist");
-  [v addSubview:self.netDenyField];
+  [netPol addSubview:make_label(@"Denied Hosts:", NSMakeRect(lx, rh + 3, lw, 20), NO, nil)];
+  self.netDenyField = make_field(NSMakeRect(fx, rh, fw + bw + 8, 24), @"Optional comma-separated denylist");
+  [netPol addSubview:self.netDenyField];
+  self.netPolicySection = netPol;
+  [v addSubview:netPol];
 
   return v;
 }
@@ -459,30 +502,39 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   y += rh;
 
   self.balloonAutoCheck = make_checkbox(@"Enable automatic VirtIO-Balloon memory reclamation (--balloon-auto)", NSMakeRect(fx, y, 440, 22));
+  self.balloonAutoCheck.target = self;
+  self.balloonAutoCheck.action = @selector(balloonAutoChanged:);
   [v addSubview:self.balloonAutoCheck];
   y += 30;
 
-  [v addSubview:make_label(@"Manual Balloon (MiB):", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.balloonTargetField = make_field(NSMakeRect(fx, y, 120, 24), @"0");
-  [v addSubview:self.balloonTargetField];
-  [v addSubview:make_label(@"0 = automatic", NSMakeRect(fx + 130, y + 4, 200, 18), NO, [NSColor secondaryLabelColor])];
+  FlippedView *mbRow = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 34)];
+  [mbRow addSubview:make_label(@"Manual Balloon (MiB):", NSMakeRect(lx, 3, lw, 20), NO, nil)];
+  self.balloonTargetField = make_field(NSMakeRect(fx, 0, 120, 24), @"0");
+  [mbRow addSubview:self.balloonTargetField];
+  [mbRow addSubview:make_label(@"0 = disabled", NSMakeRect(fx + 130, 4, 200, 18), NO, [NSColor secondaryLabelColor])];
+  self.manualBalloonRow = mbRow;
+  [v addSubview:mbRow];
   y += rh + 16;
 
-  [v addSubview:make_label(@"Diagnostics & Bundle", NSMakeRect(lx, y, 300, 18), YES, [NSColor secondaryLabelColor])];
-  y += 24;
+  FlippedView *diag = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 120)];
+  CGFloat dy = 0;
+  [diag addSubview:make_label(@"Diagnostics & Bundle", NSMakeRect(lx, dy, 300, 18), YES, [NSColor secondaryLabelColor])];
+  dy += 24;
 
-  self.traceMmioCheck = make_checkbox(@"Trace MMIO exits to stdout (--trace-mmio)", NSMakeRect(fx, y, 360, 22));
-  [v addSubview:self.traceMmioCheck];
-  y += 36;
+  self.traceMmioCheck = make_checkbox(@"Trace MMIO exits to stdout (--trace-mmio)", NSMakeRect(fx, dy, 360, 22));
+  [diag addSubview:self.traceMmioCheck];
+  dy += 36;
 
-  [v addSubview:make_label(@"Bundle Path:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.bundlePathField = make_field(NSMakeRect(fx, y, 450, 24), @"(Unsaved — click Save VM to create in ~/Visor)");
+  [diag addSubview:make_label(@"Bundle Path:", NSMakeRect(lx, dy + 3, lw, 20), NO, nil)];
+  self.bundlePathField = make_field(NSMakeRect(fx, dy, 450, 24), @"(Unsaved — click Save VM to create in ~/Visor)");
   self.bundlePathField.editable = NO;
   self.bundlePathField.drawsBackground = NO;
   self.bundlePathField.bezeled = NO;
   self.bundlePathField.selectable = YES;
   self.bundlePathField.textColor = [NSColor secondaryLabelColor];
-  [v addSubview:self.bundlePathField];
+  [diag addSubview:self.bundlePathField];
+  self.diagSection = diag;
+  [v addSubview:diag];
 
   return v;
 }
@@ -664,12 +716,39 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 }
 
 - (void)updateBootFieldHints {
-  BOOL isLinux = (self.bootModePopup.indexOfSelectedItem == 1);
-  self.fwField.enabled = !isLinux;
-  self.varsField.enabled = !isLinux;
-  self.kernelField.enabled = isLinux;
-  self.initrdField.enabled = isLinux;
-  self.cmdlineField.enabled = isLinux;
+  BOOL isWindows = (self.presetPopup.indexOfSelectedItem == 0);
+  if (isWindows) {
+    [self.bootModePopup selectItemAtIndex:0];
+  }
+  self.bootModeLabel.hidden = isWindows;
+  self.bootModePopup.hidden = isWindows;
+
+  // Reflow General tab rows below Boot Mode cleanly when Boot Mode is hidden.
+  NSRect glf = self.generalLowerSection.frame;
+  glf.origin.y = isWindows ? (16.0 + 32.0 + 32.0 + 8.0) : (16.0 + 32.0 + 32.0 + 32.0 + 8.0);
+  self.generalLowerSection.frame = glf;
+
+  BOOL isLinuxDirect = (!isWindows && self.bootModePopup.indexOfSelectedItem == 1);
+  self.uefiSection.hidden = isLinuxDirect;
+  self.linuxSection.hidden = !isLinuxDirect;
+  self.virtioRow.hidden = !isWindows;
+
+  // Reflow Disks & Media immediately below whichever boot section is visible.
+  CGFloat disksY = isLinuxDirect ? (14.0 + 126.0 + 10.0) : (14.0 + 94.0 + 10.0);
+  NSRect df = self.disksSection.frame;
+  df.origin.y = disksY;
+  self.disksSection.frame = df;
+
+  // Hide network host allow/deny lists when Network Mode is None (Airgapped).
+  BOOL isAirgapped = (self.netModePopup.indexOfSelectedItem == 1);
+  self.netPolicySection.hidden = isAirgapped;
+
+  // Hide manual balloon target when automatic VirtIO-Balloon is enabled.
+  BOOL isBalloonAuto = (self.balloonAutoCheck.state == NSControlStateValueOn);
+  self.manualBalloonRow.hidden = isBalloonAuto;
+  NSRect diagF = self.diagSection.frame;
+  diagF.origin.y = isBalloonAuto ? (16.0 + 24.0 + 34.0 + 30.0 + 16.0) : (16.0 + 24.0 + 34.0 + 30.0 + 34.0 + 16.0);
+  self.diagSection.frame = diagF;
 }
 
 - (void)populateFormFromConfig:(NSDictionary *)cfg bundleDir:(NSString *)bdir {
@@ -884,9 +963,53 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [self loadPresetIntoForm:preset name:curName clearBundle:self.isCreatingNew];
 }
 
+- (void)presetChanged:(id)sender {
+  (void)sender;
+  NSString *uefiFw = json_str(self.hostDefaults, @"uefi_fw", @"");
+  NSString *winFw = json_str(self.hostDefaults, @"win11_fw", uefiFw);
+  NSString *curFw = [self.fwField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  BOOL isDefaultFw = (curFw.length == 0 || [curFw isEqualToString:uefiFw] || [curFw isEqualToString:winFw]);
+
+  if (self.presetPopup.indexOfSelectedItem == 0) {
+    [self.bootModePopup selectItemAtIndex:0];
+    if (isDefaultFw && winFw.length > 0) self.fwField.stringValue = winFw;
+  } else if (self.presetPopup.indexOfSelectedItem == 1) {
+    [self.bootModePopup selectItemAtIndex:0];
+    if (isDefaultFw && uefiFw.length > 0) self.fwField.stringValue = uefiFw;
+  } else if (self.presetPopup.indexOfSelectedItem == 2) {
+    [self.bootModePopup selectItemAtIndex:1];
+  }
+  [self updateBootFieldHints];
+}
+
 - (void)bootModeChanged:(id)sender {
   (void)sender;
+  if (self.presetPopup.indexOfSelectedItem != 0) {
+    if (self.bootModePopup.indexOfSelectedItem == 1) {
+      [self.presetPopup selectItemAtIndex:2];
+    } else {
+      [self.presetPopup selectItemAtIndex:1];
+    }
+  }
   [self updateBootFieldHints];
+}
+
+- (void)netModeChanged:(id)sender {
+  (void)sender;
+  [self updateBootFieldHints];
+}
+
+- (void)balloonAutoChanged:(id)sender {
+  (void)sender;
+  [self updateBootFieldHints];
+}
+
+- (void)downloadFirmware:(id)sender {
+  (void)sender;
+  self.downloadFwBtn.enabled = NO;
+  self.downloadFwBtn.title = @"Downloading…";
+  [self setStatus:@"Downloading latest official ARM64 UEFI Secure Boot firmware (AAVMF)…" isError:NO];
+  [self sendRequest:@{@"action": @"pull_firmware"}];
 }
 
 - (void)cpusStepperChanged:(id)sender {
@@ -1066,6 +1189,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 
 - (void)handleBackendResponse:(NSDictionary *)resp {
   BOOL ok = json_bool(resp, @"ok", YES);
+  NSString *ev = json_str(resp, @"event", @"state");
   NSString *msg = json_str(resp, @"message", @"");
   if ([resp[@"defaults"] isKindOfClass:[NSDictionary class]]) {
     self.hostDefaults = resp[@"defaults"];
@@ -1078,6 +1202,24 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSArray *vms = [resp[@"vms"] isKindOfClass:[NSArray class]] ? resp[@"vms"] : @[];
   self.vms = vms;
   [self setStatus:msg isError:!ok];
+
+  if ([ev isEqualToString:@"firmware_pulled"]) {
+    self.downloadFwBtn.enabled = YES;
+    self.downloadFwBtn.title = @"Download…";
+    if (ok) {
+      BOOL isWindows = (self.presetPopup.indexOfSelectedItem == 0);
+      NSString *fwPath = isWindows
+        ? json_str(self.hostDefaults, @"win11_fw", @"")
+        : json_str(self.hostDefaults, @"uefi_fw", @"");
+      if (fwPath.length > 0) {
+        self.fwField.stringValue = fwPath;
+      }
+      if (self.varsField.stringValue.length == 0) {
+        self.varsField.stringValue = @"vars.fd";
+      }
+    }
+    return;
+  }
 
   BOOL firstLoad = !self.hasLoadedInitialState;
   self.hasLoadedInitialState = YES;

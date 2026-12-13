@@ -23,8 +23,8 @@ Complete guide to building, configuring, and running Windows 11 ARM64 and Linux 
 
 - **Host:** Apple Silicon Mac (`arm64` macOS) with Xcode Command Line Tools (`clang`) and the **Xo** toolchain (`xo`).
 - **UEFI Firmware (for UEFI-booted Linux or Windows):**
-  - Standard ARM64 UEFI (Linux): Homebrew QEMU installs `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` and `/opt/homebrew/share/qemu/edk2-arm-vars.fd` (auto-detected by Visor).
-  - Secure Boot UEFI (Windows 11): Debian `qemu-efi-aarch64` `AAVMF_CODE.ms.fd` (auto-detected if placed in `~/Visor/AAVMF_CODE.ms.fd` or `work/aavmf/usr/share/AAVMF/AAVMF_CODE.ms.fd`).
+  - **One-click / one-command download (recommended):** Run `./bin/visor firmware pull` or click **`Download…`** next to **UEFI Firmware** in the Manager UI (or **File → Download Latest UEFI Firmware…**). Visor automatically downloads the latest official Debian `qemu-efi-aarch64` package and extracts `AAVMF_CODE.ms.fd` (Windows 11 Secure Boot), `AAVMF_VARS.ms.fd`, and `AAVMF_CODE.fd` (standard Linux UEFI) into `~/Visor/` with zero extra tools required.
+  - Standard ARM64 UEFI (Linux) also auto-detects Homebrew QEMU's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` if installed.
   - Direct ARM64 Linux kernel boot requires **no UEFI firmware at all**.
 
 Build all binaries (`bin/visor` signed with `com.apple.security.hypervisor`, `bin/visor-ui`, and `bin/visor-agent.exe`):
@@ -55,11 +55,11 @@ Launch the native AppKit VM Library & Creator window by running Visor with no ar
   - **`Finder`:** Reveals the `.visorvm` bundle folder in macOS Finder.
   - **`Delete`:** Permanently deletes a stopped `.visorvm` bundle (blocked while the VM is running).
   - **`Refresh`:** Rescans `~/Visor/`.
-- **Tabbed Configuration Editor** (1:1 parity with every CLI flag):
-  1. **General:** VM name, OS preset, Boot Mode (`uefi` / `linux`), vCPUs, RAM (MiB + quick GiB presets), display width × height (+ quick resolution presets), and checkboxes for GUI window, VirtIO-GPU, and Audio.
-  2. **Boot & Storage:** UEFI firmware & NVRAM vars, Direct Linux kernel (`Image`, `Image.gz`, EFI `zboot`), initrd, kernel cmdline, primary disk + **`Create Sparse…`** inline APFS sparse disk creator + Read-Only toggle, CD-ROM ISO, and VirtIO Driver ISO.
-  3. **Sharing & Network:** Shared host folder (`VirtIO-FS`), mount tag, Read-Only toggle, network mode (`nat` / `none`), and comma-separated host allow/deny lists.
-  4. **Efficiency & Debug:** Idle auto-freeze timeout (ms), automatic VirtIO-Balloon reclamation, manual balloon target (MiB), MMIO exit tracing, and read-only bundle path.
+- **Tabbed Configuration Editor** (1:1 parity with every CLI flag; irrelevant fields hide automatically based on OS preset, boot mode, network mode, and balloon settings):
+  1. **General:** VM name, OS preset, Boot Mode (`uefi` / `linux` — shown for Linux presets), vCPUs, RAM (MiB + quick GiB presets), display width × height (+ quick resolution presets), and checkboxes for GUI window, VirtIO-GPU, and Audio.
+  2. **Boot & Storage:** Context-aware boot section — **UEFI Boot** (firmware path with **`Download…`** button to fetch the latest official AAVMF Secure Boot firmware on demand, plus NVRAM vars) for Windows 11 and Linux UEFI, or **Direct Linux Kernel Boot** (`Image`, `Image.gz`, EFI `zboot`, initrd, cmdline) for Linux Direct — followed by **Disks & Media** (primary disk + **`Create Sparse…`** inline APFS sparse disk creator + Read-Only toggle, CD-ROM ISO, and Windows-only VirtIO Driver ISO).
+  3. **Sharing & Network:** Shared host folder (`VirtIO-FS`), mount tag, Read-Only toggle, network mode (`nat` / `none`), and comma-separated host allow/deny lists (shown when NAT is enabled).
+  4. **Efficiency & Debug:** Idle auto-freeze timeout (ms), automatic VirtIO-Balloon reclamation, manual balloon target (MiB — shown when automatic balloon is unchecked), MMIO exit tracing, and read-only bundle path.
 
 Keyboard shortcuts in the Manager UI: `⌘N` New Windows 11 VM, `⌘S` Save VM, `⌘R` Start/Stop VM, `⌘D` Clone VM, `⌘L` Refresh Library.
 
@@ -162,6 +162,8 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 | `visor vm clone <SRC> <NEW_NAME> [--dir DIR]` | APFS CoW clone a stopped `.visorvm` bundle. |
 | `visor vm stop <NAME\|BUNDLE> [--dir DIR]` | Gracefully shut down a running VM bundle. |
 | `visor vm delete <NAME\|BUNDLE> [--dir DIR]` | Delete a stopped `.visorvm` bundle. |
+| `visor firmware pull [--dir DIR]` | Download and extract the latest official ARM64 UEFI Secure Boot firmware (`AAVMF_CODE.ms.fd`, `AAVMF_VARS.ms.fd`, `AAVMF_CODE.fd`) into `~/Visor/` (or `--dir`). |
+| `visor firmware status [--dir DIR]` | Show detected UEFI firmware paths for Windows 11 Secure Boot and Linux UEFI. |
 | `visor linux --kernel PATH [flags]` | Direct ARM64 Linux kernel boot (no UEFI, no bundle required). |
 | `visor uefi --fw PATH [flags]` | Direct EDK2 UEFI boot (no bundle required). |
 | `visor create-disk <PATH> <SIZE_GB>` | Create a standalone APFS sparse raw disk image. |
@@ -239,7 +241,7 @@ Download an official ARM64 (`aarch64`) Linux ISO:
 - **Debian ARM64:** [debian.org/distrib](https://www.debian.org/distrib/)
 - **Ubuntu ARM64:** [ubuntu.com/download/server/arm](https://ubuntu.com/download/server/arm)
 
-*(For standard Linux UEFI firmware, install `brew install qemu`, which provides `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` and is auto-detected by Visor.)*
+*(For Linux UEFI firmware, click **`Download…`** next to **UEFI Firmware** in the Manager UI or run `./bin/visor firmware pull` to install `~/Visor/AAVMF_CODE.fd`; Visor also auto-detects Homebrew QEMU's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` if present.)*
 
 ```sh
 ./bin/visor vm create "Ubuntu ARM64" \
@@ -270,13 +272,12 @@ sudo mount -t virtiofs visor /mnt/host
 1. Download the required official media:
    - **Windows 11 ARM64 ISO:** [Microsoft Windows 11 Arm64 Download](https://www.microsoft.com/en-us/software-download/windows11arm64) (multi-edition ISO for Arm-based PCs).
    - **Signed `virtio-win.iso` ARM64 drivers:** Direct stable ISO from Fedora/KVM ([virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso); source & release archive at [virtio-win/virtio-win-pkg-scripts](https://github.com/virtio-win/virtio-win-pkg-scripts)).
-   - **Secure Boot UEFI firmware (`AAVMF_CODE.ms.fd` & `AAVMF_VARS.ms.fd`):** From Debian's [`qemu-efi-aarch64`](https://packages.debian.org/stable/qemu-efi-aarch64) package (`usr/share/AAVMF/AAVMF_CODE.ms.fd` and `AAVMF_VARS.ms.fd`).
-2. Place `AAVMF_CODE.ms.fd` (and optionally `AAVMF_VARS.ms.fd`) in `~/Visor/` (or pick it via **Browse…** in the UI).
-3. In `Visor.app` (or `./bin/visor`), click **`+ New VM ▾` → `Windows 11 ARM64 (UEFI)`**:
+   - **Secure Boot UEFI firmware (`AAVMF_CODE.ms.fd` & `AAVMF_VARS.ms.fd`):** Click **`Download…`** next to **UEFI Firmware** in the Visor Manager UI (or run `./bin/visor firmware pull`) to automatically download and extract the latest official Debian [`qemu-efi-aarch64`](https://packages.debian.org/stable/qemu-efi-aarch64) firmware into `~/Visor/` — no manual `.deb` extraction needed.
+2. In `Visor.app` (or `./bin/visor`), click **`+ New VM ▾` → `Windows 11 ARM64 (UEFI)`**:
    - Set vCPUs (`4`+) and RAM (`4096` or `8192` MiB).
-   - Under **Boot & Storage**, click **`Create Sparse…`** (e.g. `64` GiB), browse to your Windows 11 ISO under **CD-ROM ISO**, and browse to `virtio-win.iso` under **VirtIO Driver ISO**.
+   - Under **Boot & Storage**, verify **UEFI Firmware** points to `~/Visor/AAVMF_CODE.ms.fd` (or click **`Download…`** to fetch/update it), click **`Create Sparse…`** (e.g. `64` GiB), browse to your Windows 11 ISO under **CD-ROM ISO**, and browse to `virtio-win.iso` under **VirtIO Driver ISO**.
    - Click **Create VM**, then **Start VM**.
-4. During Windows Setup, load `viostor` (storage) from the VirtIO CD-ROM; after install, install the remaining signed drivers (`viogpudo`, `netkvm`, `balloon`, `viofs`, `viosock`) for full Retina display, networking, and ballooning. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
+3. During Windows Setup, load `viostor` (storage) from the VirtIO CD-ROM; after install, install the remaining signed drivers (`viogpudo`, `netkvm`, `balloon`, `viofs`, `viosock`) for full Retina display, networking, and ballooning. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
 
 ### Host ↔ Guest Integration (`visor-agent.exe`)
 

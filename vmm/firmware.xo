@@ -1,0 +1,181 @@
+// Official ARM64 UEFI Secure Boot firmware downloader (`visor firmware pull`) in pure Xo.
+// Fetches the latest official Debian `qemu-efi-aarch64` package from deb.debian.org and
+// extracts `AAVMF_CODE.ms.fd`, `AAVMF_VARS.ms.fd` (Microsoft Secure Boot pre-enrolled for
+// Windows 11 ARM64), and `AAVMF_CODE.fd` (standard non-Secure-Boot UEFI for Linux) into
+// `~/Visor/` (or `--dir DIR`) using only built-in macOS `curl`, `/usr/bin/tar`, and `/bin/cp`.
+
+const DEBIAN_EDK2_POOL_URL: Str = "https://deb.debian.org/debian/pool/main/e/edk2/"
+
+pub struct FirmwarePullResult {
+  pub package_name: Str
+  pub code_ms_path: Str
+  pub vars_ms_path: Str
+  pub code_std_path: Str
+}
+
+fn parse_version_key(deb_name: Str) -> (Int, Int, Int, Str) {
+  // Extracts numeric sort tuple from names like `qemu-efi-aarch64_2026.11+ds-1_all.deb`
+  // or `qemu-efi-aarch64_2025.02-8+deb13u1_all.deb`.
+  let prefix = "qemu-efi-aarch64_"
+  let body = if deb_name.starts_with(prefix) { deb_name[prefix.len()..deb_name.len()] } else { deb_name }
+  var nums: List[Int] = []
+  var cur = 0
+  var in_num = false
+  for b in body.bytes() {
+    if b >= 48 && b <= 57 {
+      cur = cur * 10 + Int(b - 48)
+      in_num = true
+    } else if in_num {
+      nums.push(cur)
+      cur = 0
+      in_num = false
+      if nums.len() >= 3 { break }
+    }
+  }
+  if in_num && nums.len() < 3 {
+    nums.push(cur)
+  }
+  let y = if nums.len() >= 1 { nums[0] } else { 0 }
+  let m = if nums.len() >= 2 { nums[1] } else { 0 }
+  let r = if nums.len() >= 3 { nums[2] } else { 0 }
+  (y, m, r, deb_name)
+}
+
+fn version_key_gt(a: (Int, Int, Int, Str), b: (Int, Int, Int, Str)) -> Bool {
+  if a.0 != b.0 { return a.0 > b.0 }
+  if a.1 != b.1 { return a.1 > b.1 }
+  if a.2 != b.2 { return a.2 > b.2 }
+  a.3 > b.3
+}
+
+// Parses the Debian pool HTML index and returns the newest `qemu-efi-aarch64_*_all.deb` filename.
+pub fn select_latest_edk2_deb(html: Str) -> Str? {
+  let needle = "qemu-efi-aarch64_"
+  let suffix = "_all.deb"
+  let b = html.bytes()
+  let nb = needle.bytes()
+  let n = b.len()
+  let m = nb.len()
+
+  var best_name = ""
+  var best_key = (0, 0, 0, "")
+  var i = 0
+  while i + m <= n {
+    var matched = true
+    for j in 0..m {
+      if b[i + j] != nb[j] {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      var end = i + m
+      while end < n && b[end] != 0x22 && b[end] != 0x3c && b[end] != 0x20 && b[end] != 0x0a && b[end] != 0x0d && b[end] != 0x27 {
+        end = end + 1
+      }
+      let cand = html[i..end]
+      if cand.ends_with(suffix) && !cand.contains("/") && !cand.contains("..") {
+        let key = parse_version_key(cand)
+        if best_name == "" || version_key_gt(key, best_key) {
+          best_name = cand
+          best_key = key
+        }
+      }
+      i = end
+    } else {
+      i = i + 1
+    }
+  }
+  if best_name == "" { None } else { Some(best_name) }
+}
+
+// Downloads the latest official Debian `qemu-efi-aarch64` `.deb` and extracts
+// `AAVMF_CODE.ms.fd`, `AAVMF_VARS.ms.fd`, and `AAVMF_CODE.fd` into `target_dir`.
+pub fn pull_uefi_firmware(os: Os, target_dir: Str) -> FirmwarePullResult ! VmErr uses (fs, proc, clock) {
+  os.fs.create_dir_all(target_dir)
+    .map_err(fn(e) { VmErr.Io(msg: "mkdir ${target_dir}: ${e.display()}") })?
+
+  let idx_out = os.proc.cmd("/usr/bin/curl", ["-fsSL", DEBIAN_EDK2_POOL_URL]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "fetch Debian edk2 index: ${e.display()}") })?
+  if idx_out.code != 0 {
+    return Err(VmErr.Io(msg: "failed to fetch ${DEBIAN_EDK2_POOL_URL} (exit ${idx_out.code})"))
+  }
+
+  let deb_name = match select_latest_edk2_deb(idx_out.stdout.to_str_lossy()) {
+    Some(name) => name
+    None => return Err(VmErr.Io(msg: "could not find qemu-efi-aarch64_*_all.deb in Debian pool"))
+  }
+
+  let tmp_dir = "${target_dir}/.fw-pull-${os.proc.pid()}-${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(tmp_dir)
+    .map_err(fn(e) { VmErr.Io(msg: "mkdir ${tmp_dir}: ${e.display()}") })?
+  defer { os.fs.remove_all(tmp_dir).ignore_err("cleanup fw tmp") }
+
+  let deb_url = "${DEBIAN_EDK2_POOL_URL}${deb_name}"
+  let deb_path = "${tmp_dir}/fw.deb"
+  let dl_out = os.proc.cmd("/usr/bin/curl", ["-fsSL", "-o", deb_path, deb_url]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "download ${deb_url}: ${e.display()}") })?
+  if dl_out.code != 0 {
+    return Err(VmErr.Io(msg: "failed to download ${deb_name} (exit ${dl_out.code})"))
+  }
+
+  // Stock macOS `/usr/bin/tar` (bsdtar) natively unpacks `.deb` (ar) and `data.tar.*`.
+  let ar_out = os.proc.cmd("/usr/bin/tar", ["-xf", deb_path, "-C", tmp_dir]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "unpack ${deb_name}: ${e.display()}") })?
+  if ar_out.code != 0 {
+    return Err(VmErr.Io(msg: "failed to unpack ${deb_name}: ${ar_out.stderr.to_str_lossy().trim()}"))
+  }
+
+  var data_tar = ""
+  for cand in ["data.tar.xz", "data.tar.zst", "data.tar.gz", "data.tar.bz2", "data.tar"] {
+    let p = "${tmp_dir}/${cand}"
+    if os.fs.exists(p) ?? _ => false {
+      data_tar = p
+      break
+    }
+  }
+  if data_tar == "" {
+    return Err(VmErr.Io(msg: "no data.tar.* found inside ${deb_name}"))
+  }
+
+  let ext_out = os.proc.cmd("/usr/bin/tar", ["-xf", data_tar, "-C", tmp_dir, "./usr/share/AAVMF/"]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "extract AAVMF firmware: ${e.display()}") })?
+  if ext_out.code != 0 {
+    return Err(VmErr.Io(msg: "failed to extract ./usr/share/AAVMF/ from ${deb_name}"))
+  }
+
+  let src_base = "${tmp_dir}/usr/share/AAVMF"
+  let code_ms_dst = "${target_dir}/AAVMF_CODE.ms.fd"
+  let vars_ms_dst = "${target_dir}/AAVMF_VARS.ms.fd"
+  let code_std_dst = "${target_dir}/AAVMF_CODE.fd"
+
+  // Copy resolving symlinks (`-L`) into atomic temp files, then rename into place.
+  let pairs: List[(Str, Str)] = [
+    ("${src_base}/AAVMF_CODE.ms.fd", code_ms_dst),
+    ("${src_base}/AAVMF_VARS.ms.fd", vars_ms_dst),
+    ("${src_base}/AAVMF_CODE.fd", code_std_dst),
+  ]
+  for pair in pairs {
+    let src = pair.0
+    let dst = pair.1
+    if !(os.fs.exists(src) ?? _ => false) {
+      return Err(VmErr.Io(msg: "missing expected firmware file ${src} in ${deb_name}"))
+    }
+    let tmp_dst = "${dst}.tmp"
+    let cp_out = os.proc.cmd("/bin/cp", ["-L", src, tmp_dst]).output()
+      .map_err(fn(e) { VmErr.Io(msg: "copy ${src}: ${e.display()}") })?
+    if cp_out.code != 0 {
+      os.fs.remove(tmp_dst).ignore_err("cleanup tmp fw")
+      return Err(VmErr.Io(msg: "copy failed for ${src}"))
+    }
+    os.fs.rename(tmp_dst, dst)
+      .map_err(fn(e) { VmErr.Io(msg: "install ${dst}: ${e.display()}") })?
+  }
+
+  Ok(FirmwarePullResult{
+    package_name: deb_name,
+    code_ms_path: code_ms_dst,
+    vars_ms_path: vars_ms_dst,
+    code_std_path: code_std_dst,
+  })
+}

@@ -1,0 +1,26 @@
+// Unit tests for the ARM64 UEFI Secure Boot firmware downloader (`vmm/firmware.xo`).
+
+test "select_latest_edk2_deb picks highest version and rejects unsafe links" {
+  let html = "<html><body>\n" +
+    "<a href=\"qemu-efi-aarch64_2022.11-6+deb12u2_all.deb\">old</a>\n" +
+    "<a href=\"qemu-efi-aarch64_2025.02-8+deb13u1_all.deb\">stable</a>\n" +
+    "<a href=\"qemu-efi-aarch64_2026.11+ds-1_all.deb\">latest</a>\n" +
+    "<a href=\"qemu-efi-aarch64_2026.02+ds-2_all.deb\">earlier2026</a>\n" +
+    "<a href=\"qemu-efi-aarch64_9999.99-1_all.deb.asc\">sig</a>\n" +
+    "<a href=\"qemu-efi-aarch64_9999.99/evil_all.deb\">slash</a>\n" +
+    "<a href=\"qemu-efi-aarch64_9999.99..evil_all.deb\">dotdot</a>\n" +
+    "</body></html>"
+
+  match select_latest_edk2_deb(html) {
+    Some(name) => expect(name == "qemu-efi-aarch64_2026.11+ds-1_all.deb")
+    None => expect(false)
+  }
+}
+
+test "select_latest_edk2_deb returns None when absent" {
+  let html = "<html><body><a href=\"edk2_2026.11.orig.tar.xz\">src</a></body></html>"
+  match select_latest_edk2_deb(html) {
+    Some(_) => expect(false)
+    None => expect(true)
+  }
+}

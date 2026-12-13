@@ -508,12 +508,13 @@ fn parse_share_spec(spec: Str) -> (Str, Str, Bool) {
 }
 
 fn print_usage(os: Os) uses stdio {
-  os.stdio.println("usage: visor [ui | manager | run <VM> | sandbox ... | mcp ... | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
+  os.stdio.println("usage: visor [ui | manager | run <VM> | sandbox ... | mcp ... | firmware ... | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
   os.stdio.println("  (no arguments)          Launch the Visor VM Library UI (stores VMs in ~/Visor/)")
   os.stdio.println("  ui [--dir DIR]          Launch the Visor VM Library UI")
   os.stdio.println("  run <NAME|BUNDLE>       Start a saved .visorvm bundle (multiple VMs may run at once)")
   os.stdio.println("  sandbox [flags] [-- cmd] Run an isolated, airgapped Linux ARM64 microVM sandbox")
   os.stdio.println("  mcp [flags]             Run Visor's policy-pinned stdio MCP server for AI agents")
+  os.stdio.println("  firmware pull [--dir D] Download latest official ARM64 UEFI Secure Boot firmware (AAVMF)")
   os.stdio.println("  linux --kernel PATH     Direct ARM64 Linux kernel boot (Image, Image.gz, or zboot)")
   os.stdio.println("  uefi --fw PATH          Boot ARM64 UEFI firmware (EDK2 / Windows 11 / Linux)")
   os.stdio.println("  vm list|create|clone|stop|delete   Manage saved .visorvm bundles in ~/Visor/")
@@ -1475,6 +1476,36 @@ fn main(os: Os) ! {
     }
     "mcp" => {
       handle_mcp_cmd(os, args)?
+      return Ok(())
+    }
+    "firmware" => {
+      var sub = if args.len() >= 2 { args[1] } else { "status" }
+      var lib_dir = vmm.default_library_dir(os)
+      var j = 2
+      while j < args.len() {
+        if args[j] == "--dir" && j + 1 < args.len() {
+          lib_dir = args[j + 1]; j = j + 2
+        } else {
+          j = j + 1
+        }
+      }
+      if sub == "pull" {
+        os.stdio.eprintln("visor: downloading latest official ARM64 UEFI Secure Boot firmware (AAVMF) into ${lib_dir}...")
+        let res = vmm.pull_uefi_firmware(os, lib_dir)?
+        os.stdio.println("installed ${res.package_name}:")
+        os.stdio.println("  Secure Boot code: ${res.code_ms_path}")
+        os.stdio.println("  Secure Boot vars: ${res.vars_ms_path}")
+        os.stdio.println("  Standard UEFI:    ${res.code_std_path}")
+      } else if sub == "status" {
+        let defs = vmm.detect_host_defaults(os, lib_dir)
+        os.stdio.println("Firmware directory: ${lib_dir}")
+        os.stdio.println("  Windows 11 Secure Boot: " + (if defs.win11_fw != "" { defs.win11_fw } else { "not installed (run: visor firmware pull)" }))
+        os.stdio.println("  Linux UEFI:             " + (if defs.uefi_fw != "" { defs.uefi_fw } else { "not installed (run: visor firmware pull)" }))
+        os.stdio.println("  UEFI Vars template:     " + (if defs.uefi_vars != "" { defs.uefi_vars } else { "not installed (run: visor firmware pull)" }))
+      } else {
+        os.stdio.eprintln("usage: visor firmware <pull | status> [--dir DIR]")
+        os.proc.exit(2)
+      }
       return Ok(())
     }
     "linux" => {

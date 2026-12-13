@@ -76,17 +76,34 @@ pub fn detect_host_defaults(os: Os, lib_dir: Str) -> HostDefaults uses (fs.read,
   var uefi_fw = ""
   var uefi_vars = ""
   var win11_fw = ""
-  let qemu_fw = "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
-  let qemu_vars = "/opt/homebrew/share/qemu/edk2-arm-vars.fd"
-  if os.fs.exists(qemu_fw) ?? _ => false {
-    uefi_fw = qemu_fw
-  }
-  if os.fs.exists(qemu_vars) ?? _ => false {
-    uefi_vars = qemu_vars
-  }
-  let ms_candidates = [
-    "work/aavmf/usr/share/AAVMF/AAVMF_CODE.ms.fd",
+
+  let fw_candidates = [
+    "${lib_dir}/AAVMF_CODE.fd",
+    "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
     "${lib_dir}/AAVMF_CODE.ms.fd",
+  ]
+  for c in fw_candidates {
+    if os.fs.exists(c) ?? _ => false {
+      uefi_fw = c
+      break
+    }
+  }
+
+  let vars_candidates = [
+    "${lib_dir}/AAVMF_VARS.ms.fd",
+    "/opt/homebrew/share/qemu/edk2-arm-vars.fd",
+    "work/aavmf/usr/share/AAVMF/AAVMF_VARS.ms.fd",
+  ]
+  for c in vars_candidates {
+    if os.fs.exists(c) ?? _ => false {
+      uefi_vars = c
+      break
+    }
+  }
+
+  let ms_candidates = [
+    "${lib_dir}/AAVMF_CODE.ms.fd",
+    "work/aavmf/usr/share/AAVMF/AAVMF_CODE.ms.fd",
   ]
   for c in ms_candidates {
     if os.fs.exists(c) ?? _ => false {
