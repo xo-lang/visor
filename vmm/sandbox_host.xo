@@ -361,6 +361,131 @@ pub fn sandbox_rpc_exec(
   Ok(exit_code)
 }
 
+pub struct SandboxExecResult {
+  pub exit_code: Int
+  pub stdout: Str
+  pub stderr: Str
+  pub timed_out: Bool
+  pub truncated: Bool
+}
+
+const MAX_CAPTURE_BYTES: Int = 1024 * 1024
+
+pub fn sandbox_rpc_exec_capture(
+  os: Os,
+  rpc_addr: Str,
+  cmd: List[Str],
+  cwd: Str,
+  env: List[Str],
+  stdin_bytes: Bytes,
+  timeout_ms: Int = 120000,
+) -> SandboxExecResult ! VmErr uses (net, clock, sync) {
+  let conn = os.net.dial_timeout(rpc_addr, 5s)
+    .map_err(fn(e) { VmErr.Io(msg: "connect sandbox rpc ${rpc_addr}: ${e.display()}") })?
+  defer { conn.close() }
+
+  let req = sandboxproto.SandboxReq{
+    op: "exec",
+    cmd: cmd,
+    cwd: cwd,
+    env: env,
+    data_b64: if stdin_bytes.len() > 0 { base64.encode(stdin_bytes) } else { "" },
+  }
+  conn.write("${json.encode_str(req)}\n".bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "send exec request: ${e.display()}") })?
+
+  let finished = Atomic.new(false)
+  let timed_out = Atomic.new(false)
+  if timeout_ms > 0 {
+    let deadline_ms = os.clock.now().unix_millis() + timeout_ms
+    let _ = os.tasks.spawn_background(fn() uses (clock, sync, net) {
+      while !finished.get() {
+        if os.clock.now().unix_millis() >= deadline_ms {
+          timed_out.set(true)
+          conn.close()
+          break
+        }
+        os.clock.sleep(50ms)
+      }
+    })
+  }
+
+  var exit_code = 1
+  var done = false
+  var truncated = false
+  var out_b = BytesBuilder.new()
+  var err_b = BytesBuilder.new()
+  var line_buf = BytesBuilder.new()
+  while !done {
+    match conn.read(8192) {
+      Ok(Some(chunk)) => {
+        if chunk.len() == 0 { continue }
+        for i in 0..chunk.len() {
+          let ch = chunk[i]
+          if ch == 0x0a {
+            let line = line_buf.freeze().to_str_lossy().trim()
+            line_buf = BytesBuilder.new()
+            if line == "" { continue }
+            match json.decode_str[sandboxproto.SandboxEvent](line) {
+              Ok(ev) => {
+                if ev.kind == "stdout" {
+                  match base64.decode(ev.data_b64) {
+                    Ok(raw) => {
+                      if out_b.len() + raw.len() <= MAX_CAPTURE_BYTES {
+                        out_b.write(raw)
+                      } else {
+                        let rem = MAX_CAPTURE_BYTES - out_b.len()
+                        if rem > 0 { out_b.write(raw[0..rem]) }
+                        truncated = true
+                      }
+                    }
+                    Err(_) => {}
+                  }
+                } else if ev.kind == "stderr" {
+                  match base64.decode(ev.data_b64) {
+                    Ok(raw) => {
+                      if err_b.len() + raw.len() <= MAX_CAPTURE_BYTES {
+                        err_b.write(raw)
+                      } else {
+                        let rem = MAX_CAPTURE_BYTES - err_b.len()
+                        if rem > 0 { err_b.write(raw[0..rem]) }
+                        truncated = true
+                      }
+                    }
+                    Err(_) => {}
+                  }
+                } else if ev.kind == "err" {
+                  err_b.write("visor sandbox error: ${ev.msg}\n".bytes())
+                } else if ev.kind == "exit" {
+                  exit_code = ev.code
+                  done = true
+                  break
+                }
+              }
+              Err(_) => {}
+            }
+          } else if ch != 0x0d {
+            line_buf.write_byte(ch)
+          }
+        }
+      }
+      Ok(None) | Err(_) => break
+    }
+  }
+  finished.set(true)
+  let was_timeout = timed_out.get()
+  if was_timeout {
+    exit_code = 124
+  }
+  Ok(SandboxExecResult{
+    exit_code: exit_code,
+    stdout: out_b.freeze().to_str_lossy(),
+    stderr: err_b.freeze().to_str_lossy(),
+    timed_out: was_timeout,
+    truncated: truncated,
+  })
+}
+
 pub fn sandbox_rpc_exec_tty(
   os: Os,
   rpc_addr: Str,

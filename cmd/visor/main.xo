@@ -4,6 +4,7 @@ use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/net as vnet
 use github.com/xo-lang/visor/storage
 use github.com/xo-lang/visor/vmm
+use github.com/xo-lang/visor/mcp
 
 const UART_BASE: UInt64 = 0x09000000
 const RAM_BASE: UInt64 = 0x40000000
@@ -507,14 +508,79 @@ fn parse_share_spec(spec: Str) -> (Str, Str, Bool) {
 }
 
 fn print_usage(os: Os) uses stdio {
-  os.stdio.println("usage: visor [ui | manager | run <VM> | sandbox ... | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
+  os.stdio.println("usage: visor [ui | manager | run <VM> | sandbox ... | mcp ... | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
   os.stdio.println("  (no arguments)          Launch the Visor VM Library UI (stores VMs in ~/Visor/)")
   os.stdio.println("  ui [--dir DIR]          Launch the Visor VM Library UI")
   os.stdio.println("  run <NAME|BUNDLE>       Start a saved .visorvm bundle (multiple VMs may run at once)")
   os.stdio.println("  sandbox [flags] [-- cmd] Run an isolated, airgapped Linux ARM64 microVM sandbox")
+  os.stdio.println("  mcp [flags]             Run Visor's policy-pinned stdio MCP server for AI agents")
   os.stdio.println("  linux --kernel PATH     Direct ARM64 Linux kernel boot (Image, Image.gz, or zboot)")
   os.stdio.println("  uefi --fw PATH          Boot ARM64 UEFI firmware (EDK2 / Windows 11 / Linux)")
   os.stdio.println("  vm list|create|clone|stop|delete   Manage saved .visorvm bundles in ~/Visor/")
+}
+
+fn print_mcp_usage(os: Os) uses stdio {
+  os.stdio.println("usage: visor mcp [sandbox flags] [--name NAME] [--allow-multi] [--enable-vm-tools] [--vm-dir DIR] [--keep-alive]")
+  os.stdio.println("")
+  os.stdio.println("Starts Visor's stdio Model Context Protocol (MCP) JSON-RPC 2.0 server.")
+  os.stdio.println("Workspace, network, and host-forward policies are pinned by these host flags so")
+  os.stdio.println("tool callers can never widen their own directory or egress permissions.")
+  os.stdio.println("")
+  os.stdio.println("MCP flags:")
+  os.stdio.println("  --name NAME             Reuse a fixed persistent sandbox name (default: ephemeral per-session)")
+  os.stdio.println("  --allow-multi           Enable sandbox_start/list/stop/rm (still bounded by host policy)")
+  os.stdio.println("  --enable-vm-tools       Enable GUI VM tools (vm_list, vm_status, vm_screenshot, input, snapshots)")
+  os.stdio.println("  --vm-dir DIR            VM bundle directory for --enable-vm-tools (default: ~/Visor)")
+  os.stdio.println("  --keep-alive            Keep default sandbox running after MCP client disconnects")
+  os.stdio.println("")
+  os.stdio.println("Policy flags (same as `visor sandbox`):")
+  os.stdio.println("  --image debian|alpine|PATH  --dir PATH | --no-dir  --ro  --copy")
+  os.stdio.println("  --net none|host-only|nat    --net-allow HOSTS  --net-deny HOSTS  --host-forward SPEC")
+  os.stdio.println("  --cpus N  --ram-mb N        --env K[=V]  --root DIR")
+}
+
+fn handle_mcp_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+  if args.len() >= 2 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
+    print_mcp_usage(os)
+    return Ok(())
+  }
+  let parsed = parse_sandbox_flags(os, args, 1)
+  validate_host_forwards(parsed.cfg.host_forwards)?
+
+  var name = ""
+  var allow_multi = false
+  var enable_vm_tools = false
+  var vm_dir = ""
+  var keep_alive = false
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--name" && i + 1 < args.len() {
+      name = args[i + 1]; i = i + 2
+    } else if a == "--allow-multi" {
+      allow_multi = true; i = i + 1
+    } else if a == "--enable-vm-tools" {
+      enable_vm_tools = true; i = i + 1
+    } else if a == "--vm-dir" && i + 1 < args.len() {
+      vm_dir = args[i + 1]; i = i + 2
+    } else if a == "--keep-alive" {
+      keep_alive = true; i = i + 1
+    } else {
+      i = i + 1
+    }
+  }
+
+  let mcfg = mcp.McpConfig{
+    sandbox_root: parsed.root_override,
+    sandbox_name: name,
+    base_cfg: parsed.cfg,
+    env_vars: parsed.env_vars,
+    allow_multi: allow_multi,
+    enable_vm_tools: enable_vm_tools,
+    vm_dir: vm_dir,
+    keep_alive: keep_alive,
+  }
+  mcp.run_mcp_server(os, mcfg)
 }
 
 fn print_sandbox_usage(os: Os) uses stdio {
@@ -1405,6 +1471,10 @@ fn main(os: Os) ! {
     }
     "sandbox" => {
       handle_sandbox_cmd(os, args)?
+      return Ok(())
+    }
+    "mcp" => {
+      handle_mcp_cmd(os, args)?
       return Ok(())
     }
     "linux" => {

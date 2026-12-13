@@ -1,0 +1,807 @@
+// Built-in Model Context Protocol (MCP) stdio server for Visor (`visor mcp`).
+// Exposes policy-pinned hardware-isolated Linux ARM64 sandboxes (and optional
+// GUI VM automation tools over `--control-addr`) to AI clients such as Claude
+// Code, Claude Desktop, Cursor, and Antigravity without giving the agent a raw
+// macOS host shell.
+//
+// Security invariant: workspace root, read-only/copy mode, network allow/deny
+// policy, and host forwards are pinned by the host user's `visor mcp` flags.
+// Tool callers can never widen directory, network, or host-forward permissions.
+use std/base64
+use std/json
+use github.com/xo-lang/visor/vmm
+
+pub struct McpConfig {
+  pub sandbox_root: Str = ""
+  pub sandbox_name: Str = ""
+  pub base_cfg: vmm.SandboxConfig = vmm.SandboxConfig{}
+  pub env_vars: List[Str] = []
+  pub allow_multi: Bool = false
+  pub enable_vm_tools: Bool = false
+  pub vm_dir: Str = ""
+  pub keep_alive: Bool = false
+}
+
+// --- JSON Value helpers ---
+
+fn j_str(s: Str) -> json.Value { json.Value.Str(s: s) }
+fn j_int(n: Int) -> json.Value { json.Value.Int(n: n) }
+fn j_bool(b: Bool) -> json.Value { json.Value.Bool(b: b) }
+fn j_list(xs: List[json.Value]) -> json.Value { json.Value.List(items: xs) }
+fn j_obj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Object(fields: fields) }
+
+fn j_str_list(xs: List[Str]) -> json.Value {
+  var out: List[json.Value] = []
+  for x in xs { out.push(j_str(x)) }
+  j_list(out)
+}
+
+fn arg_str(args: json.Value, key: Str, def: Str = "") -> Str {
+  match args.get(key) {
+    Some(json.Value.Str(s)) => s
+    _ => def
+  }
+}
+
+fn arg_int(args: json.Value, key: Str, def: Int = 0) -> Int {
+  match args.get(key) {
+    Some(json.Value.Int(n)) => n
+    Some(json.Value.Num(f)) => Int(f)
+    _ => def
+  }
+}
+
+fn arg_bool(args: json.Value, key: Str, def: Bool = false) -> Bool {
+  match args.get(key) {
+    Some(json.Value.Bool(b)) => b
+    _ => def
+  }
+}
+
+fn arg_str_list(args: json.Value, key: Str) -> List[Str] {
+  var out: List[Str] = []
+  match args.get(key) {
+    Some(json.Value.List(items)) => {
+      for it in items {
+        match it {
+          json.Value.Str(s) => out.push(s)
+          _ => {}
+        }
+      }
+    }
+    _ => {}
+  }
+  out
+}
+
+fn mcp_text_result(text: Str, is_error: Bool = false) -> json.Value {
+  j_obj([
+    ("content", j_list([j_obj([("type", j_str("text")), ("text", j_str(text))])])),
+    ("isError", j_bool(is_error)),
+  ])
+}
+
+fn mcp_image_result(png_b64: Str, caption: Str) -> json.Value {
+  j_obj([
+    ("content", j_list([
+      j_obj([
+        ("type", j_str("image")),
+        ("data", j_str(png_b64)),
+        ("mimeType", j_str("image/png")),
+      ]),
+      j_obj([
+        ("type", j_str("text")),
+        ("text", j_str(caption)),
+      ]),
+    ])),
+    ("isError", j_bool(false)),
+  ])
+}
+
+fn mcp_rpc_ok(id: json.Value, result: json.Value) -> Str {
+  j_obj([
+    ("jsonrpc", j_str("2.0")),
+    ("id", id),
+    ("result", result),
+  ]).encode()
+}
+
+fn mcp_rpc_err(id: json.Value, code: Int, msg: Str) -> Str {
+  j_obj([
+    ("jsonrpc", j_str("2.0")),
+    ("id", id),
+    ("error", j_obj([("code", j_int(code)), ("message", j_str(msg))])),
+  ]).encode()
+}
+
+// --- Host-enforced policy helpers ---
+
+// Validates an optional relative subdirectory inside the host-pinned workspace root.
+// Rejects absolute paths, `~`, `..`, backslashes, and NUL bytes.
+pub fn mcp_validate_subdir(base_dir: Str, subdir: Str) -> Str ! Str {
+  let clean = subdir.trim()
+  if clean == "" || clean == "." {
+    return Ok(base_dir)
+  }
+  if base_dir == "" {
+    return Err("workspace directory is disabled by host MCP policy (--no-dir)")
+  }
+  if clean.starts_with("/") || clean.starts_with("~") || clean.contains("\\") {
+    return Err("subdir must be a relative path inside the host-pinned workspace")
+  }
+  for b in clean.bytes() {
+    if b == 0 { return Err("invalid NUL byte in subdir") }
+  }
+  var parts: List[Str] = []
+  for seg in clean.split("/") {
+    if seg == "" || seg == "." { continue }
+    if seg == ".." {
+      return Err("subdir cannot escape host-pinned workspace via '..'")
+    }
+    parts.push(seg)
+  }
+  if parts.len() == 0 {
+    return Ok(base_dir)
+  }
+  var joined = base_dir
+  for p in parts {
+    joined = "${joined}/${p}"
+  }
+  Ok(joined)
+}
+
+pub fn mcp_resolve_sandbox_name(cfg: McpConfig, req_name: Str) -> Str ! Str {
+  let raw = req_name.trim()
+  if raw == "" {
+    return Ok(cfg.sandbox_name)
+  }
+  let safe = vmm.sanitize_bundle_name(raw)
+  if !cfg.allow_multi && safe != cfg.sandbox_name {
+    return Err("multi-sandbox mode is disabled (restart visor mcp with --allow-multi)")
+  }
+  Ok(safe)
+}
+
+// --- MCP Tool Schema definitions ---
+
+fn schema_prop(typ: Str, desc: Str) -> json.Value {
+  j_obj([("type", j_str(typ)), ("description", j_str(desc))])
+}
+
+fn schema_str_array(desc: Str) -> json.Value {
+  j_obj([
+    ("type", j_str("array")),
+    ("items", j_obj([("type", j_str("string"))])),
+    ("description", j_str(desc)),
+  ])
+}
+
+fn tool_def(
+  name: Str,
+  desc: Str,
+  props: List[(Str, json.Value)],
+  required: List[Str],
+) -> json.Value {
+  var schema_fields: List[(Str, json.Value)] = [
+    ("type", j_str("object")),
+    ("properties", j_obj(props)),
+  ]
+  if required.len() > 0 {
+    schema_fields.push(("required", j_str_list(required)))
+  }
+  j_obj([
+    ("name", j_str(name)),
+    ("description", j_str(desc)),
+    ("inputSchema", j_obj(schema_fields)),
+  ])
+}
+
+pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
+  var tools: List[json.Value] = []
+
+  // Core policy-pinned sandbox tools (always enabled).
+  var exec_props: List[(Str, json.Value)] = [
+    ("command", schema_prop("string", "Shell command string to execute via /bin/sh -c inside the sandbox (provide either command or argv).")),
+    ("argv", schema_str_array("Direct argv list [program, arg1, ...] to execute without a shell (provide either command or argv).")),
+    ("cwd", schema_prop("string", "Working directory inside the sandbox (default: /workspace).")),
+    ("stdin", schema_prop("string", "Optional UTF-8 text to pass to standard input.")),
+    ("timeout_ms", schema_prop("integer", "Command timeout in milliseconds (default: 120000, max: 600000).")),
+  ]
+  if cfg.allow_multi {
+    exec_props.push(("name", schema_prop("string", "Optional named sandbox target (default: session sandbox).")))
+  }
+  tools.push(tool_def(
+    "sandbox_exec",
+    "Execute a command inside the hardware-isolated Visor Linux ARM64 microVM sandbox (auto-starts on first call; ~15 ms round-trip thereafter). Returns structured JSON with exit_code, stdout, stderr, timed_out, and duration_ms.",
+    exec_props,
+    [],
+  ))
+
+  var status_props: List[(Str, json.Value)] = []
+  if cfg.allow_multi {
+    status_props.push(("name", schema_prop("string", "Optional named sandbox target (default: session sandbox).")))
+  }
+  tools.push(tool_def(
+    "sandbox_status",
+    "Inspect the running state, image, workspace mode, network policy, and host forwards of the Visor sandbox.",
+    status_props,
+    [],
+  ))
+
+  var reset_props: List[(Str, json.Value)] = []
+  if cfg.allow_multi {
+    reset_props.push(("name", schema_prop("string", "Optional named sandbox target (default: session sandbox).")))
+  }
+  tools.push(tool_def(
+    "sandbox_reset",
+    "Destroy and recreate the sandbox cleanly with a fresh rootfs and (when --copy is enabled) a fresh APFS CoW copy of the workspace.",
+    reset_props,
+    [],
+  ))
+
+  // Multi-sandbox management tools (--allow-multi), still bounded by host policy.
+  if cfg.allow_multi {
+    tools.push(tool_def(
+      "sandbox_start",
+      "Create and start a named persistent sandbox inheriting the host-pinned image, network policy, and workspace bounds.",
+      [
+        ("name", schema_prop("string", "Sandbox name (alphanumeric/hyphens).")),
+        ("subdir", schema_prop("string", "Optional relative subdirectory inside the host-pinned workspace root.")),
+      ],
+      ["name"],
+    ))
+    tools.push(tool_def(
+      "sandbox_list",
+      "List all sandboxes and their running status under this MCP server's sandbox root.",
+      [],
+      [],
+    ))
+    tools.push(tool_def(
+      "sandbox_stop",
+      "Gracefully stop a running named sandbox.",
+      [("name", schema_prop("string", "Sandbox name to stop."))],
+      ["name"],
+    ))
+    tools.push(tool_def(
+      "sandbox_rm",
+      "Remove a stopped named sandbox and its disk state.",
+      [("name", schema_prop("string", "Stopped sandbox name to remove."))],
+      ["name"],
+    ))
+  }
+
+  // Optional GUI VM automation tools (--enable-vm-tools).
+  if cfg.enable_vm_tools {
+    tools.push(tool_def(
+      "vm_list",
+      "List saved .visorvm bundles and their live running state, PID, and control address.",
+      [],
+      [],
+    ))
+    tools.push(tool_def(
+      "vm_status",
+      "Query live runtime status of a running Visor VM via its control API.",
+      [("vm", schema_prop("string", "VM name or .visorvm bundle path."))],
+      ["vm"],
+    ))
+    tools.push(tool_def(
+      "vm_screenshot",
+      "Capture a live PNG screenshot of a running GUI VM and return it as an MCP image.",
+      [("vm", schema_prop("string", "VM name or .visorvm bundle path."))],
+      ["vm"],
+    ))
+    tools.push(tool_def(
+      "vm_type_text",
+      "Type UTF-8 text into a running GUI VM via its virtual HID keyboard.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("text", schema_prop("string", "Text to type (supports \\n for Enter).")),
+      ],
+      ["vm", "text"],
+    ))
+    tools.push(tool_def(
+      "vm_key_event",
+      "Send a single macOS virtual keycode press or release to a running GUI VM.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("keycode", schema_prop("integer", "macOS virtual keycode (e.g. 36=Return, 53=Escape, 48=Tab).")),
+        ("down", schema_prop("boolean", "true for key down, false for key up.")),
+      ],
+      ["vm", "keycode", "down"],
+    ))
+    tools.push(tool_def(
+      "vm_mouse_move",
+      "Move the absolute pointer inside a running GUI VM (normalized coordinates 0..32767).",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("x", schema_prop("integer", "Normalized X coordinate (0..32767).")),
+        ("y", schema_prop("integer", "Normalized Y coordinate (0..32767).")),
+      ],
+      ["vm", "x", "y"],
+    ))
+    tools.push(tool_def(
+      "vm_mouse_click",
+      "Click the pointer at normalized coordinates (0..32767) inside a running GUI VM.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("x", schema_prop("integer", "Normalized X coordinate (0..32767).")),
+        ("y", schema_prop("integer", "Normalized Y coordinate (0..32767).")),
+        ("button", schema_prop("integer", "Mouse button: 0=left (default), 1=right, 2=middle.")),
+      ],
+      ["vm", "x", "y"],
+    ))
+    tools.push(tool_def(
+      "vm_pause",
+      "Pause all vCPUs of a running VM.",
+      [("vm", schema_prop("string", "VM name or .visorvm bundle path."))],
+      ["vm"],
+    ))
+    tools.push(tool_def(
+      "vm_resume",
+      "Resume all vCPUs of a paused VM.",
+      [("vm", schema_prop("string", "VM name or .visorvm bundle path."))],
+      ["vm"],
+    ))
+    tools.push(tool_def(
+      "vm_snapshot_save",
+      "Save a sparse memory and device snapshot inside the VM bundle's snapshots/ directory.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("snapshot", schema_prop("string", "Snapshot name (stored under <bundle>/snapshots/<name>).")),
+      ],
+      ["vm", "snapshot"],
+    ))
+    tools.push(tool_def(
+      "vm_snapshot_restore",
+      "Restore a previously saved snapshot from the VM bundle's snapshots/ directory.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("snapshot", schema_prop("string", "Snapshot name to restore.")),
+      ],
+      ["vm", "snapshot"],
+    ))
+  }
+
+  j_obj([("tools", j_list(tools))])
+}
+
+// --- Live sandbox & VM tool execution ---
+
+fn ensure_mcp_sandbox_running(
+  os: Os,
+  cfg: McpConfig,
+  name: Str,
+  subdir: Str,
+) -> (Str, Str) ! vmm.VmErr uses (ffi, fs, proc, stdio, net, clock, env) {
+  let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
+  let inst_dir = "${vmm.sandbox_instances_dir(root)}/${name}"
+  let (running, _, _, rpc_addr) = vmm.probe_sandbox_running(os.fs, inst_dir)
+  if running && rpc_addr != "" {
+    return Ok((inst_dir, rpc_addr))
+  }
+
+  let ws_src = match mcp_validate_subdir(cfg.base_cfg.workspace_src, subdir) {
+    Ok(p) => p
+    Err(msg) => return Err(vmm.VmErr.Io(msg: msg))
+  }
+  var scfg = cfg.base_cfg
+  scfg.name = name
+  scfg.workspace_src = ws_src
+  let _ = vmm.prepare_sandbox_instance(os, root, inst_dir, scfg)?
+  let (_, new_rpc) = vmm.spawn_sandbox_daemon(os, inst_dir, 45)?
+  Ok((inst_dir, new_rpc))
+}
+
+fn sandbox_status_json(os: Os, cfg: McpConfig, name: Str) -> json.Value uses (fs, env) {
+  let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
+  let inst_dir = "${vmm.sandbox_instances_dir(root)}/${name}"
+  let (running, pid, ctl, rpc) = vmm.probe_sandbox_running(os.fs, inst_dir)
+  let scfg = match vmm.load_sandbox_config(os.fs, inst_dir) {
+    Ok(c) => c
+    Err(_) => cfg.base_cfg
+  }
+  let ws_mode = if scfg.workspace_src == "" {
+    "none"
+  } else if scfg.workspace_copy {
+    "copy"
+  } else if scfg.workspace_ro {
+    "ro"
+  } else {
+    "live"
+  }
+  j_obj([
+    ("sandbox", j_str(name)),
+    ("running", j_bool(running)),
+    ("pid", j_int(pid)),
+    ("image", j_str(scfg.image)),
+    ("cpus", j_int(scfg.cpus)),
+    ("ram_mb", j_int(scfg.ram_mb)),
+    ("workspace_mode", j_str(ws_mode)),
+    ("net_mode", j_str(scfg.net_mode)),
+    ("net_allow", j_str_list(scfg.net_allow)),
+    ("host_forwards", j_str_list(scfg.host_forwards)),
+    ("control_addr", j_str(ctl)),
+    ("rpc_addr", j_str(rpc)),
+  ])
+}
+
+fn resolve_running_vm(os: Os, cfg: McpConfig, target: Str) -> (Str, vmm.VmConfig, Str) ! vmm.VmErr uses (fs, env) {
+  let lib_dir = if cfg.vm_dir != "" { cfg.vm_dir } else { vmm.default_library_dir(os) }
+  let (bdir, vcfg) = vmm.load_vm_bundle(os.fs, lib_dir, target)?
+  let (running, _, ctl) = vmm.probe_bundle_running(os.fs, bdir)
+  if !running || ctl == "" {
+    return Err(vmm.VmErr.Io(msg: "VM '${vcfg.name}' is not running or has no control endpoint"))
+  }
+  Ok((bdir, vcfg, ctl))
+}
+
+fn dispatch_mcp_tool(
+  os: Os,
+  cfg: McpConfig,
+  tool_name: Str,
+  args: json.Value,
+) -> json.Value uses (ffi, fs, proc, stdio, net, clock, env, sync) {
+  // --- Core sandbox tools ---
+  if tool_name == "sandbox_exec" {
+    let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
+      Ok(n) => n
+      Err(msg) => return mcp_text_result(msg, true)
+    }
+    var cmd = arg_str_list(args, "argv")
+    if cmd.len() == 0 {
+      let sh_cmd = arg_str(args, "command", "")
+      if sh_cmd == "" {
+        return mcp_text_result("sandbox_exec requires either 'command' (string) or 'argv' (string array)", true)
+      }
+      cmd = ["/bin/sh", "-c", sh_cmd]
+    }
+    let cwd = arg_str(args, "cwd", "/workspace")
+    let stdin_str = arg_str(args, "stdin", "")
+    var timeout_ms = arg_int(args, "timeout_ms", 120000)
+    if timeout_ms <= 0 { timeout_ms = 120000 }
+    if timeout_ms > 600000 { timeout_ms = 600000 }
+
+    let (_, rpc_addr) = match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
+      Ok(pair) => pair
+      Err(e) => return mcp_text_result("failed to start sandbox '${target_name}': ${e.display()}", true)
+    }
+    let t0 = os.clock.now().unix_millis()
+    match vmm.sandbox_rpc_exec_capture(os, rpc_addr, cmd, cwd, cfg.env_vars, stdin_str.bytes(), timeout_ms) {
+      Ok(res) => {
+        let elapsed = os.clock.now().unix_millis() - t0
+        let payload = j_obj([
+          ("sandbox", j_str(target_name)),
+          ("exit_code", j_int(res.exit_code)),
+          ("stdout", j_str(res.stdout)),
+          ("stderr", j_str(res.stderr)),
+          ("timed_out", j_bool(res.timed_out)),
+          ("truncated", j_bool(res.truncated)),
+          ("duration_ms", j_int(elapsed)),
+        ]).encode()
+        return mcp_text_result(payload, false)
+      }
+      Err(e) => return mcp_text_result("sandbox_exec failed: ${e.display()}", true)
+    }
+  }
+
+  if tool_name == "sandbox_status" {
+    let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
+      Ok(n) => n
+      Err(msg) => return mcp_text_result(msg, true)
+    }
+    return mcp_text_result(sandbox_status_json(os, cfg, target_name).encode(), false)
+  }
+
+  if tool_name == "sandbox_reset" {
+    let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
+      Ok(n) => n
+      Err(msg) => return mcp_text_result(msg, true)
+    }
+    let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${target_name}"
+    vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop before reset")
+    os.fs.remove_all(inst_dir).ignore_err("remove before reset")
+    match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
+      Ok(_) => {
+        let payload = j_obj([
+          ("status", j_str("reset_ok")),
+          ("sandbox", j_str(target_name)),
+        ]).encode()
+        return mcp_text_result(payload, false)
+      }
+      Err(e) => return mcp_text_result("sandbox_reset failed: ${e.display()}", true)
+    }
+  }
+
+  // --- Multi-sandbox tools (--allow-multi) ---
+  if tool_name == "sandbox_start" || tool_name == "sandbox_list" || tool_name == "sandbox_stop" || tool_name == "sandbox_rm" {
+    if !cfg.allow_multi {
+      return mcp_text_result("tool '${tool_name}' requires starting visor mcp with --allow-multi", true)
+    }
+    let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
+
+    if tool_name == "sandbox_list" {
+      let items = vmm.list_sandboxes(os.fs, root)
+      var arr: List[json.Value] = []
+      for s in items {
+        arr.push(j_obj([
+          ("name", j_str(s.config.name)),
+          ("running", j_bool(s.running)),
+          ("pid", j_int(s.pid)),
+          ("image", j_str(s.config.image)),
+          ("net_mode", j_str(s.config.net_mode)),
+          ("workspace_copy", j_bool(s.config.workspace_copy)),
+          ("workspace_ro", j_bool(s.config.workspace_ro)),
+        ]))
+      }
+      return mcp_text_result(j_obj([("sandboxes", j_list(arr))]).encode(), false)
+    }
+
+    let raw_name = arg_str(args, "name", "").trim()
+    if raw_name == "" {
+      return mcp_text_result("${tool_name} requires 'name'", true)
+    }
+    let safe = vmm.sanitize_bundle_name(raw_name)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${safe}"
+
+    if tool_name == "sandbox_start" {
+      let subdir = arg_str(args, "subdir", "")
+      match ensure_mcp_sandbox_running(os, cfg, safe, subdir) {
+        Ok(_) => return mcp_text_result(sandbox_status_json(os, cfg, safe).encode(), false)
+        Err(e) => return mcp_text_result("sandbox_start failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "sandbox_stop" {
+      match vmm.stop_sandbox_instance(os, inst_dir) {
+        Ok(_) => return mcp_text_result(j_obj([("stopped", j_str(safe))]).encode(), false)
+        Err(e) => return mcp_text_result("sandbox_stop failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "sandbox_rm" {
+      match vmm.remove_sandbox_instance(os, inst_dir) {
+        Ok(_) => return mcp_text_result(j_obj([("removed", j_str(safe))]).encode(), false)
+        Err(e) => return mcp_text_result("sandbox_rm failed: ${e.display()}", true)
+      }
+    }
+  }
+
+  // --- Optional GUI VM automation tools (--enable-vm-tools) ---
+  if tool_name.starts_with("vm_") {
+    if !cfg.enable_vm_tools {
+      return mcp_text_result("tool '${tool_name}' requires starting visor mcp with --enable-vm-tools", true)
+    }
+    let lib_dir = if cfg.vm_dir != "" { cfg.vm_dir } else { vmm.default_library_dir(os) }
+
+    if tool_name == "vm_list" {
+      let vms = vmm.list_vm_bundles(os.fs, lib_dir)
+      var arr: List[json.Value] = []
+      for v in vms {
+        arr.push(j_obj([
+          ("name", j_str(v.config.name)),
+          ("running", j_bool(v.running)),
+          ("pid", j_int(v.pid)),
+          ("boot_mode", j_str(v.config.boot_mode)),
+          ("cpus", j_int(v.config.cpus)),
+          ("ram_mb", j_int(v.config.ram_mb)),
+          ("control_addr", j_str(v.control_addr)),
+        ]))
+      }
+      return mcp_text_result(j_obj([("vms", j_list(arr))]).encode(), false)
+    }
+
+    let vm_target = arg_str(args, "vm", "").trim()
+    if vm_target == "" {
+      return mcp_text_result("${tool_name} requires 'vm'", true)
+    }
+    let (bdir, vcfg, ctl) = match resolve_running_vm(os, cfg, vm_target) {
+      Ok(t) => t
+      Err(e) => return mcp_text_result(e.display(), true)
+    }
+
+    if tool_name == "vm_status" {
+      match vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Status\"}") {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("vm_status failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_screenshot" {
+      let tmp_png = "${bdir}/.mcp-screenshot-${os.clock.now().unix_millis()}.png"
+      let req_json = j_obj([("cmd", j_str("Screenshot")), ("path", j_str(tmp_png))]).encode()
+      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+        Ok(resp) => {
+          match os.fs.read(tmp_png) {
+            Ok(png_bytes) => {
+              os.fs.remove(tmp_png).ignore_err("cleanup mcp screenshot")
+              return mcp_image_result(
+                base64.encode(png_bytes),
+                "Captured screenshot of VM '${vcfg.name}' (${png_bytes.len()} bytes). Control response: ${resp}",
+              )
+            }
+            Err(e) => {
+              os.fs.remove(tmp_png).ignore_err("cleanup mcp screenshot")
+              return mcp_text_result("screenshot written by VM failed to read: ${e.display()} (control: ${resp})", true)
+            }
+          }
+        }
+        Err(e) => return mcp_text_result("vm_screenshot failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_type_text" {
+      let text = arg_str(args, "text", "")
+      let req_json = j_obj([("cmd", j_str("TypeText")), ("text", j_str(text))]).encode()
+      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("vm_type_text failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_key_event" {
+      let kc = arg_int(args, "keycode", -1)
+      if kc < 0 {
+        return mcp_text_result("vm_key_event requires non-negative integer 'keycode'", true)
+      }
+      let down = arg_bool(args, "down", true)
+      let req_json = j_obj([
+        ("cmd", j_str("KeyEvent")),
+        ("keycode", j_int(kc)),
+        ("down", j_bool(down)),
+      ]).encode()
+      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("vm_key_event failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_mouse_move" {
+      let x = arg_int(args, "x", 0)
+      let y = arg_int(args, "y", 0)
+      let req_json = j_obj([("cmd", j_str("MouseMove")), ("x", j_int(x)), ("y", j_int(y))]).encode()
+      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("vm_mouse_move failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_mouse_click" {
+      let x = arg_int(args, "x", 0)
+      let y = arg_int(args, "y", 0)
+      let btn = arg_int(args, "button", 0)
+      let req_json = j_obj([
+        ("cmd", j_str("MouseClick")),
+        ("button", j_int(btn)),
+        ("x", j_int(x)),
+        ("y", j_int(y)),
+      ]).encode()
+      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("vm_mouse_click failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_pause" {
+      match vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Pause\"}") {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("vm_pause failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_resume" {
+      match vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Resume\"}") {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("vm_resume failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_snapshot_save" || tool_name == "vm_snapshot_restore" {
+      let snap_raw = arg_str(args, "snapshot", "").trim()
+      if snap_raw == "" {
+        return mcp_text_result("${tool_name} requires 'snapshot'", true)
+      }
+      let safe_snap = vmm.sanitize_bundle_name(snap_raw)
+      let snap_dir = "${bdir}/snapshots/${safe_snap}"
+      if tool_name == "vm_snapshot_save" {
+        os.fs.create_dir_all(snap_dir).ignore_err("mkdir snapshot dir")
+      }
+      let cmd_name = if tool_name == "vm_snapshot_save" { "SaveSnapshot" } else { "RestoreSnapshot" }
+      let req_json = j_obj([("cmd", j_str(cmd_name)), ("dir", j_str(snap_dir))]).encode()
+      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+        Ok(resp) => return mcp_text_result(resp, false)
+        Err(e) => return mcp_text_result("${tool_name} failed: ${e.display()}", true)
+      }
+    }
+  }
+
+  mcp_text_result("unknown MCP tool: ${tool_name}", true)
+}
+
+// Handles one JSON-RPC 2.0 request line; returns Some(json_line) for requests, None for notifications.
+pub fn mcp_handle_line(
+  os: Os,
+  cfg: McpConfig,
+  raw_line: Str,
+) -> Str? uses (ffi, fs, proc, stdio, net, clock, env, sync) {
+  let line = raw_line.trim()
+  if line == "" { return None }
+  let msg = match json.parse_value(line) {
+    Ok(v) => v
+    Err(e) => return Some(mcp_rpc_err(json.Value.Null, -32700, "parse error: ${e.display()}"))
+  }
+
+  let method = arg_str(msg, "method", "")
+  let id_opt = msg.get("id")
+  let is_notification = id_opt.is_none() || method.starts_with("notifications/")
+  if is_notification {
+    return None
+  }
+  let id = id_opt ?? json.Value.Null
+  let params = msg.get("params") ?? j_obj([])
+
+  if method == "initialize" {
+    let client_ver = arg_str(params, "protocolVersion", "2025-03-26")
+    let proto_ver = if client_ver != "" { client_ver } else { "2025-03-26" }
+    let res = j_obj([
+      ("protocolVersion", j_str(proto_ver)),
+      ("capabilities", j_obj([
+        ("tools", j_obj([("listChanged", j_bool(false))])),
+      ])),
+      ("serverInfo", j_obj([
+        ("name", j_str("visor")),
+        ("version", j_str("0.2.0")),
+      ])),
+    ])
+    return Some(mcp_rpc_ok(id, res))
+  }
+
+  if method == "ping" {
+    return Some(mcp_rpc_ok(id, j_obj([])))
+  }
+
+  if method == "tools/list" {
+    return Some(mcp_rpc_ok(id, mcp_tools_list(cfg)))
+  }
+
+  if method == "tools/call" {
+    let tname = arg_str(params, "name", "")
+    if tname == "" {
+      return Some(mcp_rpc_err(id, -32602, "tools/call missing params.name"))
+    }
+    let targs = params.get("arguments") ?? j_obj([])
+    let result = dispatch_mcp_tool(os, cfg, tname, targs)
+    return Some(mcp_rpc_ok(id, result))
+  }
+
+  Some(mcp_rpc_err(id, -32601, "method not found: ${method}"))
+}
+
+// Runs the Visor MCP stdio JSON-RPC 2.0 server until stdin reaches EOF.
+pub fn run_mcp_server(os: Os, cfg_in: McpConfig) -> () ! vmm.VmErr uses (ffi, fs, proc, stdio, net, clock, env, sync) {
+  var cfg = cfg_in
+  let ephemeral_default = cfg.sandbox_name == ""
+  if ephemeral_default {
+    cfg.sandbox_name = ".mcp-${os.proc.pid()}"
+  } else {
+    cfg.sandbox_name = vmm.sanitize_bundle_name(cfg.sandbox_name)
+  }
+
+  defer {
+    if !cfg.keep_alive {
+      let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
+      let inst_dir = "${vmm.sandbox_instances_dir(root)}/${cfg.sandbox_name}"
+      vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop mcp sandbox on exit")
+      if ephemeral_default {
+        os.fs.remove_all(inst_dir).ignore_err("cleanup ephemeral mcp sandbox")
+      }
+    }
+  }
+
+  while true {
+    match os.stdio.read_line() {
+      Ok(Some(line)) => {
+        match mcp_handle_line(os, cfg, line) {
+          Some(resp) => {
+            os.stdio.write("${resp}\n".bytes())
+              .map_err(fn(e) { vmm.VmErr.Io(msg: "mcp stdout write: ${e.display()}") })?
+          }
+          None => {}
+        }
+      }
+      Ok(None) => break
+      Err(e) => return Err(vmm.VmErr.Io(msg: "mcp stdin read: ${e.display()}"))
+    }
+  }
+  Ok(())
+}

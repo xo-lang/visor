@@ -1,0 +1,57 @@
+// Unit tests for Visor MCP policy enforcement and tool schema registry.
+
+test "mcp_validate_subdir blocks directory traversal and absolute escapes" {
+  expect(mcp_validate_subdir("/work/repo", "") == Ok("/work/repo"))
+  expect(mcp_validate_subdir("/work/repo", ".") == Ok("/work/repo"))
+  expect(mcp_validate_subdir("/work/repo", "packages/api") == Ok("/work/repo/packages/api"))
+  expect(mcp_validate_subdir("/work/repo", "./src/./sub") == Ok("/work/repo/src/sub"))
+
+  expect(mcp_validate_subdir("/work/repo", "../other").is_err())
+  expect(mcp_validate_subdir("/work/repo", "a/../../etc").is_err())
+  expect(mcp_validate_subdir("/work/repo", "/etc/passwd").is_err())
+  expect(mcp_validate_subdir("/work/repo", "~/.ssh").is_err())
+  expect(mcp_validate_subdir("/work/repo", "a\\b").is_err())
+  expect(mcp_validate_subdir("", "sub").is_err())
+}
+
+test "mcp_resolve_sandbox_name enforces allow_multi boundary" {
+  let single = McpConfig{sandbox_name: "mcp-1", allow_multi: false}
+  expect(mcp_resolve_sandbox_name(single, "") == Ok("mcp-1"))
+  expect(mcp_resolve_sandbox_name(single, "mcp-1") == Ok("mcp-1"))
+  expect(mcp_resolve_sandbox_name(single, "other").is_err())
+
+  let multi = McpConfig{sandbox_name: "mcp-1", allow_multi: true}
+  expect(mcp_resolve_sandbox_name(multi, "worker-2") == Ok("worker-2"))
+}
+
+test "mcp_tools_list exposes exact tool surface per policy flags" {
+  let base = mcp_tools_list(McpConfig{})
+  let base_txt = base.encode()
+  expect(base_txt.contains("\"sandbox_exec\""))
+  expect(base_txt.contains("\"sandbox_status\""))
+  expect(base_txt.contains("\"sandbox_reset\""))
+  expect(!base_txt.contains("\"sandbox_start\""))
+  expect(!base_txt.contains("\"vm_screenshot\""))
+
+  let multi = mcp_tools_list(McpConfig{allow_multi: true})
+  let multi_txt = multi.encode()
+  expect(multi_txt.contains("\"sandbox_start\""))
+  expect(multi_txt.contains("\"sandbox_list\""))
+  expect(multi_txt.contains("\"sandbox_stop\""))
+  expect(multi_txt.contains("\"sandbox_rm\""))
+  expect(!multi_txt.contains("\"vm_screenshot\""))
+
+  let full = mcp_tools_list(McpConfig{allow_multi: true, enable_vm_tools: true})
+  let full_txt = full.encode()
+  expect(full_txt.contains("\"vm_list\""))
+  expect(full_txt.contains("\"vm_status\""))
+  expect(full_txt.contains("\"vm_screenshot\""))
+  expect(full_txt.contains("\"vm_type_text\""))
+  expect(full_txt.contains("\"vm_key_event\""))
+  expect(full_txt.contains("\"vm_mouse_move\""))
+  expect(full_txt.contains("\"vm_mouse_click\""))
+  expect(full_txt.contains("\"vm_pause\""))
+  expect(full_txt.contains("\"vm_resume\""))
+  expect(full_txt.contains("\"vm_snapshot_save\""))
+  expect(full_txt.contains("\"vm_snapshot_restore\""))
+}

@@ -377,6 +377,20 @@ Mouse coordinates use normalized absolute tablet units `0..32767`.
 ./bin/visor sandbox pull alpine
 ```
 
+### Built-In MCP Server (`visor mcp`)
+
+`visor mcp` starts a pure-Xo stdio JSON-RPC 2.0 Model Context Protocol server whose workspace, network allowlist, and host-forward policies are pinned by host CLI flags (so tool callers can never widen permissions):
+
+```sh
+# Policy-pinned sandbox MCP server (auto-starts on first sandbox_exec, cleans up on EOF)
+./bin/visor mcp --image debian --dir ./my-repo --copy --net-allow github.com,registry.npmjs.org
+
+# Also expose multi-sandbox lifecycle tools and GUI VM automation (vm_screenshot, input, snapshots)
+./bin/visor mcp --image debian --dir ./my-repo --copy --allow-multi --enable-vm-tools
+```
+
+See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) for **when to use `visor mcp` vs. the `visor sandbox` CLI**, full Claude Code (`--disallowedTools Bash`) / Claude Desktop / Cursor / Antigravity configs, and the complete 18-tool reference.
+
 ---
 
 ## 12. Testing, Packaging & Signed Releases

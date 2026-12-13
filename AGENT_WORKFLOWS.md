@@ -1,10 +1,10 @@
 # Running AI Coding Agents in Visor Sandboxes
 
-How to use `visor sandbox` to isolate AI coding agents (Claude Code, Codex, custom autonomous loops, or local-model agents) inside hardware-isolated ARM64 Linux microVMs on Apple Silicon, including interactive full-screen TUIs (`--tty` / `sandbox shell`) and bidirectional host messaging via `--host-forward`.
+How to use `visor sandbox` and Visor's built-in stdio MCP server (`visor mcp`) to isolate AI coding agents (Claude Code, Claude Desktop, Cursor, Antigravity, Codex, or local-model agents) inside hardware-isolated ARM64 Linux microVMs on Apple Silicon, including interactive full-screen TUIs (`--tty` / `sandbox shell`), bidirectional host messaging via `--host-forward`, and optional GUI VM automation (`vm_screenshot`, input, snapshots).
 
 ---
 
-## Why Isolate Agents with `visor sandbox`?
+## Why Isolate Agents with Visor?
 
 When an AI coding agent installs packages, runs tests, or executes generated shell commands directly on your Mac, any prompt injection or supply-chain compromise can read `~/.ssh`, macOS Keychain, browser profiles, cloud credentials, and unrelated repositories.
 
@@ -14,21 +14,112 @@ Each `visor sandbox` gives an agent:
 - **Host desktop bridges disabled:** Unlike desktop VMs, sandboxes never expose the macOS clipboard/OpenURL agent (`10.0.2.2:5500`) or WebDAV share (`10.0.2.2:5501`).
 - **Scoped workspace (`/workspace`):** Only the single `--dir` you pass is visible, optionally read-only (`--ro`) or an instant disposable APFS Copy-on-Write clone (`--copy`).
 - **Real interactive PTY (`--tty` / `sandbox shell`):** Full raw-terminal passthrough with `SIGWINCH` window resizing so full-screen agent TUIs render like a native terminal tab.
+- **Built-in policy-pinned MCP server (`visor mcp`):** Exposes sandbox execution (and optional GUI VM automation) over stdio JSON-RPC so you can disable the agent's host macOS shell completely.
 
 ---
 
-## Two Isolation Patterns
+## When to Use `visor mcp` vs. `visor sandbox` CLI
 
-| Pattern | Where the agent runs | Where builds/commands run | Best for |
+| Scenario | Use **`visor mcp`** | Use **`visor sandbox` CLI** |
+| --- | --- | --- |
+| **Host agent with macOS `Bash` disabled** (Claude Code `--disallowedTools Bash`, Claude Desktop, Cursor, Antigravity) | **Yes (Recommended):** enforces a hard boundary so a prompt injection cannot bypass `CLAUDE.md` and run host commands; workspace, `--net-allow`, and `--host-forward` are pinned by host flags. | No: calling the CLI requires giving the agent a macOS shell. |
+| **Autonomous GUI testing of Windows 11 / Linux VMs** | **Yes (`--enable-vm-tools`):** returns `vm_screenshot` directly as a native MCP `image/png` block alongside typed click/key/snapshot tools. | Possible via `--control-addr` TCP scripting, but more manual. |
+| **Running the coding agent itself *inside* the sandbox** (Pattern 2, interactive TUI) | No: once the agent runs inside the VM, the VM itself is the boundary. | **Yes:** launch with `visor sandbox exec --tty` or `visor sandbox shell` (plus `--host-forward` for host messaging/MCP bridges). |
+| **CI pipelines, shell scripts, Makefile targets, quick terminal checks** | No: MCP is for tool-calling AI clients. | **Yes:** direct exit-code propagation, stdin/stdout pipes, and ~0.5–0.7 s ephemeral cold boots. |
+| **Human interactive debugging inside a sandbox** | No. | **Yes:** `visor sandbox` / `visor sandbox shell <name>` gives a full raw PTY login shell. |
+
+**Rule of thumb:**
+- Use **`visor mcp`** whenever an AI client running **on macOS** needs to execute code safely (or automate a GUI VM) and you want the host to enforce the sandbox boundary instead of trusting prompts.
+- Use **`visor sandbox` CLI** whenever **you** (or a script/CI job) are launching sandboxes, or when you are running the **agent itself inside** the Linux microVM.
+
+---
+
+## Three Isolation Patterns
+
+| Pattern | Where the agent runs | Security enforcement | Best for |
 | --- | --- | --- | --- |
-| **Pattern 1: Sandboxed Execution** | On macOS (your normal terminal/IDE) | Inside `visor sandbox` (`~15 ms` `exec`) | Fastest adoption: keep your existing macOS auth, hooks, and messaging while isolating untrusted code and builds. |
-| **Pattern 2: Fully Sandboxed Interactive Agent** | Inside `visor sandbox` (`--tty` / `shell`) | Inside the same hardware microVM | Maximum containment: even the agent binary itself cannot see macOS files, while talking back to host services only over `--host-forward`. |
+| **Pattern 1A: Host Agent + `visor mcp`** *(Recommended)* | On macOS (host `Bash` disabled) | **Hard boundary:** host `visor mcp` flags pin `--dir`, `--copy`/`--ro`, and `--net-allow` | Claude Code (`--disallowedTools Bash`), Claude Desktop, Cursor, Antigravity; plus optional Windows/Linux GUI VM automation. |
+| **Pattern 1B: Host Agent + `visor sandbox` CLI** | On macOS (with host `Bash`) | Prompt-guided (`CLAUDE.md`) | Quick local testing when you already trust the session's host shell access. |
+| **Pattern 2: Fully Sandboxed Interactive Agent** | Inside `visor sandbox` (`--tty` / `shell`) | **Hard boundary:** entire agent process is inside the Linux microVM | Maximum containment for autonomous CLI agents (Claude Code, Codex, local-model agents) with optional `--host-forward` messaging. |
 
 ---
 
-## Pattern 1: Host Agent Executing Untrusted Work in `visor sandbox`
+## Pattern 1A: Host Agent with `visor mcp` (Hard Security Boundary)
 
-Keep Claude Code (or any host agent) running on macOS so your existing IDE, login session, and hooks stay untouched, and route all untrusted shell commands, package installs, and test runs into a persistent sandbox.
+Running `visor mcp` turns Pattern 1 from prompt discipline into an architectural boundary: you disable the agent's macOS shell tool and give it Visor's MCP server instead. Because `visor mcp` pins `--dir`, `--ro`/`--copy`, `--net-allow`, and `--host-forward` on the host side, tool calls from the agent can never widen directory or network access.
+
+### 1. Configure your AI client
+
+Add `visor` as a stdio MCP server in Claude Code (`.mcp.json`), Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), or Antigravity:
+
+```json
+{
+  "mcpServers": {
+    "visor": {
+      "command": "/path/to/visor",
+      "args": [
+        "mcp",
+        "--image", "debian",
+        "--dir", "/path/to/my-repo",
+        "--copy",
+        "--net-allow", "github.com,registry.npmjs.org"
+      ]
+    }
+  }
+}
+```
+
+With **Claude Code**, disable host shell execution so every command must go through `sandbox_exec`:
+
+```sh
+claude --disallowedTools Bash
+```
+
+- On the first `sandbox_exec` call, `visor mcp` automatically boots an isolated session sandbox (`~0.5–0.7 s`), and every subsequent `sandbox_exec` completes in **`~10–15 ms`** over UART1 RPC.
+- When your MCP client disconnects (stdin EOF), `visor mcp` automatically stops and deletes its ephemeral session sandbox (unless `--keep-alive` or `--name <NAME>` is passed).
+
+### 2. Optional flags for multi-sandbox and GUI VM automation
+
+- **`--allow-multi`:** Enables `sandbox_start`, `sandbox_list`, `sandbox_stop`, and `sandbox_rm` so the agent can manage multiple parallel sandboxes. All sandboxes still inherit the host-pinned image, network allowlist, and workspace bounds (optional `subdir` arguments are validated to prevent `..` or absolute path escapes).
+- **`--enable-vm-tools`:** Enables autonomous GUI VM automation (`vm_list`, `vm_status`, `vm_screenshot`, `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click`, `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore`) against running `.visorvm` bundles in `~/Visor/` (or `--vm-dir DIR`). `vm_screenshot` returns the live Windows 11 or Linux display directly as a native MCP `image/png` content block, and snapshots are pinned safely inside `<bundle>/snapshots/`.
+
+Example enabling both multi-sandbox and GUI VM automation:
+
+```json
+{
+  "mcpServers": {
+    "visor": {
+      "command": "/path/to/visor",
+      "args": [
+        "mcp",
+        "--image", "debian",
+        "--dir", "/path/to/my-repo",
+        "--copy",
+        "--allow-multi",
+        "--enable-vm-tools"
+      ]
+    }
+  }
+}
+```
+
+### 3. `visor mcp` Tool Reference
+
+| Tier | Tool | Purpose |
+| --- | --- | --- |
+| **Core** *(always on)* | `sandbox_exec` | Run `command` (`/bin/sh -c`) or `argv` inside the policy-pinned sandbox; auto-starts on first call and returns `{exit_code, stdout, stderr, timed_out, duration_ms}`. |
+| **Core** *(always on)* | `sandbox_status` | Inspect live running state, PID, image, workspace mode, network policy, and host forwards. |
+| **Core** *(always on)* | `sandbox_reset` | Destroy and recreate the sandbox cleanly (fresh rootfs and fresh `--copy` APFS CoW workspace). |
+| **Multi-sandbox** *(`--allow-multi`)* | `sandbox_start`, `sandbox_list`, `sandbox_stop`, `sandbox_rm` | Manage named sandboxes strictly bounded by the host-pinned workspace root and network policy. |
+| **GUI VM** *(`--enable-vm-tools`)* | `vm_list`, `vm_status`, `vm_screenshot` | List `.visorvm` bundles, query status, and capture live PNG screenshots as native MCP `image/png` blocks. |
+| **GUI VM** *(`--enable-vm-tools`)* | `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click` | Drive virtual HID keyboard and absolute pointer (`0..32767`) for autonomous GUI testing. |
+| **GUI VM** *(`--enable-vm-tools`)* | `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore` | Control vCPU execution and save/restore sparse VM snapshots under `<bundle>/snapshots/`. |
+
+---
+
+## Pattern 1B: Host Agent Executing Untrusted Work via `visor sandbox` CLI
+
+If you are working in a trusted session with host `Bash` enabled and just want fast CLI isolation without configuring MCP:
 
 ### 1. Start a persistent sandbox for your repository
 
