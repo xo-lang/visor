@@ -740,7 +740,7 @@ pub fn mcp_handle_line(
       ])),
       ("serverInfo", j_obj([
         ("name", j_str("visor")),
-        ("version", j_str("0.2.0")),
+        ("version", j_str("0.3.0")),
       ])),
     ])
     return Some(mcp_rpc_ok(id, res))

@@ -43,7 +43,9 @@ jobs:
           file ./bin/visor-sandboxd | grep -q "ELF 64-bit.*ARM aarch64"
 
       - name: Run Xo unit tests
-        run: xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/sandboxproto
+        run: |
+          xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/sandboxproto
+          xo test ./mcp
 
       - name: Validate FDT, HostNat, sparse/CoW disk, and .visorvm CLI lifecycle
         run: |
