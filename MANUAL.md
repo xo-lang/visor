@@ -301,10 +301,28 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - Expand the **`virtio-win`** CD-ROM drive (typically `E:`) and select **`E:\viostor\w11\ARM64`** → click **OK**.
    - Select **Red Hat VirtIO SCSI controller** (`E:\viostor\w11\ARM64\viostor.inf`) and click **Install**.
    - Your `64 GiB` unallocated drive (`Disk 0 Unallocated Space`) will appear — select it and click **Next**.
-   - *(Optional: to have networking ready during Windows OOBE, click **Load Driver** once more right here and load **`E:\NetKVM\w11\ARM64`** before clicking **Next**.)*
-7. After Windows finishes installing:
-   - Install the remaining signed ARM64 drivers from `virtio-win.iso` (`viogpudo`, `NetKVM`, `Balloon`, `viofs`, `viosock`) for Retina display, networking, and memory reclamation. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
+   - *(Optional: to have networking ready during Windows OOBE, click **Load Driver** once more right here and load **`E:\NetKVM\w11\ARM64`** before clicking **Next** — or on the "Let's connect you to a network" OOBE screen press `Shift + F10` and run `pnputil /add-driver E:\NetKVM\w11\ARM64\netkvm.inf /install`.)*
+7. After Windows reaches the desktop:
+   - Run **`E:\virtio-win-guest-tools.exe`** from the `virtio-win` CD-ROM to install all remaining signed ARM64 drivers at once, or install individual drivers via **Device Manager** (or `pnputil`) using the reference table below.
    - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
+
+### VirtIO Driver Reference (`virtio-win.iso`)
+
+Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive letter if different):
+
+| Driver Path (`virtio-win.iso`) | `.inf` File | Hardware / Purpose | When Needed |
+| --- | --- | --- | --- |
+| `E:\viostor\w11\ARM64` | `viostor.inf` | Primary virtual hard drive (`VirtIO-BLK` — `disk.img`) | **Required during Windows Setup** so the drive appears |
+| `E:\NetKVM\w11\ARM64` | `netkvm.inf` | Ethernet networking (`VirtIO-Net` — `10.0.2.15/24` NAT) | During Setup/OOBE or on desktop for internet access |
+| `E:\viogpudo\w11\ARM64` | `viogpudo.inf` | 2D Retina display (`VirtIO-GPU`) | Desktop — enables full display resolution & fast Metal rendering |
+| `E:\vioinput\w11\ARM64` | `vioinput.inf` | Keyboard & absolute mouse pointer (`VirtIO-Input`) | Desktop — seamless mouse tracking without pointer capture |
+| `E:\Balloon\w11\ARM64` | `balloon.inf` | Dynamic memory reclamation (`VirtIO-Balloon`) | Desktop — returns unused guest RAM back to macOS |
+| `E:\vioscsi\w11\ARM64` | `vioscsi.inf` | Virtual CD-ROM / SCSI controller (`VirtIO-SCSI`) | Desktop — fast ISO mounting |
+| `E:\viofs\w11\ARM64` | `viofs.inf` | Shared macOS host folders (`VirtIO-FS`) | Desktop — when sharing a Mac folder via VirtIO-FS |
+| `E:\viosock\w11\ARM64` | `viosock.inf` | Host ↔ guest socket (`VirtIO-Vsock`) | Desktop — host/guest integration channel |
+
+- **One-shot installer (on desktop):** `E:\virtio-win-guest-tools.exe` installs the full VirtIO driver set automatically.
+- **Audio:** Works out of the box with no extra driver via Windows's built-in USB Audio Class 1.0 driver (`usbaudio.sys`).
 
 ### Host ↔ Guest Integration (`visor-agent.exe`)
 

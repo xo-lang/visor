@@ -130,6 +130,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 // General tab fields
 @property (nonatomic, strong) NSTextField *nameField;
 @property (nonatomic, strong) NSPopUpButton *presetPopup;
+@property (nonatomic, strong) NSButton *win11GuideBtn;
 @property (nonatomic, strong) NSTextField *bootModeLabel;
 @property (nonatomic, strong) NSPopUpButton *bootModePopup;
 @property (nonatomic, strong) NSView *generalLowerSection;
@@ -270,13 +271,16 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   y += rh;
 
   [v addSubview:make_label(@"OS Preset:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 220, 26) pullsDown:NO];
+  self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 200, 26) pullsDown:NO];
   [self.presetPopup addItemsWithTitles:@[@"Windows 11 ARM64", @"Linux (UEFI)", @"Linux (Direct Kernel)"]];
   self.presetPopup.target = self;
   self.presetPopup.action = @selector(presetChanged:);
   [v addSubview:self.presetPopup];
-  NSButton *applyPresetBtn = make_button(@"Apply Preset Defaults", NSMakeRect(fx + 230, y, 165, 26), self, @selector(applyPresetDefaults:));
+  NSButton *applyPresetBtn = make_button(@"Apply Preset Defaults", NSMakeRect(fx + 208, y, 154, 26), self, @selector(applyPresetDefaults:));
   [v addSubview:applyPresetBtn];
+  self.win11GuideBtn = make_button(@"Windows 11 Guide ↗", NSMakeRect(fx + 370, y, 144, 26), self, @selector(openWin11Guide:));
+  self.win11GuideBtn.toolTip = @"Open the Windows 11 ARM64 setup and VirtIO driver manual";
+  [v addSubview:self.win11GuideBtn];
   y += rh;
 
   self.bootModeLabel = make_label(@"Boot Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil);
@@ -816,6 +820,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   }
   self.bootModeLabel.hidden = isWindows;
   self.bootModePopup.hidden = isWindows;
+  self.win11GuideBtn.hidden = !isWindows;
 
   // Reflow General tab rows below Boot Mode cleanly when Boot Mode is hidden.
   NSRect glf = self.generalLowerSection.frame;
@@ -1051,6 +1056,14 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   (void)sender;
   [self loadPresetIntoForm:@"linux-direct" name:@"Linux Direct" clearBundle:YES];
   [self setStatus:@"Select an ARM64 kernel (Image, Image.gz, or EFI zboot) and optional initrd, then click Create VM." isError:NO];
+}
+
+- (void)openWin11Guide:(id)sender {
+  (void)sender;
+  NSURL *url = [NSURL URLWithString:@"https://github.com/xo-lang/visor/blob/main/MANUAL.md#8-windows-11-arm64--host--guest-integration"];
+  if (url) {
+    [[NSWorkspace sharedWorkspace] openURL:url];
+  }
 }
 
 - (void)applyPresetDefaults:(id)sender {
