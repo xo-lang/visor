@@ -12,6 +12,7 @@ pub enum AgentMsg {
   ResizeDisplay(width: Int, height: Int, dpi: Int)
   SetClipboard(text: Str)
   OpenUrl(url: Str)
+  PowerAction(action: Str)
   ExecReq(id: Int, cmd: Str, args: List[Str])
   ExecResp(id: Int, exit_code: Int, stdout: Str, stderr: Str)
 } derive Json(tag: "type")

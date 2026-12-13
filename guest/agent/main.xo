@@ -93,6 +93,13 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, fs, net, proc, sync) {
                         write_guest_clipboard(os, text)
                       }
                     }
+                    proto.AgentMsg.PowerAction(action) => {
+                      if action == "shutdown" {
+                        os.proc.cmd("shutdown.exe", ["/s", "/t", "0"]).spawn().ignore_err("agent shutdown")
+                      } else if action == "restart" {
+                        os.proc.cmd("shutdown.exe", ["/r", "/t", "0"]).spawn().ignore_err("agent restart")
+                      }
+                    }
                     proto.AgentMsg.Ping(_) | proto.AgentMsg.ExecReq(_, _, _) => {
                       match handle_agent_msg(os, m) {
                         Some(reply) => {

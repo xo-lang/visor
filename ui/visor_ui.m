@@ -575,9 +575,11 @@ int64_t vui_open_url(const char *url) {
 
 #define VUI_AUDIO_RING_BYTES 131072u /* 128 KiB (~682 ms at 48 kHz S16LE stereo) */
 #define VUI_AUDIO_RING_MASK (VUI_AUDIO_RING_BYTES - 1u)
-#define VUI_AUDIO_PREROLL_BYTES 12288u /* 64 ms jitter cushion before playback starts */
-#define VUI_AUDIO_MAX_BUF_BYTES 61440u /* 320 ms overflow cap */
-#define VUI_AUDIO_TRIM_TARGET_BYTES 24576u /* 128 ms post-trim target on long-term clock drift */
+#define VUI_AUDIO_PREROLL_MIN_BYTES 12288u /* 64 ms default jitter cushion */
+#define VUI_AUDIO_PREROLL_STEP_BYTES 6144u /* +32 ms adaptive cushion per underrun */
+#define VUI_AUDIO_PREROLL_MAX_BYTES 30720u /* 160 ms max cushion under heavy multi-VM load */
+#define VUI_AUDIO_MAX_BUF_BYTES 69120u /* 360 ms overflow cap */
+#define VUI_AUDIO_TRIM_TARGET_BYTES 30720u /* 160 ms post-trim target on long-term clock drift */
 #define VUI_AUDIO_FADE_FRAMES 32u /* ~0.67 ms anti-click ramp at 48 kHz */
 
 static pthread_mutex_t g_au_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -587,6 +589,7 @@ static uint32_t g_au_r = 0;
 static uint32_t g_au_w = 0;
 static uint32_t g_au_count = 0;
 static uint32_t g_au_frame_bytes = 4;
+static uint32_t g_au_preroll_bytes = VUI_AUDIO_PREROLL_MIN_BYTES;
 static int g_au_primed = 0;
 static int g_au_idle_ticks = 0;
 static uint32_t g_au_prev_count = 0;
@@ -627,7 +630,7 @@ static OSStatus vui_au_render_cb(void *inRefCon,
 
   pthread_mutex_lock(&g_au_mu);
   if (!g_au_primed && g_au_count > 0) {
-    if (g_au_count >= VUI_AUDIO_PREROLL_BYTES) {
+    if (g_au_count >= g_au_preroll_bytes) {
       g_au_primed = 1;
       g_au_idle_ticks = 0;
     } else if (g_au_count == g_au_prev_count) {
@@ -637,7 +640,7 @@ static OSStatus vui_au_render_cb(void *inRefCon,
         g_au_idle_ticks = 0;
       }
     } else {
-      // Producer is actively streaming in: wait for full 64 ms pre-roll.
+      // Producer is actively streaming in: wait for adaptive pre-roll cushion.
       g_au_idle_ticks = 0;
     }
     g_au_prev_count = g_au_count;
@@ -667,6 +670,9 @@ static OSStatus vui_au_render_cb(void *inRefCon,
       g_au_prev_count = 0;
       if (take < need) {
         g_au_underruns++;
+        if (g_au_preroll_bytes + VUI_AUDIO_PREROLL_STEP_BYTES <= VUI_AUDIO_PREROLL_MAX_BYTES) {
+          g_au_preroll_bytes += VUI_AUDIO_PREROLL_STEP_BYTES;
+        }
         g_au_was_silent = 1;
         hit_empty = 1;
       }
@@ -715,6 +721,7 @@ void vui_audio_close(void) {
   g_au_r = 0;
   g_au_w = 0;
   g_au_count = 0;
+  g_au_preroll_bytes = VUI_AUDIO_PREROLL_MIN_BYTES;
   g_au_primed = 0;
   g_au_idle_ticks = 0;
   g_au_prev_count = 0;

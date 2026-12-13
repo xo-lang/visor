@@ -171,7 +171,13 @@ fn aml_package(elems: List[Bytes]) -> Bytes {
   aml_wrap(op.freeze(), inner.freeze())
 }
 
-// Builds DSDT with _SB containing CPU0..N, COM0 (PL011), and PCI0 (PCIe ECAM host bridge).
+pub const GED_BASE: UInt64 = 0x09050000
+pub const GED_SIZE: UInt64 = 0x1000
+pub const GED_SPI_INTID: UInt32 = 51 // SPI 19 (level-high ACPI Generic Event Device)
+pub const GED_EVT_POWER_BTN: Int = 1
+
+// Builds DSDT with _SB containing CPU0..N, COM0 (PL011), PCI0 (PCIe ECAM host bridge),
+// TPM0 (vTPM 2.0 CRB), PWRB (ACPI Power Button), and GED0 (ACPI0013 Generic Event Device).
 fn build_dsdt(cfg: BoardConfig) -> Bytes {
   var sb = BytesBuilder.new()
   sb.write_str("_SB_")
@@ -280,6 +286,79 @@ fn build_dsdt(cfg: BoardConfig) -> Bytes {
   tpm0.write(aml_name("_UID", aml_int(1)))
   tpm0.write(aml_name("_CRS", aml_buffer(tpm_crs.freeze())))
   sb.write(aml_device("TPM0", tpm0.freeze()))
+
+  // PWRB (ACPI Control Method Power Button: PNP0C0C)
+  var pwrb = BytesBuilder.new()
+  pwrb.write(aml_name("_HID", aml_eisaid_pnp(0x0c0c)))
+  pwrb.write(aml_name("_UID", aml_int(0)))
+  sb.write(aml_device("PWRB", pwrb.freeze()))
+
+  // GED0 (ACPI 6.1 Generic Event Device: ACPI0013, SPI 51 level-high, MMIO 0x0905_0000)
+  // _EVT reads 32-bit ESEL (read-and-clear on host, de-asserts SPI 51) and delivers
+  // Notify(\_SB_.PWRB, 0x80) to trigger a native OS graceful shutdown (Windows 11 & Linux).
+  var ged_crs = BytesBuilder.new()
+  ged_crs.write_byte(0x89) // Extended Interrupt Descriptor
+  ged_crs.write_le(6, 2)
+  ged_crs.write_byte(0x01) // Consumer, Level, ActiveHigh, Exclusive
+  ged_crs.write_byte(1)
+  ged_crs.write_le(Int(GED_SPI_INTID), 4)
+  ged_crs.write_byte(0x79) // EndTag
+  ged_crs.write_byte(0x00)
+
+  var ged_opreg = BytesBuilder.new()
+  ged_opreg.write_byte(0x5b)
+  ged_opreg.write_byte(0x80) // OpRegionOp
+  ged_opreg.write_str("EREG")
+  ged_opreg.write_byte(0x00) // SystemMemory
+  ged_opreg.write(aml_int(Int(GED_BASE)))
+  ged_opreg.write(aml_int(4))
+
+  var ged_field_inner = BytesBuilder.new()
+  ged_field_inner.write_str("EREG")
+  ged_field_inner.write_byte(0x03) // DWordAcc | NoLock | Preserve
+  ged_field_inner.write_str("ESEL")
+  ged_field_inner.write_byte(0x20) // 32 bits
+  var ged_field_op = BytesBuilder.new()
+  ged_field_op.write_byte(0x5b)
+  ged_field_op.write_byte(0x81) // FieldOp
+  let ged_field = aml_wrap(ged_field_op.freeze(), ged_field_inner.freeze())
+
+  // If (And (Local0, 1)) { Notify (\_SB_.PWRB, 0x80) }
+  var if_inner = BytesBuilder.new()
+  if_inner.write_byte(0x7b) // AndOp
+  if_inner.write_byte(0x60) // Local0
+  if_inner.write_byte(0x01) // One
+  if_inner.write_byte(0x00) // NullName target
+  if_inner.write_byte(0x86) // NotifyOp
+  if_inner.write_byte(0x5c) // RootChar '\'
+  if_inner.write_byte(0x2e) // DualNamePrefix
+  if_inner.write_str("_SB_")
+  if_inner.write_str("PWRB")
+  if_inner.write_byte(0x0a) // BytePrefix
+  if_inner.write_byte(0x80) // Power Button event
+  var if_op = BytesBuilder.new()
+  if_op.write_byte(0xa0) // IfOp
+  let ged_if = aml_wrap(if_op.freeze(), if_inner.freeze())
+
+  var evt_inner = BytesBuilder.new()
+  evt_inner.write_str("_EVT")
+  evt_inner.write_byte(0x09) // 1 arg, Serialized
+  evt_inner.write_byte(0x70) // StoreOp
+  evt_inner.write_str("ESEL")
+  evt_inner.write_byte(0x60) // Local0
+  evt_inner.write(ged_if)
+  var evt_op = BytesBuilder.new()
+  evt_op.write_byte(0x14) // MethodOp
+  let ged_evt = aml_wrap(evt_op.freeze(), evt_inner.freeze())
+
+  var ged0 = BytesBuilder.new()
+  ged0.write(aml_name("_HID", aml_str("ACPI0013")))
+  ged0.write(aml_name("_UID", aml_int(0)))
+  ged0.write(aml_name("_CRS", aml_buffer(ged_crs.freeze())))
+  ged0.write(ged_opreg.freeze())
+  ged0.write(ged_field)
+  ged0.write(ged_evt)
+  sb.write(aml_device("GED0", ged0.freeze()))
 
   var scope_op = BytesBuilder.new()
   scope_op.write_byte(0x10) // ScopeOp

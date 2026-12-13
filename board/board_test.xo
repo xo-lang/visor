@@ -320,3 +320,20 @@ test "smbios 3.0 bundle builds valid _SM3_ anchor and system/processor/memory ta
   })
   expect(sb.tables == sb2.tables)
 }
+
+test "acpi DSDT exposes PWRB (PNP0C0C) and GED0 (ACPI0013) with valid checksum" {
+  var cfg = default_board_config(4096)
+  cfg.num_vcpus = 4
+  let dsdt = build_dsdt(cfg)
+  expect(dsdt[0..4].to_str_lossy() == "DSDT")
+  var sum = 0
+  for i in 0..dsdt.len() { sum = (sum + Int(dsdt[i])) & 0xff }
+  expect(sum == 0)
+  let txt = dsdt.to_str_lossy()
+  expect(txt.contains("PWRB"))
+  expect(txt.contains("GED0"))
+  expect(txt.contains("ACPI0013"))
+  expect(txt.contains("EREG"))
+  expect(txt.contains("ESEL"))
+  expect(txt.contains("_EVT"))
+}

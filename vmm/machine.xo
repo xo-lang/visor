@@ -284,6 +284,7 @@ struct MachineDeps {
   total_exits: Atomic[Int]
   uart1_mu: Mutex[board.Pl011]
   uart1_irq_high: Atomic[Bool]
+  ged_mu: Mutex[Int]
   sandbox_bridge: SandboxHostBridge
 }
 
@@ -814,6 +815,9 @@ fn dispatch_mmio_write(
     }
     return (false, "".bytes())
   }
+  if pa >= board.GED_BASE && pa < board.GED_BASE + board.GED_SIZE {
+    return (false, "".bytes())
+  }
   if pa >= board.PL011_1_BASE && pa < board.PL011_1_BASE + board.PL011_SIZE {
     let tx = deps.uart1_mu.with(fn(var u) -> Bytes {
       u.write(pa - board.PL011_1_BASE, UInt32(wval & 0xffffffff))
@@ -989,6 +993,14 @@ fn dispatch_mmio_read(
   }
   if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
     return deps.pcie_mu.with_read(fn(p) { p.ecam_read(pa - board.PCIE_ECAM_BASE, size) })
+  }
+  if pa >= board.GED_BASE && pa < board.GED_BASE + board.GED_SIZE {
+    return deps.ged_mu.with(fn(var ev) -> UInt64 {
+      let cur = ev
+      ev = 0
+      hv.gic_set_spi(board.GED_SPI_INTID, false).ignore_err("ged clear")
+      UInt64(cur)
+    })
   }
   if pa >= board.PL011_1_BASE && pa < board.PL011_1_BASE + board.PL011_SIZE {
     return deps.uart1_mu.with(fn(var u) -> UInt64 {
@@ -1620,6 +1632,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let total_exits = Atomic.new(0)
   let uart1_mu = Mutex.new(board.pl011_new())
   let uart1_irq_high = Atomic.new(false)
+  let ged_mu = Mutex.new(0)
   let sandbox_bridge = if ucfg.sandbox_rpc_addr != "" {
     let sb = sandbox_bridge_start(os, ucfg.sandbox_rpc_addr, fn(raw: Bytes) uses (ffi, sync) {
       uart1_mu.with(fn(var u) {
@@ -1707,6 +1720,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     total_exits: total_exits,
     uart1_mu: uart1_mu,
     uart1_irq_high: uart1_irq_high,
+    ged_mu: ged_mu,
     sandbox_bridge: sandbox_bridge,
   }
   let stopped = Atomic.new(false)
@@ -2152,6 +2166,15 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               ControlCmd.Stats => {
                 req.reply_ch.send(query_stats_json(bus_mu, deps, frozen.get(), agent_host.connected || agent_bridge.connected.get()))
               }
+              ControlCmd.PowerButton => {
+                os.stdio.eprintln("visor: asserting ACPI GED power button (SPI ${board.GED_SPI_INTID})")
+                deps.ged_mu.with(fn(var ev) {
+                  ev = ev | board.GED_EVT_POWER_BTN
+                  hv.gic_set_spi(board.GED_SPI_INTID, true).ignore_err("ged power btn")
+                })
+                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-pwrbtn", os)
+                req.reply_ch.send("{\"ok\":true}")
+              }
               ControlCmd.Shutdown => {
                 bus_mu.with(fn(var st) { st.stop_reason = "control shutdown" })
                 stopped.set(true)
@@ -2250,18 +2273,22 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             }
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
-            os.stdio.eprintln("visor: requesting graceful guest shutdown (Win+X -> U -> U)")
-            pending_keys.push((0x37, true))
-            pending_keys.push((0x07, true))
-            pending_keys.push((0x07, false))
-            pending_keys.push((0x37, false))
-            // Brief pause between Quick Link menu and U -> U
-            for _ in 0..12 { pending_keys.push((-1, false)) }
-            pending_keys.push((0x20, true))
-            pending_keys.push((0x20, false))
-            for _ in 0..8 { pending_keys.push((-1, false)) }
-            pending_keys.push((0x20, true))
-            pending_keys.push((0x20, false))
+            if is_direct_linux {
+              os.stdio.eprintln("visor: requesting graceful Linux shutdown (Ctrl+Alt+Del)")
+              pending_keys.push((0x3b, true))
+              pending_keys.push((0x3a, true))
+              pending_keys.push((0x75, true))
+              pending_keys.push((0x75, false))
+              pending_keys.push((0x3a, false))
+              pending_keys.push((0x3b, false))
+            } else {
+              os.stdio.eprintln("visor: asserting ACPI GED power button (SPI ${board.GED_SPI_INTID}) for graceful shutdown")
+              deps.ged_mu.with(fn(var gev) {
+                gev = gev | board.GED_EVT_POWER_BTN
+                hv.gic_set_spi(board.GED_SPI_INTID, true).ignore_err("ged power btn")
+              })
+              wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "menu-pwrbtn", os)
+            }
           } else if ev.code == ui.MENU_RESTART {
             if is_direct_linux {
               os.stdio.eprintln("visor: requesting graceful Linux restart (Ctrl+Alt+Del)")
@@ -2271,13 +2298,15 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               pending_keys.push((0x75, false))
               pending_keys.push((0x3a, false))
               pending_keys.push((0x3b, false))
+            } else if agent_bridge.connected.get() {
+              os.stdio.eprintln("visor: requesting graceful Windows restart via Visor Guest Agent")
+              let _ = agent_bridge.send_msg(proto.AgentMsg.PowerAction(action: "restart"))
             } else {
               os.stdio.eprintln("visor: requesting graceful guest restart (Win+X -> U -> R)")
               pending_keys.push((0x37, true))
               pending_keys.push((0x07, true))
               pending_keys.push((0x07, false))
               pending_keys.push((0x37, false))
-              // Brief pause between Quick Link menu and U -> R
               for _ in 0..12 { pending_keys.push((-1, false)) }
               pending_keys.push((0x20, true))
               pending_keys.push((0x20, false))

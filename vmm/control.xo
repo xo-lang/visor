@@ -12,6 +12,7 @@ pub enum ControlCmd {
   MouseClick(button: Int, x: Int, y: Int)
   SerialSend(text: Str)
   Stats
+  PowerButton
   Shutdown
 } derive Json(tag: "cmd")
 
