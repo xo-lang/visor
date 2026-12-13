@@ -444,6 +444,10 @@ pub fn send_vm_control_cmd(os: Os, control_addr: Str, cmd_json: Str) -> Str ! Vm
   }
 }
 
+fn record_bundle_err(fs: Fs, bundle_dir: Str, msg: Str) uses fs.write {
+  fs.write("${bundle_dir}/vm.err.txt", "${msg}\n".bytes()).ignore_err("write vm.err.txt")
+}
+
 // Locks the `.visorvm` bundle against concurrent runs, attaches an ephemeral control
 // socket + `vm.run.json`, and boots the VM (UEFI or Direct Linux).
 pub fn run_vm_bundle(
@@ -457,16 +461,32 @@ pub fn run_vm_bundle(
   override_send: Str,
   override_prompt: Str,
 ) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+  let err_path = "${bundle_dir}/vm.err.txt"
+  os.fs.remove(err_path).ignore_err("clear vm.err.txt")
+
   let lock_path = "${bundle_dir}/vm.lock"
   let lock_opt = os.fs.try_lock(lock_path)
     .map_err(fn(e) { VmErr.Io(msg: "lock ${lock_path}: ${e.display()}") })?
   let lk = match lock_opt {
     Some(l) => l
-    None => return Err(VmErr.Io(msg: "VM '${cfg.name}' (${bundle_dir}) is already running"))
+    None => {
+      let msg = "VM '${cfg.name}' (${bundle_dir}) is already running"
+      record_bundle_err(os.fs, bundle_dir, msg)
+      return Err(VmErr.Io(msg: msg))
+    }
   }
   defer { lk.unlock() }
 
   let home = home_dir_or_empty(os)
+  let lib_dir = dir_of_path(bundle_dir)
+  let defs = detect_host_defaults(os, lib_dir)
+
+  // Auto-populate bundle-local UEFI vars template if missing (e.g. if firmware was downloaded
+  // after the VM bundle was initially saved).
+  if cfg.boot_mode != "linux" && cfg.vars_path != "" {
+    ensure_bundle_vars_template(os.fs, bundle_dir, cfg.vars_path, defs.uefi_vars)
+  }
+
   var ucfg = bundle_to_uefi_config(bundle_dir, home, cfg)
   if override_gui == 0 {
     ucfg.gui = false
@@ -491,8 +511,66 @@ pub fn run_vm_bundle(
   ucfg.run_state_path = "${bundle_dir}/vm.run.json"
   ucfg.host_pid = os.proc.pid()
 
-  if ucfg.kernel_path == "" && ucfg.fw_path == "" {
-    return Err(VmErr.Io(msg: "VM '${cfg.name}' has neither fw_path (UEFI) nor kernel_path (Direct Linux) configured"))
+  // Fall back to detected host UEFI firmware when fw_path was left blank in a UEFI bundle.
+  if cfg.boot_mode != "linux" && ucfg.fw_path == "" {
+    ucfg.fw_path = if cfg.os_preset == "windows11" { defs.win11_fw } else { defs.uefi_fw }
   }
-  boot_vm(os, ucfg)
+
+  // Validate required files with clear, actionable messages before spawning the GUI window.
+  if cfg.boot_mode == "linux" {
+    if ucfg.kernel_path == "" {
+      let msg = "No Linux kernel configured — select a kernel on Boot & Storage"
+      record_bundle_err(os.fs, bundle_dir, msg)
+      return Err(VmErr.Io(msg: msg))
+    }
+    if !(os.fs.exists(ucfg.kernel_path) ?? _ => false) {
+      let msg = "Linux kernel not found: ${ucfg.kernel_path}"
+      record_bundle_err(os.fs, bundle_dir, msg)
+      return Err(VmErr.Io(msg: msg))
+    }
+    if ucfg.initrd_path != "" && !(os.fs.exists(ucfg.initrd_path) ?? _ => false) {
+      let msg = "Initrd not found: ${ucfg.initrd_path}"
+      record_bundle_err(os.fs, bundle_dir, msg)
+      return Err(VmErr.Io(msg: msg))
+    }
+  } else {
+    if ucfg.fw_path == "" {
+      let msg = "No UEFI firmware configured — click Download… on Boot & Storage"
+      record_bundle_err(os.fs, bundle_dir, msg)
+      return Err(VmErr.Io(msg: msg))
+    }
+    if !(os.fs.exists(ucfg.fw_path) ?? _ => false) {
+      let msg = "UEFI firmware not found (${ucfg.fw_path}) — click Download… on Boot & Storage"
+      record_bundle_err(os.fs, bundle_dir, msg)
+      return Err(VmErr.Io(msg: msg))
+    }
+    // If vars.fd still does not exist (no host template), boot cleanly with blank NVRAM
+    // instead of failing on open.
+    if ucfg.vars_path != "" && !(os.fs.exists(ucfg.vars_path) ?? _ => false) {
+      ucfg.vars_path = ""
+    }
+  }
+  if ucfg.disk_path != "" && !(os.fs.exists(ucfg.disk_path) ?? _ => false) {
+    let msg = "Primary disk not found (${ucfg.disk_path}) — click Create Sparse… on Boot & Storage"
+    record_bundle_err(os.fs, bundle_dir, msg)
+    return Err(VmErr.Io(msg: msg))
+  }
+  if ucfg.cdrom_path != "" && !(os.fs.exists(ucfg.cdrom_path) ?? _ => false) {
+    let msg = "CD-ROM ISO not found: ${ucfg.cdrom_path}"
+    record_bundle_err(os.fs, bundle_dir, msg)
+    return Err(VmErr.Io(msg: msg))
+  }
+  if ucfg.virtio_iso_path != "" && !(os.fs.exists(ucfg.virtio_iso_path) ?? _ => false) {
+    let msg = "VirtIO Driver ISO not found: ${ucfg.virtio_iso_path}"
+    record_bundle_err(os.fs, bundle_dir, msg)
+    return Err(VmErr.Io(msg: msg))
+  }
+
+  match boot_vm(os, ucfg) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      record_bundle_err(os.fs, bundle_dir, e.display())
+      Err(e)
+    }
+  }
 }

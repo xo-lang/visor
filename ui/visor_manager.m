@@ -195,6 +195,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 - (void)setStatus:(NSString *)msg isError:(BOOL)isErr {
   if (!msg || msg.length == 0) return;
   self.statusLabel.stringValue = msg;
+  self.statusLabel.toolTip = msg;
   if (isErr) {
     self.statusLabel.textColor = [NSColor systemRedColor];
   } else {
@@ -1202,6 +1203,14 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSArray *vms = [resp[@"vms"] isKindOfClass:[NSArray class]] ? resp[@"vms"] : @[];
   self.vms = vms;
   [self setStatus:msg isError:!ok];
+  if (!ok && ([msg hasPrefix:@"VM failed:"] || [msg hasPrefix:@"VM exited"])) {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Could Not Start VM";
+    alert.informativeText = msg;
+    [alert addButtonWithTitle:@"OK"];
+    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+  }
 
   if ([ev isEqualToString:@"firmware_pulled"]) {
     self.downloadFwBtn.enabled = YES;
@@ -1263,7 +1272,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 
   if (firstLoad && vms.count == 0) {
     [self loadPresetIntoForm:@"linux-uefi" name:@"New Linux VM" clearBundle:YES];
-  } else if (selectIdx >= 0 && (firstLoad || (msg.length > 0 && ![msg hasPrefix:@"Started"] && ![msg hasPrefix:@"Sent"]))) {
+  } else if (selectIdx >= 0 && (firstLoad || (ok && msg.length > 0 && ![msg hasPrefix:@"Started"] && ![msg hasPrefix:@"Sent"] && ![msg isEqualToString:@"VM stopped"]))) {
     NSDictionary *entry = vms[(NSUInteger)selectIdx];
     [self populateFormFromConfig:entry[@"config"] bundleDir:json_str(entry, @"bundle_dir", @"")];
   }

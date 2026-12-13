@@ -195,20 +195,50 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                   push_manager_state(ui_child, os, lib_dir, defs, false, "VM is already running")
                 })
               } else {
+                os.fs.remove("${bdir}/vm.err.txt").ignore_err("clear err")
                 match os.proc.cmd(visor_bin, ["run", bdir]).inherit().spawn() {
                   Ok(vm_child) => {
                     let cpid = vm_child.pid()
+                    let child_exited = Atomic.new(false)
                     running_children.with(fn(var m) { m.put(bdir, vm_child) })
-                    let _ = os.tasks.spawn_background(fn() uses (proc, sync) {
-                      vm_child.wait().ignore_err("reap vm child")
+                    let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
+                      let wait_res = vm_child.wait()
+                      child_exited.set(true)
                       running_children.with(fn(var m) {
                         let _ = m.remove(bdir)
                       })
+                      let cur_defs = defs_mu.with_read(fn(d) { d })
+                      let err_txt = match os.fs.read("${bdir}/vm.err.txt") {
+                        Ok(raw) => raw.to_str_lossy().trim()
+                        Err(_) => ""
+                      }
+                      if err_txt != "" {
+                        ui_mu.with(fn(var _) {
+                          push_manager_state(ui_child, os, lib_dir, cur_defs, false, "VM failed: ${err_txt}")
+                        })
+                      } else {
+                        match wait_res {
+                          Ok(code) => {
+                            if code != 0 {
+                              ui_mu.with(fn(var _) {
+                                push_manager_state(ui_child, os, lib_dir, cur_defs, false, "VM exited unexpectedly (code ${code})")
+                              })
+                            } else {
+                              ui_mu.with(fn(var _) {
+                                push_manager_state(ui_child, os, lib_dir, cur_defs, true, "VM stopped")
+                              })
+                            }
+                          }
+                          Err(_) => {}
+                        }
+                      }
                     })
-                    os.clock.sleep(150ms)
-                    ui_mu.with(fn(var _) {
-                      push_manager_state(ui_child, os, lib_dir, defs, true, "Started VM (pid ${cpid})")
-                    })
+                    os.clock.sleep(250ms)
+                    if !child_exited.get() {
+                      ui_mu.with(fn(var _) {
+                        push_manager_state(ui_child, os, lib_dir, defs, true, "Started VM (pid ${cpid})")
+                      })
+                    }
                   }
                   Err(e) => {
                     ui_mu.with(fn(var _) {
