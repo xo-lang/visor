@@ -61,9 +61,20 @@ fn run_exec_request(
 
   var cmd = os.proc.cmd(prog, args)
   if req.cwd != "" {
-    if os.fs.exists(req.cwd) ?? _ => false {
-      cmd = cmd.dir(req.cwd)
+    if !(os.fs.exists(req.cwd) ?? _ => false) {
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "err",
+        msg: "cwd does not exist: ${req.cwd}",
+      })
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "exit",
+        code: 1,
+      })
+      return
     }
+    cmd = cmd.dir(req.cwd)
   }
   for kv in req.env {
     match split_env_kv(kv) {
@@ -177,9 +188,20 @@ fn run_pty_exec_request(
 
   var cmd = os.proc.cmd(prog, args)
   if req.cwd != "" {
-    if os.fs.exists(req.cwd) ?? _ => false {
-      cmd = cmd.dir(req.cwd)
+    if !(os.fs.exists(req.cwd) ?? _ => false) {
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "err",
+        msg: "cwd does not exist: ${req.cwd}",
+      })
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "exit",
+        code: 1,
+      })
+      return
     }
+    cmd = cmd.dir(req.cwd)
   }
   var has_term = false
   for kv in req.env {

@@ -201,9 +201,9 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
 
   // Core policy-pinned sandbox tools (always enabled).
   var exec_props: List[(Str, json.Value)] = [
-    ("command", schema_prop("string", "Shell command string to execute via /bin/sh -c inside the sandbox (provide either command or argv).")),
+    ("command", schema_prop("string", "Shell command string to execute inside the sandbox (uses /bin/bash -c when available, falling back to /bin/sh -c; provide either command or argv). When starting background processes, redirect stdio (e.g. 'cmd >/tmp/out.log 2>&1 </dev/null &') so the call does not wait for pipe EOF.")),
     ("argv", schema_str_array("Direct argv list [program, arg1, ...] to execute without a shell (provide either command or argv).")),
-    ("cwd", schema_prop("string", "Working directory inside the sandbox (default: /workspace).")),
+    ("cwd", schema_prop("string", "Working directory inside the sandbox for this call (default: /workspace). Must exist; cwd is stateless across separate calls.")),
     ("stdin", schema_prop("string", "Optional UTF-8 text to pass to standard input.")),
     ("timeout_ms", schema_prop("integer", "Command timeout in milliseconds (default: 120000, max: 600000).")),
   ]
@@ -212,7 +212,7 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
   }
   tools.push(tool_def(
     "sandbox_exec",
-    "Execute a command inside the hardware-isolated Visor Linux ARM64 microVM sandbox (auto-starts on first call; ~15 ms round-trip thereafter). Returns structured JSON with exit_code, stdout, stderr, timed_out, and duration_ms.",
+    "Execute a command inside the hardware-isolated Visor Linux ARM64 microVM sandbox (auto-starts on first call; ~10-15 ms round-trip thereafter). Each call runs as a fresh process (cd and export do not persist across calls; pass cwd per call or chain with &&). Returns structured JSON with exit_code, stdout, stderr, timed_out, and duration_ms.",
     exec_props,
     [],
   ))
@@ -453,7 +453,7 @@ fn dispatch_mcp_tool(
       if sh_cmd == "" {
         return mcp_text_result("sandbox_exec requires either 'command' (string) or 'argv' (string array)", true)
       }
-      cmd = ["/bin/sh", "-c", sh_cmd]
+      cmd = ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash -c \"$1\"; else exec /bin/sh -c \"$1\"; fi", "_", sh_cmd]
     }
     let cwd = arg_str(args, "cwd", "/workspace")
     let stdin_str = arg_str(args, "stdin", "")
@@ -740,7 +740,7 @@ pub fn mcp_handle_line(
       ])),
       ("serverInfo", j_obj([
         ("name", j_str("visor")),
-        ("version", j_str("0.3.0")),
+        ("version", j_str("0.3.1")),
       ])),
     ])
     return Some(mcp_rpc_ok(id, res))
