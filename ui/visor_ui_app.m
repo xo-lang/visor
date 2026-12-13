@@ -571,24 +571,7 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   [appMenu addItemWithTitle:@"Quit Visor" action:@selector(terminate:) keyEquivalent:@"q"];
   [appItem setSubmenu:appMenu];
 
-  // 2. File Menu (Graceful Shut Down / Restart + Force Power Off / Reset + Close)
-  NSMenuItem *fileItem = [[NSMenuItem alloc] init];
-  [menubar addItem:fileItem];
-  NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
-  NSMenuItem *miFileSd = [fileMenu addItemWithTitle:@"Shut Down Guest" action:@selector(onMenuShutdown:) keyEquivalent:@""];
-  miFileSd.target = self;
-  NSMenuItem *miFileRestart = [fileMenu addItemWithTitle:@"Restart Guest" action:@selector(onMenuRestart:) keyEquivalent:@""];
-  miFileRestart.target = self;
-  [fileMenu addItem:[NSMenuItem separatorItem]];
-  NSMenuItem *miFileForceOff = [fileMenu addItemWithTitle:@"Force Power Off…" action:@selector(onMenuForceOff:) keyEquivalent:@""];
-  miFileForceOff.target = self;
-  NSMenuItem *miFileForceRestart = [fileMenu addItemWithTitle:@"Force Restart…" action:@selector(onMenuForceRestart:) keyEquivalent:@""];
-  miFileForceRestart.target = self;
-  [fileMenu addItem:[NSMenuItem separatorItem]];
-  [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
-  [fileItem setSubmenu:fileMenu];
-
-  // 3. Edit Menu (Mac Cmd+C/V/A -> Windows Ctrl+C/V/A)
+  // 2. Edit Menu (Mac Cmd+C/V/A -> Windows Ctrl+C/V/A)
   NSMenuItem *editItem = [[NSMenuItem alloc] init];
   [menubar addItem:editItem];
   NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
@@ -609,10 +592,13 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   g_pause_item.target = self;
   [vmMenu addItem:[NSMenuItem separatorItem]];
   NSMenuItem *miSave = [vmMenu addItemWithTitle:@"Save Snapshot…" action:@selector(onMenuSaveSnap:) keyEquivalent:@"s"];
+  miSave.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
   miSave.target = self;
   NSMenuItem *miRest = [vmMenu addItemWithTitle:@"Restore Snapshot…" action:@selector(onMenuRestoreSnap:) keyEquivalent:@"r"];
+  miRest.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
   miRest.target = self;
   NSMenuItem *miShot = [vmMenu addItemWithTitle:@"Save Screenshot…" action:@selector(onMenuScreenshot:) keyEquivalent:@"S"];
+  miShot.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagShift | NSEventModifierFlagCommand;
   miShot.target = self;
   [vmMenu addItem:[NSMenuItem separatorItem]];
   NSMenuItem *miStart = [vmMenu addItemWithTitle:@"Send Start Key (Win)" action:@selector(onMenuStartKey:) keyEquivalent:@""];

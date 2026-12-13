@@ -7,6 +7,7 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(cmd.contains("Install-Visor-Tools.ps1"))
 
   let ps1 = guest_tools_ps1_script()
+  expect(ps1.contains("automatically restart"))
   expect(ps1.contains("w11\\ARM64\\*.inf"))
   expect(ps1.contains("pnputil.exe"))
   expect(ps1.contains("VEN_1AF4&DEV_1050"))
@@ -15,6 +16,18 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(!ps1.contains("Read-Host"))
   expect(ps1.contains("visor-agent.exe"))
   expect(ps1.contains("Restart-Computer"))
+
+  let ucmd = guest_tools_uninstall_cmd_script()
+  expect(ucmd.contains("RunAs"))
+  expect(ucmd.contains("Uninstall-Visor-Tools.ps1"))
+
+  let ups1 = guest_tools_uninstall_ps1_script()
+  expect(ups1.contains("automatically restart"))
+  expect(ups1.contains("viostor.inf"))
+  expect(ups1.contains("/delete-driver"))
+  expect(ups1.contains("visor-agent"))
+  expect(!ups1.contains("Read-Host"))
+  expect(ups1.contains("Restart-Computer"))
 }
 
 test "VmConfig ramfb field defaults to true and round-trips false through JSON" {

@@ -37,6 +37,7 @@ pub fn guest_tools_cmd_script() -> Str {
 pub fn guest_tools_ps1_script() -> Str {
   "$ErrorActionPreference = 'Continue'\r\n" +
   "Write-Host '=== Visor Guest Tools Installer (Windows 11 ARM64) ===' -ForegroundColor Cyan\r\n" +
+  "Write-Host 'NOTE: Your computer will automatically restart when this script finishes.' -ForegroundColor Yellow\r\n" +
   "Write-Host ''\r\n" +
   "\r\n" +
   "# 1. Find virtio-win.iso on any mounted drive and install all signed w11\\ARM64 drivers.\r\n" +
@@ -160,19 +161,74 @@ pub fn guest_tools_ps1_script() -> Str {
   "Restart-Computer -Force\r\n"
 }
 
+pub fn guest_tools_uninstall_cmd_script() -> Str {
+  "@echo off\r\n" +
+  "setlocal\r\n" +
+  "net session >nul 2>&1\r\n" +
+  "if %errorlevel% neq 0 (\r\n" +
+  "  echo Requesting Administrator privileges to uninstall Visor Guest Tools...\r\n" +
+  "  powershell -NoProfile -Command \"Start-Process -FilePath '%~f0' -Verb RunAs\"\r\n" +
+  "  exit /b\r\n" +
+  ")\r\n" +
+  "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0Uninstall-Visor-Tools.ps1\"\r\n" +
+  "if %errorlevel% neq 0 pause\r\n" +
+  "exit /b %errorlevel%\r\n"
+}
+
+pub fn guest_tools_uninstall_ps1_script() -> Str {
+  "$ErrorActionPreference = 'Continue'\r\n" +
+  "Write-Host '=== Visor Guest Tools Uninstaller (Windows 11 ARM64) ===' -ForegroundColor Cyan\r\n" +
+  "Write-Host 'NOTE: Your computer will automatically restart when this script finishes.' -ForegroundColor Yellow\r\n" +
+  "Write-Host ''\r\n" +
+  "\r\n" +
+  "# 1. Uninstall all Red Hat VirtIO drivers EXCEPT viostor.inf (required to boot C:).\r\n" +
+  "Write-Host '[1/2] Removing VirtIO drivers (preserving viostor.inf boot disk driver)...' -ForegroundColor Yellow\r\n" +
+  "$drivers = Get-WindowsDriver -Online -ErrorAction SilentlyContinue | Where-Object {\r\n" +
+  "  $_.ProviderName -like 'Red Hat*' -and $_.OriginalFileName -notlike '*\\viostor.inf'\r\n" +
+  "}\r\n" +
+  "if ($drivers) {\r\n" +
+  "  foreach ($d in $drivers) {\r\n" +
+  "    Write-Host \"  -> Removing $($d.Driver) ($($d.OriginalFileName))\"\r\n" +
+  "    & pnputil.exe /delete-driver $d.Driver /uninstall /force | Out-Null\r\n" +
+  "  }\r\n" +
+  "  Write-Host '  VirtIO drivers removed.' -ForegroundColor Green\r\n" +
+  "} else {\r\n" +
+  "  Write-Host '  No removable VirtIO drivers found.' -ForegroundColor DarkYellow\r\n" +
+  "}\r\n" +
+  "\r\n" +
+  "# 2. Stop and remove visor-agent.exe.\r\n" +
+  "Write-Host '[2/2] Removing Visor Guest Agent...' -ForegroundColor Yellow\r\n" +
+  "Get-Process -Name 'visor-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n" +
+  "Start-Sleep -Milliseconds 300\r\n" +
+  "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'VisorAgent' -ErrorAction SilentlyContinue\r\n" +
+  "Remove-Item -Recurse -Force 'C:\\ProgramData\\Visor' -ErrorAction SilentlyContinue\r\n" +
+  "Write-Host '  Visor Guest Agent removed.' -ForegroundColor Green\r\n" +
+  "\r\n" +
+  "Write-Host ''\r\n" +
+  "Write-Host 'Restarting Windows in 3 seconds to complete uninstallation...' -ForegroundColor Yellow\r\n" +
+  "Start-Sleep -Seconds 3\r\n" +
+  "Restart-Computer -Force\r\n"
+}
+
 fn guest_tools_readme() -> Str {
   "Visor Guest Tools (Windows 11 ARM64)\r\n" +
   "====================================\r\n\r\n" +
   "Double-click Install-Visor-Tools.cmd to:\r\n" +
   "  1. Install all Microsoft-signed ARM64 VirtIO drivers from virtio-win.iso\r\n" +
   "     (viostor, NetKVM, viogpudo, vioinput, Balloon, vioscsi, viofs, viosock).\r\n" +
-  "  2. Switch Windows to single-monitor VirtIO-GPU mode.\r\n" +
-  "  3. Install and start visor-agent.exe for Mac <-> Windows clipboard and OpenURL sync.\r\n\r\n" +
+  "  2. Switch Windows deterministically to single-monitor VirtIO-GPU mode.\r\n" +
+  "  3. Install and start visor-agent.exe for Mac <-> Windows clipboard and OpenURL sync.\r\n" +
+  "  4. Automatically restart Windows when finished.\r\n\r\n" +
+  "Double-click Uninstall-Visor-Tools.cmd to:\r\n" +
+  "  1. Remove all VirtIO drivers except viostor.inf (preserves C: boot disk).\r\n" +
+  "  2. Remove visor-agent.exe and its startup entry.\r\n" +
+  "  3. Automatically restart Windows when finished.\r\n\r\n" +
   "When a Mac folder is shared in Visor, browse http://10.0.2.2:5501/ in Windows.\r\n"
 }
 
 // Generates a Joliet ISO-9660 image (`VISOR_TOOLS`) containing `Install-Visor-Tools.cmd`,
-// `Install-Visor-Tools.ps1`, `README.txt`, and `visor-agent.exe` (when present).
+// `Install-Visor-Tools.ps1`, `Uninstall-Visor-Tools.cmd`, `Uninstall-Visor-Tools.ps1`,
+// `README.txt`, and `visor-agent.exe` (when present).
 pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs, proc, clock) {
   let parent = dir_of_path(out_iso)
   if parent != "" && parent != "." {
@@ -188,6 +244,10 @@ pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs,
     .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.cmd: ${e.display()}") })?
   os.fs.write("${stage}/Install-Visor-Tools.ps1", guest_tools_ps1_script().bytes())
     .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.ps1: ${e.display()}") })?
+  os.fs.write("${stage}/Uninstall-Visor-Tools.cmd", guest_tools_uninstall_cmd_script().bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write Uninstall-Visor-Tools.cmd: ${e.display()}") })?
+  os.fs.write("${stage}/Uninstall-Visor-Tools.ps1", guest_tools_uninstall_ps1_script().bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write Uninstall-Visor-Tools.ps1: ${e.display()}") })?
   os.fs.write("${stage}/README.txt", guest_tools_readme().bytes())
     .map_err(fn(e) { VmErr.Io(msg: "write README.txt: ${e.display()}") })?
 
