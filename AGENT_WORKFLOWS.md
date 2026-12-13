@@ -75,10 +75,37 @@ With **Claude Code**, disable host shell execution so every command must go thro
 claude --disallowedTools Bash
 ```
 
-- On the first `sandbox_exec` call, `visor mcp` automatically boots an isolated session sandbox (`~0.5–0.7 s`), and every subsequent `sandbox_exec` completes in **`~10–15 ms`** over UART1 RPC.
-- When your MCP client disconnects (stdin EOF), `visor mcp` automatically stops and deletes its ephemeral session sandbox (unless `--keep-alive` or `--name <NAME>` is passed).
+### 2. Sandbox Persistence Modes (`visor mcp`)
 
-### 2. Optional flags for multi-sandbox and GUI VM automation
+`sandbox_exec` always runs inside a **persistent microVM** while running (so installed packages, build caches, and `/workspace` state carry over from command to command at **`~10–15 ms`** per call). You control whether the VM survives after your AI client exits:
+
+| Mode | Flags | Behavior during session | Behavior when MCP client exits |
+| --- | --- | --- | --- |
+| **Session-persistent** *(default)* | *(none)* | Boots on first `sandbox_exec` (`~0.5–0.7 s`), stays running for all calls (`~10–15 ms` each). | Stops and deletes the temporary `.mcp-<pid>` VM cleanly. |
+| **Disk-persistent across restarts** | `--name dev` | Reuses `~/Visor/sandboxes/instances/dev/rootfs.raw` (all installed packages and toolchains persist). | Stops the VM (0% CPU / 0 MB RAM) but keeps its disk for the next session. |
+| **Always-warm across restarts** | `--name dev --keep-alive` | Reuses the already-running `dev` VM immediately (`~10 ms`, zero cold boot). | Leaves the VM running in the background until stopped with `visor sandbox stop dev` or `sandbox_reset`. |
+
+Example persistent configuration that survives Claude Code / Cursor / Claude Desktop restarts:
+
+```json
+{
+  "mcpServers": {
+    "visor": {
+      "command": "/path/to/visor",
+      "args": [
+        "mcp",
+        "--name", "dev",
+        "--keep-alive",
+        "--image", "debian",
+        "--dir", "/path/to/my-repo",
+        "--net-allow", "github.com,registry.npmjs.org"
+      ]
+    }
+  }
+}
+```
+
+### 3. Optional flags for multi-sandbox and GUI VM automation
 
 - **`--allow-multi`:** Enables `sandbox_start`, `sandbox_list`, `sandbox_stop`, and `sandbox_rm` so the agent can manage multiple parallel sandboxes. All sandboxes still inherit the host-pinned image, network allowlist, and workspace bounds (optional `subdir` arguments are validated to prevent `..` or absolute path escapes).
 - **`--enable-vm-tools`:** Enables autonomous GUI VM automation (`vm_list`, `vm_status`, `vm_screenshot`, `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click`, `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore`) against running `.visorvm` bundles in `~/Visor/` (or `--vm-dir DIR`). `vm_screenshot` returns the live Windows 11 or Linux display directly as a native MCP `image/png` content block, and snapshots are pinned safely inside `<bundle>/snapshots/`.
@@ -103,7 +130,7 @@ Example enabling both multi-sandbox and GUI VM automation:
 }
 ```
 
-### 3. `visor mcp` Tool Reference
+### 4. `visor mcp` Tool Reference
 
 | Tier | Tool | Purpose |
 | --- | --- | --- |
