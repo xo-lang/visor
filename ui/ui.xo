@@ -84,6 +84,9 @@ pub const MENU_MOUNT_GUEST_TOOLS: Int = 17
 pub const MENU_RESTART: Int = 18
 pub const MENU_FORCE_RESTART: Int = 19
 pub const MENU_DROP_FILE: Int = 20
+pub const MENU_MOUNT_ISO_2: Int = 21
+pub const MENU_EJECT_ISO_2: Int = 22
+pub const MENU_EJECT_ALL_ISOS: Int = 23
 
 pub struct UiEvent {
   pub kind: Int
@@ -143,6 +146,10 @@ pub fn set_clipboard_files(paths: List[Str]) -> Int uses ffi {
     sb.write_str(paths[i])
   }
   Int(raw.vui_set_clipboard_files(sb.freeze()))
+}
+
+pub fn set_cdrom_state(drive: Int, label: Str) -> Bool uses ffi {
+  raw.vui_set_cdrom_state(drive, label) == 0
 }
 
 pub fn open_url(url: Str) -> Bool uses ffi {

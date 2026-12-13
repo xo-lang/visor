@@ -308,7 +308,6 @@ struct MachineDeps {
   reclaimer: HvPageReclaimer
   blk_disk: hv.FileDisk?
   blk_direct: File?
-  virtio_iso: hv.FileDisk?
   tpm_backend: tpm.SoftTpm2
   has_blk: Bool
   has_scsi: Bool
@@ -328,6 +327,7 @@ struct MachineDeps {
   xhci_mu: Mutex[usb.XhciController]
   spi_high: List[Atomic[Bool]]
   cdrom_mu: Mutex[hv.FileDisk?]
+  cdrom2_mu: Mutex[hv.FileDisk?]
   blk_kick_ch: Chan[Int]
   ramfb_active: Atomic[Bool]
   os_display_active: Atomic[Bool]
@@ -790,10 +790,11 @@ fn dispatch_mmio_write(
         }
         if hit.slot == 9 {
           let cd_opt = deps.cdrom_mu.with_read(fn(c) { c })
+          let cd2_opt = deps.cdrom2_mu.with_read(fn(c) { c })
           let now_ns = os.clock.now().unix_nanos()
           let traces = deps.xhci_mu.with(fn(var x) {
             x.tick_mfindex_ns(now_ns)
-            let sbm = HvScsiBackends{cdrom: cd_opt, virtio_iso: deps.virtio_iso}
+            let sbm = HvScsiBackends{cdrom: cd_opt, virtio_iso: cd2_opt}
             x.trace_enabled = deps.ucfg.trace_mmio
             x.mmio_write_scsi(hit.offset, size, wval, deps.gmem, sbm)
             set_slot_irq(deps.spi_high, 9, x.irq_level())
@@ -820,9 +821,10 @@ fn dispatch_mmio_write(
           return (false, "".bytes())
         }
         let cd_opt = if deps.has_scsi && hit.slot == 3 { deps.cdrom_mu.with_read(fn(c) { c }) } else { None }
+        let cd2_opt = if deps.has_scsi && hit.slot == 3 { deps.cdrom2_mu.with_read(fn(c) { c }) } else { None }
         bus_mu.with(fn(var st) {
           if deps.has_scsi && hit.slot == st.scsi.pci_slot {
-            let sbm = HvScsiBackends{cdrom: cd_opt, virtio_iso: deps.virtio_iso}
+            let sbm = HvScsiBackends{cdrom: cd_opt, virtio_iso: cd2_opt}
             let _ = st.scsi.mmio_write(hit.offset, wval, deps.gmem, sbm)
             set_slot_irq(deps.spi_high, st.scsi.pci_slot, st.scsi.transport.irq_level())
           } else if hit.slot == st.balloon.pci_slot {
@@ -1276,6 +1278,54 @@ fn destroy_cpus(cpus: List[hv.Vcpu]) uses ffi {
   for c in cpus { c.destroy().ignore_err("teardown") }
 }
 
+fn mount_cdrom_drive(deps: MachineDeps, drive: Int, path: Str, os: Os) -> Bool uses (ffi, stdio, sync) {
+  match hv.disk_open(path, true) {
+    Ok(fd) => {
+      let sz = fd.size_bytes()
+      let mu = if drive == 2 { deps.cdrom2_mu } else { deps.cdrom_mu }
+      let prev = mu.with(fn(var cur) {
+        let old = cur
+        cur = Some(fd)
+        old
+      })
+      deps.xhci_mu.with(fn(var x) {
+        x.set_cdrom_media(drive, sz, deps.gmem)
+        set_slot_irq(deps.spi_high, 9, x.irq_level())
+      })
+      match prev {
+        Some(old_fd) => old_fd.close().ignore_err("close prev cdrom")
+        None => {}
+      }
+      let _ = ui.set_cdrom_state(drive, proto.sanitize_transfer_filename(path))
+      os.stdio.eprintln("visor: mounted ISO on USB CD-ROM Drive ${drive} (${path}, ${sz} B)")
+      true
+    }
+    Err(e) => {
+      os.stdio.eprintln("visor: mount ISO ${path} on Drive ${drive} failed: ${e.display()}")
+      false
+    }
+  }
+}
+
+fn eject_cdrom_drive(deps: MachineDeps, drive: Int, os: Os) uses (ffi, stdio, sync) {
+  let mu = if drive == 2 { deps.cdrom2_mu } else { deps.cdrom_mu }
+  let prev = mu.with(fn(var cur) {
+    let old = cur
+    cur = None
+    old
+  })
+  deps.xhci_mu.with(fn(var x) {
+    x.set_cdrom_media(drive, 0, deps.gmem)
+    set_slot_irq(deps.spi_high, 9, x.irq_level())
+  })
+  match prev {
+    Some(old_fd) => old_fd.close().ignore_err("eject cdrom")
+    None => {}
+  }
+  let _ = ui.set_cdrom_state(drive, "")
+  os.stdio.eprintln("visor: ejected media from USB CD-ROM Drive ${drive} (tray empty)")
+}
+
 // Unified VM runner: boots either EDK2 ARM64 UEFI or Direct ARM64 Linux kernel.
 pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
   boot_uefi(os, ucfg)
@@ -1509,12 +1559,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       os.stdio.eprintln("visor: attached USB CD-ROM 2 (${ucfg.virtio_iso_path}, ${fd.size_bytes()} B)")
     }
   }
-  defer {
-    match viso_opt {
-      Some(fd) => fd.close().ignore_err("teardown")
-      None => {}
-    }
-  }
 
   let has_gpu = !ucfg.disable_gpu && (ucfg.enable_gpu || ucfg.gui || ucfg.screenshot_path != "" || ucfg.control_addr != "")
   let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
@@ -1685,6 +1729,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     spi_high.push(Atomic.new(false))
   }
   let cdrom_mu = Mutex.new(cdrom_opt)
+  let cdrom2_mu = Mutex.new(viso_opt)
   let blk_kick_ch: Chan[Int] = Chan.new(16)
   let ramfb_active = Atomic.new(false)
   let os_display_active = Atomic.new(false)
@@ -1743,6 +1788,21 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       Some(fd) => fd.close().ignore_err("teardown cdrom")
       None => {}
     }
+    let cur_cd2 = cdrom2_mu.with(fn(var cur) {
+      let old = cur
+      cur = None
+      old
+    })
+    match cur_cd2 {
+      Some(fd) => fd.close().ignore_err("teardown cdrom2")
+      None => {}
+    }
+  }
+  if ucfg.gui {
+    let cd1_lbl = if ucfg.cdrom_path != "" { proto.sanitize_transfer_filename(ucfg.cdrom_path) } else { "" }
+    let cd2_lbl = if ucfg.virtio_iso_path != "" { proto.sanitize_transfer_filename(ucfg.virtio_iso_path) } else { "" }
+    let _ = ui.set_cdrom_state(1, cd1_lbl)
+    let _ = ui.set_cdrom_state(2, cd2_lbl)
   }
   let deps = MachineDeps{
     bcfg: bcfg,
@@ -1753,7 +1813,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     reclaimer: reclaimer,
     blk_disk: blk_disk_opt,
     blk_direct: blk_direct_opt,
-    virtio_iso: viso_opt,
     tpm_backend: tpm_backend,
     has_blk: has_blk,
     has_scsi: has_scsi,
@@ -1773,6 +1832,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     xhci_mu: xhci_mu,
     spi_high: spi_high,
     cdrom_mu: cdrom_mu,
+    cdrom2_mu: cdrom2_mu,
     blk_kick_ch: blk_kick_ch,
     ramfb_active: ramfb_active,
     os_display_active: os_display_active,
@@ -2425,69 +2485,27 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             let res = save_gpu_png_json(bus_mu, deps, os, ev.path)
             os.stdio.eprintln("visor: screenshot ${ev.path}: ${res}")
           } else if ev.code == ui.MENU_MOUNT_ISO && ev.path != "" {
-            match hv.disk_open(ev.path, true) {
-              Ok(fd) => {
-                let sz = fd.size_bytes()
-                let prev = deps.cdrom_mu.with(fn(var cur) {
-                  let old = cur
-                  cur = Some(fd)
-                  old
-                })
-                deps.xhci_mu.with(fn(var x) {
-                  x.hotplug_cdrom(1, sz, deps.gmem)
-                  set_slot_irq(deps.spi_high, 9, x.irq_level())
-                })
-                match prev {
-                  Some(old_fd) => old_fd.close().ignore_err("close prev cdrom")
-                  None => {}
-                }
-                os.stdio.eprintln("visor: mounted ISO on USB CD-ROM (${ev.path}, ${sz} B)")
-              }
-              Err(e) => os.stdio.eprintln("visor: mount ISO ${ev.path} failed: ${e.display()}")
-            }
+            let _ = mount_cdrom_drive(deps, 1, ev.path, os)
+          } else if ev.code == ui.MENU_MOUNT_ISO_2 && ev.path != "" {
+            let _ = mount_cdrom_drive(deps, 2, ev.path, os)
           } else if ev.code == ui.MENU_MOUNT_GUEST_TOOLS {
             let out_dir = if ucfg.bundle_dir != "" { ucfg.bundle_dir } else { default_library_dir(os) }
             let iso_path = "${out_dir}/visor-guest-tools.iso"
             match build_guest_tools_iso(os, iso_path) {
               Ok(built_iso) => {
-                match hv.disk_open(built_iso, true) {
-                  Ok(fd) => {
-                    let sz = fd.size_bytes()
-                    let prev = deps.cdrom_mu.with(fn(var cur) {
-                      let old = cur
-                      cur = Some(fd)
-                      old
-                    })
-                    deps.xhci_mu.with(fn(var x) {
-                      x.hotplug_cdrom(1, sz, deps.gmem)
-                      set_slot_irq(deps.spi_high, 9, x.irq_level())
-                    })
-                    match prev {
-                      Some(old_fd) => old_fd.close().ignore_err("close prev cdrom")
-                      None => {}
-                    }
-                    os.stdio.eprintln("visor: mounted Visor Guest Tools ISO (${built_iso}, ${sz} B) on USB CD-ROM — double-click Install-Visor-Tools.cmd in Windows")
-                  }
-                  Err(e) => os.stdio.eprintln("visor: open guest tools ISO failed: ${e.display()}")
+                if mount_cdrom_drive(deps, 1, built_iso, os) {
+                  os.stdio.eprintln("visor: Visor Guest Tools ready on Drive 1 — run Install-Visor-Tools.cmd or Update-Visor-Agent.cmd in Windows")
                 }
               }
               Err(e) => os.stdio.eprintln("visor: build guest tools ISO failed: ${e.display()}")
             }
           } else if ev.code == ui.MENU_EJECT_ISO {
-            let prev = deps.cdrom_mu.with(fn(var cur) {
-              let old = cur
-              cur = None
-              old
-            })
-            deps.xhci_mu.with(fn(var x) {
-              x.hotplug_cdrom(1, 0, deps.gmem)
-              set_slot_irq(deps.spi_high, 9, x.irq_level())
-            })
-            match prev {
-              Some(old_fd) => old_fd.close().ignore_err("eject cdrom")
-              None => {}
-            }
-            os.stdio.eprintln("visor: ejected USB CD-ROM")
+            eject_cdrom_drive(deps, 1, os)
+          } else if ev.code == ui.MENU_EJECT_ISO_2 {
+            eject_cdrom_drive(deps, 2, os)
+          } else if ev.code == ui.MENU_EJECT_ALL_ISOS {
+            eject_cdrom_drive(deps, 1, os)
+            eject_cdrom_drive(deps, 2, os)
           } else if ev.code == ui.MENU_OPEN_SHARE {
             if ucfg.share_dir != "" {
               let _ = ui.open_url(ucfg.share_dir)

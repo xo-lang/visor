@@ -304,7 +304,7 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - *(Optional: to have networking ready during Windows OOBE, click **Load Driver** once more right here and load **`E:\NetKVM\w11\ARM64`** before clicking **Next** — or on the "Let's connect you to a network" OOBE screen press `Shift + F10` and run `pnputil /add-driver E:\NetKVM\w11\ARM64\netkvm.inf /install`.)*
 7. During Windows 11 Pro initial setup (OOBE), **to install without a Microsoft account**, on the *"How would you like to set up this device?"* screen choose **Set up for work or school** → **Sign-in options** → **Domain join instead**. This allows you to create a local username and password (no domain required).
 8. After Windows reaches the desktop:
-   - In the Visor VM window menu bar, click **Devices → Mount Visor Guest Tools (Windows)**.
+   - In the Visor VM window menu bar, click **Devices → Mount Visor Guest Tools (Drive 1)**.
    - Open File Explorer, open the **`VISOR_TOOLS`** CD drive, and double-click **`Install-Visor-Tools.cmd`**. It automatically:
      1. Installs all Microsoft-signed ARM64 VirtIO drivers (`viostor`, `NetKVM`, `viogpudo`, `vioinput`, `Balloon`, `vioscsi`, `viofs`, `viosock`) from your mounted `virtio-win.iso`.
      2. Deterministically switches Windows to single-monitor VirtIO-GPU mode (selecting PCI `VEN_1AF4&DEV_1050` via Win32 `SetDisplayConfig`), which Windows persists across future reboots.
@@ -346,8 +346,8 @@ Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive lette
 When a VM runs in GUI mode (`bin/visor-ui`), its native macOS menu bar provides:
 - **Edit:** Copy, Paste, Select All (host ↔ guest).
 - **VM:** Pause / Resume (`⌥⌘P`), Save Snapshot (`⌥⌘S`), Restore Snapshot (`⌥⌘R`), Save Screenshot (`⌥⇧⌘S`), Send Start Key / Ctrl+Alt+Del, **Shut Down Guest**, **Restart Guest**, **Force Power Off…**, **Force Restart…**. Attempting to close or quit a running VM window displays a warning that unsaved work or disk data loss could occur, letting you trigger a graceful shutdown, cancel, or force power off.
-- **Devices:** Hot-mount or eject an ISO image as a USB CD-ROM while the VM is running, or click **Mount Visor Guest Tools (Windows)** to mount a one-click `VISOR_TOOLS` installer CD (`Install-Visor-Tools.cmd` + `visor-agent.exe`).
-- **View:** Resolution presets (`1280×800`, `1440×900`, `1920×1080`) with aspect-ratio-locked window resizing.
+- **Devices:** Live-mount or eject ISOs independently in **Drive 1** (`D:`) and **Drive 2** (`E:`), with each drive's active ISO filename shown right in the menu (`Eject Drive 1: …`, `Eject Drive 2: …`, `Eject All CD-ROMs`). Ejecting unmounts the disc cleanly via SCSI MMC-3 Media Change Notification while leaving the empty CD-ROM drive tray intact in Windows. Click **Mount Visor Guest Tools (Drive 1)** to mount the `VISOR_TOOLS` installer CD (`Install-Visor-Tools.cmd`, `Update-Visor-Agent.cmd`, and `Uninstall-Visor-Tools.cmd`).
+- **View:** 16 live display resolution presets with aspect ratios (`1024×768 (4:3)` through `3840×2160 (16:9 4K UHD)`, including `14"`/`16"` MacBook Pro & Retina) with aspect-ratio-locked window resizing.
 
 ### Networking & Egress Filtering
 

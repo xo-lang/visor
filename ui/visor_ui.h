@@ -34,6 +34,9 @@ int64_t vui_set_cursor_pos(int64_t x, int64_t y, int64_t visible);
 // Updates the macOS window title live (e.g. "Visor — ARM64 [Paused]").
 int64_t vui_set_title(const char *title);
 
+// Updates the Devices menu CD-ROM Drive 1/2 label live (empty string = Empty tray).
+int64_t vui_set_cdrom_state(int64_t drive, const char *label);
+
 // Input, window, and menu events captured from AppKit.
 // kind: 0 = none, 1 = key (code=macOS keycode, value=1 down / 0 up),
 //       2 = pointer move (x, y in 0..32767 normalized window coords),

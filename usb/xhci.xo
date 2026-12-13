@@ -152,6 +152,8 @@ pub struct XhciController {
   pub transfer_count: Int
   pub cdrom1_size: UInt64 = 0
   pub cdrom2_size: UInt64 = 0
+  pub cdrom1_attached: Bool = false
+  pub cdrom2_attached: Bool = false
   pub trace_enabled: Bool = false
   pub trace_lines: List[Str] = []
   audio_enabled: Bool = false
@@ -178,8 +180,8 @@ pub struct XhciController {
 
 fn (x: XhciController) port_has_device(pidx: Int) -> Bool {
   if pidx == 0 || pidx == 1 { return true }
-  if pidx == 2 { return x.cdrom1_size > 0 }
-  if pidx == 3 { return x.cdrom2_size > 0 }
+  if pidx == 2 { return x.cdrom1_attached || x.cdrom1_size > 0 }
+  if pidx == 3 { return x.cdrom2_attached || x.cdrom2_size > 0 }
   if pidx == 4 { return x.audio_enabled }
   false
 }
@@ -263,23 +265,27 @@ pub fn (x: XhciController) audio_debug_summary(mem: virtio.GuestMem) -> Str uses
 pub fn (var x: XhciController) attach_cdrom(target_id: Int, size_bytes: UInt64) {
   if target_id == 1 {
     x.cdrom1_size = size_bytes
+    x.cdrom1_attached = size_bytes > 0
     x.portsc[2] = x.port_init_sc(2)
   } else if target_id == 2 {
     x.cdrom2_size = size_bytes
+    x.cdrom2_attached = size_bytes > 0
     x.portsc[3] = x.port_init_sc(3)
   }
 }
 
-// Live USB hot-plug / eject for a CD-ROM port (target_id 1 = Port 3, 2 = Port 4).
-// Pass size_bytes = 0 to eject. Raises PORTSC_CSC + TRB_PORT_STATUS_CHANGE so
-// Windows USBXHCI.SYS immediately mounts or ejects the CD-ROM without rebooting.
+// Live USB hot-plug / unplug for a CD-ROM port (target_id 1 = Port 3, 2 = Port 4).
+// Pass size_bytes = 0 to unplug the USB device. Raises PORTSC_CSC + TRB_PORT_STATUS_CHANGE so
+// Windows USBXHCI.SYS immediately enumerates or removes the USB CD-ROM drive without rebooting.
 pub fn (var x: XhciController) hotplug_cdrom(target_id: Int, size_bytes: UInt64, mem: virtio.GuestMem) uses ffi {
   let pidx = if target_id == 1 { 2 } else if target_id == 2 { 3 } else { return }
   let port_num = pidx + 1
   if target_id == 1 {
     x.cdrom1_size = size_bytes
+    x.cdrom1_attached = size_bytes > 0
   } else {
     x.cdrom2_size = size_bytes
+    x.cdrom2_attached = size_bytes > 0
   }
   // Reset any existing slot bound to this port so a fresh enumeration starts cleanly.
   for si in 0..MAX_SLOTS {
@@ -294,6 +300,32 @@ pub fn (var x: XhciController) hotplug_cdrom(target_id: Int, size_bytes: UInt64,
   }
   x.usbsts = x.usbsts | USBSTS_PCD
   x.post_event(mem, UInt64(port_num) << 24, CC_SUCCESS << 24, TRB_PORT_STATUS_CHANGE << 10)
+}
+
+// Live optical disc insert / swap / eject (target_id 1 = Drive 1 on Port 3, 2 = Drive 2 on Port 4).
+// When the USB optical drive is already attached, keeps the drive present in the guest OS (leaving
+// the empty tray icon on eject) and signals MMC-3 Media Change Notification + SCSI Unit Attention.
+// If the drive was not yet attached and size_bytes > 0, hot-plugs the USB optical drive on demand.
+pub fn (var x: XhciController) set_cdrom_media(target_id: Int, size_bytes: UInt64, mem: virtio.GuestMem) uses ffi {
+  let pidx = if target_id == 1 { 2 } else if target_id == 2 { 3 } else { return }
+  let port_num = pidx + 1
+  let already_attached = if target_id == 1 { x.cdrom1_attached } else { x.cdrom2_attached }
+  if !already_attached {
+    if size_bytes > 0 {
+      x.hotplug_cdrom(target_id, size_bytes, mem)
+    }
+    return
+  }
+  if target_id == 1 {
+    x.cdrom1_size = size_bytes
+  } else {
+    x.cdrom2_size = size_bytes
+  }
+  for si in 0..MAX_SLOTS {
+    if x.slots[si].enabled && x.slots[si].port_num == port_num {
+      x.slots[si].bot.notify_media_change(size_bytes > 0)
+    }
+  }
 }
 
 fn (var x: XhciController) tlog(msg: Str) {
@@ -440,11 +472,45 @@ pub fn mac_keycode_to_usb_hid(kc: Int) -> UInt8 {
     0x6d => 0x43 // F10
     0x67 => 0x44 // F11
     0x6f => 0x45 // F12
+    0x69 => 0x46 // F13 / Print Screen
+    0x6b => 0x47 // F14 / Scroll Lock
+    0x71 => 0x48 // F15 / Pause
+    0x72 => 0x49 // Help / Insert
+    0x73 => 0x4a // Home
+    0x74 => 0x4b // Page Up
     0x75 => 0x4c // Forward Delete
+    0x77 => 0x4d // End
+    0x79 => 0x4e // Page Down
     0x7c => 0x4f // Right
     0x7b => 0x50 // Left
     0x7d => 0x51 // Down
     0x7e => 0x52 // Up
+    // Numeric Keypad
+    0x47 => 0x53 // Keypad Clear / Num Lock
+    0x4b => 0x54 // Keypad /
+    0x43 => 0x55 // Keypad *
+    0x4e => 0x56 // Keypad -
+    0x45 => 0x57 // Keypad +
+    0x4c => 0x58 // Keypad Enter
+    0x53 => 0x59 // Keypad 1
+    0x54 => 0x5a // Keypad 2
+    0x55 => 0x5b // Keypad 3
+    0x56 => 0x5c // Keypad 4
+    0x57 => 0x5d // Keypad 5
+    0x58 => 0x5e // Keypad 6
+    0x59 => 0x5f // Keypad 7
+    0x5b => 0x60 // Keypad 8
+    0x5c => 0x61 // Keypad 9
+    0x52 => 0x62 // Keypad 0
+    0x41 => 0x63 // Keypad .
+    0x0a => 0x64 // ISO Section / Non-US \
+    0x6e => 0x65 // Application / Context Menu
+    0x51 => 0x67 // Keypad =
+    0x6a => 0x6b // F16
+    0x40 => 0x6c // F17
+    0x4f => 0x6d // F18
+    0x50 => 0x6e // F19
+    0x5a => 0x6f // F20
     _ => 0
   }
 }

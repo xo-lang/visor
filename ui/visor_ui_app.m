@@ -31,6 +31,7 @@
 #define VUI_TITLE_MAGIC 0x56554954u /* 'VUIT' */
 #define VUI_CURSOR_IMG_MAGIC 0x56554349u /* 'VUCI' */
 #define VUI_CURSOR_POS_MAGIC 0x56554350u /* 'VUCP' */
+#define VUI_CDROM_STATE_MAGIC 0x56434452u /* 'VCDR' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
 #define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
 #define VUI_EV_MENU 7
@@ -56,6 +57,9 @@
 #define VUI_MENU_RESTART 18
 #define VUI_MENU_FORCE_RESTART 19
 #define VUI_MENU_DROP_FILE 20
+#define VUI_MENU_MOUNT_ISO_2 21
+#define VUI_MENU_EJECT_ISO_2 22
+#define VUI_MENU_EJECT_ALL_ISOS 23
 
 typedef struct {
   uint32_t magic;
@@ -89,6 +93,35 @@ static VuiFrameMsg g_last_frame = {0, 0, 0, 1, 0, 0};
 static BOOL g_closed = NO;
 static BOOL g_paused = NO;
 static NSMenuItem *g_pause_item = nil;
+static NSMenuItem *g_eject1_item = nil;
+static NSMenuItem *g_eject2_item = nil;
+static NSMenuItem *g_eject_all_item = nil;
+static BOOL g_cdrom1_mounted = NO;
+static BOOL g_cdrom2_mounted = NO;
+
+static void update_cdrom_menu_items(int drive, NSString *label) {
+  BOOL mounted = (label && label.length > 0);
+  if (drive == 1) {
+    g_cdrom1_mounted = mounted;
+    if (g_eject1_item) {
+      g_eject1_item.title = mounted
+        ? [NSString stringWithFormat:@"Eject Drive 1: %@", label]
+        : @"Drive 1: Empty";
+      g_eject1_item.enabled = mounted;
+    }
+  } else if (drive == 2) {
+    g_cdrom2_mounted = mounted;
+    if (g_eject2_item) {
+      g_eject2_item.title = mounted
+        ? [NSString stringWithFormat:@"Eject Drive 2: %@", label]
+        : @"Drive 2: Empty";
+      g_eject2_item.enabled = mounted;
+    }
+  }
+  if (g_eject_all_item) {
+    g_eject_all_item.enabled = (g_cdrom1_mounted || g_cdrom2_mounted);
+  }
+}
 
 static void write_all(const void *buf, size_t len) {
   if (g_sock_fd < 0 || !buf || len == 0) return;
@@ -355,11 +388,24 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
 }
 
 static BOOL is_menu_shortcut(NSEvent *ev) {
-  if ((ev.modifierFlags & NSEventModifierFlagCommand) == 0) return NO;
+  NSEventModifierFlags flags = ev.modifierFlags;
+  if ((flags & NSEventModifierFlagCommand) == 0) return NO;
+  BOOL opt = (flags & NSEventModifierFlagOption) != 0;
+  BOOL ctrl = (flags & NSEventModifierFlagControl) != 0;
   uint16_t kc = ev.keyCode;
-  // Q(12), C(8), V(9), A(0), P(35), S(1), R(15), O(31), 0(29), F(3)
-  return kc == 12 || kc == 8 || kc == 9 || kc == 0 || kc == 35 ||
-         kc == 1 || kc == 15 || kc == 31 || kc == 29 || kc == 3;
+  // Bare Cmd shortcuts: Q(12), C(8), V(9), A(0), O(31), 0(29)
+  if (!opt && !ctrl && (kc == 12 || kc == 8 || kc == 9 || kc == 0 || kc == 31 || kc == 29)) {
+    return YES;
+  }
+  // Option+Cmd (+ optional Shift) shortcuts: P(35), S(1), R(15)
+  if (opt && !ctrl && (kc == 35 || kc == 1 || kc == 15)) {
+    return YES;
+  }
+  // Control+Cmd shortcut: F(3) Toggle Full Screen
+  if (ctrl && !opt && kc == 3) {
+    return YES;
+  }
+  return NO;
 }
 
 @interface VisorApplication : NSApplication
@@ -396,7 +442,12 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
     } else if (kc == 55 || kc == 54) {
       down = (flags & NSEventModifierFlagCommand) != 0 ? 1 : 0;
     } else if (kc == 57) {
-      down = (flags & NSEventModifierFlagCapsLock) != 0 ? 1 : 0;
+      // Caps Lock on macOS emits FlagsChanged on toggle; send a clean momentary tap
+      // (down + up) so the guest toggles Caps Lock without holding the key stuck down.
+      vui_event eDown = {1, (int32_t)kc, 1, 0, 0};
+      vui_event eUp = {1, (int32_t)kc, 0, 0, 0};
+      send_ev(eDown);
+      send_ev(eUp);
     }
     if (down >= 0) {
       vui_event e = {1, (int32_t)kc, down, 0, 0};
@@ -537,6 +588,8 @@ static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
 }
 
 - (void)onMenuEjectIso:(id)sender { (void)sender; send_menu(VUI_MENU_EJECT_ISO, 0, 0, nil); }
+- (void)onMenuEjectIso2:(id)sender { (void)sender; send_menu(VUI_MENU_EJECT_ISO_2, 0, 0, nil); }
+- (void)onMenuEjectAllIsos:(id)sender { (void)sender; send_menu(VUI_MENU_EJECT_ALL_ISOS, 0, 0, nil); }
 - (void)onMenuOpenShare:(id)sender { (void)sender; send_menu(VUI_MENU_OPEN_SHARE, 0, 0, nil); }
 
 - (void)onMenuPauseToggle:(id)sender {
@@ -587,10 +640,9 @@ static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
   }
 }
 
-- (void)onMenuMountIso:(id)sender {
-  (void)sender;
+- (void)mountIsoForDrive:(int)drive {
   NSOpenPanel *panel = [NSOpenPanel openPanel];
-  panel.title = @"Mount ISO Image as CD-ROM";
+  panel.title = [NSString stringWithFormat:@"Mount ISO Image in CD-ROM Drive %d", drive];
   panel.prompt = @"Mount ISO";
   panel.canChooseFiles = YES;
   panel.canChooseDirectories = NO;
@@ -600,8 +652,18 @@ static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
     if (isoType) panel.allowedContentTypes = @[isoType];
   }
   if ([panel runModal] == NSModalResponseOK && panel.URL) {
-    send_menu(VUI_MENU_MOUNT_ISO, 0, 0, panel.URL.path);
+    send_menu(drive == 2 ? VUI_MENU_MOUNT_ISO_2 : VUI_MENU_MOUNT_ISO, 0, 0, panel.URL.path);
   }
+}
+
+- (void)onMenuMountIso:(id)sender {
+  (void)sender;
+  [self mountIsoForDrive:1];
+}
+
+- (void)onMenuMountIso2:(id)sender {
+  (void)sender;
+  [self mountIsoForDrive:2];
 }
 
 - (void)onMenuResetSize:(id)sender {
@@ -677,17 +739,36 @@ static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
   miForceRst.target = self;
   [vmItem setSubmenu:vmMenu];
 
-  // 4. Devices Menu (ISO CD-ROM hot-plug + Mac Share)
+  // 4. Devices Menu (ISO CD-ROM Drive 1 & Drive 2 + Mac Share)
   NSMenuItem *devItem = [[NSMenuItem alloc] init];
   [menubar addItem:devItem];
   NSMenu *devMenu = [[NSMenu alloc] initWithTitle:@"Devices"];
-  NSMenuItem *miIso = [devMenu addItemWithTitle:@"Mount ISO as CD-ROM…" action:@selector(onMenuMountIso:) keyEquivalent:@"o"];
-  miIso.target = self;
-  NSMenuItem *miTools = [devMenu addItemWithTitle:@"Mount Visor Guest Tools (Windows)" action:@selector(onMenuMountGuestTools:) keyEquivalent:@""];
+  devMenu.autoenablesItems = NO;
+
+  NSMenuItem *miIso1 = [devMenu addItemWithTitle:@"Mount ISO in Drive 1…" action:@selector(onMenuMountIso:) keyEquivalent:@"o"];
+  miIso1.target = self;
+  NSMenuItem *miTools = [devMenu addItemWithTitle:@"Mount Visor Guest Tools (Drive 1)" action:@selector(onMenuMountGuestTools:) keyEquivalent:@""];
   miTools.target = self;
-  NSMenuItem *miEject = [devMenu addItemWithTitle:@"Eject CD-ROM" action:@selector(onMenuEjectIso:) keyEquivalent:@""];
-  miEject.target = self;
+  g_eject1_item = [devMenu addItemWithTitle:@"Drive 1: Empty" action:@selector(onMenuEjectIso:) keyEquivalent:@""];
+  g_eject1_item.target = self;
+  g_eject1_item.enabled = NO;
+
   [devMenu addItem:[NSMenuItem separatorItem]];
+
+  NSMenuItem *miIso2 = [devMenu addItemWithTitle:@"Mount ISO in Drive 2…" action:@selector(onMenuMountIso2:) keyEquivalent:@""];
+  miIso2.target = self;
+  g_eject2_item = [devMenu addItemWithTitle:@"Drive 2: Empty" action:@selector(onMenuEjectIso2:) keyEquivalent:@""];
+  g_eject2_item.target = self;
+  g_eject2_item.enabled = NO;
+
+  [devMenu addItem:[NSMenuItem separatorItem]];
+
+  g_eject_all_item = [devMenu addItemWithTitle:@"Eject All CD-ROMs" action:@selector(onMenuEjectAllIsos:) keyEquivalent:@""];
+  g_eject_all_item.target = self;
+  g_eject_all_item.enabled = NO;
+
+  [devMenu addItem:[NSMenuItem separatorItem]];
+
   NSMenuItem *miShare = [devMenu addItemWithTitle:@"Open Shared Folder in Finder" action:@selector(onMenuOpenShare:) keyEquivalent:@""];
   miShare.target = self;
   [devItem setSubmenu:devMenu];
@@ -843,6 +924,27 @@ static void visor_apply_app_icon(void) {
         free(tbuf);
         dispatch_async(dispatch_get_main_queue(), ^{
           if (g_window && nsTitle) g_window.title = nsTitle;
+        });
+      } else if (msg.magic == VUI_CDROM_STATE_MAGIC && msg.bytes < 1024) {
+        NSString *nsLabel = @"";
+        if (msg.bytes > 0) {
+          char *lbuf = (char *)malloc(msg.bytes + 1);
+          if (!lbuf) return;
+          size_t lgot = 0;
+          while (lgot < msg.bytes) {
+            ssize_t n = read(g_sock_fd, lbuf + lgot, msg.bytes - lgot);
+            if (n > 0) { lgot += (size_t)n; }
+            else if (n < 0 && errno == EINTR) { continue; }
+            else { free(lbuf); return; }
+          }
+          lbuf[msg.bytes] = '\0';
+          NSString *parsed = [NSString stringWithUTF8String:lbuf];
+          free(lbuf);
+          if (parsed) nsLabel = parsed;
+        }
+        int drive = (int)msg.slot;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          update_cdrom_menu_items(drive, nsLabel);
         });
       } else if (msg.magic == VUI_CURSOR_IMG_MAGIC && msg.bytes > 0 && msg.bytes <= 256u * 256u * 4u) {
         unsigned char *cbuf = (unsigned char *)malloc(msg.bytes);

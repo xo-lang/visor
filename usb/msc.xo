@@ -10,6 +10,10 @@ pub const BOT_DATA_IN: Int = 1
 pub const BOT_DATA_OUT: Int = 2
 pub const BOT_CSW: Int = 3
 
+pub const MEDIA_EVENT_NONE: UInt8 = 0x00
+pub const MEDIA_EVENT_NEW: UInt8 = 0x02
+pub const MEDIA_EVENT_REMOVED: UInt8 = 0x03
+
 const CD_SECTOR_SIZE: UInt64 = 2048
 const CBW_SIG: UInt32 = 0x43425355 // "USBC"
 const CSW_SIG: UInt32 = 0x53425355 // "USBS"
@@ -26,6 +30,8 @@ pub struct BotState {
   pub sense_key: UInt8
   pub asc: UInt8
   pub ascq: UInt8
+  pub media_event: UInt8
+  pub unit_attention: Bool
 }
 
 pub fn bot_state_new() -> BotState {
@@ -41,6 +47,18 @@ pub fn bot_state_new() -> BotState {
     sense_key: 0,
     asc: 0,
     ascq: 0,
+    media_event: MEDIA_EVENT_NONE,
+    unit_attention: false,
+  }
+}
+
+pub fn (var b: BotState) notify_media_change(present: Bool) {
+  if present {
+    b.media_event = MEDIA_EVENT_NEW
+    b.unit_attention = true
+  } else {
+    b.media_event = MEDIA_EVENT_REMOVED
+    b.unit_attention = false
   }
 }
 
@@ -255,20 +273,23 @@ fn build_read_toc(total_blocks: UInt64, cdb: Bytes) -> Bytes {
 }
 
 fn build_get_configuration(size_bytes: UInt64) -> Bytes {
-  // Profile 0x0010 = DVD-ROM (for > 700 MiB ISO), 0x0008 = CD-ROM
-  let profile: Int = if size_bytes > UInt64(700 * 1024 * 1024) { 0x0010 } else { 0x0008 }
+  // Profile 0x0010 = DVD-ROM (for > 700 MiB ISO), 0x0008 = CD-ROM, 0x0000 = No Current Profile (empty tray)
+  let has_media = size_bytes > 0
+  let cur_profile: Int = if !has_media { 0x0000 } else if size_bytes > UInt64(700 * 1024 * 1024) { 0x0010 } else { 0x0008 }
+  let list_profile: Int = if has_media { cur_profile } else { 0x0010 }
+  let cur_flag: UInt8 = if has_media { 0x01 } else { 0x00 }
   // Header (8B) + Profile List (8B) + Core (12B) + Removable (8B) + Random Readable (12B) = 48B
   var b = BytesBuilder.with_capacity(48)
   // Feature Header (8B): Data Length = 44 (total - 4)
   b.write_be(44, 4)
   b.write_be(0, 2)
-  b.write_be(profile, 2)
+  b.write_be(cur_profile, 2)
   // Feature 0x0000: Profile List (8B)
   b.write_be(0x0000, 2)
   b.write_byte(0x03) // Persistent + Current
   b.write_byte(4)    // Additional Length
-  b.write_be(profile, 2)
-  b.write_byte(0x01) // CurrentP
+  b.write_be(list_profile, 2)
+  b.write_byte(cur_flag) // CurrentP
   b.write_byte(0)
   // Feature 0x0001: Core (12B)
   b.write_be(0x0001, 2)
@@ -289,7 +310,7 @@ fn build_get_configuration(size_bytes: UInt64) -> Bytes {
   b.write_byte(0)
   // Feature 0x0010: Random Readable (12B)
   b.write_be(0x0010, 2)
-  b.write_byte(0x01) // Current
+  b.write_byte(cur_flag) // Current only when media is loaded
   b.write_byte(8)
   b.write_be(2048, 4) // Logical Block Size = 2048
   b.write_be(1, 2)    // Blocking = 1
@@ -348,17 +369,15 @@ pub fn (var bot: BotState) handle_cbw(
   let cdb = cbw[15..31].clone()
   let op = cdb[0]
 
-  if lun != 0 || size_bytes == 0 {
-    bot.set_sense(0x02, 0x3a, 0x00) // Not Ready / Medium Not Present
+  if lun != 0 {
+    bot.set_sense(0x05, 0x25, 0x00) // Illegal Request / Logical Unit Not Supported
     bot.finish_cbw_setup(dir_in)
     return
   }
 
   let total_blocks = size_bytes / CD_SECTOR_SIZE
-  if op == 0x00 || op == 0x1b || op == 0x1e || op == 0x35 {
-    // TEST UNIT READY, START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL, SYNCHRONIZE CACHE
-    bot.csw_status = 0
-  } else if op == 0x03 {
+  // Commands that operate on the drive/tray itself (succeed even when tray is empty).
+  if op == 0x03 {
     // REQUEST SENSE (18 bytes)
     var s = BytesBuilder.with_capacity(18)
     s.write_byte(0x70)
@@ -382,6 +401,98 @@ pub fn (var bot: BotState) handle_cbw(
     } else {
       bot.set_sense(0x05, 0x24, 0x00)
     }
+  } else if op == 0xa0 {
+    // REPORT LUNS
+    var b = BytesBuilder.with_capacity(16)
+    b.write_be(8, 4)
+    for _ in 0..12 { b.write_byte(0) }
+    bot.data_buf = b.freeze()
+  } else if op == 0x46 {
+    // GET CONFIGURATION
+    bot.data_buf = build_get_configuration(size_bytes)
+  } else if op == 0x4a {
+    // GET EVENT STATUS NOTIFICATION (MMC-3 Media Change Notification)
+    let req_classes = cdb[4]
+    if (req_classes & 0x10) != 0 {
+      let ev = bot.media_event
+      if bot.expected_len >= 8 {
+        bot.media_event = MEDIA_EVENT_NONE
+      }
+      let status: UInt8 = if size_bytes > 0 { 0x02 } else { 0x00 }
+      var b = BytesBuilder.with_capacity(8)
+      b.write_byte(0)
+      b.write_byte(6)
+      b.write_byte(0x04)   // Class 4: Media
+      b.write_byte(0x10)   // Supported classes: Media (bit 4)
+      b.write_byte(ev)     // Event: 0=No Change, 2=New Media, 3=Media Removal
+      b.write_byte(status) // Media Status: bit 1 = Media Present, bit 0 = Door Open
+      b.write_byte(0)
+      b.write_byte(0)
+      bot.data_buf = b.freeze()
+    } else {
+      // No Event Available for other notification classes
+      var b = BytesBuilder.with_capacity(4)
+      b.write_byte(0)
+      b.write_byte(2)
+      b.write_byte(0x80) // NEA=1
+      b.write_byte(0x10) // Supported: Media
+      bot.data_buf = b.freeze()
+    }
+  } else if op == 0x1a {
+    // MODE SENSE(6)
+    let page = cdb[2] & 0x3f
+    let med_type: UInt8 = if size_bytes > 0 { 0x00 } else { 0x70 }
+    if page == 0x2a || page == 0x3f {
+      let p2a = build_mode_sense_page2a()
+      var b = BytesBuilder.with_capacity(4 + p2a.len())
+      b.write_byte(UInt8(3 + p2a.len()))
+      b.write_byte(med_type)
+      b.write_byte(0x80) // Write Protected
+      b.write_byte(0)
+      b.write(p2a)
+      bot.data_buf = b.freeze()
+    } else {
+      var b = BytesBuilder.with_capacity(4)
+      b.write_byte(3)
+      b.write_byte(med_type)
+      b.write_byte(0x80)
+      b.write_byte(0)
+      bot.data_buf = b.freeze()
+    }
+  } else if op == 0x5a {
+    // MODE SENSE(10)
+    let page = cdb[2] & 0x3f
+    let med_type: UInt8 = if size_bytes > 0 { 0x00 } else { 0x70 }
+    if page == 0x2a || page == 0x3f {
+      let p2a = build_mode_sense_page2a()
+      var b = BytesBuilder.with_capacity(8 + p2a.len())
+      b.write_be(6 + p2a.len(), 2)
+      b.write_byte(med_type)
+      b.write_byte(0x80)
+      b.write_be(0, 4)
+      b.write(p2a)
+      bot.data_buf = b.freeze()
+    } else {
+      var b = BytesBuilder.with_capacity(8)
+      b.write_be(6, 2)
+      b.write_byte(med_type)
+      b.write_byte(0x80)
+      b.write_be(0, 4)
+      bot.data_buf = b.freeze()
+    }
+  } else if op == 0x1b || op == 0x1e {
+    // START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL
+    bot.csw_status = 0
+  } else if bot.unit_attention {
+    // Report Unit Attention once after media insertion/swap so guest invalidates caches.
+    bot.unit_attention = false
+    bot.set_sense(0x06, 0x28, 0x00) // Unit Attention / Medium May Have Changed
+  } else if size_bytes == 0 {
+    // Empty tray: drive stays attached, media commands report Medium Not Present.
+    bot.set_sense(0x02, 0x3a, 0x00) // Not Ready / Medium Not Present
+  } else if op == 0x00 || op == 0x35 {
+    // TEST UNIT READY, SYNCHRONIZE CACHE
+    bot.csw_status = 0
   } else if op == 0x23 {
     // READ FORMAT CAPACITIES
     var b = BytesBuilder.with_capacity(12)
@@ -435,21 +546,6 @@ pub fn (var bot: BotState) handle_cbw(
   } else if op == 0x43 {
     // READ TOC
     bot.data_buf = build_read_toc(total_blocks, cdb)
-  } else if op == 0x46 {
-    // GET CONFIGURATION
-    bot.data_buf = build_get_configuration(size_bytes)
-  } else if op == 0x4a {
-    // GET EVENT STATUS NOTIFICATION (Polled Media Present)
-    var b = BytesBuilder.with_capacity(8)
-    b.write_byte(0)
-    b.write_byte(6)
-    b.write_byte(0x04) // Class 4: Media
-    b.write_byte(0x10) // Supported classes: Media (bit 4)
-    b.write_byte(0x00) // Event: No Change
-    b.write_byte(0x02) // Media Status: Media Present
-    b.write_byte(0)
-    b.write_byte(0)
-    bot.data_buf = b.freeze()
   } else if op == 0x51 {
     // READ DISC INFORMATION (34 bytes, finalized read-only disc)
     var b = BytesBuilder.with_capacity(34)
@@ -480,52 +576,6 @@ pub fn (var bot: BotState) handle_cbw(
     write_be32_u64(b, total_blocks) // Track Size
     write_be32_u64(b, total_blocks) // Last Recorded Address
     for _ in 0..4 { b.write_byte(0) }
-    bot.data_buf = b.freeze()
-  } else if op == 0x1a {
-    // MODE SENSE(6)
-    let page = cdb[2] & 0x3f
-    if page == 0x2a || page == 0x3f {
-      let p2a = build_mode_sense_page2a()
-      var b = BytesBuilder.with_capacity(4 + p2a.len())
-      b.write_byte(UInt8(3 + p2a.len()))
-      b.write_byte(0x70) // Door closed, media present
-      b.write_byte(0x80) // Write Protected
-      b.write_byte(0)
-      b.write(p2a)
-      bot.data_buf = b.freeze()
-    } else {
-      var b = BytesBuilder.with_capacity(4)
-      b.write_byte(3)
-      b.write_byte(0x70)
-      b.write_byte(0x80)
-      b.write_byte(0)
-      bot.data_buf = b.freeze()
-    }
-  } else if op == 0x5a {
-    // MODE SENSE(10)
-    let page = cdb[2] & 0x3f
-    if page == 0x2a || page == 0x3f {
-      let p2a = build_mode_sense_page2a()
-      var b = BytesBuilder.with_capacity(8 + p2a.len())
-      b.write_be(6 + p2a.len(), 2)
-      b.write_byte(0x70)
-      b.write_byte(0x80)
-      b.write_be(0, 4)
-      b.write(p2a)
-      bot.data_buf = b.freeze()
-    } else {
-      var b = BytesBuilder.with_capacity(8)
-      b.write_be(6, 2)
-      b.write_byte(0x70)
-      b.write_byte(0x80)
-      b.write_be(0, 4)
-      bot.data_buf = b.freeze()
-    }
-  } else if op == 0xa0 {
-    // REPORT LUNS
-    var b = BytesBuilder.with_capacity(16)
-    b.write_be(8, 4)
-    for _ in 0..12 { b.write_byte(0) }
     bot.data_buf = b.freeze()
   } else {
     // Unsupported SCSI opcode -> Illegal Request / Invalid Command Operation Code
