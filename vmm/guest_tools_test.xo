@@ -1,0 +1,27 @@
+// Unit tests for Visor Guest Tools script generation and ramfb config persistence.
+use std/json
+
+test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, and visor-agent install" {
+  let cmd = guest_tools_cmd_script()
+  expect(cmd.contains("RunAs"))
+  expect(cmd.contains("Install-Visor-Tools.ps1"))
+
+  let ps1 = guest_tools_ps1_script()
+  expect(ps1.contains("w11\\ARM64\\*.inf"))
+  expect(ps1.contains("pnputil.exe"))
+  expect(ps1.contains("DisplaySwitch.exe"))
+  expect(ps1.contains("visor-agent.exe"))
+  expect(ps1.contains("Restart-Computer"))
+}
+
+test "VmConfig ramfb field defaults to true and round-trips false through JSON" {
+  let def_cfg = VmConfig{}
+  expect(def_cfg.ramfb)
+  var disabled = def_cfg
+  disabled.ramfb = false
+  let raw = json.encode(disabled)
+  match json.decode[VmConfig](raw) {
+    Ok(parsed) => expect(!parsed.ramfb)
+    Err(_) => expect(false)
+  }
+}

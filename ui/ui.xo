@@ -80,6 +80,7 @@ pub const MENU_EJECT_ISO: Int = 13
 pub const MENU_OPEN_SHARE: Int = 14
 pub const MENU_RESET_SIZE: Int = 15
 pub const MENU_RES_PRESET: Int = 16
+pub const MENU_MOUNT_GUEST_TOOLS: Int = 17
 
 pub struct UiEvent {
   pub kind: Int

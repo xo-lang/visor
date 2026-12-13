@@ -143,6 +143,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSButton *guiCheck;
 @property (nonatomic, strong) NSButton *gpuCheck;
 @property (nonatomic, strong) NSButton *audioCheck;
+@property (nonatomic, strong) NSButton *ramfbCheck;
 
 // Boot & Storage tab containers & fields
 @property (nonatomic, strong) NSView *uefiSection;
@@ -292,7 +293,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [v addSubview:self.bootModePopup];
   y += rh + 8;
 
-  FlippedView *lower = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 260)];
+  FlippedView *lower = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 295)];
   CGFloat ly = 0;
 
   [lower addSubview:make_label(@"vCPUs:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
@@ -352,6 +353,10 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   ly += 28;
   self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, ly, 360, 22));
   [lower addSubview:self.audioCheck];
+  ly += 28;
+  self.ramfbCheck = make_checkbox(@"Enable UEFI fallback display (for Windows Setup / Recovery)", NSMakeRect(fx, ly, 420, 22));
+  self.ramfbCheck.toolTip = @"Auto-disabled once viogpudo.sys activates so Windows sees only 1 monitor. Re-enable for Setup or Safe Mode.";
+  [lower addSubview:self.ramfbCheck];
 
   self.generalLowerSection = lower;
   [v addSubview:lower];
@@ -724,7 +729,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     [self wireDirtyTrackingForView:item.view];
   }
   NSArray<NSButton *> *dirtyChecks = @[
-    self.guiCheck, self.gpuCheck, self.audioCheck,
+    self.guiCheck, self.gpuCheck, self.audioCheck, self.ramfbCheck,
     self.diskRoCheck, self.shareRoCheck, self.traceMmioCheck,
   ];
   for (NSButton *cb in dirtyChecks) {
@@ -821,6 +826,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.bootModeLabel.hidden = isWindows;
   self.bootModePopup.hidden = isWindows;
   self.win11GuideBtn.hidden = !isWindows;
+  self.ramfbCheck.hidden = !isWindows;
 
   // Reflow General tab rows below Boot Mode cleanly when Boot Mode is hidden.
   NSRect glf = self.generalLowerSection.frame;
@@ -873,6 +879,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.guiCheck.state = json_bool(cfg, @"gui", YES) ? NSControlStateValueOn : NSControlStateValueOff;
   self.gpuCheck.state = json_bool(cfg, @"enable_gpu", YES) ? NSControlStateValueOn : NSControlStateValueOff;
   self.audioCheck.state = json_bool(cfg, @"audio", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.ramfbCheck.state = json_bool(cfg, @"ramfb", YES) ? NSControlStateValueOn : NSControlStateValueOff;
 
   self.fwField.stringValue = json_str(cfg, @"fw_path", @"");
   self.varsField.stringValue = json_str(cfg, @"vars_path", @"");
@@ -932,6 +939,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     @"ram_mb": @(ramMb),
     @"gui": (self.guiCheck.state == NSControlStateValueOn) ? @YES : @NO,
     @"enable_gpu": (self.gpuCheck.state == NSControlStateValueOn) ? @YES : @NO,
+    @"ramfb": (self.ramfbCheck.state == NSControlStateValueOn) ? @YES : @NO,
     @"width": @(w),
     @"height": @(h),
     @"audio": (self.audioCheck.state == NSControlStateValueOn) ? @YES : @NO,

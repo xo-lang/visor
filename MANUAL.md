@@ -304,12 +304,13 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - *(Optional: to have networking ready during Windows OOBE, click **Load Driver** once more right here and load **`E:\NetKVM\w11\ARM64`** before clicking **Next** — or on the "Let's connect you to a network" OOBE screen press `Shift + F10` and run `pnputil /add-driver E:\NetKVM\w11\ARM64\netkvm.inf /install`.)*
 7. During Windows 11 Pro initial setup (OOBE), **to install without a Microsoft account**, on the *"How would you like to set up this device?"* screen choose **Set up for work or school** → **Sign-in options** → **Domain join instead**. This allows you to create a local username and password (no domain required).
 8. After Windows reaches the desktop:
-   - Open **Terminal (Admin)** / **PowerShell (Admin)** (right-click the Start button → **Terminal (Admin)**) and install all signed Windows 11 ARM64 VirtIO drivers in one shot:
-     ```powershell
-     Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }
-     ```
-     *(Replace `E:` if your VirtIO CD-ROM uses a different drive letter. Avoid `virtio-win-guest-tools.exe` on Windows 11 ARM64 — its bundled SPICE/QEMU MSI sub-installer fails on ARM64.)*
-   - Reboot Windows once so `viogpudo` switches to full Retina resolution and `vioinput` / `Balloon` activate cleanly.
+   - In the Visor VM window menu bar, click **Devices → Mount Visor Guest Tools (Windows)**.
+   - Open File Explorer, open the **`VISOR_TOOLS`** CD drive, and double-click **`Install-Visor-Tools.cmd`**. It automatically:
+     1. Installs all Microsoft-signed ARM64 VirtIO drivers (`viostor`, `NetKVM`, `viogpudo`, `vioinput`, `Balloon`, `vioscsi`, `viofs`, `viosock`) from your mounted `virtio-win.iso`.
+     2. Switches Windows cleanly to single-monitor VirtIO-GPU mode (and Visor automatically disables the UEFI fallback `ramfb` display for all future boots so Windows never sees a dummy second monitor again — you can re-enable it anytime via **Enable UEFI fallback display** on the **General** tab for Recovery/Safe Mode).
+     3. Installs and starts `visor-agent.exe` (`C:\ProgramData\Visor\visor-agent.exe`) for Mac ↔ Windows clipboard and OpenURL sync.
+     4. Offers to restart Windows so all drivers activate cleanly.
+   - *(Manual alternative: open **Terminal (Admin)** / **PowerShell (Admin)** and run `Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }` — avoid `virtio-win-guest-tools.exe` on Windows 11 ARM64 because its bundled x64 MSI sub-installer fails on ARM64.)*
    - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
 
 ### VirtIO Driver Reference (`virtio-win.iso`)
@@ -345,7 +346,7 @@ Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive lette
 When a VM runs in GUI mode (`bin/visor-ui`), its native macOS menu bar provides:
 - **Edit:** Copy, Paste (host ↔ guest).
 - **VM:** Pause / Resume, Save Snapshot, Restore Snapshot, Take Screenshot, Open Shared Folder in Finder, Graceful Shut Down.
-- **Devices:** Hot-mount or eject an ISO image as a USB CD-ROM while the VM is running.
+- **Devices:** Hot-mount or eject an ISO image as a USB CD-ROM while the VM is running, or click **Mount Visor Guest Tools (Windows)** to mount a one-click `VISOR_TOOLS` installer CD (`Install-Visor-Tools.cmd` + `visor-agent.exe`).
 - **View:** Resolution presets (`1280×800`, `1440×900`, `1920×1080`) with aspect-ratio-locked window resizing.
 
 ### Networking & Egress Filtering

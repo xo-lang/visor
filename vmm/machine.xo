@@ -111,6 +111,8 @@ pub struct UefiConfig {
   pub send_on_prompt: Str = ""
   pub enable_gpu: Bool = false
   pub disable_gpu: Bool = false
+  pub enable_ramfb: Bool = true
+  pub bundle_dir: Str = ""
   pub gui: Bool = false
   pub gpu_width: Int = 1024
   pub gpu_height: Int = 768
@@ -1212,14 +1214,14 @@ fn destroy_cpus(cpus: List[hv.Vcpu]) uses ffi {
 }
 
 // Unified VM runner: boots either EDK2 ARM64 UEFI or Direct ARM64 Linux kernel.
-pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
+pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
   boot_uefi(os, ucfg)
 }
 
 // Boots an EDK2 ARM64 UEFI image or direct ARM64 Linux kernel with 1..N pinned SMP vCPUs,
 // ACPI 2.0 / FDT, VirtIO-PCI devices, vTPM 2.0 CRB, and optional interactive Metal NSWindow UI.
 // Automatically reboots the VM cleanly in the same window when the guest invokes PSCI SYSTEM_RESET.
-pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
+pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
   let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
   let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
@@ -1248,6 +1250,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
       cur_cfg.timeout_ms = rem
     }
+    // Reload ramfb preference from bundle config.json if it was auto-disabled once viogpudo took over.
+    if cur_cfg.bundle_dir != "" && cur_cfg.enable_ramfb {
+      match load_vm_bundle(os.fs, dir_of_path(cur_cfg.bundle_dir), cur_cfg.bundle_dir) {
+        Ok((_, fresh_cfg)) => { cur_cfg.enable_ramfb = fresh_cfg.ramfb }
+        Err(_) => {}
+      }
+    }
     os.stdio.eprintln("visor: guest requested reboot (PSCI SYSTEM_RESET); restarting VM...")
     cur_cfg.restore_snapshot_dir = ""
     cur_cfg.save_snapshot_dir = ""
@@ -1259,7 +1268,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   Ok(())
 }
 
-fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
+fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
   let ncpus = if ucfg.num_vcpus > 0 { ucfg.num_vcpus } else { 1 }
   let is_direct_linux = ucfg.kernel_path != ""
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
@@ -1385,7 +1394,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   })
   fwcfg.add_file("etc/smbios/smbios-anchor", smbios.anchor)
   fwcfg.add_file("etc/smbios/smbios-tables", smbios.tables)
-  fwcfg.add_ramfb()
+  if ucfg.enable_ramfb {
+    fwcfg.add_ramfb()
+  }
   var pcie = board.pcie_new()
   let gmem = HvGuestMem{}
 
@@ -1847,6 +1858,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   var agent_host = agent_host_new()
   var clip_poll_ctr = 0
   var ramfb_poll_ctr = 0
+  var ramfb_auto_disabled = false
   var usb_audio_opened = false
   if has_snd {
     let ok = audio_sink.open(48000, 2)
@@ -2309,6 +2321,34 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               }
               Err(e) => os.stdio.eprintln("visor: mount ISO ${ev.path} failed: ${e.display()}")
             }
+          } else if ev.code == ui.MENU_MOUNT_GUEST_TOOLS {
+            let out_dir = if ucfg.bundle_dir != "" { ucfg.bundle_dir } else { default_library_dir(os) }
+            let iso_path = "${out_dir}/visor-guest-tools.iso"
+            match build_guest_tools_iso(os, iso_path) {
+              Ok(built_iso) => {
+                match hv.disk_open(built_iso, true) {
+                  Ok(fd) => {
+                    let sz = fd.size_bytes()
+                    let prev = deps.cdrom_mu.with(fn(var cur) {
+                      let old = cur
+                      cur = Some(fd)
+                      old
+                    })
+                    deps.xhci_mu.with(fn(var x) {
+                      x.hotplug_cdrom(1, sz, deps.gmem)
+                      set_slot_irq(deps.spi_high, 9, x.irq_level())
+                    })
+                    match prev {
+                      Some(old_fd) => old_fd.close().ignore_err("close prev cdrom")
+                      None => {}
+                    }
+                    os.stdio.eprintln("visor: mounted Visor Guest Tools ISO (${built_iso}, ${sz} B) on USB CD-ROM — double-click Install-Visor-Tools.cmd in Windows")
+                  }
+                  Err(e) => os.stdio.eprintln("visor: open guest tools ISO failed: ${e.display()}")
+                }
+              }
+              Err(e) => os.stdio.eprintln("visor: build guest tools ISO failed: ${e.display()}")
+            }
           } else if ev.code == ui.MENU_EJECT_ISO {
             let prev = deps.cdrom_mu.with(fn(var cur) {
               let old = cur
@@ -2373,6 +2413,24 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       ramfb_poll_ctr = (ramfb_poll_ctr + 1) % 4
       if ramfb_poll_ctr == 0 && deps.ramfb_active.get() && !deps.os_display_active.get() {
         poll_ramfb_present(bus_mu)
+      }
+      // Once a Windows 11 guest activates its native VirtIO-GPU driver (viogpudo.sys),
+      // persist ramfb=false into the bundle config so future boots (including the next reboot)
+      // expose only a single VirtIO-GPU monitor without the dummy UEFI BasicDisplay monitor.
+      if !ramfb_auto_disabled && ucfg.enable_ramfb && ucfg.bundle_dir != "" && deps.os_display_active.get() {
+        ramfb_auto_disabled = true
+        match load_vm_bundle(os.fs, dir_of_path(ucfg.bundle_dir), ucfg.bundle_dir) {
+          Ok((_, bcfg_loaded)) => {
+            if bcfg_loaded.os_preset == "windows11" && bcfg_loaded.ramfb {
+              var next_bcfg = bcfg_loaded
+              next_bcfg.ramfb = false
+              if save_vm_bundle(os.fs, ucfg.bundle_dir, next_bcfg).is_ok() {
+                os.stdio.eprintln("visor: VirtIO-GPU driver active; disabled UEFI fallback ramfb for future single-monitor boots")
+              }
+            }
+          }
+          Err(_) => {}
+        }
       }
     }
 

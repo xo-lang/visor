@@ -52,6 +52,7 @@
 #define VUI_MENU_OPEN_SHARE 14
 #define VUI_MENU_RESET_SIZE 15
 #define VUI_MENU_RES_PRESET 16
+#define VUI_MENU_MOUNT_GUEST_TOOLS 17
 
 typedef struct {
   uint32_t magic;
@@ -442,6 +443,11 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
 - (void)onMenuCtrlAltDel:(id)sender { (void)sender; send_menu(VUI_MENU_CTRL_ALT_DEL, 0, 0, nil); }
 - (void)onMenuShutdown:(id)sender { (void)sender; send_menu(VUI_MENU_SHUTDOWN, 0, 0, nil); }
 - (void)onMenuForceOff:(id)sender { (void)sender; send_menu(VUI_MENU_FORCE_OFF, 0, 0, nil); }
+- (void)onMenuMountGuestTools:(id)sender {
+  (void)sender;
+  send_menu(VUI_MENU_MOUNT_GUEST_TOOLS, 0, 0, nil);
+}
+
 - (void)onMenuEjectIso:(id)sender { (void)sender; send_menu(VUI_MENU_EJECT_ISO, 0, 0, nil); }
 - (void)onMenuOpenShare:(id)sender { (void)sender; send_menu(VUI_MENU_OPEN_SHARE, 0, 0, nil); }
 
@@ -580,6 +586,8 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   NSMenu *devMenu = [[NSMenu alloc] initWithTitle:@"Devices"];
   NSMenuItem *miIso = [devMenu addItemWithTitle:@"Mount ISO as CD-ROM…" action:@selector(onMenuMountIso:) keyEquivalent:@"o"];
   miIso.target = self;
+  NSMenuItem *miTools = [devMenu addItemWithTitle:@"Mount Visor Guest Tools (Windows)" action:@selector(onMenuMountGuestTools:) keyEquivalent:@""];
+  miTools.target = self;
   NSMenuItem *miEject = [devMenu addItemWithTitle:@"Eject CD-ROM" action:@selector(onMenuEjectIso:) keyEquivalent:@""];
   miEject.target = self;
   [devMenu addItem:[NSMenuItem separatorItem]];

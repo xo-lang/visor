@@ -1,0 +1,155 @@
+// On-demand `VISOR_TOOLS` ISO generator (`Devices -> Mount Visor Guest Tools`).
+// Packages `visor-agent.exe` (windows/arm64) + a self-elevating one-click setup script
+// (`Install-Visor-Tools.cmd` / `Install-Visor-Tools.ps1`) using stock macOS `hdiutil`.
+
+pub fn find_visor_agent_exe(os: Os) -> Str? uses (env, fs.read) {
+  let prog = os.env.program()
+  let bin_dir = dir_of_path(prog)
+  let parent = dir_of_path(bin_dir)
+  let candidates = [
+    "${parent}/Resources/visor-agent.exe",
+    "${bin_dir}/visor-agent.exe",
+    "${parent}/bin/visor-agent.exe",
+    "./bin/visor-agent.exe",
+  ]
+  for c in candidates {
+    if c != "" && (os.fs.exists(c) ?? _ => false) {
+      return Some(c)
+    }
+  }
+  None
+}
+
+pub fn guest_tools_cmd_script() -> Str {
+  "@echo off\r\n" +
+  "setlocal\r\n" +
+  "net session >nul 2>&1\r\n" +
+  "if %errorlevel% neq 0 (\r\n" +
+  "  echo Requesting Administrator privileges to install Visor Guest Tools...\r\n" +
+  "  powershell -NoProfile -Command \"Start-Process -FilePath '%~f0' -Verb RunAs\"\r\n" +
+  "  exit /b\r\n" +
+  ")\r\n" +
+  "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0Install-Visor-Tools.ps1\"\r\n" +
+  "pause\r\n"
+}
+
+pub fn guest_tools_ps1_script() -> Str {
+  "$ErrorActionPreference = 'Continue'\r\n" +
+  "Write-Host '=== Visor Guest Tools Installer (Windows 11 ARM64) ===' -ForegroundColor Cyan\r\n" +
+  "Write-Host ''\r\n" +
+  "\r\n" +
+  "# 1. Find virtio-win.iso on any mounted drive and install all signed w11\\ARM64 drivers.\r\n" +
+  "$virtioInfs = @()\r\n" +
+  "$drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -ne 'C:\\' }\r\n" +
+  "foreach ($d in $drives) {\r\n" +
+  "  $found = Get-ChildItem -Path \"$($d.Root)*\\w11\\ARM64\\*.inf\" -ErrorAction SilentlyContinue\r\n" +
+  "  if ($found) { $virtioInfs += $found }\r\n" +
+  "}\r\n" +
+  "if ($virtioInfs.Count -gt 0) {\r\n" +
+  "  Write-Host \"[1/3] Installing $($virtioInfs.Count) signed ARM64 VirtIO drivers...\" -ForegroundColor Yellow\r\n" +
+  "  foreach ($inf in $virtioInfs) {\r\n" +
+  "    Write-Host \"  -> $($inf.FullName)\"\r\n" +
+  "    & pnputil.exe /add-driver $inf.FullName /install | Out-Null\r\n" +
+  "  }\r\n" +
+  "  Write-Host '  VirtIO drivers installed.' -ForegroundColor Green\r\n" +
+  "} else {\r\n" +
+  "  Write-Host '[1/3] virtio-win.iso not mounted (skipping VirtIO driver install).' -ForegroundColor DarkYellow\r\n" +
+  "}\r\n" +
+  "\r\n" +
+  "# 2. If both UEFI BasicDisplay and VirtIO-GPU are active, switch immediately to VirtIO-GPU only.\r\n" +
+  "$gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue\r\n" +
+  "$hasVirtioGpu = $gpus | Where-Object { $_.Name -like '*VirtIO*' }\r\n" +
+  "$hasBasicGpu  = $gpus | Where-Object { $_.Name -like '*Basic Display*' }\r\n" +
+  "if ($hasVirtioGpu -and $hasBasicGpu) {\r\n" +
+  "  Write-Host '[2/3] Switching Windows to single-monitor VirtIO-GPU display...' -ForegroundColor Yellow\r\n" +
+  "  Start-Process -FilePath 'DisplaySwitch.exe' -ArgumentList '/external' -NoNewWindow -ErrorAction SilentlyContinue\r\n" +
+  "  Start-Sleep -Seconds 1\r\n" +
+  "} else {\r\n" +
+  "  Write-Host '[2/3] Display configuration OK.' -ForegroundColor Green\r\n" +
+  "}\r\n" +
+  "\r\n" +
+  "# 3. Install visor-agent.exe for Mac <-> Windows clipboard & OpenURL integration.\r\n" +
+  "$agentSrc = Join-Path $PSScriptRoot 'visor-agent.exe'\r\n" +
+  "if (Test-Path $agentSrc) {\r\n" +
+  "  Write-Host '[3/3] Installing Visor Guest Agent (clipboard & OpenURL bridge)...' -ForegroundColor Yellow\r\n" +
+  "  $destDir = 'C:\\ProgramData\\Visor'\r\n" +
+  "  New-Item -ItemType Directory -Force -Path $destDir | Out-Null\r\n" +
+  "  Get-Process -Name 'visor-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n" +
+  "  Start-Sleep -Milliseconds 300\r\n" +
+  "  $destExe = Join-Path $destDir 'visor-agent.exe'\r\n" +
+  "  Copy-Item -Force $agentSrc $destExe\r\n" +
+  "  Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'VisorAgent' -Value \"`\"$destExe`\"\"\r\n" +
+  "  Start-Process -FilePath $destExe -WindowStyle Hidden\r\n" +
+  "  Write-Host \"  Installed and started $destExe\" -ForegroundColor Green\r\n" +
+  "} else {\r\n" +
+  "  Write-Host '[3/3] visor-agent.exe not present on ISO (skipped).' -ForegroundColor DarkYellow\r\n" +
+  "}\r\n" +
+  "\r\n" +
+  "Write-Host ''\r\n" +
+  "Write-Host 'Done! Note: Mac shared folders (when enabled) are available at http://10.0.2.2:5501/' -ForegroundColor Cyan\r\n" +
+  "Write-Host 'Visor has also disabled the UEFI fallback display for future boots so Windows stays on 1 monitor.' -ForegroundColor Cyan\r\n" +
+  "Write-Host ''\r\n" +
+  "$ans = Read-Host 'Restart Windows now to finish activating all drivers? [Y/n]'\r\n" +
+  "if ($ans -eq '' -or $ans -match '^[Yy]') {\r\n" +
+  "  Restart-Computer -Force\r\n" +
+  "}\r\n"
+}
+
+fn guest_tools_readme() -> Str {
+  "Visor Guest Tools (Windows 11 ARM64)\r\n" +
+  "====================================\r\n\r\n" +
+  "Double-click Install-Visor-Tools.cmd to:\r\n" +
+  "  1. Install all Microsoft-signed ARM64 VirtIO drivers from virtio-win.iso\r\n" +
+  "     (viostor, NetKVM, viogpudo, vioinput, Balloon, vioscsi, viofs, viosock).\r\n" +
+  "  2. Switch Windows to single-monitor VirtIO-GPU mode.\r\n" +
+  "  3. Install and start visor-agent.exe for Mac <-> Windows clipboard and OpenURL sync.\r\n\r\n" +
+  "When a Mac folder is shared in Visor, browse http://10.0.2.2:5501/ in Windows.\r\n"
+}
+
+// Generates a Joliet ISO-9660 image (`VISOR_TOOLS`) containing `Install-Visor-Tools.cmd`,
+// `Install-Visor-Tools.ps1`, `README.txt`, and `visor-agent.exe` (when present).
+pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs, proc, clock) {
+  let parent = dir_of_path(out_iso)
+  if parent != "" && parent != "." {
+    os.fs.create_dir_all(parent)
+      .map_err(fn(e) { VmErr.Io(msg: "mkdir ${parent}: ${e.display()}") })?
+  }
+  let stage = "${parent}/.visor-tools-stage-${os.proc.pid()}-${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(stage)
+    .map_err(fn(e) { VmErr.Io(msg: "mkdir ${stage}: ${e.display()}") })?
+  defer { os.fs.remove_all(stage).ignore_err("cleanup guest tools stage") }
+
+  os.fs.write("${stage}/Install-Visor-Tools.cmd", guest_tools_cmd_script().bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.cmd: ${e.display()}") })?
+  os.fs.write("${stage}/Install-Visor-Tools.ps1", guest_tools_ps1_script().bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.ps1: ${e.display()}") })?
+  os.fs.write("${stage}/README.txt", guest_tools_readme().bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write README.txt: ${e.display()}") })?
+
+  match find_visor_agent_exe(os) {
+    Some(agent_path) => {
+      let cp_out = os.proc.cmd("/bin/cp", ["-p", agent_path, "${stage}/visor-agent.exe"]).output()
+        .map_err(fn(e) { VmErr.Io(msg: "copy visor-agent.exe: ${e.display()}") })?
+      if cp_out.code != 0 {
+        return Err(VmErr.Io(msg: "failed to copy visor-agent.exe into guest tools stage"))
+      }
+    }
+    None => {}
+  }
+
+  let tmp_iso = "${out_iso}.tmp.iso"
+  os.fs.remove(tmp_iso).ignore_err("clear tmp iso")
+  let hd = os.proc.cmd("/usr/bin/hdiutil", [
+    "makehybrid", "-iso", "-joliet",
+    "-default-volume-name", "VISOR_TOOLS",
+    "-o", tmp_iso, stage,
+  ]).output().map_err(fn(e) { VmErr.Io(msg: "hdiutil makehybrid: ${e.display()}") })?
+  if hd.code != 0 {
+    os.fs.remove(tmp_iso).ignore_err("cleanup failed iso")
+    return Err(VmErr.Io(msg: "hdiutil makehybrid failed: ${hd.stderr.to_str_lossy().trim()}"))
+  }
+
+  os.fs.rename(tmp_iso, out_iso)
+    .map_err(fn(e) { VmErr.Io(msg: "install ${out_iso}: ${e.display()}") })?
+  Ok(out_iso)
+}
