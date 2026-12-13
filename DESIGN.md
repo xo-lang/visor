@@ -1,22 +1,23 @@
-# Visor Design & Implementation Plan
+# Visor Architecture & Design
 
 ## 1. Vision
 
-Visor is a native macOS (Apple Silicon) desktop virtual machine monitor built to run **Windows 11 ARM64** alongside macOS with:
+Visor is a native macOS (Apple Silicon) ARM64 virtual machine monitor built to run **Windows 11 ARM64**, **Linux ARM64** (desktop & headless), and **hardware-isolated Linux ARM64 agent sandboxes** (`visor sandbox`) alongside macOS with:
 
-1. **Near-native CPU performance (~95–99%)** using Apple's `Hypervisor.framework` and hardware-backed GICv3 (`hv_gic_create`).
-2. **Crisp 2D Retina desktop UX** (60–120 Hz dirty-rect Metal scanout, dynamic window resize, clipboard sync, shared folders, audio, drag-and-drop) without 3D gaming driver bloat.
-3. **Aggressive memory and power efficiency** tailored for users whose primary OS is macOS: sparse guest RAM, continuous `virtio-balloon` page reclamation, zero-CPU auto-freeze when Windows is hidden/idle, and fast snapshot/restore.
-4. **Pragmatic language boundaries:** Write everything in **Xo** where Xo is safer, cleaner, or more maintainable than C/C++/Objective-C, and keep thin C/Objective-C shims strictly at Apple framework and C-library boundaries.
+1. **Near-native CPU performance** using Apple's `Hypervisor.framework` and hardware-backed in-kernel GICv3 (`hv_gic_create`).
+2. **Crisp 2D Retina desktop UX** (zero-copy unified-memory Metal scanout, hardware cursor compositing, aspect-ratio-locked window resize, bidirectional clipboard sync, shared folders, CoreAudio sound, and a native macOS VM Library UI) without 3D gaming driver bloat.
+3. **Aggressive memory and power efficiency** tailored for users whose primary OS is macOS: sparse guest RAM, active `virtio-balloon` page reclamation, zero-CPU auto-freeze when hidden/idle, sparse VM snapshots, and instant APFS `clonefile` CoW cloning.
+4. **Security-first agent sandboxing:** Hardware-isolated, airgapped-by-default (`--net none`) Linux ARM64 microVMs with scoped VirtIO-FS workspace mounting (live, `--ro`, or disposable APFS CoW `--copy`), pure-Xo domain allow/deny egress filtering, ~1 s ephemeral cold boot, and ~15 ms persistent `exec`.
+5. **Pragmatic language boundaries:** Write everything in **Xo** (~86% of the codebase, compiled across `darwin/arm64`, `windows/arm64`, and `linux/arm64`) where Xo is safer, cleaner, and zero-GC, and keep thin C/Objective-C shims strictly at Apple framework boundaries.
 
 ---
 
 ## 2. Why This Architecture (and Not `go-linux` or `Virtualization.framework`)
 
-- **Why not `go-linux` / `unkernel` software emulation?**
-  `go-linux` compiles an open-source Linux kernel to Wasm→Go and emulates an arm64 CPU in software. Windows's kernel (`ntoskrnl.exe`) is closed-source, multi-gigabyte, and cannot be compiled or embedded that way; software emulation also costs 7–38× interpreted (or ~2–4× even with a JIT).
+- **Why not `go-linux` / software CPU emulation?**
+  Software CPU emulation costs 7–38× interpreted (or ~2–4× with a JIT) and cannot run closed-source ARM64 kernels like Windows `ntoskrnl.exe` efficiently. Apple Silicon hardware virtualization executes ARM64 guest instructions directly on the host CPU.
 - **Why `Hypervisor.framework` instead of `Virtualization.framework`?**
-  Apple's high-level `Virtualization.framework` (`VZVirtualMachine`) does not expose a public **vTPM 2.0** device required by Windows 11, and restricts low-level control over custom snapshot/restore, page reclamation, and device buses. Using `Hypervisor.framework` (the same low-level layer VMware Fusion uses on Apple Silicon) with macOS 15+'s hardware **`hv_gic_create`** gives full control without having to emulate an ARM GICv3 in software.
+  Apple's high-level `Virtualization.framework` does not expose a public **vTPM 2.0** device required by Windows 11, nor low-level control over custom snapshot/restore, page reclamation, pure-Xo userspace NAT filtering, or custom device buses. Using `Hypervisor.framework` with macOS 15+'s hardware **`hv_gic_create`** provides full VMM control with hardware-accelerated interrupt delivery.
 
 See [ADR 0002](knowledgebase/decisions/0002-hypervisor-framework-over-virtualization-framework.md) for the full comparison.
 
@@ -26,100 +27,130 @@ See [ADR 0002](knowledgebase/decisions/0002-hypervisor-framework-over-virtualiza
 
 | Layer | Language | Rationale |
 | --- | --- | --- |
-| **macOS UI & Display Shell** (`ui/`) | **Objective-C** (~500–800 LOC) | Native ABI for `AppKit` (`NSWindow`, `NSEvent`, HiDPI scaling), `CAMetalLayer` (zero-copy scanout), and `CoreAudio`. Wrapping every Cocoa selector in Xo is strictly worse. |
-| **`Hypervisor.framework` Shim** (`hv/`) | **C** (~300 LOC, via `use c`) | Thin wrapper around `hv_vm_*`, `hv_vcpu_*`, `hv_gic_*`, exposing clean flat C functions to Xo (same pattern as `xometal.m` in `xo-lang/llm`). |
-| **External Battle-Tested Components** | **Existing binaries / C libs** | **EDK2 ARM64 UEFI** firmware, **`libtpms`** (C lib via `use c` for vTPM 2.0), and Red Hat's Microsoft-signed **`virtio-win`** ARM64 Windows drivers. |
-| **VMM Core & Devices** (`vmm/`, `board/`, `tpm/`, `virtio/`, `storage/`) | **Xo** (`--backend=llvm`) | Eliminates C/C++ memory safety bugs in virtqueue/MMIO parsing and Go GC frame hitches. Exhaustive `match` on VM exits, bounds checking, ref-counted zero-GC runtime, structured concurrency (`scope`/tasks/channels), and safe `Mutex[T]`. |
-| **Host ↔ Guest Desktop Agent** (`guest/agent/`) | **Xo** (`darwin/arm64` + `windows/arm64`) | One shared typed protocol compiled natively for both macOS and Windows ARM64 over `virtio-vsock`. |
+| **`Hypervisor.framework` Shim** (`hv/visor_hv.c`) | **C** (`use c`) | Flat C wrapper around `hv_vm_*`, `hv_vcpu_*`, `hv_gic_*`, batched `vhv_vcpu_step` (with inline `ISV=0` MMU sysreg capture), `mmap`/`madvise`, and sparse disk helpers. |
+| **macOS UI, Metal & Audio Shell** (`ui/`) | **Objective-C** (`libvisorui.dylib` + `bin/visor-ui`) | Thin AppKit/Metal/CoreAudio shim. Because Xo runs `main` on a worker thread, AppKit owns OS Thread 0 inside the standalone `bin/visor-ui` helper (both VM display over Unix `socketpair` + double-buffered POSIX SHM and VM Library Manager over newline-delimited JSON pipes). |
+| **VMM Core, Board, Devices, NAT, vTPM, Storage & Sandboxes** (`vmm/`, `board/`, `tpm/`, `virtio/`, `net/`, `usb/`, `storage/`, `cmd/visor/`) | **Xo** (`darwin/arm64`, `--backend=llvm`) | Memory-safe, zero-GC ref-counted runtime, exhaustive `match` on VM exits, structured concurrency (`tasks`/channels/`Mutex`), pure-Xo vTPM 2.0 CRB, pure-Xo userspace NAT router, direct ARM64 Linux kernel loader, CPIO initramfs overlay writer, `.visorvm` bundle manager, and sandbox orchestrator. |
+| **Windows Guest Integration Agent** (`guest/proto/`, `guest/agent/`) | **Xo** (`darwin/arm64` + `windows/arm64`) | Shared typed protocol compiled natively to `bin/visor-agent.exe` for bidirectional clipboard, OpenURL, and host shared-folder integration. |
+| **Linux Sandbox Guest Daemon** (`guest/sandboxproto/`, `guest/sandboxd/`) | **Xo** (`darwin/arm64` + `linux/arm64` static ELF) | Zero-dependency statically linked `bin/visor-sandboxd` injected via CPIO initramfs overlay; runs identically on Debian (glibc), Alpine (musl), or any custom ARM64 Linux rootfs. |
+| **External Components** | **Existing binaries** | **EDK2 ARM64 UEFI** (`edk2-aarch64-code.fd` / Secure Boot `AAVMF_CODE.ms.fd`) and Red Hat's Microsoft-signed **`virtio-win`** ARM64 Windows drivers. |
 
-See [ADR 0003](knowledgebase/decisions/0003-language-boundary-xo-vs-c-objc.md) and [ADR 0005](knowledgebase/decisions/0005-dual-target-xo-guest-agent-over-vsock.md).
+See [ADR 0003](knowledgebase/decisions/0003-language-boundary-xo-vs-c-objc.md), [ADR 0005](knowledgebase/decisions/0005-dual-target-xo-guest-agent-over-vsock.md), and [ADR 0010](knowledgebase/decisions/0010-linux-agent-sandbox-microvms.md).
 
 ---
 
 ## 4. Virtual Hardware Model (ARM64 `virt`-class Board)
 
-Designed to match what EDK2 ARM64 UEFI and Windows 11 ARM64 expect with minimal device count:
+### 4.1 Core Platform & Boot Paths
+- **CPU:** Pinned-thread Apple Silicon ARM64 vCPUs via `Hypervisor.framework` (SMP configurable `1..16`, `MPIDR_EL1` affinity routing, PSCI `CPU_ON` / `CPU_OFF` / `SYSTEM_OFF` / `SYSTEM_RESET`).
+- **Interrupt Controller:** Hardware-backed **GICv3** (distributor, per-vCPU redistributors, GICv2m MSI frame `64..127`) via `hv_gic_create`.
+- **Timers:** ARM Generic Architectural Timer (`CNTV_*` / `CNTP_*`, PPIs 27/30/29/26) virtualized by `Hypervisor.framework`.
+- **Boot Mode 1 — EDK2 UEFI (`visor uefi` / `boot_mode: "uefi"`):** Loads `QEMU_EFI.fd` / `AAVMF_CODE.ms.fd` at Flash 0 and writable CFI PFlash01 NVRAM vars at Flash 1, providing full Secure Boot + ACPI 2.0 (`RSDP`, `XSDT`, `FADT`, `MADT`, `GTDT`, `MCFG`, `TPM2`, `SPCR`, `DSDT` delivered via `fw_cfg` DMA) and FDT.
+- **Boot Mode 2 — Direct ARM64 Linux Kernel (`visor linux` / `visor sandbox` / `boot_mode: "linux"`):** Unpacks raw ARM64 `Image`, `Image.gz`, or Linux EFI `zboot` (`MZ..zimg` gzip) in pure Xo (`vmm/linux.xo`), installs FDT with `/chosen` (`bootargs`, `linux,initrd-start`, `linux,initrd-end`), concatenates optional gzipped CPIO initramfs overlays in guest RAM, and enters vCPU 0 directly at `PC = kernel_ipa`, `X0 = fdt_ipa`, `X1..X3 = 0`.
+- **vTPM 2.0:** Pure-Xo CRB (Command Response Buffer) MMIO state machine + `SoftTpm2` backend (`tpm/`), passing unmodified Windows 11 Setup TPM 2.0 & Secure Boot checks with zero bypasses.
 
-### 4.1 Core Platform
-- **CPU:** Apple Silicon ARM64 vCPUs via `Hypervisor.framework` (SMP configurable, e.g., 4–8 vCPUs, proper `MPIDR_EL1` affinity routing).
-- **Interrupt Controller:** Hardware-backed **GICv3** (distributor, redistributors, MSI) via `hv_gic_create`.
-- **Timers:** ARM Generic Architectural Timer (`CNTV_*` / `CNTP_*`) virtualized by `Hypervisor.framework`.
-- **Firmware:** **EDK2 ARM64 UEFI** (`QEMU_EFI.fd` / `AAVMF_CODE.fd` + persistent NVRAM `VARS.fd` with Secure Boot variables).
-- **Hardware Description:** **ACPI** tables (`RSDP`, `XSDT`, `FADT`, `MADT` for GICv3, `GTDT` for ARM timers, `MCFG` for PCIe ECAM, `TPM2` for vTPM CRB, `SPCR`/`DBG2` for PL011 serial) + minimal FDT for EDK2 early boot.
-- **Serial Console:** PL011 UART (for UEFI debugging, early bring-up, and headless diagnostics).
-- **vTPM 2.0:** CRB (Command Response Buffer) MMIO device backed by `libtpms` with encrypted/sealed state stored beside the VM image.
-- **PCIe Root Complex:** ECAM configuration space + 32-bit/64-bit MMIO BAR windows + GICv3 MSI-X routing.
+### 4.2 Guest Physical Address (GPA) Map
 
-### 4.2 Guest Devices & Drivers
-| Device | Purpose | Windows 11 ARM64 Driver |
+| GPA Range | Size | Device / Region |
 | --- | --- | --- |
-| **`virtio-scsi` / `virtio-blk`** | Primary OS disk + ISO CD-ROM | Signed `virtio-win` (`vioscsi` / `viostor`) |
-| **`virtio-gpu` (2D)** | Retina / HiDPI framebuffer + dirty-rect updates | Signed `virtio-win` (`viogpudo` WDDM display-only) |
-| **`virtio-net`** | High-speed networking (macOS `vmnet` or user-space NAT) | Signed `virtio-win` (`netkvm`) |
-| **`virtio-balloon`** | Dynamic RAM reclamation back to macOS | Signed `virtio-win` (`balloon`) |
-| **`virtio-fs`** | Native macOS ↔ Windows shared folders | Signed `virtio-win` (`viofs`) |
-| **`virtio-vsock`** | Host ↔ guest control channel (clipboard, resize, exec) | Signed `virtio-win` (`viosock`) |
-| **Minimal `xHCI` USB** | Keyboard + absolute tablet pointer (works during Win11 Setup before `virtio-win` is installed) + optional USB audio | Built-in Windows inbox `usbxhci` / HID / USB audio |
-| **`virtio-input` (optional)** | Lower-overhead post-install keyboard/mouse | Signed `virtio-win` (`vioinput`) |
-| **Audio** | Playback & mic capture | Inbox Intel HDA / USB Audio, or WASAPI-over-`vsock` via Xo guest agent |
+| `0x0000_0000 – 0x03FF_FFFF` | 64 MiB | Flash 0 (EDK2 UEFI firmware code, read-only) |
+| `0x0400_0000 – 0x07FF_FFFF` | 64 MiB | Flash 1 (CFI PFlash01 writable UEFI NVRAM vars) |
+| `0x0800_0000 – 0x0800_FFFF` | 64 KiB | GICv3 Distributor (`GICD`) |
+| `0x0802_0000 – 0x0802_FFFF` | 64 KiB | GICv2m MSI Frame (SPIs `64..127`) |
+| `0x0900_0000 – 0x0900_0FFF` | 4 KiB | PL011 UART0 (primary serial console, GIC SPI 1 / INTID `33`) |
+| `0x0901_0000 – 0x0901_0FFF` | 4 KiB | PL031 RTC (GIC SPI 2 / INTID `34`) |
+| `0x0902_0000 – 0x0902_0017` | 24 B | QEMU-compatible `fw_cfg` MMIO + DMA (`etc/ramfb`, ACPI tables) |
+| `0x0903_0000 – 0x0903_4FFF` | 20 KiB | vTPM 2.0 CRB MMIO (`MSFT0101` / `TPM2`) |
+| `0x0904_0000 – 0x0904_0FFF` | 4 KiB | PL011 UART1 (dedicated airgap-safe sandbox RPC, GIC SPI 18 / INTID `50`, emitted in FDT when enabled) |
+| `0x0A00_0000 – 0x0BFF_FFFF` | 32 MiB | GICv3 Redistributors (`GICR`, 128 KiB per vCPU) |
+| `0x1000_0000 – 0x2EFF_FFFF` | 496 MiB | PCIe 32-bit MMIO BAR window |
+| `0x2F00_0000 – 0x2F00_FFFF` | 64 KiB | PCIe PIO window |
+| `0x3000_0000 – 0x3FFF_FFFF` | 256 MiB | PCIe ECAM configuration space |
+| `0x4000_0000+` | Dynamic | Guest RAM (sparse anonymous `mmap`, 128 MiB–16+ GiB) |
 
-### 4.3 Planned Guest Physical Address (GPA) Map (Draft — finalize in Stage 1)
-- `0x0000_0000 – 0x07FF_FFFF` (128 MiB): Flash 0 (EDK2 code, read-only) + Flash 1 (UEFI NVRAM vars, R/W)
-- `0x0800_0000 – 0x08FF_FFFF` (16 MiB): GICv3 Distributor, Redistributors, and MSI frame (configured via `hv_gic_config_t`)
-- `0x0900_0000 – 0x0900_FFFF`: PL011 UART, PL031 RTC, GPIO/Power-off
-- `0x0901_0000 – 0x0901_FFFF`: vTPM 2.0 CRB MMIO region
-- `0x1000_0000 – 0x3EFF_FFFF`: PCIe 32-bit MMIO BAR window
-- `0x3F00_0000 – 0x3FFF_FFFF`: PCIe PIO / misc
-- `0x4000_0000+`: Guest RAM (sparse `mmap`, dynamically sized, e.g., 4–16 GiB)
-- `0x40_0000_0000 – 0x40_0FFF_FFFF` (256 MiB): PCIe ECAM configuration space
-- `0x40_1000_0000 – 0x7F_FFFF_FFFF`: PCIe 64-bit MMIO BAR window (VirtIO-PCI bars, `virtio-gpu` VRAM/shared memory, `virtio-fs` DAX if enabled)
+### 4.3 PCIe Device Bus & Dedicated Unshared GIC SPIs
 
----
+Slots `1..15` map 1:1 to dedicated unshared GIC SPIs `35..49` (eliminating shared-IRQ storms between display, disk, network, and USB audio; see [ADR 0008](knowledgebase/decisions/0008-per-device-concurrency-zero-copy-metal-and-unshared-spis.md)):
 
-## 5. Memory & Power Efficiency Design
-
-Making macOS stay snappy while Windows is available on demand is a primary goal:
-
-1. **Sparse RAM Allocation:** Allocate guest RAM with anonymous `mmap` (`MAP_PRIVATE | MAP_ANON`). Pages are never resident in physical RAM until Windows touches them.
-2. **Active Ballooning + Page Discarding:** Monitor host macOS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) and guest idle memory via `virtio-balloon`. Reclaimed guest pages are immediately returned to macOS via `madvise(..., MADV_DONTNEED)` / `MADV_FREE`.
-3. **Auto-Freeze on Idle / Hidden Window:** When the Visor window is minimized, hidden, or untouched for a configurable grace period (e.g., 5 minutes, with no active audio/background job), cleanly pause all vCPUs (`hv_vcpu_exit`) so Visor consumes **0% CPU and zero timer wakeups**. Unhiding resumes instantaneously.
-4. **Fast Snapshots:** Serialize vCPU registers, GICv3 state (`hv_gic_state_*`), device state, and dirty RAM pages (using sparse/compressed chunks) alongside a CoW disk snapshot, enabling sub-second restore to a booted Windows desktop.
-5. **Sparse CoW Disk Images:** Use APFS clonefile-friendly sparse raw images or a compact custom CoW image format so disk usage grows only with actual written blocks and snapshots are near-instant.
-
----
-
-## 6. Phased Implementation Roadmap
-
-### Stage 1: Minimal ARM64 VMM Booting UEFI to Serial Console
-- Set up `hv/` C shim (`hv_vm_create`, `hv_gic_create`, `hv_vcpu_create`, `hv_vcpu_run`, `hv_vm_map`) with `entitlements.plist` codesigning script.
-- Implement `vmm/` vCPU loop + MMIO/PSCI trap handling in Xo.
-- Implement `board/` minimal GPA layout, FDT generator, PL011 UART, and EDK2 ARM64 flash loader.
-- **Exit criterion:** `visor run --uefi` boots EDK2 ARM64 cleanly to the interactive UEFI shell over terminal serial I/O with multiple vCPUs passing timer & GICv3 interrupt tests.
-
-### Stage 2: Boot Windows 11 ARM64 to a 2D Retina Desktop *(device stack built & EDK2-verified; Windows ISO test pending)*
-- [x] PCIe ECAM + VirtIO-PCI modern transport (`virtio/`), SMP PSCI `CPU_ON`, batched `vhv_vcpu_step` exit loop, and `MutBytes` `read_ranges` zero-copy `virtio-blk` DMA.
-- [x] ACPI 2.0 table generator (`RSDP`, `XSDT`, `FADT`, `MADT`, `GTDT`, `MCFG`, `TPM2`, `SPCR`, `DSDT`).
-- [x] `tpm/` CRB MMIO device state machine (`libtpms` C FFI integration remains for live Windows 11 installer cryptographic endorsement).
-- [x] `virtio-blk` / `virtio-scsi` for disk + ISO CD-ROM (`edk2` FAT + UDF boot verified).
-- [x] Minimal `xHCI` USB 3.0 HID keyboard (incl. AppKit modifiers) & absolute tablet pointer (`XhciDxe` + `UsbKbDxe` verified).
-- [x] `virtio-gpu` 2D + `ui/` Objective-C `NSWindow` + Metal `CAMetalLayer` dirty-rect scanout + PNG screenshot export.
-- [x] **Real ARM64 OS Verification (Alpine Linux 3.25.0 `aarch64`, Kernel `7.3.7-1-virt`):** Booted end-to-end via EDK2 UEFI + GRUB + ACPI 2.0 on 4-vCPU SMP (`nproc=4`), verifying live `virtio-blk` (`/dev/vda1`), `virtio-scsi`, `virtio-gpu` (`fb0`), `virtio-fs` (`mount -t virtiofs`), `virtio-net` NAT (DHCP + ICMP + DNS + outbound HTTP `wget`), `virtio-snd` (`/dev/snd/pcmC0D0p`), `virtio-vsock` (`/dev/vsock`), `virtio-input` + `xHCI` USB HID, and autonomous screen/keyboard/mouse driving via `--control-addr`.
-- [ ] **Windows 11 Exit Criterion:** Boot an unmodified Windows 11 ARM64 ISO, pass TPM 2.0 & Secure Boot checks, load `viogpudo`, and verify a responsive HiDPI 2D desktop.
-
-### Stage 3: Daily-Driver Polish, Memory Efficiency & Shared Xo Guest Agent *(core VMM + host integration built; Windows ISO verification pending)*
-- [x] `virtio-net` + pure-Xo Sans-I/O user-space NAT (`net/nat.xo`, ARP/DHCP/ICMP/DNS/UDP/TCP, `--net-allow`/`--net-deny`, ADR 0006; `VirtioNetDxe` attach verified).
-- [x] `virtio-fs` capability-confined Mac shared folders (`--share`, EDK2 read verified).
-- [x] `virtio-balloon` (`madvise` 16 KiB reclamation) + macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` auto-ballooning (`vmm/balloon_policy.xo`) + `virtio-input` + `virtio-vsock`.
-- [x] Zero-CPU idle & hidden-window auto-freeze (`--idle-freeze-ms` + AppKit occlusion/miniaturize events), sparse RAM + vCPU + `hv_gic_state_*` snapshots (`--save-snapshot`/`--restore-snapshot`, `snapshot-probe`), and instant APFS `clonefile` CoW disk cloning (`visor clone-disk`).
-- [x] Modern `virtio-snd` audio output (PCI `00:0B.0`, `virtio/snd.xo`) + thin CoreAudio `AudioQueue` shim (ADR 0007, `--audio`/`--no-audio`).
-- [x] Host ↔ guest desktop integration over `virtio-vsock` (`guest/proto`, `vmm/agent_host.xo`, `guest/agent` `windows/arm64`): split-frame stream reassembly, bidirectional macOS `NSPasteboard` clipboard sync with echo suppression, HiDPI AppKit resize -> `VirtioGpu` `EVENT_DISPLAY` + `ResizeDisplay`, safe `http(s)` `OpenUrl`, and `ExecReq`/`ExecResp` (`os.proc.run`).
-- [ ] Windows-side native desktop hooks in `visor-agent.exe` (`OpenClipboard`/`SetDisplayConfig`/AF_VSOCK WinSock transport) + live Windows 11 ARM64 ISO end-to-end desktop test.
-- **Exit criterion:** Daily-driver Windows 11 desktop with snappy 60/120 Hz UI, automatic RAM reclamation, 0% idle CPU when hidden, and seamless Mac integration.
+| PCI Slot | GIC INTID | Device | Guest Driver (Windows / Linux) |
+| --- | --- | --- | --- |
+| `00:01.0` | `35` | **VirtIO-BLK** (async off-vCPU worker, zero-copy `MutBytes` DMA) | `viostor.sys` / `virtio_blk` |
+| `00:02.0` | `36` | **VirtIO-GPU 2D** (EDID 1.4, row-partitioned backing, HW cursor) | `viogpudo.sys` / `virtio-gpu` |
+| `00:03.0` | `37` | **VirtIO-SCSI** (CD-ROM + VirtIO driver ISO) | `vioscsi.sys` / `virtio_scsi` |
+| `00:04.0` | `38` | **VirtIO-Balloon** (16 KiB `madvise` reclamation) | `balloon.sys` / `virtio_balloon` |
+| `00:05.0` | `39` | **VirtIO-Input** (keyboard) | `vioinput.sys` / `virtio_input` |
+| `00:06.0` | `40` | **VirtIO-Input** (absolute tablet) | `vioinput.sys` / `virtio_input` |
+| `00:07.0` | `41` | **VirtIO-VSOCK** (`CID 3` guest ↔ `CID 2` host) | `viosock.sys` / `vmw_vsock_virtio_transport` |
+| `00:08.0` | `42` | **VirtIO-FS** (capability-confined Mac shared folder) | `viofs.sys` / `virtiofs` |
+| `00:09.0` | `43` | **xHCI USB 3.0** (HID keyboard/tablet, hot-pluggable BOT CD-ROM, USB Audio Class 1.0 Isoch → CoreAudio) | Inbox `usbxhci` / `usbaudio.sys` / `xhci_hcd` |
+| `00:0A.0` | `44` | **VirtIO-Net** (pure-Xo userspace NAT `10.0.2.15/24`, `CSUM`/`HOST_TSO4`, host allow/deny firewall) | `netkvm.sys` / `virtio_net` |
+| `00:0B.0` | `45` | **VirtIO-SND** (PCM output → CoreAudio) | Linux `virtio_snd` |
 
 ---
 
-## 7. Open Decisions to Lock Down Before Stage 2/3
+## 5. Concurrency, Display & Audio Performance Architecture
 
-- **Networking backend:** `vmnet.framework` (fast, Apple-native, requires entitlement/NAT setup) vs. pure-Xo user-space TCP/UDP/DNS NAT (zero extra entitlements, works everywhere, easy per-host filtering like `go-linux`).
-- **Disk image format:** APFS sparse raw files + APFS `clonefile` snapshots (simplest, fastest, native macOS CoW) vs. custom CoW block format (portable across filesystems).
-- **Audio path:** Minimal emulated Intel HDA / USB Audio (zero guest driver install) vs. Xo guest agent WASAPI streaming over `virtio-vsock` (simpler VMM, requires agent running).
+See [ADR 0007](knowledgebase/decisions/0007-virtio-snd-and-coreaudio-audio-path.md) and [ADR 0008](knowledgebase/decisions/0008-per-device-concurrency-zero-copy-metal-and-unshared-spis.md):
+
+- **Per-device mutex isolation:** Hot devices (`blk_mu`, `gpu_mu`, `net_mu`, `xhci_mu`, `pcie_mu`, `uart1_mu`) each own independent locks so storage, GPU scanout, audio, and network never contend on a global bus lock.
+- **Lock-free PCIe BAR0 dispatch (`slot_bar0`):** Atomically cached BAR0 addresses eliminate mutex acquisition on every PCIe MMIO exit; `vhv_vcpu_step` batches MMIO exit handling and captures `ISV=0` instruction/MMU sysregs inline.
+- **Async VirtIO-BLK:** Disk I/O executes on an off-vCPU worker fiber using `MutBytes` zero-copy DMA so guest vCPUs never stall on host filesystem latency.
+- **Zero-copy Metal scanout & hardware cursor:** `VirtioGpu` writes dirty scanout rows directly into double-buffered POSIX SHM (`vui_fb_write_rows`), and `bin/visor-ui` wraps SHM in a zero-copy unified-memory `MTLBuffer` (`newBufferWithBytesNoCopy`) with dedicated hardware cursor compositing and coalesced event-driven frame presentation.
+- **Real-time audio:** Windows uses inbox USB Audio Class 1.0 Isochronous transfers (`usbaudio.sys`, paced by QEMU-parity MFINDEX + `CC_RING_UNDERRUN` on a dedicated audio fiber) and Linux supports both USB Audio and VirtIO-SND, routed into a non-blocking CoreAudio HAL `AudioUnit`.
+- **Pure-Xo Userspace NAT (`net/nat.xo`):** Zero special macOS entitlements (no `vmnet.framework`), implementing ARP, DHCP, ICMP, DNS proxy, UDP, and TCP with receive-window pacing, Fast Retransmit, RTO, `CSUM`/`HOST_TSO4` offloads, and domain/wildcard/CIDR allow/deny policy (backed by Xo's `host_net.only(...)` capability confinement).
+
+---
+
+## 6. Memory, Storage & Power Efficiency
+
+1. **Sparse RAM Allocation:** Guest RAM is allocated via anonymous `mmap` (`MAP_PRIVATE | MAP_ANON`), committing physical host pages only as touched.
+2. **Active Ballooning + Page Reclamation:** `vmm/balloon_policy.xo` watches macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` and instructs `virtio-balloon` to reclaim idle guest pages back to macOS via `madvise(..., MADV_DONTNEED)`.
+3. **Zero-CPU Idle Auto-Freeze:** `--idle-freeze-ms` paired with AppKit occlusion/miniaturization events pauses vCPUs when hidden/idle (0% host CPU) and resumes instantaneously on focus/input.
+4. **Fast Sparse Snapshots:** Serializes vCPU registers, hardware GICv3 state (`hv_gic_state_*`), device state, and non-zero guest RAM pages (`storage/snapshot.xo`), with live menu/control save & restore.
+5. **APFS Sparse Disks & Instant CoW Clones:** Raw disks use APFS sparse allocation and `clonefile` Copy-on-Write (`visor clone-disk`, `visor vm clone`, sandbox rootfs/workspace cloning).
+
+---
+
+## 7. `.visorvm` Bundles, Multi-VM Concurrency & Native Manager UI
+
+See [ADR 0009](knowledgebase/decisions/0009-direct-linux-boot-visorvm-bundles-and-multi-vm-manager.md):
+
+- **Portable Bundles (`~/Visor/<Name>.visorvm/`):** Stores `config.json` (`VmConfig`, 1:1 with all CLI flags), optional bundle-local `disk.img` and `vars.fd`, plus runtime `vm.lock` and `vm.run.json` (`pid`, `control_addr`).
+- **Multi-VM Process Isolation:** Apple `Hypervisor.framework` permits one VM per process. Visor spawns each VM in an isolated `bin/visor run <bundle>` child process with exclusive `vm.lock` protection, PID-scoped POSIX SHM (`/vfb_<pid>_<seq>`), and ephemeral `127.0.0.1:0` control/agent ports.
+- **Native macOS Library & Creator UI:** Launching `visor` (or double-clicking `Visor.app`) starts `vmm/manager.xo` driving `bin/visor-ui --manager` (AppKit `ui/visor_manager.m`) over newline-delimited JSON stdin/stdout pipes for preset creation, full 4-tab configuration editing, inline sparse disk creation, APFS CoW cloning, and concurrent multi-VM Start/Stop.
+
+---
+
+## 8. Hardware-Isolated Linux ARM64 Agent Sandboxes (`visor sandbox`)
+
+See [ADR 0010](knowledgebase/decisions/0010-linux-agent-sandbox-microvms.md):
+
+- **Isolation Model:** Hardware ARM64 Linux microVM (`Hypervisor.framework`) with **airgapped networking by default (`--net none`)**, opt-in `--net-allow <domains>` / `--net nat`, and scoped VirtIO-FS workspace mounting (`--dir` → `/workspace`, `--ro`, `--no-dir`, or APFS CoW disposable `--copy`).
+- **Universal Image Support (`~/Visor/sandboxes/images/`):** Auto-caches `debian` (Debian 12 glibc, default) and `alpine` (Alpine 3.25 musl), and accepts any custom ARM64 ext4 disk image or kernel/initrd.
+- **Airgap-Safe Guest RPC (`visor-sandboxd`):** Statically linked pure-Xo `linux/arm64` daemon injected at boot via pure-Xo CPIO initramfs overlay (`vmm/cpio.xo`), speaking `VSRPC:<json>\n` over dedicated PL011 UART1 (`/dev/ttyAMA1`). Supports both ephemeral one-shot/interactive runs (~1 s cold boot, exact exit code propagation) and persistent named sandboxes (`start`/`exec`/`shell`/`list`/`stop`/`rm`, ~15 ms `exec` latency).
+
+---
+
+## 9. Packaging, CI & Signed Releases
+
+See [knowledgebase/infrastructure/releases-and-signing.md](knowledgebase/infrastructure/releases-and-signing.md):
+
+- **Relocatable `Visor.app` & CLI Tarball (`scripts/package-app.sh`, `scripts/release.sh`):** Rewrites dylib install names to `@executable_path/../Frameworks/libvisor*.dylib` so the exact same Developer ID signed binaries run inside both `Visor.app` and the standalone CLI tarball.
+- **Signing & Notarization (`scripts/sign-macos.sh`):** Inside-out Developer ID + Hardened Runtime + Apple secure timestamp signing with `entitlements.plist` (`com.apple.security.hypervisor`) and optional `notarytool` notarization + stapling.
+- **CI (`.github/workflows/ci.yml`):** Runs on `macos-15` (Apple Silicon) for every push and PR (3-target build, full Xo unit test suite, FDT `dtc` check, `net-probe`, sparse/CoW disks, `.visorvm` CRUD, and `Visor.app` packaging/linkage check).
+
+---
+
+## 10. Architecture Decision Records
+
+All major design choices are locked and tracked in [knowledgebase/decisions/README.md](knowledgebase/decisions/README.md):
+
+- [ADR 0001](knowledgebase/decisions/0001-name-visor.md) — Project & app naming (`xo-lang/visor`, `Visor.app`)
+- [ADR 0002](knowledgebase/decisions/0002-hypervisor-framework-over-virtualization-framework.md) — `Hypervisor.framework` + `hv_gic_create`
+- [ADR 0003](knowledgebase/decisions/0003-language-boundary-xo-vs-c-objc.md) — Xo vs. C / Objective-C boundary
+- [ADR 0004](knowledgebase/decisions/0004-2d-retina-desktop-scope-no-3d-gaming.md) — 2D Retina desktop scope (no 3D gaming)
+- [ADR 0005](knowledgebase/decisions/0005-dual-target-xo-guest-agent-over-vsock.md) — Dual-target Xo guest integration agent
+- [ADR 0006](knowledgebase/decisions/0006-userspace-nat-over-vmnet.md) — Pure-Xo userspace NAT over `vmnet.framework`
+- [ADR 0007](knowledgebase/decisions/0007-virtio-snd-and-coreaudio-audio-path.md) — Audio path (VirtIO-SND / USB Audio → CoreAudio)
+- [ADR 0008](knowledgebase/decisions/0008-per-device-concurrency-zero-copy-metal-and-unshared-spis.md) — Per-device concurrency, zero-copy Metal, unshared PCIe SPIs, net offloads
+- [ADR 0009](knowledgebase/decisions/0009-direct-linux-boot-visorvm-bundles-and-multi-vm-manager.md) — Direct Linux boot, `.visorvm` bundles, multi-VM concurrency, Manager UI
+- [ADR 0010](knowledgebase/decisions/0010-linux-agent-sandbox-microvms.md) — Hardware-isolated Linux ARM64 agent sandboxes (`visor sandbox`)
