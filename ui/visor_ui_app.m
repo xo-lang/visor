@@ -55,6 +55,7 @@
 #define VUI_MENU_MOUNT_GUEST_TOOLS 17
 #define VUI_MENU_RESTART 18
 #define VUI_MENU_FORCE_RESTART 19
+#define VUI_MENU_DROP_FILE 20
 
 typedef struct {
   uint32_t magic;
@@ -430,6 +431,65 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
 }
 @end
 
+@interface VisorDropView : NSView <NSDraggingDestination>
+@end
+
+@implementation VisorDropView
+
+static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
+  if (!pb) return @[];
+  NSDictionary *opts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
+  NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
+  if (!urls || urls.count == 0) return @[];
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSMutableArray<NSString *> *out = [NSMutableArray array];
+  for (id obj in urls) {
+    if (![obj isKindOfClass:[NSURL class]]) continue;
+    NSURL *u = (NSURL *)obj;
+    if (!u.isFileURL || u.path.length == 0) continue;
+    BOOL isDir = NO;
+    if ([fm fileExistsAtPath:u.path isDirectory:&isDir] && !isDir) {
+      [out addObject:u.path];
+    }
+  }
+  return out;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  NSArray<NSString *> *files = dropped_regular_files([sender draggingPasteboard]);
+  if (files.count == 0) return NSDragOperationNone;
+  if (g_layer) {
+    g_layer.borderWidth = 3.0;
+    g_layer.borderColor = [[NSColor controlAccentColor] CGColor];
+  }
+  return NSDragOperationCopy;
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  if (g_layer) g_layer.borderWidth = 0.0;
+}
+
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+  (void)sender;
+  if (g_layer) g_layer.borderWidth = 0.0;
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+  return dropped_regular_files([sender draggingPasteboard]).count > 0;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  if (g_layer) g_layer.borderWidth = 0.0;
+  NSArray<NSString *> *files = dropped_regular_files([sender draggingPasteboard]);
+  if (files.count == 0) return NO;
+  for (NSString *path in files) {
+    send_menu(VUI_MENU_DROP_FILE, 0, 0, path);
+  }
+  return YES;
+}
+@end
+
 @interface VisorAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (nonatomic, copy) NSString *winTitle;
 @property (nonatomic, assign) int winWidth;
@@ -639,12 +699,29 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   NSMenuItem *mi11 = [viewMenu addItemWithTitle:@"Actual Size (1:1)" action:@selector(onMenuResetSize:) keyEquivalent:@"0"];
   mi11.target = self;
   [viewMenu addItem:[NSMenuItem separatorItem]];
-  const int presets[4][2] = {{1280, 800}, {1440, 900}, {1920, 1080}, {1920, 1200}};
-  for (int i = 0; i < 4; i++) {
-    NSString *lbl = [NSString stringWithFormat:@"Request %d × %d", presets[i][0], presets[i][1]];
+  const struct { int w; int h; const char *aspect; } presets[] = {
+    {1024, 768,  "4:3"},
+    {1280, 720,  "16:9 HD"},
+    {1280, 800,  "16:10"},
+    {1440, 900,  "16:10"},
+    {1512, 982,  "14\" MacBook Pro"},
+    {1600, 900,  "16:9"},
+    {1680, 1050, "16:10"},
+    {1728, 1117, "16\" MacBook Pro"},
+    {1920, 1080, "16:9 FHD"},
+    {1920, 1200, "16:10 WUXGA"},
+    {2048, 1280, "16:10"},
+    {2560, 1440, "16:9 QHD"},
+    {2560, 1600, "16:10 WQXGA"},
+    {3024, 1964, "14\" Retina"},
+    {3456, 2234, "16\" Retina"},
+    {3840, 2160, "16:9 4K UHD"},
+  };
+  for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
+    NSString *lbl = [NSString stringWithFormat:@"Request %d × %d (%s)", presets[i].w, presets[i].h, presets[i].aspect];
     NSMenuItem *pi = [viewMenu addItemWithTitle:lbl action:@selector(onMenuResPreset:) keyEquivalent:@""];
     pi.target = self;
-    pi.tag = ((NSInteger)presets[i][0] << 16) | (NSInteger)presets[i][1];
+    pi.tag = ((NSInteger)presets[i].w << 16) | (NSInteger)presets[i].h;
   }
   [viewMenu addItem:[NSMenuItem separatorItem]];
   NSMenuItem *miFs = [viewMenu addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
@@ -721,9 +798,11 @@ static void visor_apply_app_icon(void) {
   }
   init_metal_cursor_pipelines();
 
-  NSView *view = g_window.contentView;
+  VisorDropView *view = [[VisorDropView alloc] initWithFrame:frame];
   view.layer = g_layer;
   view.wantsLayer = YES;
+  [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+  g_window.contentView = view;
 
   [g_window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];

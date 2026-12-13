@@ -5,6 +5,8 @@ use std/json
 
 pub const AGENT_VSOCK_PORT: Int = 5500
 pub const MAX_AGENT_FRAME_BYTES: Int = 8 * 1024 * 1024
+pub const FILE_CHUNK_BYTES: Int = 262144
+pub const MAX_AUTO_CLIP_FILE_BYTES: Int = 100 * 1024 * 1024
 
 pub enum AgentMsg {
   Ping(seq: Int)
@@ -13,6 +15,9 @@ pub enum AgentMsg {
   SetClipboard(text: Str)
   OpenUrl(url: Str)
   PowerAction(action: Str)
+  FileBegin(id: Int, name: Str, size: Int, purpose: Str)
+  FileChunk(id: Int, data_b64: Str)
+  FileEnd(id: Int)
   ExecReq(id: Int, cmd: Str, args: List[Str])
   ExecResp(id: Int, exit_code: Int, stdout: Str, stderr: Str)
 } derive Json(tag: "type")
@@ -89,4 +94,41 @@ pub fn is_safe_open_url(url: Str) -> Bool {
     if c <= 32 || c == 127 { return false }
   }
   true
+}
+
+// Sanitizes a remote filename for safe writing inside a destination directory on macOS/Windows.
+// Strips any path prefix, directory traversal segments, control characters, and Windows-illegal chars.
+pub fn sanitize_transfer_filename(raw: Str) -> Str {
+  let bs = raw.bytes()
+  var start = 0
+  for i in 0..bs.len() {
+    if bs[i] == 0x2f || bs[i] == 0x5c { // '/' or '\\'
+      start = i + 1
+    }
+  }
+  var out = BytesBuilder.with_capacity(bs.len() - start)
+  for i in start..bs.len() {
+    let c = bs[i]
+    if c < 32 || c == 127 { continue }
+    // Windows-disallowed characters: < > : " / \ | ? *
+    if c == 0x3c || c == 0x3e || c == 0x3a || c == 0x22 || c == 0x2f || c == 0x5c || c == 0x7c || c == 0x3f || c == 0x2a {
+      out.write_byte(0x5f) // '_'
+    } else {
+      out.write_byte(c)
+    }
+  }
+  var name = out.freeze().to_str_lossy().trim()
+  while name.ends_with(".") || name.ends_with(" ") {
+    name = name[0..(name.len() - 1)]
+  }
+  while name.starts_with(".") {
+    name = name[1..name.len()]
+  }
+  if name == "" || name == "." || name == ".." {
+    return "visor-file"
+  }
+  if name.len() > 200 {
+    return name[0..200]
+  }
+  name
 }

@@ -1,6 +1,7 @@
 // ARM64 Virtual Machine runner: wires Hypervisor.framework SMP vCPUs, hardware GICv3,
 // FDT, ACPI 2.0 (fw_cfg), EDK2 flash, PCIe ECAM, VirtIO-PCI devices, vTPM 2.0,
 // PL011 UART, PL031 RTC, PSCI, and interactive Metal NSWindow UI.
+use std/base64
 use std/image
 use std/png
 use github.com/xo-lang/visor/board
@@ -12,6 +13,54 @@ use github.com/xo-lang/visor/virtio
 use github.com/xo-lang/visor/usb
 use github.com/xo-lang/visor/net as vnet
 use github.com/xo-lang/visor/guest/proto
+
+struct IncomingHostFile {
+  tmp_path: Str
+  final_path: Str
+  safe_name: Str
+  file: File
+}
+
+fn stream_host_file_to_guest(os: Os, bridge: AgentTcpBridge, id: Int, path: Str, purpose: Str) uses (fs.read, stdio, sync) {
+  let size = match os.fs.stat(path) {
+    Ok(Some(fi)) => {
+      if fi.is_dir { return }
+      if purpose == "clip" && fi.size > proto.MAX_AUTO_CLIP_FILE_BYTES {
+        os.stdio.eprintln("visor: skipped auto-clipboard sync for large file ${path} (${fi.size} B); drag-and-drop onto the VM window instead")
+        return
+      }
+      fi.size
+    }
+    _ => return
+  }
+  let safe_name = proto.sanitize_transfer_filename(path)
+  match os.fs.open(path) {
+    Ok(rf) => {
+      defer { rf.close().ignore_err("close host xfer file") }
+      if !bridge.send_msg_blocking(proto.AgentMsg.FileBegin(id: id, name: safe_name, size: size, purpose: purpose)) {
+        return
+      }
+      while true {
+        match rf.read(proto.FILE_CHUNK_BYTES) {
+          Ok(Some(chunk)) => {
+            if chunk.len() == 0 { break }
+            if !bridge.send_msg_blocking(proto.AgentMsg.FileChunk(id: id, data_b64: base64.encode(chunk))) {
+              return
+            }
+          }
+          Ok(None) => break
+          Err(_) => break
+        }
+      }
+      if bridge.send_msg_blocking(proto.AgentMsg.FileEnd(id: id)) {
+        os.stdio.eprintln("visor: sent file ${safe_name} (${size} B) to guest (${purpose})")
+      }
+    }
+    Err(e) => {
+      os.stdio.eprintln("visor: failed to open ${path} for guest transfer: ${e.display()}")
+    }
+  }
+}
 
 struct HvGuestMem {}
 
@@ -1881,6 +1930,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   var agent_host = agent_host_new()
   var clip_poll_ctr = 0
   var ramfb_poll_ctr = 0
+  let host_xfer_id = Atomic.new(1000)
+  let host_clip_stage_dir = "${default_library_dir(os)}/.visor-clip-staging"
+  var last_host_clip_file = ""
+  var host_incoming: Map[Int, IncomingHostFile] = {}
+  defer {
+    for (_, inf) in host_incoming {
+      inf.file.close().ignore_err("close host partial")
+      os.fs.remove(inf.tmp_path).ignore_err("rm host partial")
+    }
+  }
   var usb_audio_opened = false
   if has_audio {
     let ok = audio_sink.open(48000, 2)
@@ -2441,6 +2500,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
             })
             os.stdio.eprintln("visor: requested guest display resolution ${ev.x}x${ev.y}")
+          } else if ev.code == ui.MENU_DROP_FILE && ev.path != "" {
+            if agent_bridge.connected.get() {
+              let drop_path = ev.path
+              let xid = host_xfer_id.add(1)
+              let _ = os.tasks.spawn_background(fn() uses (fs.read, stdio, sync) {
+                stream_host_file_to_guest(os, agent_bridge, xid, drop_path, "drop")
+              })
+            } else {
+              os.stdio.eprintln("visor: drag-and-drop requires Visor Guest Tools (Devices -> Mount Visor Guest Tools)")
+            }
           }
           continue
         }
@@ -2458,18 +2527,35 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       if clip_poll_ctr == 0 && any_agent {
         let cc = ui.clipboard_change_count()
         if cc != agent_host.last_clip_change_count {
-          let txt = ui.get_clipboard()
           agent_host.last_clip_change_count = cc
-          if txt != "" && txt != agent_host.last_clip_text {
-            agent_host.last_clip_text = txt
-            if agent_host.connected {
-              match agent_host.make_send_pkt(proto.AgentMsg.SetClipboard(text: txt)) {
-                Some(pkt) => vsock_out_pkts.push(pkt)
-                None => {}
+          let clip_files = ui.get_clipboard_files()
+          if clip_files.len() > 0 && agent_bridge.connected.get() {
+            for fp in clip_files {
+              if fp.starts_with(host_clip_stage_dir) || fp == last_host_clip_file {
+                continue
               }
+              last_host_clip_file = fp
+              agent_host.last_clip_text = ""
+              let send_fp = fp
+              let xid = host_xfer_id.add(1)
+              let _ = os.tasks.spawn_background(fn() uses (fs.read, stdio, sync) {
+                stream_host_file_to_guest(os, agent_bridge, xid, send_fp, "clip")
+              })
             }
-            if agent_bridge.connected.get() {
-              let _ = agent_bridge.send_msg(proto.AgentMsg.SetClipboard(text: txt))
+          } else {
+            let txt = ui.get_clipboard()
+            if txt != "" && txt != agent_host.last_clip_text {
+              agent_host.last_clip_text = txt
+              last_host_clip_file = ""
+              if agent_host.connected {
+                match agent_host.make_send_pkt(proto.AgentMsg.SetClipboard(text: txt)) {
+                  Some(pkt) => vsock_out_pkts.push(pkt)
+                  None => {}
+                }
+              }
+              if agent_bridge.connected.get() {
+                let _ = agent_bridge.send_msg(proto.AgentMsg.SetClipboard(text: txt))
+              }
             }
           }
         }
@@ -2493,8 +2579,63 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             proto.AgentMsg.SetClipboard(text) => {
               if text != agent_host.last_clip_text {
                 agent_host.last_clip_text = text
+                last_host_clip_file = ""
                 let cc = ui.set_clipboard(text)
                 if cc >= 0 { agent_host.last_clip_change_count = cc }
+              }
+            }
+            proto.AgentMsg.FileBegin(id, name, _size, _purpose) => {
+              let safe_name = proto.sanitize_transfer_filename(name)
+              os.fs.create_dir_all(host_clip_stage_dir).ignore_err("mkdir host clip stage")
+              let final_path = "${host_clip_stage_dir}/${safe_name}"
+              let tmp_path = "${final_path}.visor-part"
+              match os.fs.write(tmp_path, "".bytes()) {
+                Ok(_) => {
+                  match os.fs.open_rw(tmp_path) {
+                    Ok(wf) => {
+                      host_incoming.put(id, IncomingHostFile{
+                        tmp_path: tmp_path,
+                        final_path: final_path,
+                        safe_name: safe_name,
+                        file: wf,
+                      })
+                    }
+                    Err(_) => { os.fs.remove(tmp_path).ignore_err("rm host tmp") }
+                  }
+                }
+                Err(_) => {}
+              }
+            }
+            proto.AgentMsg.FileChunk(id, data_b64) => {
+              match host_incoming.get(id) {
+                Some(inf) => {
+                  match base64.decode(data_b64) {
+                    Ok(raw) => { inf.file.write(raw).ignore_err("write host chunk") }
+                    Err(_) => {}
+                  }
+                }
+                None => {}
+              }
+            }
+            proto.AgentMsg.FileEnd(id) => {
+              match host_incoming.remove(id) {
+                Some(inf) => {
+                  inf.file.close().ignore_err("close host file")
+                  os.fs.remove(inf.final_path).ignore_err("replace host clip file")
+                  match os.fs.rename(inf.tmp_path, inf.final_path) {
+                    Ok(_) => {
+                      last_host_clip_file = inf.final_path
+                      agent_host.last_clip_text = ""
+                      let cc = ui.set_clipboard_files([inf.final_path])
+                      if cc >= 0 { agent_host.last_clip_change_count = cc }
+                      os.stdio.eprintln("visor: received file ${inf.safe_name} from guest (ready to Cmd+V on Mac)")
+                    }
+                    Err(_) => {
+                      os.fs.remove(inf.tmp_path).ignore_err("cleanup failed host rename")
+                    }
+                  }
+                }
+                None => {}
               }
             }
             proto.AgentMsg.OpenUrl(url) => {

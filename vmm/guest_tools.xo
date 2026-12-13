@@ -212,6 +212,48 @@ pub fn guest_tools_uninstall_ps1_script() -> Str {
   "Restart-Computer -Force\r\n"
 }
 
+pub fn guest_tools_update_agent_cmd_script() -> Str {
+  "@echo off\r\n" +
+  "setlocal\r\n" +
+  "net session >nul 2>&1\r\n" +
+  "if %errorlevel% neq 0 (\r\n" +
+  "  echo Requesting Administrator privileges to update Visor Guest Agent...\r\n" +
+  "  powershell -NoProfile -Command \"Start-Process -FilePath '%~f0' -Verb RunAs\"\r\n" +
+  "  exit /b\r\n" +
+  ")\r\n" +
+  "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0Update-Visor-Agent.ps1\"\r\n" +
+  "if %errorlevel% neq 0 pause\r\n" +
+  "exit /b %errorlevel%\r\n"
+}
+
+pub fn guest_tools_update_agent_ps1_script() -> Str {
+  "$ErrorActionPreference = 'Continue'\r\n" +
+  "Write-Host '=== Update Visor Guest Agent (No Restart Required) ===' -ForegroundColor Cyan\r\n" +
+  "Write-Host ''\r\n" +
+  "$agentSrc = Join-Path $PSScriptRoot 'visor-agent.exe'\r\n" +
+  "if (-not (Test-Path $agentSrc)) {\r\n" +
+  "  Write-Host 'ERROR: visor-agent.exe not found on VISOR_TOOLS ISO.' -ForegroundColor Red\r\n" +
+  "  exit 1\r\n" +
+  "}\r\n" +
+  "$destDir = 'C:\\ProgramData\\Visor'\r\n" +
+  "New-Item -ItemType Directory -Force -Path $destDir | Out-Null\r\n" +
+  "Write-Host '[1/3] Stopping running Visor Guest Agent...' -ForegroundColor Yellow\r\n" +
+  "Get-Process -Name 'visor-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n" +
+  "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*visor-clip-helper.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\r\n" +
+  "Start-Sleep -Milliseconds 400\r\n" +
+  "Write-Host '[2/3] Installing updated visor-agent.exe...' -ForegroundColor Yellow\r\n" +
+  "$destExe = Join-Path $destDir 'visor-agent.exe'\r\n" +
+  "Copy-Item -Force $agentSrc $destExe\r\n" +
+  "$vbsPath = Join-Path $destDir 'Launch-Visor-Agent.vbs'\r\n" +
+  "Set-Content -Path $vbsPath -Encoding ASCII -Value 'CreateObject(\"WScript.Shell\").Run \"\"\"C:\\ProgramData\\Visor\\visor-agent.exe\"\"\", 0, False'\r\n" +
+  "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'VisorAgent' -Value \"wscript.exe `\"$vbsPath`\"\"\r\n" +
+  "Write-Host '[3/3] Starting updated Visor Guest Agent...' -ForegroundColor Yellow\r\n" +
+  "Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$vbsPath`\"\" -WindowStyle Hidden\r\n" +
+  "Write-Host ''\r\n" +
+  "Write-Host 'Done! Visor Guest Agent updated and running (no restart needed).' -ForegroundColor Green\r\n" +
+  "Start-Sleep -Seconds 2\r\n"
+}
+
 fn guest_tools_readme() -> Str {
   "Visor Guest Tools (Windows 11 ARM64)\r\n" +
   "====================================\r\n\r\n" +
@@ -219,8 +261,10 @@ fn guest_tools_readme() -> Str {
   "  1. Install all Microsoft-signed ARM64 VirtIO drivers from virtio-win.iso\r\n" +
   "     (viostor, NetKVM, viogpudo, vioinput, Balloon, vioscsi, viofs, viosock).\r\n" +
   "  2. Switch Windows deterministically to single-monitor VirtIO-GPU mode.\r\n" +
-  "  3. Install and start visor-agent.exe for Mac <-> Windows clipboard and OpenURL sync.\r\n" +
+  "  3. Install and start visor-agent.exe (clipboard, file copy/paste, drag-and-drop, OpenURL).\r\n" +
   "  4. Automatically restart Windows when finished.\r\n\r\n" +
+  "Double-click Update-Visor-Agent.cmd to:\r\n" +
+  "  - Upgrade visor-agent.exe in place with NO Windows restart required.\r\n\r\n" +
   "Double-click Uninstall-Visor-Tools.cmd to:\r\n" +
   "  1. Remove all VirtIO drivers except viostor.inf (preserves C: boot disk).\r\n" +
   "  2. Remove visor-agent.exe and its startup entry.\r\n" +
@@ -229,8 +273,8 @@ fn guest_tools_readme() -> Str {
 }
 
 // Generates a Joliet ISO-9660 image (`VISOR_TOOLS`) containing `Install-Visor-Tools.cmd`,
-// `Install-Visor-Tools.ps1`, `Uninstall-Visor-Tools.cmd`, `Uninstall-Visor-Tools.ps1`,
-// `README.txt`, and `visor-agent.exe` (when present).
+// `Install-Visor-Tools.ps1`, `Update-Visor-Agent.cmd`, `Update-Visor-Agent.ps1`,
+// `Uninstall-Visor-Tools.cmd`, `Uninstall-Visor-Tools.ps1`, `README.txt`, and `visor-agent.exe`.
 pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs, proc, clock) {
   let parent = dir_of_path(out_iso)
   if parent != "" && parent != "." {
@@ -246,6 +290,10 @@ pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs,
     .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.cmd: ${e.display()}") })?
   os.fs.write("${stage}/Install-Visor-Tools.ps1", guest_tools_ps1_script().bytes())
     .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.ps1: ${e.display()}") })?
+  os.fs.write("${stage}/Update-Visor-Agent.cmd", guest_tools_update_agent_cmd_script().bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write Update-Visor-Agent.cmd: ${e.display()}") })?
+  os.fs.write("${stage}/Update-Visor-Agent.ps1", guest_tools_update_agent_ps1_script().bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write Update-Visor-Agent.ps1: ${e.display()}") })?
   os.fs.write("${stage}/Uninstall-Visor-Tools.cmd", guest_tools_uninstall_cmd_script().bytes())
     .map_err(fn(e) { VmErr.Io(msg: "write Uninstall-Visor-Tools.cmd: ${e.display()}") })?
   os.fs.write("${stage}/Uninstall-Visor-Tools.ps1", guest_tools_uninstall_ps1_script().bytes())

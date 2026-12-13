@@ -73,6 +73,8 @@ vui_bytes vui_last_event_path(void);
 int64_t vui_clipboard_change_count(void);
 vui_bytes vui_get_clipboard(void);
 int64_t vui_set_clipboard(const unsigned char *s, int64_t n);
+vui_bytes vui_get_clipboard_files(void);
+int64_t vui_set_clipboard_files(const unsigned char *paths, int64_t n);
 int64_t vui_open_url(const char *url);
 
 // CoreAudio (HAL AudioUnit) S16LE PCM playback output.

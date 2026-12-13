@@ -48,6 +48,10 @@ test "agent clipboard helper handles WM_QUERYENDSESSION and WM_CLIPBOARDUPDATE" 
   expect(ps1.contains("WM_QUERYENDSESSION"))
   expect(ps1.contains("WM_ENDSESSION"))
   expect(ps1.contains("AddClipboardFormatListener"))
+  expect(ps1.contains("ContainsFileDropList"))
+  expect(ps1.contains("SetFileDropList"))
+  expect(ps1.contains("CLIPFILE "))
+  expect(ps1.contains("SETFILE "))
   expect(ps1.contains("QUIT"))
 
   let f = proto.encode_frame(proto.AgentMsg.PowerAction(action: "restart"))
@@ -55,4 +59,16 @@ test "agent clipboard helper handles WM_QUERYENDSESSION and WM_CLIPBOARDUPDATE" 
     Some(proto.AgentMsg.PowerAction(act)) => expect(act == "restart")
     _ => expect(false)
   }
+
+  let fb = proto.encode_frame(proto.AgentMsg.FileBegin(id: 7, name: "report.pdf", size: 4096, purpose: "drop"))
+  match proto.decode_frame(fb) {
+    Some(proto.AgentMsg.FileBegin(id, name, size, purpose)) => {
+      expect(id == 7 && name == "report.pdf" && size == 4096 && purpose == "drop")
+    }
+    _ => expect(false)
+  }
+
+  expect(proto.sanitize_transfer_filename("../../etc/passwd") == "passwd")
+  expect(proto.sanitize_transfer_filename("C:\\Users\\bob\\notes:1*.txt") == "notes_1_.txt")
+  expect(proto.sanitize_transfer_filename("...") == "visor-file")
 }

@@ -83,6 +83,7 @@ pub const MENU_RES_PRESET: Int = 16
 pub const MENU_MOUNT_GUEST_TOOLS: Int = 17
 pub const MENU_RESTART: Int = 18
 pub const MENU_FORCE_RESTART: Int = 19
+pub const MENU_DROP_FILE: Int = 20
 
 pub struct UiEvent {
   pub kind: Int
@@ -121,6 +122,27 @@ pub fn get_clipboard() -> Str uses ffi {
 
 pub fn set_clipboard(text: Str) -> Int uses ffi {
   Int(raw.vui_set_clipboard(text.bytes()))
+}
+
+pub fn get_clipboard_files() -> List[Str] uses ffi {
+  let raw_str = raw.vui_get_clipboard_files().to_str_lossy()
+  if raw_str == "" { return [] }
+  var out: List[Str] = []
+  for line in raw_str.split("\n") {
+    let t = line.trim()
+    if t != "" { out.push(t) }
+  }
+  out
+}
+
+pub fn set_clipboard_files(paths: List[Str]) -> Int uses ffi {
+  if paths.len() == 0 { return -1 }
+  var sb = BytesBuilder.new()
+  for i in 0..paths.len() {
+    if i > 0 { sb.write_byte(0x0a) }
+    sb.write_str(paths[i])
+  }
+  Int(raw.vui_set_clipboard_files(sb.freeze()))
 }
 
 pub fn open_url(url: Str) -> Bool uses ffi {

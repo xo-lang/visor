@@ -308,8 +308,8 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - Open File Explorer, open the **`VISOR_TOOLS`** CD drive, and double-click **`Install-Visor-Tools.cmd`**. It automatically:
      1. Installs all Microsoft-signed ARM64 VirtIO drivers (`viostor`, `NetKVM`, `viogpudo`, `vioinput`, `Balloon`, `vioscsi`, `viofs`, `viosock`) from your mounted `virtio-win.iso`.
      2. Deterministically switches Windows to single-monitor VirtIO-GPU mode (selecting PCI `VEN_1AF4&DEV_1050` via Win32 `SetDisplayConfig`), which Windows persists across future reboots.
-     3. Installs and starts `visor-agent.exe` (`C:\ProgramData\Visor\visor-agent.exe`) for Mac ↔ Windows clipboard and OpenURL sync.
-     4. Automatically restarts Windows after 3 seconds so all drivers activate cleanly. *(The same `VISOR_TOOLS` drive also includes `Uninstall-Visor-Tools.cmd` to cleanly remove VirtIO drivers while preserving `viostor.inf` and remove `visor-agent.exe` for testing.)*
+     3. Installs and starts `visor-agent.exe` (`C:\ProgramData\Visor\visor-agent.exe`) for Mac ↔ Windows text & file clipboard sync, Mac → Windows drag-and-drop onto Desktop, and OpenURL sync.
+     4. Automatically restarts Windows after 3 seconds so all drivers activate cleanly. *(The same `VISOR_TOOLS` drive also includes `Update-Visor-Agent.cmd` to upgrade `visor-agent.exe` in place with no restart required, and `Uninstall-Visor-Tools.cmd` to cleanly remove VirtIO drivers while preserving `viostor.inf` for testing.)*
    - *(Manual alternative: open **Terminal (Admin)** / **PowerShell (Admin)** and run `Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }` — avoid `virtio-win-guest-tools.exe` on Windows 11 ARM64 because its bundled x64 MSI sub-installer fails on ARM64.)*
    - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
 
@@ -334,7 +334,7 @@ Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive lette
 ### Host ↔ Guest Integration (`visor-agent.exe`)
 
 `./scripts/build.sh` cross-compiles `bin/visor-agent.exe` (`windows/arm64`) from the shared Xo codebase:
-- **Clipboard & OpenURL bridge:** Connects automatically to the host bridge at `10.0.2.2:5500` for bidirectional Mac ↔ Windows clipboard sync and opening URLs on macOS.
+- **Clipboard, Drag-and-Drop & OpenURL bridge:** Connects automatically to the host bridge at `10.0.2.2:5500` for event-driven bidirectional Mac ↔ Windows text and file copy/paste (`⌘C` ↔ `Ctrl+V`), Mac → Windows file drag-and-drop onto the VM window (saves to Windows Desktop + copies to Windows clipboard), and opening URLs on macOS.
 - **Mac Shared Folder:** When a shared folder is configured, Visor exposes it via both VirtIO-FS and an instant local WebDAV/HTTP bridge at `http://10.0.2.2:5501/` (accessible from Windows Explorer or mapped as a network drive).
 
 ---

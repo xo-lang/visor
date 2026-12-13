@@ -141,6 +141,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSPopUpButton *ramPopup;
 @property (nonatomic, strong) NSTextField *widthField;
 @property (nonatomic, strong) NSTextField *heightField;
+@property (nonatomic, strong) NSPopUpButton *resPopup;
 @property (nonatomic, strong) NSButton *guiCheck;
 @property (nonatomic, strong) NSButton *gpuCheck;
 @property (nonatomic, strong) NSButton *audioCheck;
@@ -335,15 +336,34 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [lower addSubview:make_label(@"×", NSMakeRect(fx + 80, ly + 3, 16, 20), NO, nil)];
   self.heightField = make_field(NSMakeRect(fx + 96, ly, 74, 24), @"800");
   [lower addSubview:self.heightField];
-  NSButton *r1 = make_button(@"1280×800", NSMakeRect(fx + 180, ly - 1, 84, 26), self, @selector(quickRes:));
-  r1.tag = (1280 << 16) | 800;
-  [lower addSubview:r1];
-  NSButton *r2 = make_button(@"1440×900", NSMakeRect(fx + 270, ly - 1, 84, 26), self, @selector(quickRes:));
-  r2.tag = (1440 << 16) | 900;
-  [lower addSubview:r2];
-  NSButton *r3 = make_button(@"1920×1080", NSMakeRect(fx + 360, ly - 1, 90, 26), self, @selector(quickRes:));
-  r3.tag = (1920 << 16) | 1080;
-  [lower addSubview:r3];
+  self.resPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx + 180, ly - 1, 290, 26) pullsDown:NO];
+  const struct { int w; int h; const char *label; } resPresets[] = {
+    {1024, 768,  "1024 × 768 (4:3)"},
+    {1280, 720,  "1280 × 720 (16:9 HD)"},
+    {1280, 800,  "1280 × 800 (16:10)"},
+    {1440, 900,  "1440 × 900 (16:10)"},
+    {1512, 982,  "1512 × 982 (14\" MacBook Pro)"},
+    {1600, 900,  "1600 × 900 (16:9)"},
+    {1680, 1050, "1680 × 1050 (16:10)"},
+    {1728, 1117, "1728 × 1117 (16\" MacBook Pro)"},
+    {1920, 1080, "1920 × 1080 (16:9 FHD)"},
+    {1920, 1200, "1920 × 1200 (16:10 WUXGA)"},
+    {2048, 1280, "2048 × 1280 (16:10)"},
+    {2560, 1440, "2560 × 1440 (16:9 QHD)"},
+    {2560, 1600, "2560 × 1600 (16:10 WQXGA)"},
+    {3024, 1964, "3024 × 1964 (14\" Retina)"},
+    {3456, 2234, "3456 × 2234 (16\" Retina)"},
+    {3840, 2160, "3840 × 2160 (16:9 4K UHD)"},
+  };
+  for (size_t i = 0; i < sizeof(resPresets) / sizeof(resPresets[0]); i++) {
+    [self.resPopup addItemWithTitle:[NSString stringWithUTF8String:resPresets[i].label]];
+    self.resPopup.lastItem.tag = ((NSInteger)resPresets[i].w << 16) | (NSInteger)resPresets[i].h;
+  }
+  [self.resPopup addItemWithTitle:@"Custom"];
+  self.resPopup.lastItem.tag = 0;
+  self.resPopup.target = self;
+  self.resPopup.action = @selector(resPresetChanged:);
+  [lower addSubview:self.resPopup];
   ly += rh + 10;
 
   self.guiCheck = make_checkbox(@"Open native macOS GUI window (--gui)", NSMakeRect(fx, ly, 360, 22));
@@ -777,6 +797,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 - (void)controlTextDidChange:(NSNotification *)obj {
   if (obj.object == self.ramField) {
     [self syncRamPopupToMiB:self.ramField.integerValue];
+  } else if (obj.object == self.widthField || obj.object == self.heightField) {
+    [self syncResPopupToWidth:self.widthField.integerValue height:self.heightField.integerValue];
   }
   [self markDirty];
 }
@@ -870,8 +892,11 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSInteger ramMb = json_int(cfg, @"ram_mb", 4096);
   self.ramField.stringValue = [NSString stringWithFormat:@"%ld", (long)ramMb];
   [self syncRamPopupToMiB:ramMb];
-  self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"width", 1280)];
-  self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"height", 800)];
+  NSInteger dispW = json_int(cfg, @"width", 1280);
+  NSInteger dispH = json_int(cfg, @"height", 800);
+  self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)dispW];
+  self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)dispH];
+  [self syncResPopupToWidth:dispW height:dispH];
   self.guiCheck.state = json_bool(cfg, @"gui", YES) ? NSControlStateValueOn : NSControlStateValueOff;
   self.gpuCheck.state = json_bool(cfg, @"enable_gpu", YES) ? NSControlStateValueOn : NSControlStateValueOff;
   self.audioCheck.state = json_bool(cfg, @"audio", YES) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1164,13 +1189,27 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [self markDirty];
 }
 
-- (void)quickRes:(id)sender {
-  NSButton *b = (NSButton *)sender;
-  NSInteger w = (b.tag >> 16) & 0xffff;
-  NSInteger h = b.tag & 0xffff;
-  self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)w];
-  self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)h];
-  [self markDirty];
+- (void)syncResPopupToWidth:(NSInteger)w height:(NSInteger)h {
+  NSInteger targetTag = ((w & 0xffff) << 16) | (h & 0xffff);
+  for (NSInteger i = 0; i < self.resPopup.numberOfItems; i++) {
+    if (self.resPopup.itemArray[i].tag == targetTag && targetTag > 0) {
+      [self.resPopup selectItemAtIndex:i];
+      return;
+    }
+  }
+  [self.resPopup selectItemAtIndex:(self.resPopup.numberOfItems - 1)];
+}
+
+- (void)resPresetChanged:(id)sender {
+  (void)sender;
+  NSInteger tag = self.resPopup.selectedItem.tag;
+  if (tag > 0) {
+    NSInteger w = (tag >> 16) & 0xffff;
+    NSInteger h = tag & 0xffff;
+    self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)w];
+    self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)h];
+    [self markDirty];
+  }
 }
 
 - (NSURL *)initialDirectoryForPath:(NSString *)raw isFolder:(BOOL)isFolder fallbackDir:(NSString *)fallbackDir {

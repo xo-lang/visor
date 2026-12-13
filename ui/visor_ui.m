@@ -546,6 +546,67 @@ int64_t vui_set_clipboard(const unsigned char *s, int64_t n) {
   }
 }
 
+vui_bytes vui_get_clipboard_files(void) {
+  vui_bytes out = {NULL, 0};
+  @autoreleasepool {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSDictionary *opts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
+    NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
+    if (!urls || urls.count == 0) return out;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    for (id obj in urls) {
+      if (![obj isKindOfClass:[NSURL class]]) continue;
+      NSURL *u = (NSURL *)obj;
+      if (!u.isFileURL || u.path.length == 0) continue;
+      BOOL isDir = NO;
+      if ([fm fileExistsAtPath:u.path isDirectory:&isDir] && !isDir) {
+        [paths addObject:u.path];
+      }
+    }
+    if (paths.count == 0) return out;
+    NSString *joined = [paths componentsJoinedByString:@"\n"];
+    NSData *data = [joined dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data || data.length == 0) return out;
+    int64_t n = (int64_t)data.length;
+    if (n > 1024 * 1024) n = 1024 * 1024;
+    if (n > g_clip_cap) {
+      char *nb = (char *)realloc(g_clip_buf, (size_t)n);
+      if (!nb) return out;
+      g_clip_buf = nb;
+      g_clip_cap = n;
+    }
+    memcpy(g_clip_buf, data.bytes, (size_t)n);
+    out.p = g_clip_buf;
+    out.n = n;
+    return out;
+  }
+}
+
+int64_t vui_set_clipboard_files(const unsigned char *paths, int64_t n) {
+  if (!paths || n <= 0) return -1;
+  @autoreleasepool {
+    NSString *str = [[NSString alloc] initWithBytes:paths length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+    if (!str) return -1;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    for (NSString *line in [str componentsSeparatedByString:@"\n"]) {
+      NSString *p = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+      if (p.length == 0) continue;
+      BOOL isDir = NO;
+      if ([fm fileExistsAtPath:p isDirectory:&isDir] && !isDir) {
+        NSURL *u = [NSURL fileURLWithPath:p];
+        if (u) [urls addObject:u];
+      }
+    }
+    if (urls.count == 0) return -1;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb writeObjects:urls];
+    return (int64_t)[pb changeCount];
+  }
+}
+
 int64_t vui_open_url(const char *url) {
   if (!url || !url[0]) return -1;
   @autoreleasepool {

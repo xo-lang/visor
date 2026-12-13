@@ -81,11 +81,12 @@ pub fn agent_tcp_bridge_start(os: Os) -> AgentTcpBridge ! VmErr uses (net.listen
             }
             var stream = proto.frame_stream_new()
             while !closed.get() {
-              match conn.read(4096) {
+              match conn.read(65536) {
                 Ok(Some(chunk)) => {
                   let msgs = stream.push(chunk)
                   for m in msgs {
-                    let _ = rx_ch.try_send(m)
+                    if closed.get() { break }
+                    rx_ch.send(m)
                   }
                 }
                 Ok(None) | Err(_) => break
@@ -118,9 +119,25 @@ pub fn (b: AgentTcpBridge) send_msg(msg: proto.AgentMsg) -> Bool uses sync {
   })
 }
 
+// Blocking send with backpressure for multi-chunk file transfers (call from background task).
+pub fn (b: AgentTcpBridge) send_msg_blocking(msg: proto.AgentMsg) -> Bool uses sync {
+  if !b.connected.get() || b.closed.get() { return false }
+  let frame = proto.encode_frame(msg)
+  let ch_opt = b.tx_mu.with_read(fn(cur) { cur })
+  match ch_opt {
+    Some(ch) => {
+      if b.closed.get() { return false }
+      ch.send(frame)
+      true
+    }
+    None => false
+  }
+}
+
 pub fn (b: AgentTcpBridge) close() uses sync {
   if !b.closed.swap(true) {
     b.connected.set(false)
+    b.rx_ch.close()
     b.tx_mu.with(fn(var cur) {
       match cur {
         Some(ch) => ch.close()
