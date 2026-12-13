@@ -66,6 +66,8 @@ pub struct DecodedInsn {
   pub has_writeback: Bool
   pub rn: UInt32
   pub wb_delta: Int
+  pub is_pair: Bool = false
+  pub rt2: UInt32 = 31
 }
 
 pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
@@ -76,16 +78,70 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
     rn: 0,
     wb_delta: 0,
   }
+  let size_bits = Int((insn >> 30) & 3)
+  let rt = insn & 0x1f
+  let rn = (insn >> 5) & 0x1f
+
+  // Load/Store Pair (LDP / STP / LDPSW / LDNP / STNP): bits [29:27] == 0b101, bit 26 (V) == 0.
+  if ((insn >> 27) & 7) == 5 && ((insn >> 26) & 1) == 0 {
+    let op2 = (insn >> 23) & 7
+    if op2 <= 3 {
+      let is_write = ((insn >> 22) & 1) == 0
+      let rt2 = (insn >> 10) & 0x1f
+      let raw7 = Int((insn >> 15) & 0x7f)
+      let imm7 = if (raw7 & 0x40) != 0 { raw7 - 128 } else { raw7 }
+      let (size, sign_ext, sf) = match size_bits {
+        0 => (4, false, false)
+        1 => (4, true, true) // LDPSW
+        2 => (8, false, true)
+        _ => return empty
+      }
+      if size_bits == 1 && is_write { return empty }
+      let has_wb = op2 == 1 || op2 == 3
+      let wb_delta = if has_wb { imm7 * size } else { 0 }
+      return DecodedInsn{
+        ok: true,
+        abort: DataAbort{isv: true, size: size, sign_ext: sign_ext, srt: rt, sf: sf, is_write: is_write},
+        has_writeback: has_wb,
+        rn: rn,
+        wb_delta: wb_delta,
+        is_pair: true,
+        rt2: rt2,
+      }
+    }
+  }
+
+  // LDAR / LDARH / LDARB / STLR / STLRH / STLRB (load-acquire / store-release).
+  // Bits [29:24] == 0b001000, bit 23 (o2) == 1, bit 21 (o1) == 0.
+  if ((insn >> 24) & 0x3f) == 0x08 && ((insn >> 23) & 1) == 1 && ((insn >> 21) & 1) == 0 {
+    let is_write = ((insn >> 22) & 1) == 0
+    return DecodedInsn{
+      ok: true,
+      abort: DataAbort{isv: true, size: 1 << size_bits, sign_ext: false, srt: rt, sf: size_bits == 3, is_write: is_write},
+      has_writeback: false,
+      rn: rn,
+      wb_delta: 0,
+    }
+  }
+
+  // LDAPR / LDAPRH / LDAPRB (ARMv8.3 load-acquire RCpc).
+  if (insn & 0x3ffffc00) == 0x38bfc000 {
+    return DecodedInsn{
+      ok: true,
+      abort: DataAbort{isv: true, size: 1 << size_bits, sign_ext: false, srt: rt, sf: size_bits == 3, is_write: false},
+      has_writeback: false,
+      rn: rn,
+      wb_delta: 0,
+    }
+  }
+
   // Check single-register Load/Store (op0 bits [29:28] == 0b11, bits [27:25] == 0b100, bit 26 == 0).
   let v = (insn >> 26) & 1
   let op1 = (insn >> 27) & 7
   if v != 0 || op1 != 7 {
     return empty
   }
-  let size_bits = Int((insn >> 30) & 3)
   let opc = Int((insn >> 22) & 3)
-  let rt = insn & 0x1f
-  let rn = (insn >> 5) & 0x1f
   let bit24 = (insn >> 24) & 1
   let bit21 = (insn >> 21) & 1
   let subop = (insn >> 10) & 3
@@ -119,6 +175,16 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
   }
   // Unscaled immediate (subop == 0, bit21 == 0): no writeback.
   if bit21 == 0 && subop == 0 {
+    return DecodedInsn{
+      ok: true,
+      abort: DataAbort{isv: true, size: size, sign_ext: sign_ext, srt: rt, sf: sf, is_write: is_write},
+      has_writeback: false,
+      rn: rn,
+      wb_delta: 0,
+    }
+  }
+  // Register offset (bit21 == 1, subop == 2): no writeback.
+  if bit21 == 1 && subop == 2 {
     return DecodedInsn{
       ok: true,
       abort: DataAbort{isv: true, size: size, sign_ext: sign_ext, srt: rt, sf: sf, is_write: is_write},

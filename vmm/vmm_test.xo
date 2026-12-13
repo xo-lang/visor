@@ -33,6 +33,56 @@ test "ldst instruction fallback decoder" {
   expect(d2.abort.size == 4)
   expect(d2.abort.srt == 0)
   expect(!d2.has_writeback)
+
+  // Windows tpm.sys CRB load pair: ldp w1, w8, [x10, #0x18] -> 0x29432141
+  let d3 = decode_ldst_insn(0x29432141)
+  expect(d3.ok)
+  expect(d3.is_pair)
+  expect(!d3.abort.is_write)
+  expect(d3.abort.size == 4)
+  expect(d3.abort.srt == 1)
+  expect(d3.rt2 == 8)
+  expect(d3.rn == 10)
+  expect(!d3.has_writeback)
+
+  // ldar w3, [x4] -> 0x88dffc83
+  let d4 = decode_ldst_insn(0x88dffc83)
+  expect(d4.ok)
+  expect(!d4.is_pair)
+  expect(!d4.abort.is_write)
+  expect(d4.abort.size == 4)
+  expect(d4.abort.srt == 3)
+
+  // stlr x5, [x6] -> 0xc89ffcc5
+  let d5 = decode_ldst_insn(0xc89ffcc5)
+  expect(d5.ok)
+  expect(d5.abort.is_write)
+  expect(d5.abort.size == 8)
+  expect(d5.abort.srt == 5)
+}
+
+test "el1 page table walker supports 47-bit Windows TTBR1 and MMU-off" {
+  // MMU off (SCTLR.M == 0): VA == IPA
+  let direct = walk_el1_va(0x40001234, 0, 0, 0, 0, fn(_) { None })
+  expect(direct == Some(0x40001234))
+
+  // Windows 11 ARM64 kernel TCR: T0SZ=17, TG0=4K (0), T1SZ=17, TG1=4K (2) -> 47-bit VA,
+  // 256-entry (2 KiB) L0 table at TTBR1=0x40146800.
+  let tcr: UInt64 = 0x00000615b5513511
+  let ttbr1: UInt64 = 0x0040000040146800
+  let va: UInt64 = 0xfffff80155327520
+  // Level 0 index for 47-bit VA: (va >> 39) & 0xff = 0xf0 -> entry at 0x40146800 + 0xf0*8 = 0x40146f80
+  // Level 1 index: (va >> 30) & 0x1ff = 0x005 -> entry at 0x41000000 + 5*8 = 0x41000028
+  // Level 2 index: (va >> 21) & 0x1ff = 0x0a9 -> 2 MiB block at 0x42000000 + 0xa9*8 = 0x42000548 -> PA 0x80200000
+  let read_pt = fn(pa: UInt64) -> UInt64? {
+    if pa == 0x40146f80 { return Some(0x41000003) } // L0 -> L1 table
+    if pa == 0x41000028 { return Some(0x42000003) } // L1 -> L2 table
+    if pa == 0x42000548 { return Some(0x80200001) } // L2 -> 2 MiB block
+    None
+  }
+  let res = walk_el1_va(va, 1, tcr, 0x40146000, ttbr1, read_pt)
+  // Expected PA: 0x80200000 | (va & 0x1fffff) = 0x80200000 | 0x127520 = 0x80327520
+  expect(res == Some(0x80327520))
 }
 
 test "psci basic and smp cpu_on functions" {

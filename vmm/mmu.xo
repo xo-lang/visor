@@ -1,0 +1,88 @@
+// ARM64 EL1 stage-1 page-table walker in pure Xo.
+// Used when ESR_EL2.ISV == 0 on a Data Abort so the VMM can translate a virtual
+// EL1/EL0 PC (TTBR0_EL1 / TTBR1_EL1) to a guest physical address and fetch the
+// faulting instruction word.
+
+pub fn walk_el1_va(
+  va: UInt64,
+  sctlr: UInt64,
+  tcr: UInt64,
+  ttbr0: UInt64,
+  ttbr1: UInt64,
+  read_u64: fn(UInt64) -> UInt64? uses ffi,
+) -> UInt64? uses ffi {
+  // MMU disabled (SCTLR_EL1.M == 0): VA == IPA.
+  if (sctlr & 1) == 0 {
+    return Some(va)
+  }
+
+  let upper = ((va >> 55) & 1) == 1
+  let txsz = if upper { Int((tcr >> 16) & 0x3f) } else { Int(tcr & 0x3f) }
+  let page_shift = if upper {
+    let tg1 = Int((tcr >> 30) & 3)
+    match tg1 {
+      1 => 14 // 16 KiB
+      2 => 12 // 4 KiB
+      3 => 16 // 64 KiB
+      _ => return None
+    }
+  } else {
+    let tg0 = Int((tcr >> 14) & 3)
+    match tg0 {
+      0 => 12 // 4 KiB
+      1 => 16 // 64 KiB
+      2 => 14 // 16 KiB
+      _ => return None
+    }
+  }
+
+  let ia_bits = 64 - txsz
+  if ia_bits < 16 || ia_bits > 48 {
+    return None
+  }
+
+  let stride = page_shift - 3
+  let n_levels = (ia_bits - page_shift + stride - 1) / stride
+  let start_level = 4 - n_levels
+  if start_level < 0 || start_level > 3 {
+    return None
+  }
+
+  let ttbr = if upper { ttbr1 } else { ttbr0 }
+  // Mask out ASID [63:48] and CnP bit 0; BADDR sits in bits [47:1].
+  var table_pa = ttbr & 0x0000fffffffffffe
+  let page_mask = (UInt64(1) << UInt64(page_shift)) - 1
+  let oa_hi_mask: UInt64 = 0x0000fffffffff000
+
+  for level in start_level..4 {
+    let shift = page_shift + (3 - level) * stride
+    let level_bits = if level == start_level { ia_bits - shift } else { stride }
+    let idx_mask = (UInt64(1) << UInt64(level_bits)) - 1
+    let idx = (va >> UInt64(shift)) & idx_mask
+    let desc = match read_u64(table_pa + idx * 8) {
+      Some(v) => v
+      None => return None
+    }
+    // Bit 0 == 0 -> invalid descriptor.
+    if (desc & 1) == 0 {
+      return None
+    }
+    let is_table_or_page = ((desc >> 1) & 1) == 1
+    if level == 3 {
+      if !is_table_or_page {
+        return None
+      }
+      let oa = (desc & oa_hi_mask) & ~page_mask
+      return Some(oa | (va & page_mask))
+    }
+    if !is_table_or_page {
+      // Block descriptor (L1 or L2).
+      let block_mask = (UInt64(1) << UInt64(shift)) - 1
+      let oa = (desc & oa_hi_mask) & ~block_mask
+      return Some(oa | (va & block_mask))
+    }
+    // Next-level table descriptor.
+    table_pa = (desc & oa_hi_mask) & ~page_mask
+  }
+  None
+}

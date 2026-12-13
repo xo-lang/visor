@@ -24,6 +24,7 @@ pub const CPSR_EL1H: UInt64 = 0x3c5
 
 // Key ARM64 system register encodings (Apple hv_sys_reg_t).
 pub const SYS_MPIDR_EL1: UInt32 = 0xc005
+pub const SYS_ID_AA64DFR0_EL1: UInt32 = 0xc028
 pub const SYS_ID_AA64MMFR0_EL1: UInt32 = 0xc038
 pub const SYS_SCTLR_EL1: UInt32 = 0xc080
 pub const SYS_ACTLR_EL1: UInt32 = 0xc081
@@ -34,6 +35,8 @@ pub const SYS_TCR_EL1: UInt32 = 0xc102
 pub const SYS_SPSR_EL1: UInt32 = 0xc200
 pub const SYS_ELR_EL1: UInt32 = 0xc201
 pub const SYS_SP_EL0: UInt32 = 0xc208
+pub const SYS_ESR_EL1: UInt32 = 0xc290
+pub const SYS_FAR_EL1: UInt32 = 0xc300
 pub const SYS_MAIR_EL1: UInt32 = 0xc510
 pub const SYS_VBAR_EL1: UInt32 = 0xc600
 pub const SYS_TPIDR_EL1: UInt32 = 0xc684

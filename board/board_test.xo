@@ -151,3 +151,42 @@ test "acpi bundle signatures and fw_cfg file directory" {
   expect(facp_off > 0)
   expect(acpi.tables[facp_off + 9] == 0)
 }
+
+test "fw_cfg ramfb DMA_WRITE configuration" {
+  var fc = fwcfg_new()
+  fc.add_ramfb()
+  expect(!fc.ramfb.active)
+  expect(fc.files.len() == 1)
+  expect(fc.files[0].name == "etc/ramfb")
+  let sel = fc.files[0].selector
+
+  // Build 16-byte DMA descriptor: SELECT(sel) | WRITE, length=28, addr=0x50000000
+  var desc = BytesBuilder.with_capacity(16)
+  let ctrl = (UInt32(sel) << 16) | 0x08 | 0x10
+  desc.write_be(Int(ctrl), 4)
+  desc.write_be(28, 4)
+  desc.write_be(0, 4)
+  desc.write_be(0x50000000, 4)
+  let res = fc.exec_dma(desc.freeze())
+  expect(res.needs_guest_read)
+  expect(res.write_len == 28)
+  expect(res.src_gpa == 0x50000000)
+  expect(res.write_sel == sel)
+
+  // Build 28-byte big-endian RAMFBCfg: gpa=0x13c7a0000, fourcc='XR24' (0x34325258), 800x600, stride=3200
+  var cfg = BytesBuilder.with_capacity(28)
+  cfg.write_be(0x00000001, 4)
+  cfg.write_be(0x3c7a0000, 4)
+  cfg.write_be(0x34325258, 4)
+  cfg.write_be(0, 4)
+  cfg.write_be(800, 4)
+  cfg.write_be(600, 4)
+  cfg.write_be(3200, 4)
+  expect(fc.apply_dma_write(res.write_sel, res.write_off, cfg.freeze()))
+  expect(fc.ramfb.active)
+  expect(fc.ramfb.addr == 0x13c7a0000)
+  expect(fc.ramfb.fourcc == 0x34325258)
+  expect(fc.ramfb.width == 800)
+  expect(fc.ramfb.height == 600)
+  expect(fc.ramfb.stride == 3200)
+}

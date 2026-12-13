@@ -104,6 +104,7 @@ pub struct UefiConfig {
   pub trace_mmio: Bool
   pub send_on_prompt: Str
   pub enable_gpu: Bool
+  pub disable_gpu: Bool = false
   pub gui: Bool
   pub gpu_width: Int
   pub gpu_height: Int
@@ -446,8 +447,38 @@ fn inject_serial_input(bus_mu: Mutex[MachineBus], text: Str) uses (ffi, sync) {
   })
 }
 
-fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (fs, sync) {
-  let snap = bus_mu.with_read(fn(st) { st.gpu.scanout_rgba() })
+fn ramfb_read_rgba(cfg: board.RamfbConfig) -> (Int, Int, Bytes)? uses ffi {
+  if !cfg.active || cfg.width <= 0 || cfg.height <= 0 || cfg.stride < cfg.width * 4 {
+    return None
+  }
+  let total_bytes = cfg.height * cfg.stride
+  let raw = hv.gpa_read(cfg.addr, total_bytes)
+  if raw.len() < total_bytes { return None }
+  var out = BytesBuilder.with_capacity(cfg.width * cfg.height * 4)
+  for y in 0..cfg.height {
+    let row = y * cfg.stride
+    for x in 0..cfg.width {
+      let off = row + x * 4
+      // DRM_FORMAT_XRGB8888 in little-endian RAM is [B, G, R, X].
+      out.write_byte(raw[off + 2])
+      out.write_byte(raw[off + 1])
+      out.write_byte(raw[off])
+      out.write_byte(0xff)
+    }
+  }
+  Some((cfg.width, cfg.height, out.freeze()))
+}
+
+fn capture_active_rgba(bus_mu: Mutex[MachineBus]) -> (Int, Int, Bytes)? uses (sync, ffi) {
+  let (gpu_snap, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_rgba(), st.fwcfg.ramfb) })
+  match gpu_snap {
+    Some(s) => Some(s)
+    None => ramfb_read_rgba(rfb)
+  }
+}
+
+fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (fs, sync, ffi) {
+  let snap = capture_active_rgba(bus_mu)
   match snap {
     Some((sw, sh, rgba)) => {
       let img = image.Image{width: sw, height: sh, model: image.Model.NRGBA, pix: rgba, stride: sw * 4}
@@ -466,18 +497,42 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (
 }
 
 fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses sync {
-  let (exits, flushes, scan_id, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count)
+  let (exits, flushes, scan_id, rfb, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.fwcfg.ramfb, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count)
   })
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
-fn read_guest_insn(pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt32? uses ffi {
-  if pc >= flash0.ipa && pc + 4 <= flash0.ipa + flash0.size {
-    return Some(flash0.read_u32(pc - flash0.ipa))
+fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
+  if pa >= ram.ipa && pa + 8 <= ram.ipa + ram.size {
+    return Some(hv.gpa_read_u64(pa))
   }
-  if pc >= ram.ipa && pc + 4 <= ram.ipa + ram.size {
-    return Some(ram.read_u32(pc - ram.ipa))
+  if pa >= flash0.ipa && pa + 8 <= flash0.ipa + flash0.size {
+    let lo = UInt64(flash0.read_u32(pa - flash0.ipa))
+    let hi = UInt64(flash0.read_u32(pa - flash0.ipa + 4))
+    return Some((hi << 32) | lo)
+  }
+  None
+}
+
+fn read_guest_insn(cpu: hv.Vcpu, pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt32? uses ffi {
+  let sctlr = cpu.get_sys_reg(hv.SYS_SCTLR_EL1)
+  let ipa = if (sctlr & 1) == 0 {
+    pc
+  } else {
+    let tcr = cpu.get_sys_reg(hv.SYS_TCR_EL1)
+    let ttbr0 = cpu.get_sys_reg(hv.SYS_TTBR0_EL1)
+    let ttbr1 = cpu.get_sys_reg(hv.SYS_TTBR1_EL1)
+    match walk_el1_va(pc, sctlr, tcr, ttbr0, ttbr1, fn(a) { read_guest_phys_u64(a, flash0, ram) }) {
+      Some(pa) => pa
+      None => return None
+    }
+  }
+  if ipa >= flash0.ipa && ipa + 4 <= flash0.ipa + flash0.size {
+    return Some(flash0.read_u32(ipa - flash0.ipa))
+  }
+  if ipa >= ram.ipa && ipa + 4 <= ram.ipa + ram.size {
+    return Some(ram.read_u32(ipa - ram.ipa))
   }
   None
 }
@@ -525,8 +580,16 @@ fn process_mmio_write(
       Some(dma_gpa) => {
         let desc = hv.gpa_read(dma_gpa, 16)
         let res = st.fwcfg.exec_dma(desc)
+        if res.needs_guest_read && res.write_len > 0 {
+          let wdata = hv.gpa_read(res.src_gpa, res.write_len)
+          let _ = st.fwcfg.apply_dma_write(res.write_sel, res.write_off, wdata)
+          if st.fwcfg.ramfb.active {
+            let r = st.fwcfg.ramfb
+            os.stdio.eprintln("visor: ramfb active ${r.width}x${r.height} stride=${r.stride} gpa=0x${hex64(r.addr)} fourcc=0x${hex64(UInt64(r.fourcc))}")
+          }
+        }
         if deps.ucfg.trace_mmio {
-          os.stdio.eprintln("visor: fw_cfg DMA sel=0x${hex64(UInt64(st.fwcfg.selector))} write=${res.has_write} len=${res.data.len()} dst=0x${hex64(res.dst_gpa)}")
+          os.stdio.eprintln("visor: fw_cfg DMA sel=0x${hex64(UInt64(st.fwcfg.selector))} read=${res.has_write} write=${res.needs_guest_read} len=${res.data.len()}/${res.write_len} gpa=0x${hex64(res.dst_gpa)}")
         }
         if res.has_write && res.data.len() > 0 {
           hv.gpa_write(res.dst_gpa, res.data).ignore_err("fwcfg dma write")
@@ -591,7 +654,11 @@ fn process_mmio_write(
         } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
           let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
         } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
+          st.xhci.trace_enabled = deps.ucfg.trace_mmio
           st.xhci.mmio_write(hit.offset, size, wval, deps.gmem)
+          for tl in st.xhci.drain_trace() {
+            os.stdio.eprintln("visor: ${tl}")
+          }
         }
         sync_pcie_irqs(st)
       }
@@ -775,13 +842,16 @@ fn handle_vcpu_exit(
 
   if ec == EC_DATA_ABORT_LOWER {
     var da = decode_data_abort(ex.syndrome)
+    let hw_isv = da.isv
     var has_wb = false
     var wb_rn: UInt32 = 0
     var wb_delta = 0
+    var is_pair = false
+    var pair_rt2: UInt32 = 31
     let pc = ex.pc
 
-    if !da.isv {
-      match read_guest_insn(pc, deps.flash0, deps.ram) {
+    if !hw_isv {
+      match read_guest_insn(cpu, pc, deps.flash0, deps.ram) {
         Some(insn) => {
           let dec = decode_ldst_insn(insn)
           if !dec.ok {
@@ -791,9 +861,15 @@ fn handle_vcpu_exit(
           has_wb = dec.has_writeback
           wb_rn = dec.rn
           wb_delta = dec.wb_delta
+          is_pair = dec.is_pair
+          pair_rt2 = dec.rt2
         }
         None => {
-          return step_stop("cpu ${cpu_id} ISV=0 abort unmapped PC=0x${hex64(pc)} PA=0x${hex64(ex.pa)}")
+          let sctlr = cpu.get_sys_reg(hv.SYS_SCTLR_EL1)
+          let tcr = cpu.get_sys_reg(hv.SYS_TCR_EL1)
+          let ttbr0 = cpu.get_sys_reg(hv.SYS_TTBR0_EL1)
+          let ttbr1 = cpu.get_sys_reg(hv.SYS_TTBR1_EL1)
+          return step_stop("cpu ${cpu_id} ISV=0 abort unmapped PC=0x${hex64(pc)} PA=0x${hex64(ex.pa)} SCTLR=0x${hex64(sctlr)} TCR=0x${hex64(tcr)} TTBR0=0x${hex64(ttbr0)} TTBR1=0x${hex64(ttbr1)}")
         }
       }
     }
@@ -805,25 +881,45 @@ fn handle_vcpu_exit(
     if da.is_write {
       let wval: UInt64 = if da.srt == 31 {
         0
-      } else if da.isv {
+      } else if hw_isv {
         ex.srt_val
       } else {
         cpu.get_reg(da.srt)
       }
+      let wval2: UInt64 = if !is_pair || pair_rt2 == 31 { 0 } else { cpu.get_reg(pair_rt2) }
       let (dg, tx) = bus_mu.with(fn(var st) {
         st.total_exits = st.total_exits + 1
-        process_mmio_write(st, deps, os, ex.pa, da.size, wval, pc)
+        let (dg1, tx1) = process_mmio_write(st, deps, os, ex.pa, da.size, wval, pc)
+        if is_pair {
+          let (dg2, tx2) = process_mmio_write(st, deps, os, ex.pa + UInt64(da.size), da.size, wval2, pc)
+          var b = BytesBuilder.with_capacity(tx1.len() + tx2.len())
+          if tx1.len() > 0 { b.write(tx1) }
+          if tx2.len() > 0 { b.write(tx2) }
+          (dg1 || dg2, b.freeze())
+        } else {
+          (dg1, tx1)
+        }
       })
       dirty_gpu = dg
       tx_bytes = tx
     } else {
-      let rval = bus_mu.with(fn(var st) {
+      let (rval, rval2) = bus_mu.with(fn(var st) {
         st.total_exits = st.total_exits + 1
-        process_mmio_read(st, deps, os, ex.pa, da.size, pc)
+        let v1 = process_mmio_read(st, deps, os, ex.pa, da.size, pc)
+        let v2: UInt64 = if is_pair {
+          process_mmio_read(st, deps, os, ex.pa + UInt64(da.size), da.size, pc)
+        } else {
+          0
+        }
+        (v1, v2)
       })
       if da.srt != 31 {
         wr_reg = da.srt
         wr_val = if da.sign_ext { apply_sign_extend(rval, da.size, da.sf) } else { rval }
+      }
+      if is_pair && pair_rt2 != 31 {
+        let v2 = if da.sign_ext { apply_sign_extend(rval2, da.size, da.sf) } else { rval2 }
+        cpu.set_reg(pair_rt2, v2).ignore_err("ldp rt2")
       }
     }
 
@@ -899,6 +995,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   fwcfg.add_file("etc/acpi/tables", acpi.tables)
   fwcfg.add_file("etc/acpi/rsdp", acpi.rsdp)
   fwcfg.add_file("etc/table-loader", acpi.loader)
+  fwcfg.add_ramfb()
   var pcie = board.pcie_new()
   let gmem = HvGuestMem{}
 
@@ -958,7 +1055,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
 
-  let has_gpu = ucfg.enable_gpu || ucfg.gui || ucfg.screenshot_path != "" || ucfg.control_addr != ""
+  let has_gpu = !ucfg.disable_gpu && (ucfg.enable_gpu || ucfg.gui || ucfg.screenshot_path != "" || ucfg.control_addr != "")
   let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
   let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
   let gpu = virtio.virtio_gpu_new(2, gw, gh)
@@ -1030,6 +1127,18 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   for id in 0..ncpus {
     let c = hv.vcpu_create_pinned().map_err(fn(e) { VmErr.Hv(err: e) })?
     c.set_sys_reg(hv.SYS_MPIDR_EL1, UInt64(id)).map_err(fn(e) { VmErr.Hv(err: e) })?
+    // Advertise PMUv3 in ID_AA64DFR0_EL1.PMUVer (bits [11:8]) so Apple Hypervisor
+    // traps/emulates PMCR_EL0 instead of delivering UNDEF to Windows 11 bootaa64.efi.
+    let dfr0 = c.get_sys_reg(hv.SYS_ID_AA64DFR0_EL1)
+    if (dfr0 & 0xf00) == 0 {
+      let mut_res = c.set_sys_reg(hv.SYS_ID_AA64DFR0_EL1, dfr0 | 0x600)
+      if mut_res.is_err() {
+        c.set_sys_reg(hv.SYS_ID_AA64DFR0_EL1, dfr0 | 0x100).ignore_err("set PMUVer")
+      }
+    }
+    if ucfg.trace_mmio && id == 0 {
+      os.stdio.eprintln("visor: cpu0 ID_AA64DFR0_EL1=0x${hex64(dfr0)} -> 0x${hex64(c.get_sys_reg(hv.SYS_ID_AA64DFR0_EL1))}")
+    }
     cpus.push(c)
     start_chs.push(Chan.new(1))
   }
@@ -1224,6 +1333,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   var freeze_count = 0
   var agent_host = agent_host_new()
   var clip_poll_ctr = 0
+  var ramfb_poll_ctr = 0
   let start_ms = os.clock.now().unix_millis()
   while !stopped.get() {
     var vsock_out_pkts: List[virtio.VsockPacket] = []
@@ -1359,17 +1469,33 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
         }
       }
-      if gpu_dirty.swap(false) {
+      let presented_gpu = if gpu_dirty.swap(false) {
         bus_mu.with_read(fn(st) {
           match st.gpu.scanout_resource() {
             Some(res) => {
               let is_bgra = res.format == virtio.GPU_FMT_B8G8R8A8 || res.format == virtio.GPU_FMT_B8G8R8X8
               ui.present(res.pixels, res.width, res.height, is_bgra).ignore_err("present")
+              true
             }
-            None => { let _ = 0 }
+            None => false
           }
-          ()
         })
+      } else {
+        false
+      }
+      if !presented_gpu {
+        ramfb_poll_ctr = (ramfb_poll_ctr + 1) % 4
+        if ramfb_poll_ctr == 0 {
+          let (has_gpu_scan, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_res_id != 0, st.fwcfg.ramfb) })
+          if !has_gpu_scan && rfb.active {
+            match ramfb_read_rgba(rfb) {
+              Some((rw, rh, rgba)) => {
+                ui.present(rgba, rw, rh, false).ignore_err("ramfb present")
+              }
+              None => {}
+            }
+          }
+        }
       }
     }
 
@@ -1479,9 +1605,10 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
 
-  let (exits, stop_reason, flush_cnt, scan_id, snap_rgba, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba(), st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads)
+  let (exits, stop_reason, flush_cnt, scan_id, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads)
   })
+  let snap_rgba = capture_active_rgba(bus_mu)
   if stop_reason != "" {
     os.stdio.eprintln("\nvisor: stopped (${stop_reason}) after ${exits} exits")
   }
@@ -1495,7 +1622,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}, net tx=${net_tx}, rx=${net_rx}, blk_zc=${blk_zc}")
     for i in 0..cpus.len() {
       let c = cpus[i]
-      os.stdio.eprintln("visor: cpu${i} PC=0x${hex64(c.get_reg(hv.REG_PC))} CPSR=0x${hex64(c.get_reg(hv.REG_CPSR))} SCTLR=0x${hex64(c.get_sys_reg(hv.SYS_SCTLR_EL1))} TTBR0=0x${hex64(c.get_sys_reg(hv.SYS_TTBR0_EL1))} TTBR1=0x${hex64(c.get_sys_reg(hv.SYS_TTBR1_EL1))} ELR=0x${hex64(c.get_sys_reg(hv.SYS_ELR_EL1))} VBAR=0x${hex64(c.get_sys_reg(hv.SYS_VBAR_EL1))}")
+      os.stdio.eprintln("visor: cpu${i} PC=0x${hex64(c.get_reg(hv.REG_PC))} CPSR=0x${hex64(c.get_reg(hv.REG_CPSR))} SCTLR=0x${hex64(c.get_sys_reg(hv.SYS_SCTLR_EL1))} TTBR0=0x${hex64(c.get_sys_reg(hv.SYS_TTBR0_EL1))} TTBR1=0x${hex64(c.get_sys_reg(hv.SYS_TTBR1_EL1))} ELR=0x${hex64(c.get_sys_reg(hv.SYS_ELR_EL1))} ESR=0x${hex64(c.get_sys_reg(hv.SYS_ESR_EL1))} FAR=0x${hex64(c.get_sys_reg(hv.SYS_FAR_EL1))} VBAR=0x${hex64(c.get_sys_reg(hv.SYS_VBAR_EL1))}")
     }
   }
   if has_gpu {

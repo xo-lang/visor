@@ -2,6 +2,7 @@
 
 One file per gotcha: symptom, cause, and fix or workaround. Mark each entry as `Observed YYYY-MM-DD` (actually hit during development) or `Anticipated` (known in advance from platform specs/research, not yet hit in Visor).
 
+- [win11-arm64-boot-and-usbxhci.md](win11-arm64-boot-and-usbxhci.md): Observed 2026-12-12: Real Windows 11 ARM64 (`26300.9457`) bring-up into Setup GUI + `cmd.exe` exposed 4 hardware/firmware traps: `ID_AA64DFR0_EL1.PMUVer`, `etc/ramfb` linear GOP, 47-bit `TTBR1` EL1 page-table walk + `LDP` on TPM CRB, and `USBXHCI.SYS` `BSR=1` + `TRB_EVENT_DATA`.
 - [edk2-fadt-checksum-and-shared-pcie-irqs.md](edk2-fadt-checksum-and-shared-pcie-irqs.md): Observed 2026-12-12: Real Linux 7.3.7 ARM64 boot exposed pre-checksummed `FADT` failing EDK2 `ADD_CHECKSUM`, shared PCIe INTx SPIs needing wired-OR (`sync_pcie_irqs`), and dual `virtio-input` + `xHCI` keystroke duplication.
 - [c-ffi-char-ptr-size-pair.md](c-ffi-char-ptr-size-pair.md): Observed 2026-12-12 (`xo 0.60.0`): Xo's `use c` collapses `(const char *path, uint64_t size_bytes)` into a single `(ptr, len)` parameter; place unrelated size integers before `const char *` parameters.
 - [edk2-xhci-setup-ioc-and-config-ep.md](edk2-xhci-setup-ioc-and-config-ep.md): Observed 2026-12-12: EDK2 `XhciDxe` requires xHC-assigned `DevAddr` in Output Slot Context, honors `IOC=1` on `TRB_SETUP` for `StartDone`, and leaves `EP0` cleared in `TRB_CONFIG_EP` `InputContext` (`add_flags` bit 1 = 0).

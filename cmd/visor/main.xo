@@ -434,6 +434,7 @@ fn main(os: Os) ! {
       var trace_mmio = false
       var send_on_prompt = ""
       var enable_gpu = false
+      var disable_gpu = false
       var gui = false
       var gpu_width = 1024
       var gpu_height = 768
@@ -487,6 +488,11 @@ fn main(os: Os) ! {
           i = i + 2
         } else if a == "--gpu" {
           enable_gpu = true
+          disable_gpu = false
+          i = i + 1
+        } else if a == "--no-gpu" {
+          enable_gpu = false
+          disable_gpu = true
           i = i + 1
         } else if a == "--gui" {
           gui = true
@@ -573,6 +579,7 @@ fn main(os: Os) ! {
         trace_mmio: trace_mmio,
         send_on_prompt: send_on_prompt,
         enable_gpu: enable_gpu,
+        disable_gpu: disable_gpu,
         gui: gui,
         gpu_width: gpu_width,
         gpu_height: gpu_height,
@@ -595,7 +602,7 @@ fn main(os: Os) ! {
       return Ok(())
     }
     _ => {
-      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | clone-disk SRC DST | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--balloon-target-mb N] [--audio|--no-audio] [--save-snapshot DIR] [--restore-snapshot DIR] [--control-addr 127.0.0.1:PORT] [--gpu] [--gui] [--screenshot PATH]>")
+      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | clone-disk SRC DST | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--balloon-target-mb N] [--audio|--no-audio] [--save-snapshot DIR] [--restore-snapshot DIR] [--control-addr 127.0.0.1:PORT] [--gpu|--no-gpu] [--gui] [--screenshot PATH]>")
       return Ok(())
     }
   }

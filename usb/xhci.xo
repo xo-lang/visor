@@ -40,6 +40,7 @@ const TRB_SETUP: UInt32 = 2
 const TRB_DATA: UInt32 = 3
 const TRB_STATUS: UInt32 = 4
 const TRB_LINK: UInt32 = 6
+const TRB_EVENT_DATA: UInt32 = 7
 const TRB_ENABLE_SLOT: UInt32 = 9
 const TRB_DISABLE_SLOT: UInt32 = 10
 const TRB_ADDRESS_DEVICE: UInt32 = 11
@@ -114,6 +115,20 @@ pub struct XhciController {
   tablet_y: Int
   pub cmd_count: Int
   pub transfer_count: Int
+  pub trace_enabled: Bool = false
+  pub trace_lines: List[Str] = []
+}
+
+fn (var x: XhciController) tlog(msg: Str) {
+  if x.trace_enabled {
+    x.trace_lines.push(msg)
+  }
+}
+
+pub fn (var x: XhciController) drain_trace() -> List[Str] {
+  let out = x.trace_lines
+  x.trace_lines = []
+  out
 }
 
 fn empty_slot() -> XhciSlotState {
@@ -433,11 +448,42 @@ fn (var x: XhciController) try_complete_intr_in(si: Int, slot_id: Int, report: B
     }
     let rem = if req_len > n { req_len - n } else { 0 }
     x.transfer_count = x.transfer_count + 1
-    let ev_status = (CC_SUCCESS << 24) | UInt32(rem & 0xffffff)
-    let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (UInt32(3) << 16) | (UInt32(slot_id) << 24)
-    x.post_event(mem, ptr, ev_status, ev_ctrl)
+    let cc = if rem > 0 { CC_SHORT_PACKET } else { CC_SUCCESS }
+    var next_ptr = ptr + 16
+    var next_cyc = cyc
+    var posted_ed = false
+    // Windows USBXHCI.SYS chains a TRB_EVENT_DATA (type 7) right after TRB_NORMAL.
+    if (ctrl & (1 << 4)) != 0 {
+      var ed_guard = 0
+      while ed_guard < 8 {
+        ed_guard = ed_guard + 1
+        let ep_param = mem.read_u64(next_ptr)
+        let ep_ctrl = mem.read_u32(next_ptr + 12)
+        if (ep_ctrl & 1) != next_cyc { break }
+        let ep_type = (ep_ctrl >> 10) & 0x3f
+        if ep_type == TRB_LINK {
+          if (ep_ctrl & 2) != 0 { next_cyc = next_cyc ^ 1 }
+          next_ptr = ep_param & 0xfffffffffffffff0
+          continue
+        }
+        next_ptr = next_ptr + 16
+        if ep_type == TRB_EVENT_DATA {
+          let ev_status = (cc << 24) | UInt32(n & 0xffffff)
+          let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (1 << 2) | (UInt32(3) << 16) | (UInt32(slot_id) << 24)
+          x.post_event(mem, ep_param, ev_status, ev_ctrl)
+          posted_ed = true
+          break
+        }
+        if (ep_ctrl & (1 << 4)) == 0 { break }
+      }
+    }
+    if !posted_ed {
+      let ev_status = (cc << 24) | UInt32(rem & 0xffffff)
+      let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (UInt32(3) << 16) | (UInt32(slot_id) << 24)
+      x.post_event(mem, ptr, ev_status, ev_ctrl)
+    }
 
-    sl.ep1_in = EpRingState{dequeue_ptr: ptr + 16, cycle: cyc}
+    sl.ep1_in = EpRingState{dequeue_ptr: next_ptr, cycle: next_cyc}
     x.slots[si] = sl
     return true
   }
@@ -694,6 +740,7 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
     x.cmd_ptr = x.cmd_ptr + 16
     x.cmd_count = x.cmd_count + 1
     var comp_slot = Int((ctrl >> 24) & 0xff)
+    x.tlog("xhci cmd type=${trb_type} slot=${comp_slot} ctrl=${ctrl} param=${param}")
 
     if trb_type == TRB_ENABLE_SLOT {
       var found = 0
@@ -719,16 +766,19 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
         let slot_dw1 = mem.read_u32(param + 32 + 4)
         let root_port = Int((slot_dw1 >> 16) & 0xff)
         let ep0_tr = mem.read_u64(param + 64 + 8)
+        let bsr = (ctrl & (1 << 9)) != 0
         sl.port_num = root_port
         sl.ep0 = EpRingState{dequeue_ptr: ep0_tr & 0xfffffffffffffff0, cycle: UInt32(ep0_tr & 1)}
         if x.dcbaap != 0 {
           let out_ctx = mem.read_u64(x.dcbaap + UInt64(comp_slot) * 8)
           sl.out_ctx_ptr = out_ctx
-          if out_ctx != 0 && (ctrl & (1 << 9)) == 0 {
-            // Copy Slot + EP0 contexts and mark SlotState=Addressed(2), DevAddr=comp_slot, EP0=Running(1).
+          if out_ctx != 0 {
+            // Copy Slot + EP0 contexts; BSR=1 -> Default(1)/DevAddr=0, BSR=0 -> Addressed(2)/DevAddr=slot.
             let slot_bytes = mem.read_bytes(param + 32, 64)
             let _ = mem.write_bytes(out_ctx, slot_bytes)
-            let dw3 = (mem.read_u32(out_ctx + 12) & 0x07ffff00) | (2 << 27) | UInt32(comp_slot & 0xff)
+            let slot_state: UInt32 = if bsr { 1 } else { 2 }
+            let dev_addr: UInt32 = if bsr { 0 } else { UInt32(comp_slot & 0xff) }
+            let dw3 = (mem.read_u32(out_ctx + 12) & 0x07ffff00) | (slot_state << 27) | dev_addr
             let _ = mem.write_u32(out_ctx + 12, dw3)
             let ep0_dw0 = (mem.read_u32(out_ctx + 32) & 0xfffffff8) | 1
             let _ = mem.write_u32(out_ctx + 32, ep0_dw0)
@@ -759,43 +809,88 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
         }
       }
     } else if trb_type == TRB_CONFIG_EP {
-      if comp_slot >= 1 && comp_slot <= MAX_SLOTS && param != 0 {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS {
         let si = comp_slot - 1
         var sl = x.slots[si]
-        let add_flags = mem.read_u32(param + 4)
-        let drop_flags = mem.read_u32(param)
-        if sl.out_ctx_ptr != 0 {
-          if (add_flags & 1) != 0 {
+        let deconfig = (ctrl & (1 << 9)) != 0
+        if deconfig {
+          if sl.out_ctx_ptr != 0 {
             let prev_dw3 = mem.read_u32(sl.out_ctx_ptr + 12)
-            let slot_bytes = mem.read_bytes(param + 32, 32)
-            let _ = mem.write_bytes(sl.out_ctx_ptr, slot_bytes)
-            let next_dw3 = (mem.read_u32(sl.out_ctx_ptr + 12) & 0x07ffff00) | (3 << 27) | (prev_dw3 & 0xff)
+            let next_dw3 = (prev_dw3 & 0x07ffffff) | (2 << 27)
             let _ = mem.write_u32(sl.out_ctx_ptr + 12, next_dw3)
-          } else {
-            let dw3 = (mem.read_u32(sl.out_ctx_ptr + 12) & 0x07ffffff) | (3 << 27)
-            let _ = mem.write_u32(sl.out_ctx_ptr + 12, dw3)
-          }
-          for dci in 1..16 {
-            let mask = UInt32(1) << UInt32(dci)
-            if (add_flags & mask) != 0 {
-              let off = UInt64(dci * 32)
-              let ep_bytes = mem.read_bytes(param + 32 + off, 32)
-              let _ = mem.write_bytes(sl.out_ctx_ptr + off, ep_bytes)
-              let ep_dw0 = (mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8) | 1
-              let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
-            } else if (drop_flags & mask) != 0 {
+            for dci in 2..16 {
               let off = UInt64(dci * 32)
               let ep_dw0 = mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8
               let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
             }
           }
+          sl.ep1_in = EpRingState{dequeue_ptr: 0, cycle: 1}
+          sl.config_val = 0
+          x.slots[si] = sl
+        } else if param != 0 {
+          let add_flags = mem.read_u32(param + 4)
+          let drop_flags = mem.read_u32(param)
+          if sl.out_ctx_ptr != 0 {
+            if (add_flags & 1) != 0 {
+              let prev_dw3 = mem.read_u32(sl.out_ctx_ptr + 12)
+              let slot_bytes = mem.read_bytes(param + 32, 32)
+              let _ = mem.write_bytes(sl.out_ctx_ptr, slot_bytes)
+              let next_dw3 = (mem.read_u32(sl.out_ctx_ptr + 12) & 0x07ffff00) | (3 << 27) | (prev_dw3 & 0xff)
+              let _ = mem.write_u32(sl.out_ctx_ptr + 12, next_dw3)
+            } else {
+              let dw3 = (mem.read_u32(sl.out_ctx_ptr + 12) & 0x07ffffff) | (3 << 27)
+              let _ = mem.write_u32(sl.out_ctx_ptr + 12, dw3)
+            }
+            for dci in 1..16 {
+              let mask = UInt32(1) << UInt32(dci)
+              if (add_flags & mask) != 0 {
+                let off = UInt64(dci * 32)
+                let ep_bytes = mem.read_bytes(param + 32 + off, 32)
+                let _ = mem.write_bytes(sl.out_ctx_ptr + off, ep_bytes)
+                let ep_dw0 = (mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8) | 1
+                let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
+              } else if (drop_flags & mask) != 0 {
+                let off = UInt64(dci * 32)
+                let ep_dw0 = mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8
+                let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
+              }
+            }
+          }
+          if (add_flags & (1 << 3)) != 0 {
+            let ep_tr = mem.read_u64(param + 32 + 3 * 32 + 8)
+            sl.ep1_in = EpRingState{dequeue_ptr: ep_tr & 0xfffffffffffffff0, cycle: UInt32(ep_tr & 1)}
+          }
+          sl.config_val = 1
+          x.slots[si] = sl
         }
-        if (add_flags & (1 << 3)) != 0 {
-          let ep_tr = mem.read_u64(param + 32 + 3 * 32 + 8)
-          sl.ep1_in = EpRingState{dequeue_ptr: ep_tr & 0xfffffffffffffff0, cycle: UInt32(ep_tr & 1)}
+      }
+    } else if trb_type == TRB_RESET_DEV {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS {
+        let si = comp_slot - 1
+        var sl = x.slots[si]
+        if sl.out_ctx_ptr != 0 {
+          let prev_dw3 = mem.read_u32(sl.out_ctx_ptr + 12)
+          let next_dw3 = (prev_dw3 & 0x07ffff00) | (1 << 27) // Default state, DevAddr=0
+          let _ = mem.write_u32(sl.out_ctx_ptr + 12, next_dw3)
+          for dci in 2..16 {
+            let off = UInt64(dci * 32)
+            let ep_dw0 = mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8
+            let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
+          }
         }
-        sl.config_val = 1
+        sl.ep1_in = EpRingState{dequeue_ptr: 0, cycle: 1}
+        sl.config_val = 0
         x.slots[si] = sl
+      }
+    } else if trb_type == TRB_STOP_EP || trb_type == TRB_RESET_EP {
+      if comp_slot >= 1 && comp_slot <= MAX_SLOTS {
+        let ep_id = Int((ctrl >> 16) & 0x1f)
+        let sl = x.slots[comp_slot - 1]
+        if sl.out_ctx_ptr != 0 && ep_id >= 1 && ep_id < 16 {
+          let off = UInt64(ep_id * 32)
+          let ep_dw0 = (mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8) | 3 // Stopped(3)
+          let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
+        }
       }
     } else if trb_type == TRB_SET_TR_DEQUEUE {
       if comp_slot >= 1 && comp_slot <= MAX_SLOTS {
@@ -807,6 +902,12 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
           sl.ep0 = next
         } else if ep_id == 3 {
           sl.ep1_in = next
+        }
+        if sl.out_ctx_ptr != 0 && ep_id >= 1 && ep_id < 16 {
+          let off = UInt64(ep_id * 32)
+          write_u64_mem(mem, sl.out_ctx_ptr + off + 8, param)
+          let ep_dw0 = (mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8) | 1 // Running(1)
+          let _ = mem.write_u32(sl.out_ctx_ptr + off, ep_dw0)
         }
         x.slots[si] = sl
       }
@@ -913,7 +1014,7 @@ fn usb_device_desc(prod_id: Int) -> Bytes {
   var b = BytesBuilder.with_capacity(18)
   b.write_byte(18)             // bLength
   b.write_byte(1)              // bDescriptorType = DEVICE
-  b.write_le(0x0200, 2)        // bcdUSB = 2.00
+  b.write_le(0x0110, 2)        // bcdUSB = 1.10 (Full Speed HID)
   b.write_byte(0)              // bDeviceClass (at interface)
   b.write_byte(0)              // bDeviceSubClass
   b.write_byte(0)              // bDeviceProtocol
@@ -1027,6 +1128,7 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
   let si = slot_id - 1
   if si < 0 || si >= MAX_SLOTS || !x.slots[si].enabled { return }
   if dci == 3 {
+    x.tlog("xhci db slot=${slot_id} dci=3 ep1_ptr=${x.slots[si].ep1_in.dequeue_ptr} cyc=${x.slots[si].ep1_in.cycle} cfg=${x.slots[si].config_val} port=${x.slots[si].port_num}")
     let _ = x.flush_hid(mem)
     return
   }
@@ -1042,6 +1144,8 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
   var data_buf: UInt64 = 0
   var data_len = 0
   var data_dir_in = false
+  var edtla: UInt32 = 0
+  var td_cc: UInt32 = CC_SUCCESS
   var guard = 0
 
   while guard < 128 && ptr != 0 {
@@ -1065,9 +1169,12 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
       setup_breq = UInt8((param >> 8) & 0xff)
       setup_wval = UInt16((param >> 16) & 0xffff)
       setup_wlen = UInt16((param >> 48) & 0xffff)
+      x.tlog("xhci ep0 slot=${slot_id} port=${sl.port_num} bm=${setup_bm} req=${setup_breq} wval=${setup_wval} wlen=${setup_wlen}")
       data_buf = 0
       data_len = 0
       data_dir_in = (setup_bm & 0x80) != 0
+      edtla = 0
+      td_cc = CC_SUCCESS
       if (ctrl & (1 << 5)) != 0 {
         // EDK2 XhcCreateTransferTrb sets IOC=1 on Setup Stage TRB and waits for StartDone.
         x.post_event(mem, cur_trb, CC_SUCCESS << 24, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
@@ -1076,18 +1183,24 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
       data_buf = param
       data_len = Int(status & 0x1ffff)
       data_dir_in = (ctrl & (1 << 16)) != 0
+      let chained = (ctrl & (1 << 4)) != 0
       if data_dir_in && data_buf != 0 && data_len > 0 {
         let resp = x.build_control_response(si, setup_bm, setup_breq, setup_wval, setup_wlen)
         let n = if resp.len() < data_len { resp.len() } else { data_len }
         if n > 0 { let _ = mem.write_bytes(data_buf, resp[0..n].clone()) }
+        edtla = edtla + UInt32(n)
         let rem = data_len - n
-        if (ctrl & (1 << 5)) != 0 || (rem > 0 && (ctrl & (1 << 2)) != 0) {
+        if rem > 0 { td_cc = CC_SHORT_PACKET }
+        if !chained && ((ctrl & (1 << 5)) != 0 || (rem > 0 && (ctrl & (1 << 2)) != 0)) {
           let cc = if rem > 0 { CC_SHORT_PACKET } else { CC_SUCCESS }
           let ev_status = (cc << 24) | UInt32(rem & 0xffffff)
           x.post_event(mem, cur_trb, ev_status, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
         }
-      } else if (ctrl & (1 << 5)) != 0 {
-        x.post_event(mem, cur_trb, CC_SUCCESS << 24, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
+      } else {
+        edtla = edtla + UInt32(data_len)
+        if !chained && (ctrl & (1 << 5)) != 0 {
+          x.post_event(mem, cur_trb, CC_SUCCESS << 24, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
+        }
       }
     } else if trb_type == TRB_STATUS {
       if setup_breq == 0x09 && (setup_bm & 0x60) == 0 {
@@ -1098,6 +1211,14 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
         let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24)
         x.post_event(mem, cur_trb, CC_SUCCESS << 24, ev_ctrl)
       }
+    } else if trb_type == TRB_EVENT_DATA {
+      if (ctrl & (1 << 5)) != 0 {
+        let ev_status = (td_cc << 24) | (edtla & 0xffffff)
+        let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (1 << 2) | (1 << 16) | (UInt32(slot_id) << 24)
+        x.post_event(mem, param, ev_status, ev_ctrl)
+      }
+      edtla = 0
+      td_cc = CC_SUCCESS
     }
   }
 

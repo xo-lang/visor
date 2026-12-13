@@ -1,0 +1,37 @@
+# Windows 11 ARM64 Bring-Up: PMUVer, `ramfb`, 47-Bit EL1 Page Walk, `LDP`/`STP`, and `USBXHCI.SYS`
+
+- **Status:** `Observed 2026-12-12` (Windows 11 Client ARM64 ISO Build `26300.9457` / Windows PE `10.0.26100.9457` on Apple Silicon macOS `Hypervisor.framework`)
+
+## 1. `bootaa64.efi` Undefined Instruction on `MRS X8, PMCR_EL0`
+
+- **Symptom:** `bootaa64.efi` took `ESR_EL1 = 0x02000000` (Undefined instruction) on `MRS X8, PMCR_EL0` (`0xd53b9c08`) and spun in its exception handler.
+- **Root Cause:** Apple `Hypervisor.framework` defaults `ID_AA64DFR0_EL1.PMUVer` (bits `[11:8]`) to `0` (`0x10305006`), causing EL1 PMU register accesses to trap as UNDEF. Windows `bootaa64.efi` reads `PMCR_EL0` unconditionally during early initialization.
+- **Fix:** On vCPU creation (`vmm/machine.xo`), set `ID_AA64DFR0_EL1.PMUVer = 6` (`0x10305606`) via `hv_vcpu_set_sys_reg(HV_SYS_REG_ID_AA64DFR0_EL1, ...)`.
+
+## 2. `bootaa64.efi` Null Framebuffer Write with `VirtioGpuDxe` (`PixelBltOnly`)
+
+- **Symptom:** After passing `PMCR_EL0`, `bootaa64.efi` faulted with `ESR_EL1 = 0x96000047`, `FAR_EL1 = 0x0` inside a `memcpy(dst=0x0, src=..., len=0x1000)` loop.
+- **Root Cause:** EDK2's `VirtioGpuDxe` exposes GOP `PixelBltOnly` with `FrameBufferBase = 0`. Windows `bootaa64.efi` and Windows `BasicDisplay.sys` expect a linear GOP framebuffer in guest RAM.
+- **Fix:** Implemented QEMU `etc/ramfb` (`fw_cfg` `DMA_WRITE` + 28-byte big-endian `RAMFBCfg` `XRGB8888`) in `board/fwcfg.xo` and `vmm/machine.xo`, plus `--no-gpu`. EDK2's built-in `QemuRamfbDxe` allocates a real linear framebuffer (`800x600` / `1024x768`), which unblocks `bootaa64.efi` and renders Windows 11 Setup directly to PNG screenshots and the Metal GUI before `viogpudo.sys` is installed.
+
+## 3. Windows `ntoskrnl.exe` / `tpm.sys` `ISV=0` Abort at 47-Bit `TTBR1` VA + `LDP`
+
+- **Symptom:** All 4 vCPUs booted into `ntoskrnl.exe` (`PC=0xfffff80...`), then hit an `ISV=0` Data Abort on TPM CRB (`PA=0x09030058`) at a virtual EL1 PC executing `0x29432141` (`LDP W1, W8, [X10, #0x18]`).
+- **Root Cause:**
+  1. `read_guest_insn` previously assumed physical PCs; with MMU enabled (`SCTLR_EL1.M == 1`), `PC` must be translated through guest EL1 page tables.
+  2. Windows ARM64 configures `TCR_EL1` with `T1SZ = 17` (**47-bit VA**), giving a 256-entry (2 KiB) L0 table at `TTBR1_EL1` (`0x40146800`). Masking the starting level with 9 bits (`0x1ff`) instead of `ia_bits - shift` (8 bits, `0xff`) over-indexed into the next page.
+  3. `decode_ldst_insn` only handled single-register `LDR`/`STR` and had a bug where overwriting `da = dec.abort` set `da.isv = true` before choosing between `ex.srt_val` and `cpu.get_reg(da.srt)`.
+- **Fix:** Added pure-Xo ARM64 EL1 page-table walker (`vmm/mmu.xo`) with start-level `ia_bits - shift` masking, added `LDP`/`STP`/`LDPSW`/`LDNP`/`STNP`, `LDAR`/`STLR`, `LDAPR`, and register-offset `LDR`/`STR` to `vmm/esr.xo` + `vmm/machine.xo`, and preserved `hw_isv` for register reads.
+
+## 4. Windows `USBXHCI.SYS` Enumeration (`BSR=1` and `TRB_EVENT_DATA`)
+
+- **Symptom:** Windows 11 Setup rendered cleanly, but mouse clicks and `Shift+F10` keyboard input were ignored while `USBXHCI.SYS` timed out on `GET_DESCRIPTOR(DEVICE, 64)` and retried `ENABLE_SLOT`/`ADDRESS_DEVICE`/`STOP_EP`/`DISABLE_SLOT`.
+- **Root Cause:**
+  1. `USBXHCI.SYS` always sends `ADDRESS_DEVICE` with `BSR=1` first to read the device descriptor at address 0; Visor previously skipped populating the output context when `BSR=1`, leaving `SlotState=Disabled`.
+  2. Unlike EDK2 and Linux, `USBXHCI.SYS` chains a `TRB_EVENT_DATA` (`type=7`, `IOC=1`) after `TRB_DATA`/`TRB_STATUS` (EP0) and `TRB_NORMAL` (EP1 IN) rather than setting `IOC=1` directly on those TRBs, and expects Transfer Events with `ED=1` (bit 2) and Event Data Transfer Length Accumulator (EDTLA) = bytes transferred.
+- **Fix:** Updated `usb/xhci.xo` to populate output contexts for `BSR=1` (`SlotState=Default`, `DevAddr=0`, `EP0=Running`), handle `TRB_EVENT_DATA` on both EP0 and EP1 IN with `ED=1` and EDTLA, handle `TRB_RESET_DEV`/`TRB_STOP_EP`/`TRB_RESET_EP`/`TRB_CONFIG_EP (DC=1)`, return `CC_SHORT_PACKET` on short Interrupt IN transfers, and report `bcdUSB=0x0110` for Full-Speed HID devices.
+
+## 5. Next Bottleneck for Full Install to Disk
+
+- **Observed:** Windows 11 Setup reaches **"Install driver to show hardware"** (`A media driver your computer needs is missing`) because Windows PE (`boot.wim`) lacks inbox `vioscsi.sys`/`viostor.sys` drivers, so once `ntoskrnl.exe` takes over from UEFI it cannot read the VirtIO-SCSI `win11-arm64.iso` or `virtio-win.iso` CD-ROMs.
+- **Next Step:** Expose CD-ROMs via xHCI USB Mass Storage (Bulk-Only Transport on Ports 3–4, using inbox `usbstor.sys`) and/or add an NVMe disk controller (`stornvme.sys`) so Windows PE mounts both ISOs and installs directly to disk.

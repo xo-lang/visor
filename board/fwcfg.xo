@@ -17,6 +17,16 @@ const DMA_SKIP: UInt32 = 0x04
 const DMA_SELECT: UInt32 = 0x08
 const DMA_WRITE: UInt32 = 0x10
 
+pub struct RamfbConfig {
+  pub active: Bool
+  pub addr: UInt64
+  pub fourcc: UInt32
+  pub flags: UInt32
+  pub width: Int
+  pub height: Int
+  pub stride: Int
+}
+
 pub struct FwCfgFile {
   pub name: Str
   pub selector: UInt16
@@ -28,6 +38,7 @@ pub struct FwCfg {
   pub selector: UInt16
   pub offset: Int
   pub dma_addr_hi: UInt32
+  pub ramfb: RamfbConfig
 }
 
 pub fn fwcfg_new() -> FwCfg {
@@ -36,7 +47,22 @@ pub fn fwcfg_new() -> FwCfg {
     selector: 0,
     offset: 0,
     dma_addr_hi: 0,
+    ramfb: RamfbConfig{
+      active: false,
+      addr: 0,
+      fourcc: 0,
+      flags: 0,
+      width: 0,
+      height: 0,
+      stride: 0,
+    },
   }
+}
+
+pub fn (var fc: FwCfg) add_ramfb() {
+  var zeros = BytesBuilder.with_capacity(28)
+  for _ in 0..28 { zeros.write_byte(0) }
+  fc.add_file("etc/ramfb", zeros.freeze())
 }
 
 pub fn (var fc: FwCfg) add_file(name: Str, data: Bytes) {
@@ -143,23 +169,50 @@ pub fn (var fc: FwCfg) mmio_write(offset: UInt64, width: Int, val: UInt64) -> UI
 }
 
 // Executes a fw_cfg DMA descriptor given raw 16-byte descriptor bytes from guest RAM.
-// Returns (new_control_be, optional_dst_gpa, optional_data_to_write).
+// For DMA_READ, returns data to write into guest RAM at dst_gpa (has_write = true).
+// For DMA_WRITE, sets needs_guest_read = true with src_gpa/write_len/write_sel/write_off;
+// the caller reads write_len bytes from guest RAM and calls fc.apply_dma_write(...).
 pub struct DmaResult {
   pub done_control_be: UInt32
   pub has_write: Bool
   pub dst_gpa: UInt64
   pub data: Bytes
+  pub needs_guest_read: Bool
+  pub src_gpa: UInt64
+  pub write_len: Int
+  pub write_sel: UInt16
+  pub write_off: Int
+}
+
+fn dma_noop(ctrl_be: UInt32) -> DmaResult {
+  DmaResult{
+    done_control_be: ctrl_be,
+    has_write: false,
+    dst_gpa: 0,
+    data: "".bytes(),
+    needs_guest_read: false,
+    src_gpa: 0,
+    write_len: 0,
+    write_sel: 0,
+    write_off: 0,
+  }
+}
+
+fn read_be32(b: Bytes, off: Int) -> UInt32 {
+  (UInt32(b[off]) << 24) | (UInt32(b[off + 1]) << 16) | (UInt32(b[off + 2]) << 8) | UInt32(b[off + 3])
+}
+
+fn read_be64(b: Bytes, off: Int) -> UInt64 {
+  (UInt64(read_be32(b, off)) << 32) | UInt64(read_be32(b, off + 4))
 }
 
 pub fn (var fc: FwCfg) exec_dma(desc16: Bytes) -> DmaResult {
   if desc16.len() < 16 {
-    return DmaResult{done_control_be: bswap32(DMA_ERROR), has_write: false, dst_gpa: 0, data: "".bytes()}
+    return dma_noop(bswap32(DMA_ERROR))
   }
-  let ctrl = (UInt32(desc16[0]) << 24) | (UInt32(desc16[1]) << 16) | (UInt32(desc16[2]) << 8) | UInt32(desc16[3])
-  let length = Int((UInt32(desc16[4]) << 24) | (UInt32(desc16[5]) << 16) | (UInt32(desc16[6]) << 8) | UInt32(desc16[7]))
-  let addr_hi = UInt64((UInt32(desc16[8]) << 24) | (UInt32(desc16[9]) << 16) | (UInt32(desc16[10]) << 8) | UInt32(desc16[11]))
-  let addr_lo = UInt64((UInt32(desc16[12]) << 24) | (UInt32(desc16[13]) << 16) | (UInt32(desc16[14]) << 8) | UInt32(desc16[15]))
-  let addr = (addr_hi << 32) | addr_lo
+  let ctrl = read_be32(desc16, 0)
+  let length = Int(read_be32(desc16, 4))
+  let addr = read_be64(desc16, 8)
 
   if (ctrl & DMA_SELECT) != 0 {
     fc.selector = UInt16((ctrl >> 16) & 0xffff)
@@ -168,7 +221,7 @@ pub fn (var fc: FwCfg) exec_dma(desc16: Bytes) -> DmaResult {
 
   if (ctrl & DMA_SKIP) != 0 {
     fc.offset = fc.offset + length
-    return DmaResult{done_control_be: 0, has_write: false, dst_gpa: 0, data: "".bytes()}
+    return dma_noop(0)
   }
 
   if (ctrl & DMA_READ) != 0 {
@@ -182,13 +235,76 @@ pub fn (var fc: FwCfg) exec_dma(desc16: Bytes) -> DmaResult {
       }
       fc.offset = fc.offset + 1
     }
-    return DmaResult{done_control_be: 0, has_write: true, dst_gpa: addr, data: out.freeze()}
+    return DmaResult{
+      done_control_be: 0,
+      has_write: true,
+      dst_gpa: addr,
+      data: out.freeze(),
+      needs_guest_read: false,
+      src_gpa: 0,
+      write_len: 0,
+      write_sel: 0,
+      write_off: 0,
+    }
   }
 
   if (ctrl & DMA_WRITE) != 0 {
+    let off = fc.offset
     fc.offset = fc.offset + length
-    return DmaResult{done_control_be: 0, has_write: false, dst_gpa: 0, data: "".bytes()}
+    return DmaResult{
+      done_control_be: 0,
+      has_write: false,
+      dst_gpa: 0,
+      data: "".bytes(),
+      needs_guest_read: length > 0,
+      src_gpa: addr,
+      write_len: length,
+      write_sel: fc.selector,
+      write_off: off,
+    }
   }
 
-  DmaResult{done_control_be: 0, has_write: false, dst_gpa: 0, data: "".bytes()}
+  dma_noop(0)
+}
+
+pub fn (var fc: FwCfg) apply_dma_write(sel: UInt16, off: Int, incoming: Bytes) -> Bool {
+  for i in 0..fc.files.len() {
+    if fc.files[i].selector == sel {
+      let old = fc.files[i].data
+      let total = old.len()
+      var buf = BytesBuilder.with_capacity(total)
+      for p in 0..total {
+        if p >= off && p < off + incoming.len() {
+          buf.write_byte(incoming[p - off])
+        } else {
+          buf.write_byte(old[p])
+        }
+      }
+      let updated = buf.freeze()
+      let fname = fc.files[i].name
+      fc.files[i] = FwCfgFile{name: fname, selector: sel, data: updated}
+      if fname == "etc/ramfb" && updated.len() >= 28 {
+        let addr = read_be64(updated, 0)
+        let fourcc = read_be32(updated, 8)
+        let flags = read_be32(updated, 12)
+        let width = Int(read_be32(updated, 16))
+        let height = Int(read_be32(updated, 20))
+        let raw_stride = Int(read_be32(updated, 24))
+        let stride = if raw_stride > 0 { raw_stride } else { width * 4 }
+        let ok = addr != 0 && width > 0 && width <= 4096 && height > 0 && height <= 4096 && stride >= width * 4
+        fc.ramfb = RamfbConfig{
+          active: ok,
+          addr: addr,
+          fourcc: fourcc,
+          flags: flags,
+          width: width,
+          height: height,
+          stride: stride,
+        }
+        return ok
+      }
+      return true
+    }
+  }
+  false
 }

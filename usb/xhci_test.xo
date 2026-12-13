@@ -156,3 +156,83 @@ test "xhci enumeration control descriptor read and HID keyboard tablet delivery"
   expect(rep[2] == 0x04)
   expect(mac_keycode_to_usb_hid(0x24) == 0x28)
 }
+
+test "xhci Windows USBXHCI BSR=1 address device and TRB_EVENT_DATA" {
+  let mem = usb_test_mem_new(0x40000)
+  var x = xhci_new(9)
+
+  let dcbaa: UInt64 = 0x1000
+  let cmd_ring: UInt64 = 0x2000
+  let erst: UInt64 = 0x3000
+  let ev_ring: UInt64 = 0x4000
+  let in_ctx: UInt64 = 0x5000
+  let out_ctx: UInt64 = 0x6000
+  let ep0_ring: UInt64 = 0x7000
+  let ep1_ring: UInt64 = 0x8000
+  let data_buf: UInt64 = 0x9000
+
+  let _ = mem.write_u32(dcbaa + 8, UInt32(out_ctx))
+  let _ = mem.write_u32(erst, UInt32(ev_ring))
+  let _ = mem.write_u32(erst + 8, 16)
+
+  x.mmio_write(0x58, 4, 8, mem)
+  x.mmio_write(0x50, 8, dcbaa, mem)
+  x.mmio_write(0x38, 8, cmd_ring | 1, mem)
+  x.mmio_write(0x1028, 4, 1, mem)
+  x.mmio_write(0x1030, 8, erst, mem)
+  x.mmio_write(0x1020, 4, 2, mem)
+  x.mmio_write(0x20, 4, 5, mem)
+
+  // Enable Slot + Address Device with BSR=1 (bit 9)
+  write_trb(mem, cmd_ring, 0, 0, UInt32((9 << 10) | 1))
+  let _ = mem.write_u32(in_ctx + 4, 3)
+  let _ = mem.write_u32(in_ctx + 32 + 4, UInt32(1 << 16))
+  let _ = mem.write_u32(in_ctx + 64 + 8, UInt32(ep0_ring | 1))
+  write_trb(mem, cmd_ring + 16, in_ctx, 0, UInt32((1 << 24) | (11 << 10) | (1 << 9) | 1))
+  x.mmio_write(0x2000, 4, 0, mem)
+
+  // BSR=1 must populate output context with SlotState=Default(1), DevAddr=0, EP0=Running(1).
+  let dw3 = mem.read_u32(out_ctx + 12)
+  expect(((dw3 >> 27) & 0x1f) == 1)
+  expect((dw3 & 0xff) == 0)
+  expect((mem.read_u32(out_ctx + 32) & 7) == 1)
+
+  // EP0 GET_DESCRIPTOR(DEVICE, 64B) chained to TRB_EVENT_DATA (type 7, IOC=1) as Windows USBXHCI.SYS does.
+  let setup_pkt: UInt64 = UInt64(0x80) | (UInt64(6) << 8) | (UInt64(0x0100) << 16) | (UInt64(64) << 48)
+  let ed0: UInt64 = 0x123456789abcdef0
+  write_trb(mem, ep0_ring, setup_pkt, 8, UInt32((2 << 10) | (1 << 6) | 1))
+  write_trb(mem, ep0_ring + 16, data_buf, 64, UInt32((3 << 10) | (1 << 16) | (1 << 4) | 1))
+  write_trb(mem, ep0_ring + 32, ed0, 0, UInt32((7 << 10) | (1 << 5) | 1))
+  write_trb(mem, ep0_ring + 48, 0, 0, UInt32((4 << 10) | 1))
+  x.mmio_write(0x2004, 4, 1, mem)
+
+  // Event #2 (index 2 after EnableSlot + AddressDevice) must be Event Data Transfer Event with ED=1 and EDTLA=18.
+  let ev_param = mem.read_u64(ev_ring + 32)
+  let ev_status = mem.read_u32(ev_ring + 40)
+  let ev_ctrl = mem.read_u32(ev_ring + 44)
+  expect(ev_param == ed0)
+  expect((ev_ctrl & (1 << 2)) != 0) // ED=1
+  expect((ev_status & 0xffffff) == 18) // EDTLA = 18 bytes transferred
+  expect(((ev_status >> 24) & 0xff) == 13) // CC_SHORT_PACKET (18 < 64)
+
+  // Configure EP1 IN and verify TRB_NORMAL chained to TRB_EVENT_DATA delivers ED=1 Transfer Event.
+  let _ = mem.write_u32(in_ctx + 4, UInt32((1 << 0) | (1 << 3)))
+  let _ = mem.write_u32(in_ctx + 32 + 3 * 32 + 8, UInt32(ep1_ring | 1))
+  write_trb(mem, cmd_ring + 32, in_ctx, 0, UInt32((1 << 24) | (12 << 10) | 1))
+  x.mmio_write(0x2000, 4, 0, mem)
+
+  let ed1: UInt64 = 0x0fedcba987654321
+  write_trb(mem, ep1_ring, data_buf + 64, 8, UInt32((1 << 10) | (1 << 4) | 1))
+  write_trb(mem, ep1_ring + 16, ed1, 0, UInt32((7 << 10) | (1 << 5) | 1))
+  x.push_mac_key(0x00, true)
+  x.mmio_write(0x2004, 4, 3, mem)
+
+  // Event #4 (after ConfigEP at index 3) must be EP1 Event Data with param=ed1, ED=1, len=8.
+  let ev4_param = mem.read_u64(ev_ring + 64)
+  let ev4_status = mem.read_u32(ev_ring + 72)
+  let ev4_ctrl = mem.read_u32(ev_ring + 76)
+  expect(ev4_param == ed1)
+  expect((ev4_ctrl & (1 << 2)) != 0)
+  expect((ev4_status & 0xffffff) == 8)
+  expect(((ev4_status >> 24) & 0xff) == 1) // CC_SUCCESS
+}
