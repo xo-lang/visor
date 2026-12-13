@@ -87,7 +87,7 @@ pub fn guest_tools_ps1_script() -> Str {
   "\r\n" +
   "Write-Host ''\r\n" +
   "Write-Host 'Done! Note: Mac shared folders (when enabled) are available at http://10.0.2.2:5501/' -ForegroundColor Cyan\r\n" +
-  "Write-Host 'Visor has also disabled the UEFI fallback display for future boots so Windows stays on 1 monitor.' -ForegroundColor Cyan\r\n" +
+  "Write-Host 'Windows display topology has been set to single-monitor VirtIO-GPU.' -ForegroundColor Cyan\r\n" +
   "Write-Host ''\r\n" +
   "$ans = Read-Host 'Restart Windows now to finish activating all drivers? [Y/n]'\r\n" +
   "if ($ans -eq '' -or $ans -match '^[Yy]') {\r\n" +

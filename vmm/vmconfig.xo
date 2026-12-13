@@ -233,7 +233,9 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     trace_mmio: cfg.trace_mmio,
     enable_gpu: cfg.enable_gpu || cfg.gui,
     disable_gpu: !cfg.enable_gpu && !cfg.gui,
-    enable_ramfb: cfg.ramfb,
+    // Windows 11 ARM64 WDDM KMDOD (viogpudo.sys) requires a UEFI linear GOP framebuffer (ramfb)
+    // at boot to initialize display targets; always keep ramfb enabled for Windows 11.
+    enable_ramfb: if cfg.os_preset == "windows11" { true } else { cfg.ramfb },
     bundle_dir: bundle_dir,
     gui: cfg.gui,
     gpu_width: if cfg.width >= 640 { cfg.width } else { 1280 },

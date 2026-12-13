@@ -1250,13 +1250,6 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
       cur_cfg.timeout_ms = rem
     }
-    // Reload ramfb preference from bundle config.json if it was auto-disabled once viogpudo took over.
-    if cur_cfg.bundle_dir != "" && cur_cfg.enable_ramfb {
-      match load_vm_bundle(os.fs, dir_of_path(cur_cfg.bundle_dir), cur_cfg.bundle_dir) {
-        Ok((_, fresh_cfg)) => { cur_cfg.enable_ramfb = fresh_cfg.ramfb }
-        Err(_) => {}
-      }
-    }
     os.stdio.eprintln("visor: guest requested reboot (PSCI SYSTEM_RESET); restarting VM...")
     cur_cfg.restore_snapshot_dir = ""
     cur_cfg.save_snapshot_dir = ""
@@ -1858,7 +1851,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   var agent_host = agent_host_new()
   var clip_poll_ctr = 0
   var ramfb_poll_ctr = 0
-  var ramfb_auto_disabled = false
   var usb_audio_opened = false
   if has_snd {
     let ok = audio_sink.open(48000, 2)
@@ -2413,24 +2405,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       ramfb_poll_ctr = (ramfb_poll_ctr + 1) % 4
       if ramfb_poll_ctr == 0 && deps.ramfb_active.get() && !deps.os_display_active.get() {
         poll_ramfb_present(bus_mu)
-      }
-      // Once a Windows 11 guest activates its native VirtIO-GPU driver (viogpudo.sys),
-      // persist ramfb=false into the bundle config so future boots (including the next reboot)
-      // expose only a single VirtIO-GPU monitor without the dummy UEFI BasicDisplay monitor.
-      if !ramfb_auto_disabled && ucfg.enable_ramfb && ucfg.bundle_dir != "" && deps.os_display_active.get() {
-        ramfb_auto_disabled = true
-        match load_vm_bundle(os.fs, dir_of_path(ucfg.bundle_dir), ucfg.bundle_dir) {
-          Ok((_, bcfg_loaded)) => {
-            if bcfg_loaded.os_preset == "windows11" && bcfg_loaded.ramfb {
-              var next_bcfg = bcfg_loaded
-              next_bcfg.ramfb = false
-              if save_vm_bundle(os.fs, ucfg.bundle_dir, next_bcfg).is_ok() {
-                os.stdio.eprintln("visor: VirtIO-GPU driver active; disabled UEFI fallback ramfb for future single-monitor boots")
-              }
-            }
-          }
-          Err(_) => {}
-        }
       }
     }
 
