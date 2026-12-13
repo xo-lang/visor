@@ -40,6 +40,7 @@ const TRB_NORMAL: UInt32 = 1
 const TRB_SETUP: UInt32 = 2
 const TRB_DATA: UInt32 = 3
 const TRB_STATUS: UInt32 = 4
+const TRB_ISOCH: UInt32 = 5
 const TRB_LINK: UInt32 = 6
 const TRB_EVENT_DATA: UInt32 = 7
 const TRB_ENABLE_SLOT: UInt32 = 9
@@ -60,12 +61,13 @@ const CC_SUCCESS: UInt32 = 1
 const CC_SHORT_PACKET: UInt32 = 13
 
 const MAX_SLOTS: Int = 8
-const MAX_PORTS: Int = 4
+const MAX_PORTS: Int = 5
 const PORT_KIND_NONE: Int = 0
 const PORT_KIND_KBD: Int = 1
 const PORT_KIND_TABLET: Int = 2
 const PORT_KIND_CDROM1: Int = 3
 const PORT_KIND_CDROM2: Int = 4
+const PORT_KIND_AUDIO: Int = 5
 
 struct EpRingState {
   dequeue_ptr: UInt64
@@ -74,13 +76,14 @@ struct EpRingState {
 
 struct XhciSlotState {
   enabled: Bool
-  port_num: Int // 1 = kbd, 2 = tablet, 3 = cdrom1, 4 = cdrom2
+  port_num: Int // 1 = kbd, 2 = tablet, 3 = cdrom1, 4 = cdrom2, 5 = audio
   out_ctx_ptr: UInt64
   config_val: Int
   ep0: EpRingState
-  ep1_out: EpRingState // DCI 2 (Bulk OUT for MSC)
+  ep1_out: EpRingState // DCI 2 (Bulk OUT for MSC / Isoch OUT for UAC1)
   ep1_in: EpRingState  // DCI 3 (Interrupt IN for HID / Bulk IN for MSC)
   bot: BotState
+  uac1: Uac1State
 }
 
 struct NullScsiBackend {}
@@ -144,12 +147,18 @@ pub struct XhciController {
   pub cdrom2_size: UInt64 = 0
   pub trace_enabled: Bool = false
   pub trace_lines: List[Str] = []
+  audio_enabled: Bool = false
+  audio_pcm_queue: List[Bytes] = []
+  mfindex_val: UInt32 = 0
+  pub audio_tx_frames: Int = 0
+  pub audio_tx_bytes: Int = 0
 }
 
 fn (x: XhciController) port_has_device(pidx: Int) -> Bool {
   if pidx == 0 || pidx == 1 { return true }
   if pidx == 2 { return x.cdrom1_size > 0 }
   if pidx == 3 { return x.cdrom2_size > 0 }
+  if pidx == 4 { return x.audio_enabled }
   false
 }
 
@@ -157,8 +166,23 @@ fn (x: XhciController) port_init_sc(pidx: Int) -> UInt32 {
   if !x.port_has_device(pidx) {
     return PORTSC_PP | (5 << 5) // Powered, RxDetect, no device connected
   }
-  let spd = if pidx >= 2 { PORTSC_SPEED_HS } else { PORTSC_SPEED_FS }
+  let spd = if pidx == 2 || pidx == 3 { PORTSC_SPEED_HS } else { PORTSC_SPEED_FS }
   PORTSC_CCS | PORTSC_PP | spd | PORTSC_CSC | (7 << 5)
+}
+
+pub fn (var x: XhciController) attach_audio() {
+  x.audio_enabled = true
+  x.portsc[4] = x.port_init_sc(4)
+}
+
+pub fn (var x: XhciController) tick_mfindex(now_ms: Int) {
+  x.mfindex_val = UInt32((now_ms * 8) & 0x3fff)
+}
+
+pub fn (var x: XhciController) drain_audio_pcm() -> List[Bytes] {
+  let out = x.audio_pcm_queue
+  x.audio_pcm_queue = []
+  out
 }
 
 pub fn (var x: XhciController) attach_cdrom(target_id: Int, size_bytes: UInt64) {
@@ -193,6 +217,7 @@ fn empty_slot() -> XhciSlotState {
     ep1_out: EpRingState{dequeue_ptr: 0, cycle: 1},
     ep1_in: EpRingState{dequeue_ptr: 0, cycle: 1},
     bot: bot_state_new(),
+    uac1: uac1_state_new(),
   }
 }
 
@@ -213,7 +238,7 @@ pub fn xhci_new(pci_slot: Int) -> XhciController {
     cmd_cycle: 1,
     dcbaap: 0,
     config: 0,
-    portsc: [init_fs, init_fs, init_empty, init_empty],
+    portsc: [init_fs, init_fs, init_empty, init_empty, init_empty],
     iman: 0,
     imod: 0x00000fa0,
     erstsz: 0,
@@ -330,14 +355,15 @@ fn build_kbd_report(mod_mask: UInt8, keys: List[UInt8]) -> Bytes {
   b.freeze()
 }
 
-fn build_tablet_report(btns: UInt8, x: Int, y: Int) -> Bytes {
+fn build_tablet_report(btns: UInt8, x: Int, y: Int, wheel: Int) -> Bytes {
   let cx = if x < 0 { 0 } else if x > 32767 { 32767 } else { x }
   let cy = if y < 0 { 0 } else if y > 32767 { 32767 } else { y }
+  let cw = if wheel < -127 { -127 } else if wheel > 127 { 127 } else { wheel }
   var b = BytesBuilder.with_capacity(6)
   b.write_byte(btns)
   b.write_le(cx, 2)
   b.write_le(cy, 2)
-  b.write_byte(0)
+  b.write_byte(UInt8(cw & 0xff))
   b.freeze()
 }
 
@@ -407,11 +433,11 @@ pub fn (x: XhciController) tablet_ready() -> Bool {
 pub fn (var x: XhciController) push_pointer_move(nx: Int, ny: Int) {
   x.tablet_x = nx
   x.tablet_y = ny
-  let rep = build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y)
-  // Coalesce consecutive move reports with identical button state so rapid mouse
-  // motion never builds a backlog ahead of button press/release transitions.
+  let rep = build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y, 0)
+  // Coalesce consecutive move reports with identical button state and zero wheel
+  // so rapid mouse motion never builds a backlog ahead of clicks or scroll ticks.
   let n = x.tablet_pending.len()
-  if n > x.tablet_head && x.tablet_pending[n - 1][0] == x.tablet_btns {
+  if n > x.tablet_head && x.tablet_pending[n - 1][0] == x.tablet_btns && x.tablet_pending[n - 1][5] == 0 {
     x.tablet_pending[n - 1] = rep
   } else {
     x.tablet_pending.push(rep)
@@ -425,7 +451,12 @@ pub fn (var x: XhciController) push_mouse_btn(right_btn: Bool, down: Bool) {
   } else {
     x.tablet_btns = x.tablet_btns & (0xff ^ bit)
   }
-  x.tablet_pending.push(build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y))
+  x.tablet_pending.push(build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y, 0))
+}
+
+pub fn (var x: XhciController) push_scroll(delta: Int) {
+  if delta == 0 { return }
+  x.tablet_pending.push(build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y, delta))
 }
 
 fn (var x: XhciController) ensure_event_ring(mem: virtio.GuestMem) uses ffi {
@@ -567,7 +598,7 @@ fn (x: XhciController) read_u32_reg(off: UInt64) -> UInt32 {
   if off < XHCI_OP_BASE {
     return match off {
       0x00 => 0x01000020 // HCIVERSION=0x0100, CAPLENGTH=0x20
-      0x04 => 0x04000108 // MaxPorts=4, MaxIntrs=1, MaxSlots=8
+      0x04 => 0x05000108 // MaxPorts=5, MaxIntrs=1, MaxSlots=8
       0x08 => 0x00000000 // IST=0, ERSTMax=0 (1 segment)
       0x0c => 0x00000000
       0x10 => (UInt32(XHCI_EXTCAP_BASE >> 2) << 16) | 0x00000001 // xECP=0x200 (0x800), AC64=1
@@ -591,7 +622,7 @@ fn (x: XhciController) read_u32_reg(off: UInt64) -> UInt32 {
       _ => 0
     }
   }
-  if off >= XHCI_PORT1_BASE && off < XHCI_PORT1_BASE + 0x40 {
+  if off >= XHCI_PORT1_BASE && off < XHCI_PORT1_BASE + 0x50 {
     let pidx = Int((off - XHCI_PORT1_BASE) / 0x10)
     let reg = Int((off - XHCI_PORT1_BASE) % 0x10)
     if reg == 0 && pidx >= 0 && pidx < x.portsc.len() {
@@ -600,18 +631,18 @@ fn (x: XhciController) read_u32_reg(off: UInt64) -> UInt32 {
     return 0
   }
   if off >= XHCI_EXTCAP_BASE && off < XHCI_EXTCAP_BASE + 0x10 {
-    // USB 2.0 Supported Protocol Extended Capability for Ports 1..4.
+    // USB 2.0 Supported Protocol Extended Capability for Ports 1..5.
     return match off - XHCI_EXTCAP_BASE {
       0x00 => 0x02000002 // Rev 02.00, Next=0, CapID=2
       0x04 => 0x20425355 // "USB "
-      0x08 => 0x00000401 // PortCount=4, PortOffset=1
+      0x08 => 0x00000501 // PortCount=5, PortOffset=1
       0x0c => 0x00000000 // SlotType=0
       _ => 0
     }
   }
   if off >= XHCI_RTS_BASE && off < XHCI_DB_BASE {
     return match off - XHCI_RTS_BASE {
-      0x00 => 0 // MFINDEX
+      0x00 => x.mfindex_val & 0x3fff // MFINDEX (8 microframes/ms)
       0x20 => x.iman
       0x24 => x.imod
       0x28 => x.erstsz
@@ -660,7 +691,7 @@ fn (var x: XhciController) reset_controller() {
   x.ev_ring_size = 0
   x.ev_idx = 0
   x.ev_cycle = 1
-  x.portsc = [x.port_init_sc(0), x.port_init_sc(1), x.port_init_sc(2), x.port_init_sc(3)]
+  x.portsc = [x.port_init_sc(0), x.port_init_sc(1), x.port_init_sc(2), x.port_init_sc(3), x.port_init_sc(4)]
   for i in 0..MAX_SLOTS {
     x.slots[i] = empty_slot()
   }
@@ -713,7 +744,7 @@ fn (var x: XhciController) write_u32_reg(off: UInt64, w: UInt32, mem: virtio.Gue
     x.config = w & 0xff
     return
   }
-  if off >= XHCI_PORT1_BASE && off < XHCI_PORT1_BASE + 0x40 {
+  if off >= XHCI_PORT1_BASE && off < XHCI_PORT1_BASE + 0x50 {
     let pidx = Int((off - XHCI_PORT1_BASE) / 0x10)
     let reg = Int((off - XHCI_PORT1_BASE) % 0x10)
     if reg == 0 && pidx >= 0 && pidx < x.portsc.len() {
@@ -726,7 +757,7 @@ fn (var x: XhciController) write_u32_reg(off: UInt64, w: UInt32, mem: virtio.Gue
       }
       if (w & (PORTSC_PR | PORTSC_WPR)) != 0 {
         if x.port_has_device(pidx) {
-          let spd = if pidx >= 2 { PORTSC_SPEED_HS } else { PORTSC_SPEED_FS }
+          let spd = if pidx == 2 || pidx == 3 { PORTSC_SPEED_HS } else { PORTSC_SPEED_FS }
           // Port Reset completes immediately: enable port, enter U0 (PLS=0), raise PRC.
           cur = (cur & (0xffffffff ^ (PORTSC_PR | PORTSC_WPR | (0xf << 5) | (0xf << 10)))) | PORTSC_CCS | PORTSC_PED | PORTSC_PP | spd | PORTSC_PRC
           if (w & PORTSC_WPR) != 0 { cur = cur | PORTSC_WRC }
@@ -1092,9 +1123,12 @@ fn hid_tablet_report_desc() -> Bytes {
     0x75, 0x10,       //     Report Size (16)
     0x95, 0x02,       //     Report Count (2)
     0x81, 0x02,       //     Input (Data,Var,Abs)
-    0x95, 0x01,       //     Report Count (1)
+    0x09, 0x38,       //     Usage (Wheel)
+    0x15, 0x81,       //     Logical Minimum (-127)
+    0x25, 0x7f,       //     Logical Maximum (127)
     0x75, 0x08,       //     Report Size (8)
-    0x81, 0x01,       //     Input (Const)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x06,       //     Input (Data,Var,Rel)
     0xc0,             //   End Collection
     0xc0,             // End Collection
   ]
@@ -1166,27 +1200,31 @@ fn usb_config_desc(is_tablet: Bool) -> Bytes {
   b.freeze()
 }
 
-fn (x: XhciController) build_control_response(si: Int, bm_req: UInt8, b_req: UInt8, w_val: UInt16, w_len: UInt16) -> Bytes {
+fn (x: XhciController) build_control_response(si: Int, bm_req: UInt8, b_req: UInt8, w_val: UInt16, w_idx: UInt16, w_len: UInt16) -> Bytes {
+  let _ = w_len
   let sl = x.slots[si]
   let is_tablet = sl.port_num == PORT_KIND_TABLET
   let is_msc = sl.port_num == PORT_KIND_CDROM1 || sl.port_num == PORT_KIND_CDROM2
+  let is_audio = sl.port_num == PORT_KIND_AUDIO
   if b_req == 0x06 {
     // GET_DESCRIPTOR
     let desc_type = Int(w_val >> 8)
     let desc_idx = Int(w_val & 0xff)
-    if !is_msc && (bm_req & 0x1f) == 0x01 && desc_type == 0x22 {
+    if !is_msc && !is_audio && (bm_req & 0x1f) == 0x01 && desc_type == 0x22 {
       return if is_tablet { hid_tablet_report_desc() } else { hid_kbd_report_desc() }
     }
-    if !is_msc && (bm_req & 0x1f) == 0x01 && desc_type == 0x21 {
+    if !is_msc && !is_audio && (bm_req & 0x1f) == 0x01 && desc_type == 0x21 {
       return usb_config_desc(is_tablet)[18..27].clone()
     }
     if desc_type == 1 {
+      if is_audio { return usb_uac1_device_desc() }
       if is_msc {
         return usb_msc_device_desc(if sl.port_num == PORT_KIND_CDROM1 { 0x0003 } else { 0x0004 })
       }
       return usb_device_desc(if is_tablet { 0x0002 } else { 0x0001 })
     }
     if desc_type == 2 {
+      if is_audio { return usb_uac1_config_desc() }
       if is_msc { return usb_msc_config_desc() }
       return usb_config_desc(is_tablet)
     }
@@ -1202,25 +1240,30 @@ fn (x: XhciController) build_control_response(si: Int, bm_req: UInt8, b_req: UIn
         return b.freeze()
       }
       if desc_idx == 1 { return usb_str_desc("Visor") }
+      if is_audio { return usb_str_desc("Visor USB Audio") }
       if is_msc {
         if desc_idx == 2 { return usb_str_desc("Visor USB CD-ROM") }
         return usb_str_desc(if sl.port_num == PORT_KIND_CDROM1 { "VISORCD000001" } else { "VISORCD000002" })
       }
       return usb_str_desc(if is_tablet { "Visor USB Tablet" } else { "Visor USB Keyboard" })
     }
+  } else if is_audio {
+    let aresp = uac1_handle_get(sl.uac1, bm_req, b_req, w_val, w_idx)
+    if aresp.len() > 0 { return aresp }
   } else if is_msc && bm_req == 0xa1 && b_req == 0xfe {
     // Mass Storage BOT GET_MAX_LUN -> 0 (1 LUN)
     var b = BytesBuilder.with_capacity(1)
     b.write_byte(0)
     return b.freeze()
-  } else if !is_msc && b_req == 0x01 && (bm_req & 0x60) == 0x20 {
+  } else if !is_msc && !is_audio && b_req == 0x01 && (bm_req & 0x60) == 0x20 {
     // HID GET_REPORT
     return if is_tablet {
-      build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y)
+      build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y, 0)
     } else {
       build_kbd_report(x.kbd_mod, x.kbd_keys)
     }
-  } else if b_req == 0x08 {
+  }
+  if b_req == 0x08 {
     // GET_CONFIGURATION
     var b = BytesBuilder.with_capacity(1)
     b.write_byte(UInt8(sl.config_val))
@@ -1420,6 +1463,95 @@ fn (var x: XhciController) process_msc_bulk_out(si: Int, slot_id: Int, mem: virt
   }
 }
 
+fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: virtio.GuestMem) uses ffi {
+  var sl = x.slots[si]
+  var ptr = sl.ep1_out.dequeue_ptr
+  var cyc = sl.ep1_out.cycle
+  var td_guard = 0
+
+  while td_guard < 128 && ptr != 0 {
+    td_guard = td_guard + 1
+    var peek_guard = 0
+    var have_trb = false
+    while peek_guard < 16 && ptr != 0 {
+      peek_guard = peek_guard + 1
+      let p_ctrl = mem.read_u32(ptr + 12)
+      if (p_ctrl & 1) != cyc { break }
+      let p_type = (p_ctrl >> 10) & 0x3f
+      if p_type == TRB_LINK {
+        let p_param = mem.read_u64(ptr)
+        if (p_ctrl & 2) != 0 { cyc = cyc ^ 1 }
+        ptr = p_param & 0xfffffffffffffff0
+        continue
+      }
+      have_trb = true
+      break
+    }
+    if !have_trb { break }
+
+    var pcm_b = BytesBuilder.new()
+    var td_xfer = 0
+    var last_ptr: UInt64 = ptr
+    var last_ioc = false
+    var posted_ed = false
+    var trb_guard = 0
+    while trb_guard < 64 && ptr != 0 {
+      trb_guard = trb_guard + 1
+      let cur = ptr
+      let param = mem.read_u64(cur)
+      let status = mem.read_u32(cur + 8)
+      let ctrl = mem.read_u32(cur + 12)
+      if (ctrl & 1) != cyc { break }
+      let trb_type = (ctrl >> 10) & 0x3f
+      if trb_type == TRB_LINK {
+        if (ctrl & 2) != 0 { cyc = cyc ^ 1 }
+        ptr = param & 0xfffffffffffffff0
+        continue
+      }
+      ptr = ptr + 16
+      if trb_type == TRB_EVENT_DATA {
+        let ev_status = (CC_SUCCESS << 24) | UInt32(td_xfer & 0xffffff)
+        let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (1 << 2) | (2 << 16) | (UInt32(slot_id) << 24)
+        x.post_event(mem, param, ev_status, ev_ctrl)
+        posted_ed = true
+        break
+      }
+      last_ptr = cur
+      last_ioc = (ctrl & (1 << 5)) != 0
+      let len = Int(status & 0x1ffff)
+      if len > 0 && param != 0 {
+        let chunk = mem.read_bytes(param, len)
+        if !sl.uac1.muted {
+          pcm_b.write(chunk)
+        }
+        td_xfer = td_xfer + chunk.len()
+      }
+      if (ctrl & (1 << 4)) == 0 {
+        break
+      }
+    }
+
+    x.transfer_count = x.transfer_count + 1
+    let pcm = pcm_b.freeze()
+    if pcm.len() > 0 {
+      sl.uac1.tx_frames = sl.uac1.tx_frames + 1
+      sl.uac1.tx_bytes = sl.uac1.tx_bytes + pcm.len()
+      x.audio_tx_frames = x.audio_tx_frames + 1
+      x.audio_tx_bytes = x.audio_tx_bytes + pcm.len()
+      if x.audio_pcm_queue.len() < 128 {
+        x.audio_pcm_queue.push(pcm)
+      }
+    }
+    if !posted_ed && last_ioc {
+      let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (2 << 16) | (UInt32(slot_id) << 24)
+      x.post_event(mem, last_ptr, CC_SUCCESS << 24, ev_ctrl)
+    }
+  }
+
+  sl.ep1_out = EpRingState{dequeue_ptr: ptr, cycle: cyc}
+  x.slots[si] = sl
+}
+
 fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: virtio.GuestMem, backend: virtio.ScsiBackendMap) uses ffi {
   let si = slot_id - 1
   if si < 0 || si >= MAX_SLOTS || !x.slots[si].enabled { return }
@@ -1427,6 +1559,10 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
   let is_msc = port == PORT_KIND_CDROM1 || port == PORT_KIND_CDROM2
   if dci == 2 && is_msc {
     x.process_msc_bulk_out(si, slot_id, mem, backend)
+    return
+  }
+  if dci == 2 && port == PORT_KIND_AUDIO {
+    x.process_audio_isoch_out(si, slot_id, mem)
     return
   }
   if dci == 3 {
@@ -1446,10 +1582,12 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
   var setup_bm: UInt8 = 0
   var setup_breq: UInt8 = 0
   var setup_wval: UInt16 = 0
+  var setup_widx: UInt16 = 0
   var setup_wlen: UInt16 = 0
   var data_buf: UInt64 = 0
   var data_len = 0
   var data_dir_in = false
+  var data_out = "".bytes()
   var edtla: UInt32 = 0
   var td_cc: UInt32 = CC_SUCCESS
   var guard = 0
@@ -1474,11 +1612,13 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
       setup_bm = UInt8(param & 0xff)
       setup_breq = UInt8((param >> 8) & 0xff)
       setup_wval = UInt16((param >> 16) & 0xffff)
+      setup_widx = UInt16((param >> 32) & 0xffff)
       setup_wlen = UInt16((param >> 48) & 0xffff)
-      x.tlog("xhci ep0 slot=${slot_id} port=${sl.port_num} bm=${setup_bm} req=${setup_breq} wval=${setup_wval} wlen=${setup_wlen}")
+      x.tlog("xhci ep0 slot=${slot_id} port=${sl.port_num} bm=${setup_bm} req=${setup_breq} wval=${setup_wval} widx=${setup_widx} wlen=${setup_wlen}")
       data_buf = 0
       data_len = 0
       data_dir_in = (setup_bm & 0x80) != 0
+      data_out = "".bytes()
       edtla = 0
       td_cc = CC_SUCCESS
       if (ctrl & (1 << 5)) != 0 {
@@ -1491,7 +1631,7 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
       data_dir_in = (ctrl & (1 << 16)) != 0
       let chained = (ctrl & (1 << 4)) != 0
       if data_dir_in && data_buf != 0 && data_len > 0 {
-        let resp = x.build_control_response(si, setup_bm, setup_breq, setup_wval, setup_wlen)
+        let resp = x.build_control_response(si, setup_bm, setup_breq, setup_wval, setup_widx, setup_wlen)
         let n = if resp.len() < data_len { resp.len() } else { data_len }
         if n > 0 { let _ = mem.write_bytes(data_buf, resp[0..n].clone()) }
         edtla = edtla + UInt32(n)
@@ -1503,6 +1643,9 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
           x.post_event(mem, cur_trb, ev_status, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
         }
       } else {
+        if !data_dir_in && data_buf != 0 && data_len > 0 {
+          data_out = mem.read_bytes(data_buf, data_len)
+        }
         edtla = edtla + UInt32(data_len)
         if !chained && (ctrl & (1 << 5)) != 0 {
           x.post_event(mem, cur_trb, CC_SUCCESS << 24, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
@@ -1511,6 +1654,8 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
     } else if trb_type == TRB_STATUS {
       if setup_breq == 0x09 && (setup_bm & 0x60) == 0 {
         sl.config_val = Int(setup_wval & 0xff)
+      } else if sl.port_num == PORT_KIND_AUDIO {
+        sl.uac1.handle_set(setup_bm, setup_breq, setup_wval, setup_widx, data_out)
       } else if setup_breq == 0xff && setup_bm == 0x21 {
         // BULK_ONLY_MASS_STORAGE_RESET
         sl.bot.reset()

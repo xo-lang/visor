@@ -11,6 +11,7 @@ use github.com/xo-lang/visor/ui
 use github.com/xo-lang/visor/virtio
 use github.com/xo-lang/visor/usb
 use github.com/xo-lang/visor/net as vnet
+use github.com/xo-lang/visor/guest/proto
 
 struct HvGuestMem {}
 
@@ -438,6 +439,15 @@ fn inject_mouse_btn(bus_mu: Mutex[MachineBus], deps: MachineDeps, button: Int, d
   })
 }
 
+fn inject_scroll(bus_mu: Mutex[MachineBus], deps: MachineDeps, delta: Int) uses (ffi, sync) {
+  if delta == 0 { return }
+  bus_mu.with(fn(var st) {
+    st.xhci.push_scroll(delta)
+    let _ = st.xhci.flush_hid(deps.gmem)
+    sync_pcie_irqs(st)
+  })
+}
+
 fn inject_serial_input(bus_mu: Mutex[MachineBus], text: Str) uses (ffi, sync) {
   let sb = text.bytes()
   if sb.len() == 0 { return }
@@ -511,10 +521,10 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (
 }
 
 fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses sync {
-  let (exits, flushes, scan_id, cur_res, cur_x, cur_y, cur_upd, rfb, tab_rdy, kbd_rdy, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.cursor_res_id, st.gpu.cursor_x, st.gpu.cursor_y, st.gpu.cursor_updates, st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
+  let (exits, flushes, scan_id, cur_res, cur_x, cur_y, cur_upd, rfb, tab_rdy, kbd_rdy, xhci_cmds, xhci_xfers, usb_aud_f, usb_aud_b, net_tx, net_rx, blk_zc, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.cursor_res_id, st.gpu.cursor_x, st.gpu.cursor_y, st.gpu.cursor_updates, st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.xhci.cmd_count, st.xhci.transfer_count, st.xhci.audio_tx_frames, st.xhci.audio_tx_bytes, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
   })
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -660,9 +670,12 @@ fn process_mmio_write(
           for tf in tx_frames {
             deps.nat.handle_tx(tf)
           }
-          let rx_frames = deps.nat.drain_rx()
-          for rf in rx_frames {
-            st.net_dev.enqueue_rx(rf)
+          let net_room = 192 - st.net_dev.rx_pending_len()
+          if net_room > 0 {
+            let rx_frames = deps.nat.drain_rx_max(net_room)
+            for rf in rx_frames {
+              st.net_dev.enqueue_rx(rf)
+            }
           }
           let _ = st.net_dev.flush_rx(deps.gmem)
         } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
@@ -1122,16 +1135,38 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
 
   let has_net = ucfg.net_mode != "none"
   let net_dev = virtio.virtio_net_new(10, vnet.default_guest_mac(), has_net)
+  var host_fwds: Map[Int, Int] = {}
+  let agent_bridge = if has_net {
+    let ab = agent_tcp_bridge_start(os)?
+    host_fwds.put(AGENT_TCP_GUEST_PORT, ab.host_port)
+    ab
+  } else {
+    agent_tcp_bridge_none()
+  }
+  defer { agent_bridge.close() }
+  let share_http = if has_net && has_fs {
+    let sh = share_http_server_start(ucfg.share_dir, ucfg.share_ro, os)?
+    host_fwds.put(SHARE_HTTP_GUEST_PORT, sh.host_port)
+    sh
+  } else {
+    share_http_server_none()
+  }
+  defer { share_http.close() }
   let nat_policy = vnet.NatPolicy{
     enabled: has_net,
     allow_hosts: ucfg.net_allow,
     deny_hosts: ucfg.net_deny,
+    host_forwards: host_fwds,
   }
   let nat_router = vnet.host_nat_new(nat_policy, os.net, os.tasks)
   defer { nat_router.close() }
   if has_net {
     pcie.add_virtio_pci(10, virtio.VIRTIO_ID_NET, 0x020000)
-    os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) at PCI 00:0A.0")
+    if has_fs {
+      os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port}) + Mac share (http://10.0.2.2:5501/ -> 127.0.0.1:${share_http.host_port})")
+    } else {
+      os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port})")
+    }
   }
 
   let has_snd = ucfg.enable_audio
@@ -1139,8 +1174,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   let audio_sink = HvAudioSink{enabled: has_snd}
   defer { if has_snd { ui.audio_close() } }
   if has_snd {
+    xhci.attach_audio()
     pcie.add_virtio_pci(11, virtio.VIRTIO_ID_SND, 0x040100)
-    os.stdio.eprintln("visor: attached virtio-snd CoreAudio output at PCI 00:0B.0")
+    os.stdio.eprintln("visor: attached USB Audio 1.0 (xHCI Port 5) + virtio-snd CoreAudio output")
   }
 
   var cpus: List[hv.Vcpu] = []
@@ -1356,6 +1392,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   var agent_host = agent_host_new()
   var clip_poll_ctr = 0
   var ramfb_poll_ctr = 0
+  var usb_audio_opened = false
   let start_ms = os.clock.now().unix_millis()
   while !stopped.get() {
     var vsock_out_pkts: List[virtio.VsockPacket] = []
@@ -1419,7 +1456,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                 req.reply_ch.send("{\"ok\":true,\"bytes\":${text.bytes().len()}}")
               }
               ControlCmd.Stats => {
-                req.reply_ch.send(query_stats_json(bus_mu, frozen.get(), agent_host.connected))
+                req.reply_ch.send(query_stats_json(bus_mu, frozen.get(), agent_host.connected || agent_bridge.connected.get()))
               }
               ControlCmd.Shutdown => {
                 bus_mu.with(fn(var st) { st.stop_reason = "control shutdown" })
@@ -1471,6 +1508,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           inject_pointer_move(bus_mu, deps, ev.x, ev.y)
         } else if ev.kind == ui.EV_MOUSE_BTN {
           inject_mouse_btn(bus_mu, deps, ev.code, ev.value != 0)
+        } else if ev.kind == ui.EV_SCROLL {
+          inject_scroll(bus_mu, deps, ev.value)
         }
       }
       if had_gui_ev {
@@ -1481,13 +1520,23 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         }
       }
       clip_poll_ctr = (clip_poll_ctr + 1) % 30
-      if clip_poll_ctr == 0 && agent_host.connected {
+      let any_agent = agent_host.connected || agent_bridge.connected.get()
+      if clip_poll_ctr == 0 && any_agent {
         let cc = ui.clipboard_change_count()
         if cc != agent_host.last_clip_change_count {
           let txt = ui.get_clipboard()
-          match agent_host.make_clipboard_pkt(cc, txt) {
-            Some(pkt) => vsock_out_pkts.push(pkt)
-            None => {}
+          agent_host.last_clip_change_count = cc
+          if txt != "" && txt != agent_host.last_clip_text {
+            agent_host.last_clip_text = txt
+            if agent_host.connected {
+              match agent_host.make_send_pkt(proto.AgentMsg.SetClipboard(text: txt)) {
+                Some(pkt) => vsock_out_pkts.push(pkt)
+                None => {}
+              }
+            }
+            if agent_bridge.connected.get() {
+              let _ = agent_bridge.send_msg(proto.AgentMsg.SetClipboard(text: txt))
+            }
           }
         }
       }
@@ -1518,6 +1567,48 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               }
               None => {}
             }
+          }
+        }
+      }
+    }
+
+    if has_snd {
+      let now_ms_aud = os.clock.now().unix_millis()
+      let audio_chunks = bus_mu.with(fn(var st) {
+        st.xhci.tick_mfindex(now_ms_aud)
+        st.xhci.drain_audio_pcm()
+      })
+      for chunk in audio_chunks {
+        if !usb_audio_opened {
+          let _ = audio_sink.open(48000, 2)
+          usb_audio_opened = true
+        }
+        let _ = audio_sink.write_pcm(chunk)
+      }
+    }
+
+    // Drain guest messages from TCP agent bridge (10.0.2.2:5500).
+    while true {
+      match agent_bridge.rx_ch.try_recv() {
+        None => break
+        Some(m) => {
+          match m {
+            proto.AgentMsg.Ping(seq) => {
+              let _ = agent_bridge.send_msg(proto.AgentMsg.Pong(seq: seq))
+            }
+            proto.AgentMsg.SetClipboard(text) => {
+              if text != agent_host.last_clip_text {
+                agent_host.last_clip_text = text
+                let cc = ui.set_clipboard(text)
+                if cc >= 0 { agent_host.last_clip_change_count = cc }
+              }
+            }
+            proto.AgentMsg.OpenUrl(url) => {
+              if proto.is_safe_open_url(url) {
+                let _ = ui.open_url(url)
+              }
+            }
+            _ => {}
           }
         }
       }
@@ -1564,7 +1655,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
 
     if has_net {
-      let rx_frames = nat_router.drain_rx()
+      let room = 192 - bus_mu.with_read(fn(st) { st.net_dev.rx_pending_len() })
+      let rx_frames = if room > 0 { nat_router.drain_rx_max(room) } else { [] }
       if rx_frames.len() > 0 {
         bus_mu.with(fn(var st) {
           for rf in rx_frames { st.net_dev.enqueue_rx(rf) }

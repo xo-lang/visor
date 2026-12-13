@@ -307,8 +307,9 @@ fn build_fadt(dsdt_offset_in_tables: Int) -> Bytes {
   b.write_byte(0)  // 54: S4BIOS_REQ
   b.write_byte(0)  // 55: PSTATE_CNT
   for _ in 56..112 { b.write_byte(0) } // Legacy PM block fields (0 for HW-reduced)
-  // 112: Flags: HW_REDUCED_ACPI (bit 20) | LOW_POWER_S0_IDLE_CAPABLE (bit 21)
-  b.write_le((1 << 20) | (1 << 21), 4)
+  // 112: Flags: HW_REDUCED_ACPI (bit 20). Omit LOW_POWER_S0_IDLE_CAPABLE (bit 21)
+  // to match QEMU arm64 virt and keep Windows 11 S5 shutdown on PSCI SYSTEM_OFF.
+  b.write_le(1 << 20, 4)
   for _ in 116..129 { b.write_byte(0) } // RESET_REG + RESET_VALUE
   // 129: ARM_BOOT_ARCH: PSCI_COMPLIANT (bit 0) | PSCI_USE_HVC (bit 1) = 3
   b.write_le(3, 2)

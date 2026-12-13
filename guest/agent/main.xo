@@ -1,5 +1,7 @@
 // Visor Guest Agent binary (targets windows/arm64 inside the Windows 11 guest).
-// Speaks the shared AgentMsg protocol from guest/proto over virtio-vsock.
+// Speaks the shared AgentMsg protocol from guest/proto over Visor's host bridge
+// (10.0.2.2:5500) for bidirectional Mac <-> Windows clipboard sync, OpenURL on Mac,
+// and host-initiated Ping/Exec.
 use github.com/xo-lang/visor/guest/proto
 
 pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg) -> proto.AgentMsg? uses proc {
@@ -25,6 +27,128 @@ pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg) -> proto.AgentMsg? uses pro
   }
 }
 
+fn read_guest_clipboard(os: Os) -> Str uses proc {
+  match os.proc.run("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard -Raw"]) {
+    Ok(out) => {
+      if out.code != 0 { return "" }
+      let s = out.stdout.to_str_lossy()
+      // PowerShell appends a trailing \r\n to Get-Clipboard -Raw output.
+      if s.ends_with("\r\n") { return s[0..(s.len() - 2)] }
+      if s.ends_with("\n") { return s[0..(s.len() - 1)] }
+      s
+    }
+    Err(_) => ""
+  }
+}
+
+fn write_guest_clipboard(os: Os, text: Str) uses (fs, proc) {
+  let clip_path = "C:\\Windows\\Temp\\visor_clip.txt"
+  match os.fs.write(clip_path, text.bytes()) {
+    Ok(_) => {
+      os.proc.run("powershell.exe", [
+        "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+        "Get-Content -Raw -Encoding UTF8 'C:\\Windows\\Temp\\visor_clip.txt' | Set-Clipboard",
+      ]).ignore_err("set clipboard")
+    }
+    Err(_) => {}
+  }
+}
+
+fn run_agent_loop(os: Os, addr: Str) uses (clock, fs, net, proc, sync) {
+  let last_clip = Mutex.new("")
+  while true {
+    match os.net.dial_timeout(addr, 5s) {
+      Err(_) => {
+        os.clock.sleep(2s)
+      }
+      Ok(conn) => {
+        let alive = Atomic.new(true)
+        let write_mu = Mutex.new(0)
+        // Initial handshake ping.
+        let ping_frame = proto.encode_frame(proto.AgentMsg.Ping(seq: 1))
+        conn.write(ping_frame).ignore_err("initial ping")
+
+        let _ = os.tasks.spawn_background(fn() uses (fs, net, proc, sync) {
+          defer {
+            alive.set(false)
+            conn.close()
+          }
+          var stream = proto.frame_stream_new()
+          while alive.get() {
+            match conn.read(4096) {
+              Ok(Some(chunk)) => {
+                let msgs = stream.push(chunk)
+                for m in msgs {
+                  match m {
+                    proto.AgentMsg.SetClipboard(text) => {
+                      let write_needed = last_clip.with(fn(var cur) {
+                        if text != cur {
+                          cur = text
+                          true
+                        } else {
+                          false
+                        }
+                      })
+                      if write_needed {
+                        write_guest_clipboard(os, text)
+                      }
+                    }
+                    proto.AgentMsg.Ping(_) | proto.AgentMsg.ExecReq(_, _, _) => {
+                      match handle_agent_msg(os, m) {
+                        Some(reply) => {
+                          let rf = proto.encode_frame(reply)
+                          write_mu.with(fn(var _x) {
+                            conn.write(rf).ignore_err("agent reply")
+                          })
+                        }
+                        None => {}
+                      }
+                    }
+                    _ => {}
+                  }
+                }
+              }
+              Ok(None) | Err(_) => break
+            }
+          }
+        })
+
+        // Poll Windows clipboard every 750ms and push changes to macOS host.
+        while alive.get() {
+          os.clock.sleep(750ms)
+          if !alive.get() { break }
+          let cur = read_guest_clipboard(os)
+          if cur != "" {
+            let changed = last_clip.with(fn(var prev) {
+              if cur != prev {
+                prev = cur
+                true
+              } else {
+                false
+              }
+            })
+            if changed {
+              let f = proto.encode_frame(proto.AgentMsg.SetClipboard(text: cur))
+              let ok = write_mu.with(fn(var _x) {
+                match conn.write(f) {
+                  Ok(_) => true
+                  Err(_) => false
+                }
+              })
+              if !ok {
+                alive.set(false)
+                break
+              }
+            }
+          }
+        }
+        conn.close()
+        os.clock.sleep(1s)
+      }
+    }
+  }
+}
+
 fn main(os: Os) ! {
   let args = os.env.args()
   if args.len() > 0 && args[0] == "--self-test" {
@@ -47,6 +171,26 @@ fn main(os: Os) ! {
       }
     }
   }
-  os.stdio.println("visor-agent ready (vsock port ${proto.AGENT_VSOCK_PORT})")
+
+  var addr = "10.0.2.2:${proto.AGENT_VSOCK_PORT}"
+  if args.len() >= 2 && args[0] == "open" {
+    let url = args[1]
+    match os.net.dial_timeout(addr, 5s) {
+      Ok(conn) => {
+        conn.write(proto.encode_frame(proto.AgentMsg.OpenUrl(url: url))).ignore_err("open url")
+        conn.close()
+        return Ok(())
+      }
+      Err(e) => {
+        os.stdio.eprintln("visor-agent open failed: ${e.display()}")
+        os.proc.exit(1)
+      }
+    }
+  }
+  if args.len() >= 2 && args[0] == "--addr" {
+    addr = args[1]
+  }
+  os.stdio.println("visor-agent connecting to ${addr}")
+  run_agent_loop(os, addr)
   Ok(())
 }

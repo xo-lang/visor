@@ -104,10 +104,11 @@ pub struct NatPolicy {
   pub enabled: Bool
   pub allow_hosts: List[Str]
   pub deny_hosts: List[Str]
+  pub host_forwards: Map[Int, Int] = {} // guest_port on 10.0.2.2 -> host_port on 127.0.0.1
 }
 
 pub fn default_nat_policy(enabled: Bool = true) -> NatPolicy {
-  NatPolicy{enabled: enabled, allow_hosts: [], deny_hosts: []}
+  NatPolicy{enabled: enabled, allow_hosts: [], deny_hosts: [], host_forwards: {}}
 }
 
 fn u32_wrap_add(a: UInt32, b: Int) -> UInt32 {
@@ -613,7 +614,8 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
       }
       None => {}
     }
-    if (dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) || !n.policy.permits_ip(dst_ip) {
+    let is_gw_fwd = dst_ip == GW_IP && n.policy.host_forwards.contains(dport)
+    if !is_gw_fwd && ((dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) || !n.policy.permits_ip(dst_ip)) {
       let rst = build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, 1), 0x14, false, "".bytes())
       actions.push(NatAction.SendRx(frame: n.wrap_ipv4(n.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rst)))
       return actions
@@ -837,9 +839,13 @@ fn (h: HostNat) emit_rx(frame: Bytes) {
 }
 
 pub fn (h: HostNat) drain_rx() -> List[Bytes] {
+  h.drain_rx_max(128)
+}
+
+pub fn (h: HostNat) drain_rx_max(max_n: Int) -> List[Bytes] {
   var out: List[Bytes] = []
   var guard = 0
-  while guard < 128 {
+  while guard < max_n {
     guard = guard + 1
     match h.rx_chan.try_recv() {
       Some(f) => out.push(f)
@@ -887,16 +893,26 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
 }
 
 fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net, sync) {
-  let dial_host = h.rt.with_read(fn(rt) {
-    match rt.dns_hosts.get(dst_ip) {
-      Some(dom) => {
-        let need_dom = h.sw.with_read(fn(sw) { sw.policy.allow_hosts.len() > 0 })
-        if need_dom { dom } else { ipv4_str(dst_ip) }
-      }
-      None => ipv4_str(dst_ip)
+  let gw_fwd_port = if dst_ip == GW_IP {
+    h.sw.with_read(fn(sw) { sw.policy.host_forwards.get(dst_port) })
+  } else {
+    None
+  }
+  let addr = match gw_fwd_port {
+    Some(hp) => "127.0.0.1:${hp}"
+    None => {
+      let dial_host = h.rt.with_read(fn(rt) {
+        match rt.dns_hosts.get(dst_ip) {
+          Some(dom) => {
+            let need_dom = h.sw.with_read(fn(sw) { sw.policy.allow_hosts.len() > 0 })
+            if need_dom { dom } else { ipv4_str(dst_ip) }
+          }
+          None => ipv4_str(dst_ip)
+        }
+      })
+      "${dial_host}:${dst_port}"
     }
-  })
-  let addr = "${dial_host}:${dst_port}"
+  }
   let net_cap = h.host_net
   let sw_mu = h.sw
   let rt_mu = h.rt
@@ -932,27 +948,27 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
             }
           }
         })
-        // Reader loop forwards host TCP segments back into guest RX ring.
+        // Reader loop forwards host TCP segments back into guest RX ring with backpressure.
         while {
           match conn.read(1460) {
             Ok(Some(chunk)) => {
               if chunk.len() > 0 {
                 let frames = sw_mu.with(fn(var sw) { sw.on_tcp_data(flow_id, chunk) })
                 for f in frames {
-                  let _ = rx_ch.try_send(f)
+                  rx_ch.send(f)
                 }
               }
             }
             Ok(None) => {
               match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
-                Some(f) => { let _ = rx_ch.try_send(f) }
+                Some(f) => rx_ch.send(f)
                 None => {}
               }
               break
             }
             Err(_) => {
               match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
-                Some(f) => { let _ = rx_ch.try_send(f) }
+                Some(f) => rx_ch.send(f)
                 None => {}
               }
               break
@@ -1072,4 +1088,11 @@ pub fn (h: HostNat) close() {
     rt.conns = {}
     rt.udp_conns = {}
   })
+  // Drain buffered frames so any reader task blocked in rx_ch.send wakes immediately.
+  for _ in 0..1024 {
+    match h.rx_chan.try_recv() {
+      Some(_) => {}
+      None => break
+    }
+  }
 }

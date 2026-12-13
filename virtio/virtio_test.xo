@@ -794,3 +794,19 @@ test "virtio-gpu hardware cursor composites onto scanout" {
   }
   let _ = mem
 }
+
+test "virtio-gpu build_edid_128 produces valid VESA EDID 1.4 block" {
+  let edid = build_edid_128(1280, 800)
+  expect(edid.len() == 128)
+  // Header 00 FF FF FF FF FF FF 00
+  expect(edid[0] == 0 && edid[1] == 0xff && edid[6] == 0xff && edid[7] == 0)
+  // Preferred DTD #1 encodes 1280 (0x500) x 800 (0x320)
+  let w = Int(edid[56]) | ((Int(edid[58]) >> 4) << 8)
+  let h = Int(edid[59]) | ((Int(edid[61]) >> 4) << 8)
+  expect(w == 1280)
+  expect(h == 800)
+  // 8-bit checksum across all 128 bytes must be 0
+  var sum = 0
+  for i in 0..128 { sum = sum + Int(edid[i]) }
+  expect((sum & 0xff) == 0)
+}

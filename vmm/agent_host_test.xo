@@ -70,3 +70,18 @@ test "agent host session connect, split frames, clipboard dedup, and URL filteri
     HostAction.SetHostClipboard(_) | HostAction.GuestPong(_) | HostAction.GuestExecResp(_, _, _, _) => expect(false)
   }
 }
+
+test "share HTTP path sanitizer blocks traversal and decodes spaces" {
+  match sanitize_share_relpath("/") {
+    Some(p) => expect(p == ".")
+    None => expect(false)
+  }
+  match sanitize_share_relpath("/docs/my%20file.txt?v=1") {
+    Some(p) => expect(p == "docs/my file.txt")
+    None => expect(false)
+  }
+  match sanitize_share_relpath("/../etc/passwd") {
+    Some(_) => expect(false)
+    None => expect(true)
+  }
+}

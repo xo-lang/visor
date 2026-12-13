@@ -32,6 +32,7 @@ pub const EV_POINTER_MOVE: Int = 2
 pub const EV_MOUSE_BTN: Int = 3
 pub const EV_RESIZE: Int = 4
 pub const EV_VISIBILITY: Int = 5
+pub const EV_SCROLL: Int = 6
 
 pub struct UiEvent {
   pub kind: Int

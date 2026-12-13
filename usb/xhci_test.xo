@@ -69,9 +69,9 @@ test "xhci enumeration control descriptor read and HID keyboard tablet delivery"
   // Verify Capability Registers & Extended Cap pointer.
   expect(x.mmio_read(0x00, 1) == 0x20)
   expect(x.mmio_read(0x02, 2) == 0x0100)
-  expect(x.mmio_read(0x04, 4) == 0x04000108)
+  expect(x.mmio_read(0x04, 4) == 0x05000108)
   expect(x.mmio_read(0x800, 4) == 0x02000002)
-  expect(x.mmio_read(0x808, 4) == 0x00000401)
+  expect(x.mmio_read(0x808, 4) == 0x00000501)
 
   // Setup DCBAA @ 0x1000, Command Ring @ 0x2000, ERST @ 0x3000, Event Ring @ 0x4000.
   let dcbaa: UInt64 = 0x1000
@@ -358,4 +358,37 @@ test "xhci tablet coalesces consecutive moves but preserves button transitions" 
   expect(x.tablet_pending[0][0] == 0)
   expect(x.tablet_pending[1][0] == 1)
   expect(x.tablet_pending[2][0] == 0)
+
+  // Scroll wheel reports carry signed 8-bit delta in byte 5 and do not coalesce with moves.
+  x.push_scroll(-3)
+  expect(x.tablet_pending.len() == 4)
+  expect(x.tablet_pending[3][5] == UInt8(0xfd))
+}
+
+test "xhci UAC1 USB audio descriptors, control requests, and Port 5" {
+  var x = xhci_new(9)
+  x.attach_audio()
+  // Port 5 (0x460) must be connected Full Speed (1 << 10)
+  let p5 = x.mmio_read(0x460, 4)
+  expect((p5 & 1) == 1)
+  expect(((p5 >> 10) & 0xf) == 1)
+
+  let cfg = usb_uac1_config_desc()
+  expect(cfg.len() == 110)
+  expect(Int(cfg[2]) | (Int(cfg[3]) << 8) == 110)
+
+  var st = uac1_state_new()
+  // SET_INTERFACE Alt 1 on Interface 1
+  st.handle_set(0x01, 0x0b, 1, 1, "".bytes())
+  expect(st.alt_setting == 1)
+  let gi = uac1_handle_get(st, 0x81, 0x0a, 0, 1)
+  expect(gi.len() == 1 && gi[0] == 1)
+
+  // Mute SET_CUR / GET_CUR
+  var one = BytesBuilder.with_capacity(1)
+  one.write_byte(1)
+  st.handle_set(0x21, 0x01, 0x0100, 0x0200, one.freeze())
+  expect(st.muted)
+  let gm = uac1_handle_get(st, 0xa1, 0x81, 0x0100, 0x0200)
+  expect(gm.len() == 1 && gm[0] == 1)
 }

@@ -1,0 +1,385 @@
+// Host-side TCP integration services reachable from the Windows/Linux guest over
+// Visor's NAT gateway (10.0.2.2) with zero third-party guest kernel drivers:
+//   - 10.0.2.2:5500 -> Agent TCP Bridge (`guest/proto` frames: clipboard sync, OpenURL, Ping/Exec)
+//   - 10.0.2.2:5501 -> Shared Mac Folder WebDAV/HTTP server (mounts in Explorer or browser)
+use github.com/xo-lang/visor/guest/proto
+
+pub const AGENT_TCP_GUEST_PORT: Int = 5500
+pub const SHARE_HTTP_GUEST_PORT: Int = 5501
+
+fn parse_bound_port(addr: Str) -> Int {
+  let parts = addr.split(":")
+  if parts.len() < 2 { return 0 }
+  match Int.parse(parts[parts.len() - 1]) {
+    Some(p) => p
+    None => 0
+  }
+}
+
+pub struct AgentTcpBridge {
+  pub host_port: Int
+  pub connected: Atomic[Bool]
+  pub rx_ch: Chan[proto.AgentMsg]
+  tx_mu: Mutex[Chan[Bytes]?]
+  listener: Listener?
+  closed: Atomic[Bool]
+}
+
+pub fn agent_tcp_bridge_none() -> AgentTcpBridge {
+  AgentTcpBridge{
+    host_port: 0,
+    connected: Atomic.new(false),
+    rx_ch: Chan.new(1),
+    tx_mu: Mutex.new(None),
+    listener: None,
+    closed: Atomic.new(true),
+  }
+}
+
+pub fn agent_tcp_bridge_start(os: Os) -> AgentTcpBridge ! VmErr uses (net.listen, sync) {
+  let listener = os.net.listen("127.0.0.1:0")
+    .map_err(fn(e) { VmErr.Io(msg: "agent bridge listen: ${e.display()}") })?
+  let host_port = parse_bound_port(listener.addr())
+  let connected = Atomic.new(false)
+  let rx_ch: Chan[proto.AgentMsg] = Chan.new(64)
+  let tx_mu: Mutex[Chan[Bytes]?] = Mutex.new(None)
+  let closed = Atomic.new(false)
+
+  let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
+    while !closed.get() {
+      match listener.accept() {
+        Err(_) => break
+        Ok(conn) => {
+          let tx_ch: Chan[Bytes] = Chan.new(64)
+          tx_mu.with(fn(var cur) {
+            match cur {
+              Some(old) => old.close()
+              None => {}
+            }
+            cur = Some(tx_ch)
+          })
+          connected.set(true)
+          let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
+            while !closed.get() {
+              match tx_ch.recv() {
+                Some(frame) => {
+                  match conn.write(frame) {
+                    Ok(_) => {}
+                    Err(_) => break
+                  }
+                }
+                None => break
+              }
+            }
+            conn.close()
+          })
+          let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
+            defer {
+              conn.close()
+              tx_ch.close()
+              connected.set(false)
+            }
+            var stream = proto.frame_stream_new()
+            while !closed.get() {
+              match conn.read(4096) {
+                Ok(Some(chunk)) => {
+                  let msgs = stream.push(chunk)
+                  for m in msgs {
+                    let _ = rx_ch.try_send(m)
+                  }
+                }
+                Ok(None) | Err(_) => break
+              }
+            }
+          })
+        }
+      }
+    }
+  })
+
+  AgentTcpBridge{
+    host_port: host_port,
+    connected: connected,
+    rx_ch: rx_ch,
+    tx_mu: tx_mu,
+    listener: Some(listener),
+    closed: closed,
+  }
+}
+
+pub fn (b: AgentTcpBridge) send_msg(msg: proto.AgentMsg) -> Bool uses sync {
+  if !b.connected.get() { return false }
+  let frame = proto.encode_frame(msg)
+  b.tx_mu.with_read(fn(cur) {
+    match cur {
+      Some(ch) => ch.try_send(frame)
+      None => false
+    }
+  })
+}
+
+pub fn (b: AgentTcpBridge) close() uses sync {
+  if !b.closed.swap(true) {
+    b.connected.set(false)
+    b.tx_mu.with(fn(var cur) {
+      match cur {
+        Some(ch) => ch.close()
+        None => {}
+      }
+      cur = None
+    })
+    match b.listener {
+      Some(l) => l.close()
+      None => {}
+    }
+    b.rx_ch.close()
+  }
+}
+
+// --- Shared Mac Folder HTTP + WebDAV Server (10.0.2.2:5501) ---
+
+pub struct ShareHttpServer {
+  pub host_port: Int
+  listener: Listener?
+  closed: Atomic[Bool]
+}
+
+pub fn share_http_server_none() -> ShareHttpServer {
+  ShareHttpServer{
+    host_port: 0,
+    listener: None,
+    closed: Atomic.new(true),
+  }
+}
+
+fn sanitize_share_relpath(raw_target: Str) -> Str? {
+  // Strip query string and decode %20.
+  let q_parts = raw_target.split("?")
+  let path_raw = q_parts[0].replace("%20", " ").replace("\\", "/")
+  var segs: List[Str] = []
+  for seg in path_raw.split("/") {
+    if seg == "" || seg == "." { continue }
+    if seg == ".." { return None }
+    segs.push(seg)
+  }
+  if segs.len() == 0 { return Some(".") }
+  var out = ""
+  for i in 0..segs.len() {
+    if i > 0 { out = "${out}/" }
+    out = "${out}${segs[i]}"
+  }
+  Some(out)
+}
+
+fn xml_escape(s: Str) -> Str {
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn build_http_resp(status: Str, content_type: Str, body: Bytes, extra_hdrs: Str = "") -> Bytes {
+  let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n${extra_hdrs}\r\n"
+  var b = BytesBuilder.with_capacity(hdr.bytes().len() + body.len())
+  b.write(hdr.bytes())
+  b.write(body)
+  b.freeze()
+}
+
+fn handle_share_http_request(sub_fs: Fs, ro: Bool, method: Str, target: Str, depth: Str, body: Bytes) -> Bytes uses fs {
+  let rel = match sanitize_share_relpath(target) {
+    Some(r) => r
+    None => return build_http_resp("403 Forbidden", "text/plain", "invalid path\n".bytes())
+  }
+  if method == "OPTIONS" {
+    let allow = if ro { "OPTIONS, GET, HEAD, PROPFIND" } else { "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND" }
+    return build_http_resp("200 OK", "text/plain", "".bytes(), "DAV: 1,2\r\nAllow: ${allow}\r\nMS-Author-Via: DAV\r\n")
+  }
+  if method == "PROPFIND" {
+    let st = match sub_fs.stat(rel) {
+      Ok(Some(fi)) => fi
+      _ => return build_http_resp("404 Not Found", "text/plain", "not found\n".bytes())
+    }
+    var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">"
+    let base_href = if rel == "." { "/" } else { "/${rel}" }
+    let self_href = if st.is_dir && !base_href.ends_with("/") { "${base_href}/" } else { base_href }
+    let self_rt = if st.is_dir { "<D:collection/>" } else { "" }
+    xml = "${xml}<D:response><D:href>${xml_escape(self_href)}</D:href><D:propstat><D:prop><D:resourcetype>${self_rt}</D:resourcetype><D:getcontentlength>${st.size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+    if st.is_dir && depth != "0" {
+      match sub_fs.read_dir(rel) {
+        Ok(entries) => {
+          for ent in entries {
+            let child_rel = if rel == "." { ent.name } else { "${rel}/${ent.name}" }
+            let child_href = if ent.is_dir { "/${child_rel}/" } else { "/${child_rel}" }
+            let child_rt = if ent.is_dir { "<D:collection/>" } else { "" }
+            let csz = match sub_fs.stat(child_rel) {
+              Ok(Some(cfi)) => cfi.size
+              _ => 0
+            }
+            xml = "${xml}<D:response><D:href>${xml_escape(child_href)}</D:href><D:propstat><D:prop><D:resourcetype>${child_rt}</D:resourcetype><D:getcontentlength>${csz}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    xml = "${xml}</D:multistatus>"
+    return build_http_resp("207 Multi-Status", "application/xml; charset=utf-8", xml.bytes())
+  }
+  if method == "GET" || method == "HEAD" {
+    let st = match sub_fs.stat(rel) {
+      Ok(Some(fi)) => fi
+      _ => return build_http_resp("404 Not Found", "text/plain", "not found\n".bytes())
+    }
+    if st.is_dir {
+      var html = "<!doctype html><html><head><title>Visor Shared Folder</title></head><body><h2>Visor Mac Share (/${xml_escape(if rel == "." { "" } else { rel })})</h2><ul>"
+      if rel != "." {
+        html = "${html}<li><a href=\"../\">../</a></li>"
+      }
+      match sub_fs.read_dir(rel) {
+        Ok(entries) => {
+          for ent in entries {
+            let child_rel = if rel == "." { ent.name } else { "${rel}/${ent.name}" }
+            let href = if ent.is_dir { "/${child_rel}/" } else { "/${child_rel}" }
+            let lbl = if ent.is_dir { "${ent.name}/" } else { ent.name }
+            html = "${html}<li><a href=\"${xml_escape(href)}\">${xml_escape(lbl)}</a></li>"
+          }
+        }
+        Err(_) => {}
+      }
+      html = "${html}</ul></body></html>"
+      let out_b = if method == "HEAD" { "".bytes() } else { html.bytes() }
+      return build_http_resp("200 OK", "text/html; charset=utf-8", out_b)
+    }
+    match sub_fs.read(rel) {
+      Ok(data) => {
+        if method == "HEAD" {
+          return build_http_resp("200 OK", "application/octet-stream", "".bytes(), "Content-Length: ${data.len()}\r\n")
+        }
+        return build_http_resp("200 OK", "application/octet-stream", data)
+      }
+      Err(_) => return build_http_resp("500 Internal Server Error", "text/plain", "read failed\n".bytes())
+    }
+  }
+  if method == "PUT" {
+    if ro { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
+    match sub_fs.write(rel, body) {
+      Ok(_) => return build_http_resp("201 Created", "text/plain", "".bytes())
+      Err(_) => return build_http_resp("500 Internal Server Error", "text/plain", "write failed\n".bytes())
+    }
+  }
+  if method == "MKCOL" {
+    if ro { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
+    match sub_fs.create_dir_all(rel) {
+      Ok(_) => return build_http_resp("201 Created", "text/plain", "".bytes())
+      Err(_) => return build_http_resp("405 Method Not Allowed", "text/plain", "mkdir failed\n".bytes())
+    }
+  }
+  if method == "DELETE" {
+    if ro { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
+    match sub_fs.remove(rel) {
+      Ok(_) => return build_http_resp("204 No Content", "text/plain", "".bytes())
+      Err(_) => return build_http_resp("404 Not Found", "text/plain", "remove failed\n".bytes())
+    }
+  }
+  build_http_resp("405 Method Not Allowed", "text/plain", "unsupported method\n".bytes())
+}
+
+fn find_header_end(buf: Bytes) -> Int {
+  var i = 0
+  while i + 3 < buf.len() {
+    if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os) -> ShareHttpServer ! VmErr uses (fs, net.listen, sync) {
+  let listener = os.net.listen("127.0.0.1:0")
+    .map_err(fn(e) { VmErr.Io(msg: "share http listen: ${e.display()}") })?
+  let host_port = parse_bound_port(listener.addr())
+  let sub_fs = os.fs.sub(share_dir)
+  let closed = Atomic.new(false)
+
+  let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync) {
+    while !closed.get() {
+      match listener.accept() {
+        Err(_) => break
+        Ok(conn) => {
+          let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync) {
+            defer { conn.close() }
+            var acc = BytesBuilder.new()
+            var hdr_end = -1
+            var raw_all = "".bytes()
+            while !closed.get() {
+              match conn.read(8192) {
+                Ok(Some(chunk)) => {
+                  acc.write(chunk)
+                  raw_all = acc.freeze()
+                  hdr_end = find_header_end(raw_all)
+                  if hdr_end >= 0 || raw_all.len() > 65536 { break }
+                  acc = BytesBuilder.with_capacity(raw_all.len() + 8192)
+                  acc.write(raw_all)
+                }
+                Ok(None) | Err(_) => return
+              }
+            }
+            if hdr_end < 0 { return }
+            let hdr_str = raw_all[0..hdr_end].clone().to_str_lossy()
+            let lines = hdr_str.split("\r\n")
+            if lines.len() == 0 { return }
+            let req_parts = lines[0].split(" ")
+            if req_parts.len() < 2 { return }
+            let method = req_parts[0]
+            let target = req_parts[1]
+            var content_len = 0
+            var depth = "1"
+            for i in 1..lines.len() {
+              let ln = lines[i]
+              let low = ln.to_lower()
+              if low.starts_with("content-length:") {
+                match Int.parse(ln[15..ln.len()].trim()) {
+                  Some(n) => { content_len = n }
+                  None => {}
+                }
+              } else if low.starts_with("depth:") {
+                depth = ln[6..ln.len()].trim()
+              }
+            }
+            var body_b = BytesBuilder.with_capacity(content_len)
+            if hdr_end + 4 < raw_all.len() {
+              body_b.write(raw_all[(hdr_end + 4)..raw_all.len()])
+            }
+            var body = body_b.freeze()
+            while body.len() < content_len && body.len() < 32 * 1024 * 1024 {
+              match conn.read(16384) {
+                Ok(Some(chunk)) => {
+                  var nb = BytesBuilder.with_capacity(body.len() + chunk.len())
+                  nb.write(body)
+                  nb.write(chunk)
+                  body = nb.freeze()
+                }
+                Ok(None) | Err(_) => break
+              }
+            }
+            let resp = handle_share_http_request(sub_fs, ro, method, target, depth, body)
+            conn.write(resp).ignore_err("share http write")
+          })
+        }
+      }
+    }
+  })
+
+  ShareHttpServer{
+    host_port: host_port,
+    listener: Some(listener),
+    closed: closed,
+  }
+}
+
+pub fn (s: ShareHttpServer) close() uses sync {
+  if !s.closed.swap(true) {
+    match s.listener {
+      Some(l) => l.close()
+      None => {}
+    }
+  }
+}

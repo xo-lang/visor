@@ -122,6 +122,10 @@ fn make_rx_packet(frame: Bytes) -> Bytes {
   b.freeze()
 }
 
+pub fn (n: VirtioNet) rx_pending_len() -> Int {
+  n.rx_pending.len() - n.rx_head
+}
+
 pub fn (var n: VirtioNet) enqueue_rx(frame: Bytes) {
   if !n.link_up || frame.len() < 14 { return }
   let active = n.rx_pending.len() - n.rx_head

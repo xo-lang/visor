@@ -1,6 +1,6 @@
 # Upstream `virtio-win` Lacks a WHQL-Signed `virtio-snd` Driver on Windows 11 ARM64
 
-Status: Anticipated (2026-12-12)
+Status: Observed 2026-12-12 (resolved via pure-Xo USB Audio Class 1.0 on xHCI Port 5)
 
 ## Symptom
 
@@ -12,6 +12,4 @@ While upstream Red Hat `virtio-win` ISOs ship Microsoft-signed ARM64 drivers for
 
 ## Fix / Workaround
 
-Do not depend on unsigned `viosnd.sys` for Stage 3 audio. Choose one of:
-1. Expose a minimal **Intel HDA** PCI audio device or **USB Audio Class** device under xHCI (both use Windows 11 ARM64's built-in Microsoft-signed inbox drivers), or
-2. Stream audio directly from the Windows Xo guest agent (WASAPI) over `virtio-vsock` to macOS `CoreAudio`.
+Implemented a pure-Xo **USB Audio Class 1.0 (UAC1)** Full-Speed Stereo Speaker (`usb/uac1.xo`, 48 kHz 16-bit PCM, Feature Unit Mute + L/R Volume, 192 B/ms Isochronous OUT on EP1 OUT) on xHCI Port 5 (`usb/xhci.xo`), bridged directly into Visor's CoreAudio `AudioQueue` (`ui/visor_ui.m`). Windows 11 ARM64's built-in Microsoft inbox **`usbaudio.sys`** enumerates `"Visor USB Audio"` automatically with Secure Boot enabled and zero third-party drivers, while Linux guests can use either `snd-usb-audio` or `virtio-snd`.

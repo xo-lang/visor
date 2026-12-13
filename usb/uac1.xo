@@ -1,0 +1,244 @@
+// USB Audio Class 1.0 (UAC1) Full-Speed Stereo Speaker (48 kHz, 16-bit PCM) in pure Xo.
+// Uses Microsoft's inbox `usbaudio.sys` driver on Windows 11 ARM64 (and Linux `snd-usb-audio`)
+// so guest audio works out of the box without unsigned VirtIO-SND drivers.
+
+pub struct Uac1State {
+  pub alt_setting: Int
+  pub muted: Bool
+  pub vol_l: Int // signed 1/256 dB, 0 = 0 dB, -8192 = -32 dB
+  pub vol_r: Int
+  pub tx_frames: Int
+  pub tx_bytes: Int
+}
+
+pub fn uac1_state_new() -> Uac1State {
+  Uac1State{
+    alt_setting: 0,
+    muted: false,
+    vol_l: 0,
+    vol_r: 0,
+    tx_frames: 0,
+    tx_bytes: 0,
+  }
+}
+
+pub fn usb_uac1_device_desc() -> Bytes {
+  var b = BytesBuilder.with_capacity(18)
+  b.write_byte(18)      // bLength
+  b.write_byte(1)       // DEVICE
+  b.write_le(0x0110, 2) // bcdUSB 1.10 (Full Speed)
+  b.write_byte(0)       // bDeviceClass (per interface)
+  b.write_byte(0)
+  b.write_byte(0)
+  b.write_byte(64)      // bMaxPacketSize0
+  b.write_le(0x0627, 2) // idVendor (QEMU/Visor USB)
+  b.write_le(0x0005, 2) // idProduct (USB Audio)
+  b.write_le(0x0100, 2) // bcdDevice
+  b.write_byte(1)       // iManufacturer ("Visor")
+  b.write_byte(2)       // iProduct ("Visor USB Audio")
+  b.write_byte(0)
+  b.write_byte(1)       // bNumConfigurations
+  b.freeze()
+}
+
+// 109-byte UAC 1.0 Stereo Output Configuration Descriptor:
+// - Interface 0 (AudioControl): Header + InputTerminal(1) + FeatureUnit(2) + OutputTerminal(3)
+// - Interface 1 Alt 0 (AudioStreaming idle, 0 endpoints)
+// - Interface 1 Alt 1 (AudioStreaming 48 kHz, 16-bit stereo, Isoch OUT EP1 max 192 B/ms)
+pub fn usb_uac1_config_desc() -> Bytes {
+  let ac_total = 9 + 12 + 10 + 9 // 40 bytes
+  let total_len = 9 + 9 + ac_total + 9 + 9 + 7 + 11 + 9 + 7 // 110 bytes
+  var b = BytesBuilder.with_capacity(total_len)
+
+  // 1. Configuration Descriptor (9 B)
+  b.write_byte(9)
+  b.write_byte(2) // CONFIGURATION
+  b.write_le(total_len, 2)
+  b.write_byte(2) // bNumInterfaces: 0=AC, 1=AS
+  b.write_byte(1) // bConfigurationValue
+  b.write_byte(0)
+  b.write_byte(0xc0) // Self-powered
+  b.write_byte(50)
+
+  // 2. Interface 0, Alt 0: AudioControl (9 B)
+  b.write_byte(9)
+  b.write_byte(4) // INTERFACE
+  b.write_byte(0) // bInterfaceNumber = 0
+  b.write_byte(0) // bAlternateSetting = 0
+  b.write_byte(0) // bNumEndpoints = 0
+  b.write_byte(1) // Audio
+  b.write_byte(1) // AudioControl
+  b.write_byte(0)
+  b.write_byte(0)
+
+  // 3. CS_INTERFACE HEADER (9 B)
+  b.write_byte(9)
+  b.write_byte(0x24) // CS_INTERFACE
+  b.write_byte(0x01) // HEADER
+  b.write_le(0x0100, 2) // bcdADC = 1.00
+  b.write_le(ac_total, 2)
+  b.write_byte(1) // bInCollection = 1
+  b.write_byte(1) // baInterfaceNr(1) = 1
+
+  // 4. CS_INTERFACE INPUT_TERMINAL (12 B, ID=1: USB Streaming)
+  b.write_byte(12)
+  b.write_byte(0x24)
+  b.write_byte(0x02) // INPUT_TERMINAL
+  b.write_byte(1)    // bTerminalID = 1
+  b.write_le(0x0101, 2) // USB Streaming
+  b.write_byte(0)    // bAssocTerminal
+  b.write_byte(2)    // bNrChannels = 2 (stereo)
+  b.write_le(0x0003, 2) // Left Front | Right Front
+  b.write_byte(0)
+  b.write_byte(0)
+
+  // 5. CS_INTERFACE FEATURE_UNIT (10 B, ID=2: Mute + L/R Volume)
+  b.write_byte(10)
+  b.write_byte(0x24)
+  b.write_byte(0x06) // FEATURE_UNIT
+  b.write_byte(2)    // bUnitID = 2
+  b.write_byte(1)    // bSourceID = 1
+  b.write_byte(1)    // bControlSize = 1 byte
+  b.write_byte(0x01) // Master: Mute
+  b.write_byte(0x02) // Left: Volume
+  b.write_byte(0x02) // Right: Volume
+  b.write_byte(0)    // iFeature
+
+  // 6. CS_INTERFACE OUTPUT_TERMINAL (9 B, ID=3: Speaker)
+  b.write_byte(9)
+  b.write_byte(0x24)
+  b.write_byte(0x03) // OUTPUT_TERMINAL
+  b.write_byte(3)    // bTerminalID = 3
+  b.write_le(0x0301, 2) // Speaker
+  b.write_byte(0)
+  b.write_byte(2)    // bSourceID = 2 (Feature Unit)
+  b.write_byte(0)
+
+  // 7. Interface 1, Alt 0: AudioStreaming Idle (9 B)
+  b.write_byte(9)
+  b.write_byte(4)
+  b.write_byte(1) // bInterfaceNumber = 1
+  b.write_byte(0) // bAlternateSetting = 0
+  b.write_byte(0) // bNumEndpoints = 0
+  b.write_byte(1) // Audio
+  b.write_byte(2) // AudioStreaming
+  b.write_byte(0)
+  b.write_byte(0)
+
+  // 8. Interface 1, Alt 1: AudioStreaming Active (9 B)
+  b.write_byte(9)
+  b.write_byte(4)
+  b.write_byte(1) // bInterfaceNumber = 1
+  b.write_byte(1) // bAlternateSetting = 1
+  b.write_byte(1) // bNumEndpoints = 1
+  b.write_byte(1) // Audio
+  b.write_byte(2) // AudioStreaming
+  b.write_byte(0)
+  b.write_byte(0)
+
+  // 9. CS_INTERFACE AS_GENERAL (7 B)
+  b.write_byte(7)
+  b.write_byte(0x24)
+  b.write_byte(0x01) // AS_GENERAL
+  b.write_byte(1)    // bTerminalLink = 1
+  b.write_byte(1)    // bDelay = 1 ms
+  b.write_le(0x0001, 2) // wFormatTag = PCM
+
+  // 10. CS_INTERFACE FORMAT_TYPE_I (11 B: 48 kHz, 16-bit stereo)
+  b.write_byte(11)
+  b.write_byte(0x24)
+  b.write_byte(0x02) // FORMAT_TYPE
+  b.write_byte(1)    // FORMAT_TYPE_I
+  b.write_byte(2)    // bNrChannels = 2
+  b.write_byte(2)    // bSubframeSize = 2 bytes
+  b.write_byte(16)   // bBitResolution = 16 bits
+  b.write_byte(1)    // bSamFreqType = 1 discrete rate
+  // 48000 Hz = 0x00bb80 (3-byte LE)
+  b.write_byte(0x80)
+  b.write_byte(0xbb)
+  b.write_byte(0x00)
+
+  // 11. Standard Audio Data Endpoint Descriptor (9 B: EP1 OUT Isoch Adaptive 192 B/ms)
+  b.write_byte(9)
+  b.write_byte(5)    // ENDPOINT
+  b.write_byte(0x01) // EP1 OUT
+  b.write_byte(0x09) // Isochronous | Adaptive
+  b.write_le(192, 2) // wMaxPacketSize = 48 frames * 4 bytes = 192 B/ms
+  b.write_byte(1)    // bInterval = 1 ms
+  b.write_byte(0)    // bRefresh
+  b.write_byte(0)    // bSynchAddress
+
+  // 12. CS_ENDPOINT EP_GENERAL (7 B)
+  b.write_byte(7)
+  b.write_byte(0x25) // CS_ENDPOINT
+  b.write_byte(0x01) // EP_GENERAL
+  b.write_byte(0x00) // bmAttributes
+  b.write_byte(0)    // bLockDelayUnits
+  b.write_le(0, 2)   // wLockDelay
+
+  b.freeze()
+}
+
+// Handles UAC 1.0 GET_CUR/GET_MIN/GET_MAX/GET_RES requests on Feature Unit 2 and GET_INTERFACE.
+pub fn uac1_handle_get(st: Uac1State, bm_req: UInt8, b_req: UInt8, w_val: UInt16, w_idx: UInt16) -> Bytes {
+  if bm_req == 0x81 && b_req == 0x0a {
+    // GET_INTERFACE
+    var b = BytesBuilder.with_capacity(1)
+    b.write_byte(UInt8(if (w_idx & 0xff) == 1 { st.alt_setting } else { 0 }))
+    return b.freeze()
+  }
+  if (bm_req & 0x60) == 0x20 {
+    let cs = Int((w_val >> 8) & 0xff)
+    let ch = Int(w_val & 0xff)
+    // UAC1 GET_CUR=0x81, GET_MIN=0x82, GET_MAX=0x83, GET_RES=0x84
+    if cs == 1 {
+      // Mute control (1 byte)
+      var b = BytesBuilder.with_capacity(1)
+      b.write_byte(if st.muted { 1 } else { 0 })
+      return b.freeze()
+    }
+    if cs == 2 {
+      // Volume control (2 bytes signed 1/256 dB)
+      let v = match b_req {
+        0x81 => if ch == 2 { st.vol_r } else { st.vol_l }
+        0x82 => -8192 // -32 dB min
+        0x83 => 0     //   0 dB max
+        0x84 => 256   //   1 dB step
+        _ => 0
+      }
+      var b = BytesBuilder.with_capacity(2)
+      b.write_le(v & 0xffff, 2)
+      return b.freeze()
+    }
+  }
+  "".bytes()
+}
+
+// Handles UAC 1.0 SET_CUR (mute/volume) and SET_INTERFACE.
+pub fn (var st: Uac1State) handle_set(bm_req: UInt8, b_req: UInt8, w_val: UInt16, w_idx: UInt16, data: Bytes) {
+  if bm_req == 0x01 && b_req == 0x0b {
+    // SET_INTERFACE
+    if (w_idx & 0xff) == 1 {
+      st.alt_setting = Int(w_val & 0xff)
+    }
+    return
+  }
+  if (bm_req & 0x60) == 0x20 && b_req == 0x01 {
+    let cs = Int((w_val >> 8) & 0xff)
+    let ch = Int(w_val & 0xff)
+    if cs == 1 && data.len() >= 1 {
+      st.muted = data[0] != 0
+    } else if cs == 2 && data.len() >= 2 {
+      let u = Int(data[0]) | (Int(data[1]) << 8)
+      let sv = if u >= 32768 { u - 65536 } else { u }
+      if ch == 0 {
+        st.vol_l = sv
+        st.vol_r = sv
+      } else if ch == 1 {
+        st.vol_l = sv
+      } else if ch == 2 {
+        st.vol_r = sv
+      }
+    }
+  }
+}

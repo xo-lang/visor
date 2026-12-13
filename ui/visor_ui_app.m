@@ -182,6 +182,18 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
       vui_event e = {3, btn, down, 0, 0};
       send_ev(e);
     }
+  } else if (t == NSEventTypeScrollWheel && ev.window == g_window) {
+    static double scroll_acc = 0.0;
+    double dy = ev.hasPreciseScrollingDeltas ? (ev.scrollingDeltaY / 10.0) : ev.scrollingDeltaY;
+    scroll_acc += dy;
+    int32_t steps = (int32_t)scroll_acc;
+    if (steps != 0) {
+      scroll_acc -= (double)steps;
+      if (steps > 12) steps = 12;
+      if (steps < -12) steps = -12;
+      vui_event e = {6, 0, steps, 0, 0};
+      send_ev(e);
+    }
   }
   [super sendEvent:ev];
 }
@@ -300,12 +312,12 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
 - (void)windowDidResize:(NSNotification *)notification {
   NSWindow *win = notification.object;
   if (!win || !win.contentView) return;
-  NSRect backing = [win.contentView convertRectToBacking:win.contentView.bounds];
-  int32_t w = (int32_t)backing.size.width;
-  int32_t h = (int32_t)backing.size.height;
+  NSSize sz = win.contentView.bounds.size;
+  int32_t w = ((int32_t)sz.width) & ~7;
+  int32_t h = ((int32_t)sz.height) & ~1;
   CGFloat scale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 1.0;
   int32_t dpi = (int32_t)(scale * 96.0);
-  if (w >= 64 && h >= 64) {
+  if (w >= 640 && h >= 480) {
     vui_event e = {4, dpi, 0, w, h};
     send_ev(e);
   }
