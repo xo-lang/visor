@@ -10,6 +10,7 @@ Planned package layout for `github.com/xo-lang/visor`:
 | `board/` | Xo | 1–2 | ARM64 virtual board GPA map, EDK2 UEFI flash loader, FDT builder, ACPI table generator, PCIe ECAM, PL011 UART, PL031 RTC. |
 | `tpm/` | Xo + thin `libtpms` C shim | 2 | vTPM 2.0 CRB MMIO register state machine in Xo backed by `libtpms`. |
 | `virtio/` | Xo | 2–3 | Modern VirtIO-PCI transport, split/packed virtqueues, and devices (`scsi`/`blk`, `gpu` 2D, `net`, `fs`, `vsock`, `balloon`, `input`). |
+| `net/` | Xo | 2 | Pure-Xo user-space SLiRP-style NAT switch (`10.0.2.0/24`: ARP, DHCP, ICMP, DNS proxy, UDP, TCP) + CIDR/wildcard egress policy over `std/net` & `std/udp`. |
 | `usb/` | Xo | 2 | Minimal xHCI USB controller + HID keyboard/tablet (for inbox Windows Setup input and optional USB audio). |
 | `ui/` | Obj-C shim + Xo bindings (`use c`) | 2–3 | Thin `AppKit` `NSWindow`, Metal `CAMetalLayer` dirty-rect scanout, `NSEvent` forwarding, `CoreAudio`. |
 | `storage/` | Xo | 2–3 | Sparse / APFS-friendly disk images and VM state/memory snapshot serialization. |

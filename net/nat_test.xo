@@ -1,0 +1,247 @@
+// Unit tests for pure-Xo user-space NAT protocol switch and host policy engine.
+
+fn make_guest_eth_ipv4(dst_mac: Bytes, src_mac: Bytes, src_ip: UInt32, dst_ip: UInt32, proto: Int, l4: Bytes) -> Bytes {
+  let tot_len = 20 + l4.len()
+  var hdr = BytesBuilder.with_capacity(20)
+  hdr.write_byte(0x45)
+  hdr.write_byte(0)
+  hdr.write_be(tot_len, 2)
+  hdr.write_be(1, 2)
+  hdr.write_be(0x4000, 2)
+  hdr.write_byte(64)
+  hdr.write_byte(UInt8(proto))
+  hdr.write_be(0, 2)
+  hdr.write_be(Int(src_ip), 4)
+  hdr.write_be(Int(dst_ip), 4)
+  let csum = inet_checksum(hdr.freeze())
+
+  var pkt = BytesBuilder.with_capacity(14 + tot_len)
+  pkt.write(dst_mac)
+  pkt.write(src_mac)
+  pkt.write_be(ETH_TYPE_IPV4, 2)
+  pkt.write_byte(0x45)
+  pkt.write_byte(0)
+  pkt.write_be(tot_len, 2)
+  pkt.write_be(1, 2)
+  pkt.write_be(0x4000, 2)
+  pkt.write_byte(64)
+  pkt.write_byte(UInt8(proto))
+  pkt.write_be(csum, 2)
+  pkt.write_be(Int(src_ip), 4)
+  pkt.write_be(Int(dst_ip), 4)
+  pkt.write(l4)
+  pkt.freeze()
+}
+
+fn make_udp_pkt(src_ip: UInt32, dst_ip: UInt32, sport: Int, dport: Int, payload: Bytes) -> Bytes {
+  var b = BytesBuilder.with_capacity(8 + payload.len())
+  b.write_be(sport, 2)
+  b.write_be(dport, 2)
+  b.write_be(8 + payload.len(), 2)
+  b.write_be(0, 2)
+  b.write(payload)
+  let _ = src_ip
+  let _ = dst_ip
+  b.freeze()
+}
+
+fn make_dns_query(id: Int, qname: Str, qtype: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(64)
+  b.write_be(id, 2)
+  b.write_be(0x0100, 2) // RD=1
+  b.write_be(1, 2)      // QDCOUNT=1
+  b.write_be(0, 2)
+  b.write_be(0, 2)
+  b.write_be(0, 2)
+  for lbl in qname.split(".") {
+    let raw = lbl.bytes()
+    b.write_byte(UInt8(raw.len()))
+    b.write(raw)
+  }
+  b.write_byte(0)
+  b.write_be(qtype, 2)
+  b.write_be(1, 2) // IN
+  b.freeze()
+}
+
+test "nat policy allow/deny supports wildcard domains and CIDR ranges" {
+  let off = default_nat_policy(false)
+  expect(!off.permits_host("example.com"))
+
+  let p = NatPolicy{
+    enabled: true,
+    allow_hosts: ["*.microsoft.com", "93.184.216.34", "172.16.0.0/12"],
+    deny_hosts: ["telemetry.microsoft.com", "169.254.0.0/16"],
+  }
+  expect(p.permits_host("update.microsoft.com"))
+  expect(!p.permits_host("telemetry.microsoft.com"))
+  expect(!p.permits_host("evil.com"))
+  expect(p.permits_host("93.184.216.34"))
+  expect(p.permits_host("172.20.1.5"))
+  expect(!p.permits_host("192.168.1.1"))
+  expect(!p.permits_host("169.254.169.254"))
+}
+
+fn expect_send_rx(act: NatAction) -> Bytes {
+  match act {
+    SendRx(f) => f
+    DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) => "".bytes()
+  }
+}
+
+test "nat switch handles ARP, DHCP, ICMP echo, DNS, and TCP state machine" {
+  let gmac = default_guest_mac()
+  let gwmac = default_gateway_mac()
+  let policy = NatPolicy{
+    enabled: true,
+    allow_hosts: [],
+    deny_hosts: ["blocked.bad", "192.168.0.0/16"],
+  }
+  var sw = nat_switch_new(policy, gmac)
+
+  // 1. ARP request for gateway 10.0.2.2 -> ARP reply with gateway MAC.
+  var arp = BytesBuilder.with_capacity(42)
+  for _ in 0..6 { arp.write_byte(0xff) }
+  arp.write(gmac)
+  arp.write_be(ETH_TYPE_ARP, 2)
+  arp.write_be(1, 2)
+  arp.write_be(0x0800, 2)
+  arp.write_byte(6)
+  arp.write_byte(4)
+  arp.write_be(1, 2) // request
+  arp.write(gmac)
+  arp.write_be(Int(GUEST_IP), 4)
+  for _ in 0..6 { arp.write_byte(0) }
+  arp.write_be(Int(GW_IP), 4)
+  let arp_acts = sw.handle_tx(arp.freeze())
+  expect(arp_acts.len() == 1)
+  let arp_f = expect_send_rx(arp_acts[0])
+  expect(be16(arp_f, 12) == ETH_TYPE_ARP)
+  expect(be16(arp_f, 20) == 2) // reply
+  expect(be32(arp_f, 28) == GW_IP)
+
+  // 2. DHCP DISCOVER -> DHCPOFFER assigning 10.0.2.15 + gw 10.0.2.2 + dns 10.0.2.3.
+  var dhcp = BytesBuilder.with_capacity(260)
+  dhcp.write_byte(1)
+  dhcp.write_byte(1)
+  dhcp.write_byte(6)
+  dhcp.write_byte(0)
+  dhcp.write_be(0x11223344, 4) // XID
+  dhcp.write_be(0, 4)          // SECS + FLAGS (unicast)
+  for _ in 0..16 { dhcp.write_byte(0) }
+  dhcp.write(gmac)
+  for _ in 0..202 { dhcp.write_byte(0) }
+  dhcp.write_byte(0x63)
+  dhcp.write_byte(0x82)
+  dhcp.write_byte(0x53)
+  dhcp.write_byte(0x63)
+  dhcp.write_byte(53)
+  dhcp.write_byte(1)
+  dhcp.write_byte(1) // DISCOVER
+  dhcp.write_byte(255)
+  let dhcp_frame = make_guest_eth_ipv4(
+    gwmac,
+    gmac,
+    0,
+    0xffffffff,
+    IP_PROTO_UDP,
+    make_udp_pkt(0, 0xffffffff, 68, 67, dhcp.freeze()),
+  )
+  let dhcp_acts = sw.handle_tx(dhcp_frame)
+  expect(dhcp_acts.len() == 1)
+  let dhcp_f = expect_send_rx(dhcp_acts[0])
+  expect(be32(dhcp_f, 58) == GUEST_IP)
+  expect(dhcp_f[14 + 20 + 8 + 240 + 2] == 2) // DHCPOFFER
+
+  // 3. ICMP Echo Request to 10.0.2.2 -> Echo Reply with valid IP + ICMP checksum.
+  var icmp = BytesBuilder.with_capacity(12)
+  icmp.write_byte(8)
+  icmp.write_byte(0)
+  icmp.write_be(0, 2)
+  icmp.write_be(0x1234, 2)
+  icmp.write_be(1, 2)
+  icmp.write_str("pong")
+  let iraw = icmp.freeze()
+  let icsum = inet_checksum(iraw)
+  var ibb = iraw.into_builder()
+  ibb.put_be(2, icsum, 2)
+  let ping_frame = make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, GW_IP, IP_PROTO_ICMP, ibb.freeze())
+  let ping_acts = sw.handle_tx(ping_frame)
+  expect(ping_acts.len() == 1)
+  let ping_f = expect_send_rx(ping_acts[0])
+  expect(ping_f[34] == 0) // Echo Reply
+  expect(inet_checksum(ping_f[14..34].clone()) == 0)
+  expect(inet_checksum(ping_f[34..ping_f.len()].clone()) == 0)
+
+  // 4. DNS query: "visor.local" -> 10.0.2.2, "blocked.bad" -> REFUSED (5), "example.com" A -> DnsQuery.
+  let d_local = make_guest_eth_ipv4(
+    gwmac,
+    gmac,
+    GUEST_IP,
+    DNS_IP,
+    IP_PROTO_UDP,
+    make_udp_pkt(GUEST_IP, DNS_IP, 55000, 53, make_dns_query(0xaaaa, "visor.local", 1)),
+  )
+  let dl_f = expect_send_rx(sw.handle_tx(d_local)[0])
+  let dns_off = 14 + 20 + 8
+  expect(be16(dl_f, dns_off) == 0xaaaa)
+  expect((be16(dl_f, dns_off + 2) & 0x0f) == 0)
+  expect(be16(dl_f, dns_off + 6) == 1) // 1 answer
+  expect(be32(dl_f, dl_f.len() - 4) == GW_IP)
+
+  let d_blocked = make_guest_eth_ipv4(
+    gwmac,
+    gmac,
+    GUEST_IP,
+    DNS_IP,
+    IP_PROTO_UDP,
+    make_udp_pkt(GUEST_IP, DNS_IP, 55001, 53, make_dns_query(0xbbbb, "blocked.bad", 1)),
+  )
+  let db_f = expect_send_rx(sw.handle_tx(d_blocked)[0])
+  expect((be16(db_f, dns_off + 2) & 0x0f) == 5) // REFUSED
+
+  // 5. TCP state machine: denied LAN IP returns RST+ACK; permitted IP emits TcpDial -> SYN-ACK -> PSH+ACK -> FIN.
+  var syn_denied = BytesBuilder.with_capacity(20)
+  syn_denied.write_be(40000, 2)
+  syn_denied.write_be(80, 2)
+  syn_denied.write_be(1000, 4)
+  syn_denied.write_be(0, 4)
+  syn_denied.write_byte(0x50)
+  syn_denied.write_byte(0x02) // SYN
+  syn_denied.write_be(65535, 2)
+  syn_denied.write_be(0, 4)
+  let denied_ip: UInt32 = 0xc0a80101 // 192.168.1.1 (denied by CIDR)
+  let rst_f = expect_send_rx(sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, denied_ip, IP_PROTO_TCP, syn_denied.freeze()))[0])
+  expect((rst_f[14 + 20 + 13] & 0x04) != 0) // RST!
+
+  let ext_ip: UInt32 = 0x5db8d822 // 93.184.216.34
+  var syn_ok = BytesBuilder.with_capacity(20)
+  syn_ok.write_be(40001, 2)
+  syn_ok.write_be(443, 2)
+  syn_ok.write_be(5000, 4)
+  syn_ok.write_be(0, 4)
+  syn_ok.write_byte(0x50)
+  syn_ok.write_byte(0x02)
+  syn_ok.write_be(65535, 2)
+  syn_ok.write_be(0, 4)
+  var dial_fid = 0
+  match sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, syn_ok.freeze()))[0] {
+    TcpDial(fid, dip, dp) => {
+      dial_fid = fid
+      expect(dip == ext_ip)
+      expect(dp == 443)
+    }
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) => expect(false)
+  }
+  match sw.on_tcp_connected(dial_fid) {
+    Some(sa) => expect(sa[14 + 20 + 13] == 0x12) // SYN+ACK
+    None => expect(false)
+  }
+  let rx_frames = sw.on_tcp_data(dial_fid, "HTTP/1.1 200 OK\r\n".bytes())
+  expect(rx_frames.len() == 1)
+  expect(rx_frames[0][14 + 20 + 13] == 0x18) // PSH+ACK
+  match sw.on_tcp_eof(dial_fid) {
+    Some(fin) => expect(fin[14 + 20 + 13] == 0x11) // FIN+ACK
+    None => expect(false)
+  }
+}

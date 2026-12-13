@@ -9,6 +9,7 @@ use github.com/xo-lang/visor/tpm
 use github.com/xo-lang/visor/ui
 use github.com/xo-lang/visor/virtio
 use github.com/xo-lang/visor/usb
+use github.com/xo-lang/visor/net as vnet
 
 struct HvGuestMem {}
 
@@ -106,6 +107,9 @@ pub struct UefiConfig {
   pub share_dir: Str = ""
   pub share_tag: Str = "visor"
   pub share_ro: Bool = false
+  pub net_mode: Str = "nat"
+  pub net_allow: List[Str] = []
+  pub net_deny: List[Str] = []
 }
 
 pub enum VmErr {
@@ -163,6 +167,8 @@ struct MachineBus {
   vsock_irq_high: Bool
   fs: virtio.VirtioFs
   fs_irq_high: Bool
+  net_dev: virtio.VirtioNet
+  net_irq_high: Bool
   xhci: usb.XhciController
   xhci_irq_high: Bool
   online_mask: UInt64
@@ -188,6 +194,8 @@ struct MachineDeps {
   has_gpu: Bool
   has_fs: Bool
   fs_backend: virtio.FsBackend
+  has_net: Bool
+  nat: vnet.HostNat
 }
 
 struct StepOutcome {
@@ -218,7 +226,7 @@ fn process_mmio_write(
   size: Int,
   wval: UInt64,
   pc: UInt64,
-) -> (Bool, Bytes) uses (ffi, fs, clock, stdio) {
+) -> (Bool, Bytes) uses (ffi, fs, clock, stdio, sync, net) {
   let bcfg = deps.bcfg
   if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
     st.uart.write(pa - bcfg.uart_base, UInt32(wval & 0xffffffff))
@@ -344,6 +352,21 @@ fn process_mmio_write(
           if lvl != st.fs_irq_high {
             st.fs_irq_high = lvl
             hv.gic_set_spi(board.pcie_slot_irq(st.fs.pci_slot), lvl).ignore_err("fs irq")
+          }
+        } else if deps.has_net && hit.slot == st.net_dev.pci_slot && hit.bar_idx == 0 {
+          let tx_frames = st.net_dev.mmio_write(hit.offset, wval, deps.gmem)
+          for tf in tx_frames {
+            deps.nat.handle_tx(tf)
+          }
+          let rx_frames = deps.nat.drain_rx()
+          for rf in rx_frames {
+            st.net_dev.enqueue_rx(rf)
+          }
+          let _ = st.net_dev.flush_rx(deps.gmem)
+          let lvl = st.net_dev.transport.irq_level()
+          if lvl != st.net_irq_high {
+            st.net_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), lvl).ignore_err("net irq")
           }
         } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
           st.xhci.mmio_write(hit.offset, size, wval, deps.gmem)
@@ -480,6 +503,15 @@ fn process_mmio_read(
           }
           return rval
         }
+        if deps.has_net && hit.slot == st.net_dev.pci_slot && hit.bar_idx == 0 {
+          let rval = st.net_dev.mmio_read(hit.offset, size)
+          let lvl = st.net_dev.transport.irq_level()
+          if lvl != st.net_irq_high {
+            st.net_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), lvl).ignore_err("net irq")
+          }
+          return rval
+        }
         if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
           let rval = st.xhci.mmio_read(hit.offset, size)
           let lvl = st.xhci.irq_level()
@@ -511,7 +543,7 @@ fn handle_vcpu_exit(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   os: Os,
-) -> StepOutcome uses (ffi, fs, clock, stdio, sync) {
+) -> StepOutcome uses (ffi, fs, clock, stdio, sync, net) {
   if ex.reason == hv.EXIT_CANCELED {
     return StepOutcome{keep_running: true, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: false, err_msg: ""}
   }
@@ -669,7 +701,7 @@ fn destroy_cpus(cpus: List[hv.Vcpu]) uses ffi {
 
 // Boots an EDK2 ARM64 UEFI image with 1..N pinned SMP vCPUs, ACPI 2.0 tables,
 // VirtIO-PCI devices, vTPM 2.0 CRB, and optional interactive Metal NSWindow UI.
-pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync) {
+pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
   let ncpus = if ucfg.num_vcpus > 0 { ucfg.num_vcpus } else { 1 }
   var bcfg = board.default_board_config(ucfg.ram_mb)
   bcfg.num_vcpus = ncpus
@@ -815,6 +847,20 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     os.stdio.eprintln("visor: attached virtio-fs at PCI 00:08.0 (${ucfg.share_dir}, tag=${share_tag}, ${mode_lbl})")
   }
 
+  let has_net = ucfg.net_mode != "none"
+  let net_dev = virtio.virtio_net_new(10, vnet.default_guest_mac(), has_net)
+  let nat_policy = vnet.NatPolicy{
+    enabled: has_net,
+    allow_hosts: ucfg.net_allow,
+    deny_hosts: ucfg.net_deny,
+  }
+  let nat_router = vnet.host_nat_new(nat_policy, os.net, os.tasks)
+  defer { nat_router.close() }
+  if has_net {
+    pcie.add_virtio_pci(10, virtio.VIRTIO_ID_NET, 0x020000)
+    os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) at PCI 00:0A.0")
+  }
+
   var cpus: List[hv.Vcpu] = []
   defer { destroy_cpus(cpus) }
   var start_chs: List[Chan[(UInt64, UInt64)]] = []
@@ -851,6 +897,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     tablet: tablet,
     vsock: vsock,
     fs: fs_dev,
+    net_dev: net_dev,
     xhci: xhci,
     uart_irq_high: false,
     blk_irq_high: false,
@@ -861,6 +908,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     tablet_irq_high: false,
     vsock_irq_high: false,
     fs_irq_high: false,
+    net_irq_high: false,
     xhci_irq_high: false,
     online_mask: 1,
     stop_reason: "",
@@ -884,6 +932,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     has_gpu: has_gpu,
     has_fs: has_fs,
     fs_backend: fs_backend,
+    has_net: has_net,
+    nat: nat_router,
   }
   let stopped = Atomic.new(false)
   let gpu_dirty = Atomic.new(false)
@@ -893,7 +943,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   for id in 0..ncpus {
     let cpu_handle = cpus[id]
     let sch = start_chs[id]
-    let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync) {
+    let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync, net) {
       if id > 0 {
         match sch.recv() {
           Some((entry, ctx)) => {
@@ -1030,6 +1080,22 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
     }
 
+    if has_net {
+      let rx_frames = nat_router.drain_rx()
+      if rx_frames.len() > 0 {
+        bus_mu.with(fn(var st) {
+          for rf in rx_frames { st.net_dev.enqueue_rx(rf) }
+          if st.net_dev.flush_rx(deps.gmem) {
+            let nlvl = st.net_dev.transport.irq_level()
+            if nlvl != st.net_irq_high {
+              st.net_irq_high = nlvl
+              hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), nlvl).ignore_err("net irq")
+            }
+          }
+        })
+      }
+    }
+
     if ucfg.timeout_ms > 0 {
       let elapsed = os.clock.now().unix_millis() - start_ms
       if elapsed >= ucfg.timeout_ms {
@@ -1056,8 +1122,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   for t in tasks { t.await }
 
-  let (exits, stop_reason, flush_cnt, scan_id, snap_rgba, xhci_cmds, xhci_xfers) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba(), st.xhci.cmd_count, st.xhci.transfer_count)
+  let (exits, stop_reason, flush_cnt, scan_id, snap_rgba, xhci_cmds, xhci_xfers, net_tx, net_rx) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba(), st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets)
   })
   if stop_reason != "" {
     os.stdio.eprintln("\nvisor: stopped (${stop_reason}) after ${exits} exits")
@@ -1066,7 +1132,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     return Err(VmErr.Guest(msg: first_err))
   }
   if ucfg.trace_mmio {
-    os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}")
+    os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}, net tx=${net_tx}, rx=${net_rx}")
   }
   if has_gpu {
     os.stdio.eprintln("visor: virtio-gpu flushes=${flush_cnt}, scanout_res=${scan_id}")

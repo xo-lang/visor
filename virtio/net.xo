@@ -1,0 +1,223 @@
+// Modern VirtIO-NET device (VirtIO 1.0, Device ID 1) in pure Xo.
+// Uses standard 12-byte virtio_net_hdr_v1 framing (no offloads/mrg_rxbuf) so both
+// EDK2 VirtioNetDxe and Windows virtio-win netkvm.sys operate out of the box.
+
+pub const VIRTIO_NET_F_MAC: UInt64 = UInt64(1) << 5
+pub const VIRTIO_NET_F_STATUS: UInt64 = UInt64(1) << 16
+
+const VIRTIO_NET_S_LINK_UP: UInt16 = 1
+const VIRTIO_NET_HDR_LEN: Int = 12
+const NET_Q_RX: Int = 0
+const NET_Q_TX: Int = 1
+const MAX_RX_PENDING: Int = 256
+
+pub fn default_guest_mac() -> Bytes {
+  var b = BytesBuilder.with_capacity(6)
+  b.write_byte(0x52)
+  b.write_byte(0x54)
+  b.write_byte(0x00)
+  b.write_byte(0x12)
+  b.write_byte(0x34)
+  b.write_byte(0x56)
+  b.freeze()
+}
+
+pub struct VirtioNet {
+  pub pci_slot: Int
+  pub transport: VirtioTransport
+  pub mac: Bytes
+  pub link_up: Bool
+  rx_pending: List[Bytes]
+  rx_head: Int
+  pub tx_packets: Int
+  pub rx_packets: Int
+}
+
+pub fn virtio_net_new(pci_slot: Int, mac: Bytes, link_up: Bool) -> VirtioNet {
+  let features = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1
+  VirtioNet{
+    pci_slot: pci_slot,
+    transport: transport_new(features, 2, 256),
+    mac: mac,
+    link_up: link_up,
+    rx_pending: [],
+    rx_head: 0,
+    tx_packets: 0,
+    rx_packets: 0,
+  }
+}
+
+fn (n: VirtioNet) read_config_u8(off: Int) -> UInt8 {
+  if off >= 0 && off < 6 && off < n.mac.len() {
+    return n.mac[off]
+  }
+  if off == 6 {
+    return if n.link_up { UInt8(VIRTIO_NET_S_LINK_UP & 0xff) } else { 0 }
+  }
+  if off == 7 {
+    return 0
+  }
+  if off == 8 { return 1 } // max_virtqueue_pairs low
+  if off == 9 { return 0 } // max_virtqueue_pairs high
+  0
+}
+
+pub fn (var n: VirtioNet) mmio_read(bar_off: UInt64, size: Int) -> UInt64 {
+  if bar_off >= 0x3000 {
+    let base = Int(bar_off - 0x3000)
+    var out: UInt64 = 0
+    for i in 0..size {
+      out = out | (UInt64(n.read_config_u8(base + i)) << UInt64(i * 8))
+    }
+    return out
+  }
+  n.transport.read_common_or_isr(bar_off)
+}
+
+fn read_tx_chain(q: VirtQueue, mem: GuestMem, head: UInt16) -> Bytes uses ffi {
+  var b = BytesBuilder.with_capacity(1536)
+  var cur = head
+  var guard = 0
+  while guard < 64 {
+    guard = guard + 1
+    let d = q.read_desc(mem, cur)
+    if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+      let chunk_len = Int(d.len).min(65536)
+      b.write(mem.read_bytes(d.addr, chunk_len))
+    }
+    if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+    cur = d.next
+  }
+  b.freeze()
+}
+
+fn write_rx_chain(q: VirtQueue, mem: GuestMem, head: UInt16, pkt: Bytes) -> Int uses ffi {
+  var written = 0
+  var cur = head
+  var guard = 0
+  while guard < 64 && written < pkt.len() {
+    guard = guard + 1
+    let d = q.read_desc(mem, cur)
+    if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
+      let avail = Int(d.len)
+      let rem = pkt.len() - written
+      let chunk = if rem < avail { rem } else { avail }
+      if chunk > 0 {
+        let _ = mem.write_bytes(d.addr, pkt[written..(written + chunk)].clone())
+        written = written + chunk
+      }
+    }
+    if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+    cur = d.next
+  }
+  written
+}
+
+fn make_rx_packet(frame: Bytes) -> Bytes {
+  var b = BytesBuilder.with_capacity(VIRTIO_NET_HDR_LEN + frame.len())
+  // virtio_net_hdr_v1: 10 zero bytes + num_buffers = 1 (LE16)
+  for _ in 0..10 { b.write_byte(0) }
+  b.write_le(1, 2)
+  b.write(frame)
+  b.freeze()
+}
+
+pub fn (var n: VirtioNet) enqueue_rx(frame: Bytes) {
+  if !n.link_up || frame.len() < 14 { return }
+  let active = n.rx_pending.len() - n.rx_head
+  if active >= MAX_RX_PENDING {
+    // Drop oldest queued packet to keep RX buffer bounded under heavy load.
+    n.rx_head = n.rx_head + 1
+  }
+  n.rx_pending.push(frame)
+}
+
+pub fn (var n: VirtioNet) flush_rx(mem: GuestMem) -> Bool uses ffi {
+  if !n.link_up || (n.transport.status & 4) == 0 { return false }
+  if n.transport.queues.len() <= NET_Q_RX || !n.transport.queues[NET_Q_RX].ready { return false }
+  if n.rx_head >= n.rx_pending.len() {
+    if n.rx_pending.len() > 0 {
+      n.rx_pending = []
+      n.rx_head = 0
+    }
+    return false
+  }
+
+  var q = n.transport.queues[NET_Q_RX]
+  var delivered = false
+  while n.rx_head < n.rx_pending.len() {
+    let avail = q.pop_avail(mem)
+    match avail {
+      Some(head) => {
+        let pkt = make_rx_packet(n.rx_pending[n.rx_head])
+        let written = write_rx_chain(q, mem, head, pkt)
+        q.push_used(mem, head, UInt32(written))
+        n.rx_head = n.rx_head + 1
+        n.rx_packets = n.rx_packets + 1
+        delivered = true
+      }
+      None => break
+    }
+  }
+  n.transport.queues[NET_Q_RX] = q
+  if n.rx_head >= n.rx_pending.len() {
+    n.rx_pending = []
+    n.rx_head = 0
+  }
+  if delivered {
+    n.transport.raise_irq()
+  }
+  delivered
+}
+
+fn (var n: VirtioNet) process_txq(mem: GuestMem) -> List[Bytes] uses ffi {
+  var frames: List[Bytes] = []
+  if n.transport.queues.len() <= NET_Q_TX || !n.transport.queues[NET_Q_TX].ready {
+    return frames
+  }
+  var q = n.transport.queues[NET_Q_TX]
+  var processed = false
+  var guard = 0
+  while guard < 256 {
+    guard = guard + 1
+    let avail = q.pop_avail(mem)
+    match avail {
+      Some(head) => {
+        processed = true
+        let raw = read_tx_chain(q, mem, head)
+        if n.link_up && raw.len() >= VIRTIO_NET_HDR_LEN + 14 {
+          frames.push(raw[VIRTIO_NET_HDR_LEN..raw.len()].clone())
+          n.tx_packets = n.tx_packets + 1
+        }
+        q.push_used(mem, head, 0)
+      }
+      None => break
+    }
+  }
+  n.transport.queues[NET_Q_TX] = q
+  if processed {
+    n.transport.raise_irq()
+  }
+  frames
+}
+
+pub fn (var n: VirtioNet) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem) -> List[Bytes] uses ffi {
+  let notified = n.transport.write_common_or_notify(bar_off, val)
+  match notified {
+    Some(q_idx) => {
+      if q_idx == NET_Q_TX {
+        return n.process_txq(mem)
+      }
+      if q_idx == NET_Q_RX {
+        let _ = n.flush_rx(mem)
+      }
+    }
+    None => {
+      // Check DRIVER_OK writes (common status @ offset 0x14) to flush early RX frames.
+      if bar_off == 0x14 && (n.transport.status & 4) != 0 {
+        let _ = n.flush_rx(mem)
+      }
+    }
+  }
+  []
+}

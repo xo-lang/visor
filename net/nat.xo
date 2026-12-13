@@ -1,0 +1,1075 @@
+// Pure-Xo user-space virtual router and NAT stack (SLiRP-style 10.0.2.0/24).
+// Zero privileged entitlements or vmnet.framework required:
+// - Pure Sans-I/O protocol core (`NatSwitch`) handles Ethernet, ARP, IPv4, ICMP, DHCP, DNS, UDP, TCP.
+// - Async host I/O driver (`HostNat`) bridges DNS/UDP/TCP via Xo's capability-confined `Net`, `udp`, and `task.Group`.
+
+use std/udp
+use std/task
+
+pub const ETH_TYPE_IPV4: Int = 0x0800
+pub const ETH_TYPE_ARP: Int = 0x0806
+
+pub const IP_PROTO_ICMP: Int = 1
+pub const IP_PROTO_TCP: Int = 6
+pub const IP_PROTO_UDP: Int = 17
+
+// 10.0.2.0/24 virtual LAN defaults matching QEMU SLiRP topology.
+pub const GW_IP: UInt32 = 0x0a000202
+pub const DNS_IP: UInt32 = 0x0a000203
+pub const GUEST_IP: UInt32 = 0x0a00020f
+pub const SUBNET_MASK: UInt32 = 0xffffff00
+
+pub fn default_gateway_mac() -> Bytes {
+  var b = BytesBuilder.with_capacity(6)
+  b.write_byte(0x52)
+  b.write_byte(0x54)
+  b.write_byte(0x00)
+  b.write_byte(0x12)
+  b.write_byte(0x34)
+  b.write_byte(0x02)
+  b.freeze()
+}
+
+pub fn default_guest_mac() -> Bytes {
+  var b = BytesBuilder.with_capacity(6)
+  b.write_byte(0x52)
+  b.write_byte(0x54)
+  b.write_byte(0x00)
+  b.write_byte(0x12)
+  b.write_byte(0x34)
+  b.write_byte(0x56)
+  b.freeze()
+}
+
+pub fn broadcast_mac() -> Bytes {
+  var b = BytesBuilder.with_capacity(6)
+  for _ in 0..6 { b.write_byte(0xff) }
+  b.freeze()
+}
+
+pub fn be16(b: Bytes, at: Int) -> Int {
+  (Int(b[at]) << 8) | Int(b[at + 1])
+}
+
+pub fn be32(b: Bytes, at: Int) -> UInt32 {
+  (UInt32(b[at]) << 24) | (UInt32(b[at + 1]) << 16) | (UInt32(b[at + 2]) << 8) | UInt32(b[at + 3])
+}
+
+pub fn ipv4_str(ip: UInt32) -> Str {
+  "${(ip >> 24) & 0xff}.${(ip >> 16) & 0xff}.${(ip >> 8) & 0xff}.${ip & 0xff}"
+}
+
+pub fn parse_ipv4(s: Str) -> UInt32? {
+  let parts = s.trim().split(".")
+  if parts.len() != 4 { return None }
+  var out: UInt32 = 0
+  for p in parts {
+    match Int.parse(p) {
+      Some(v) => {
+        if v < 0 || v > 255 { return None }
+        out = (out << 8) | UInt32(v)
+      }
+      None => return None
+    }
+  }
+  Some(out)
+}
+
+pub fn inet_checksum(data: Bytes, initial: Int = 0) -> Int {
+  var sum = initial
+  var i = 0
+  let n = data.len()
+  while i + 1 < n {
+    sum = sum + ((Int(data[i]) << 8) | Int(data[i + 1]))
+    i = i + 2
+  }
+  if i < n {
+    sum = sum + (Int(data[i]) << 8)
+  }
+  while (sum >> 16) != 0 {
+    sum = (sum & 0xffff) + (sum >> 16)
+  }
+  (sum ^ 0xffff) & 0xffff
+}
+
+pub fn l4_pseudo_checksum(src_ip: UInt32, dst_ip: UInt32, proto: Int, l4: Bytes) -> Int {
+  var init = Int((src_ip >> 16) & 0xffff) + Int(src_ip & 0xffff)
+  init = init + Int((dst_ip >> 16) & 0xffff) + Int(dst_ip & 0xffff)
+  init = init + proto + l4.len()
+  inet_checksum(l4, init)
+}
+
+// Host allow/deny policy: supports exact hostname/IP, "*.domain", and "a.b.c.d/prefix" CIDRs.
+pub struct NatPolicy {
+  pub enabled: Bool
+  pub allow_hosts: List[Str]
+  pub deny_hosts: List[Str]
+}
+
+pub fn default_nat_policy(enabled: Bool = true) -> NatPolicy {
+  NatPolicy{enabled: enabled, allow_hosts: [], deny_hosts: []}
+}
+
+fn u32_wrap_add(a: UInt32, b: Int) -> UInt32 {
+  UInt32((UInt64(a) + UInt64(b)) & 0xffffffff)
+}
+
+fn cidr_matches(cidr: Str, ip: UInt32) -> Bool {
+  let slash = cidr.split("/")
+  if slash.len() != 2 { return false }
+  let net = match parse_ipv4(slash[0]) {
+    Some(v) => v
+    None => return false
+  }
+  let bits = match Int.parse(slash[1]) {
+    Some(b) => b
+    None => return false
+  }
+  if bits < 0 || bits > 32 { return false }
+  if bits == 0 { return true }
+  let shift = UInt64(32 - bits)
+  let mask = UInt32((UInt64(0xffffffff) << shift) & 0xffffffff)
+  (ip & mask) == (net & mask)
+}
+
+fn host_matches(pattern: Str, target: Str) -> Bool {
+  let pat = pattern.trim().to_lower()
+  let host = target.trim().to_lower()
+  if pat == "" || host == "" { return false }
+  if pat == host { return true }
+  if pat.starts_with("*.") {
+    let suffix = pat[1..pat.len()] // ".domain"
+    let bare = pat[2..pat.len()]   // "domain"
+    if host == bare || host.ends_with(suffix) { return true }
+  }
+  match parse_ipv4(host) {
+    Some(ip) => {
+      if cidr_matches(pat, ip) { return true }
+    }
+    None => {}
+  }
+  false
+}
+
+pub fn (p: NatPolicy) permits_host(host: Str) -> Bool {
+  if !p.enabled { return false }
+  for d in p.deny_hosts {
+    if host_matches(d, host) { return false }
+  }
+  if p.allow_hosts.len() > 0 {
+    for a in p.allow_hosts {
+      if host_matches(a, host) { return true }
+    }
+    return false
+  }
+  true
+}
+
+pub fn (p: NatPolicy) permits_ip(ip: UInt32) -> Bool {
+  p.permits_host(ipv4_str(ip))
+}
+
+pub enum NatAction {
+  SendRx(frame: Bytes)
+  DnsQuery(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt32, src_port: Int, dst_ip: UInt32)
+  UdpSend(guest_port: Int, dst_ip: UInt32, dst_port: Int, payload: Bytes)
+  TcpDial(flow_id: Int, dst_ip: UInt32, dst_port: Int)
+  TcpWrite(flow_id: Int, data: Bytes)
+  TcpCloseWrite(flow_id: Int)
+  TcpClose(flow_id: Int)
+}
+
+const TCP_SYN_SENT: Int = 1
+const TCP_ESTABLISHED: Int = 2
+const TCP_FIN_WAIT: Int = 3
+
+struct TcpFlow {
+  id: Int
+  key: Str
+  src_ip: UInt32
+  dst_ip: UInt32
+  src_port: Int
+  dst_port: Int
+  guest_mac: Bytes
+  state: Int
+  guest_next_seq: UInt32
+  host_seq: UInt32
+  host_fin_sent: Bool
+}
+
+pub struct NatSwitch {
+  pub policy: NatPolicy
+  pub gw_mac: Bytes
+  pub guest_mac: Bytes
+  next_ip_id: Int
+  next_flow_id: Int
+  tcp_flows: Map[Int, TcpFlow]
+  tcp_by_key: Map[Str, Int]
+}
+
+pub fn nat_switch_new(policy: NatPolicy, guest_mac: Bytes = default_guest_mac()) -> NatSwitch {
+  NatSwitch{
+    policy: policy,
+    gw_mac: default_gateway_mac(),
+    guest_mac: guest_mac,
+    next_ip_id: 1,
+    next_flow_id: 1,
+    tcp_flows: {},
+    tcp_by_key: {},
+  }
+}
+
+fn wrap_eth(dst_mac: Bytes, src_mac: Bytes, eth_type: Int, payload: Bytes) -> Bytes {
+  var b = BytesBuilder.with_capacity(14 + payload.len())
+  b.write(dst_mac)
+  b.write(src_mac)
+  b.write_be(eth_type, 2)
+  b.write(payload)
+  b.freeze()
+}
+
+fn (var n: NatSwitch) wrap_ipv4(dst_mac: Bytes, src_ip: UInt32, dst_ip: UInt32, proto: Int, l4: Bytes) -> Bytes {
+  let ip_id = n.next_ip_id
+  n.next_ip_id = (n.next_ip_id + 1) & 0xffff
+  let tot_len = 20 + l4.len()
+
+  var hdr = BytesBuilder.with_capacity(20)
+  hdr.write_byte(0x45) // IPv4, IHL=5 (20B)
+  hdr.write_byte(0x00)
+  hdr.write_be(tot_len, 2)
+  hdr.write_be(ip_id, 2)
+  hdr.write_be(0x4000, 2) // Don't Fragment
+  hdr.write_byte(64)      // TTL
+  hdr.write_byte(UInt8(proto))
+  hdr.write_be(0, 2)      // checksum placeholder
+  hdr.write_be(Int(src_ip), 4)
+  hdr.write_be(Int(dst_ip), 4)
+  let csum = inet_checksum(hdr.freeze())
+
+  var pkt = BytesBuilder.with_capacity(14 + tot_len)
+  pkt.write(dst_mac)
+  pkt.write(n.gw_mac)
+  pkt.write_be(ETH_TYPE_IPV4, 2)
+  pkt.write_byte(0x45)
+  pkt.write_byte(0x00)
+  pkt.write_be(tot_len, 2)
+  pkt.write_be(ip_id, 2)
+  pkt.write_be(0x4000, 2)
+  pkt.write_byte(64)
+  pkt.write_byte(UInt8(proto))
+  pkt.write_be(csum, 2)
+  pkt.write_be(Int(src_ip), 4)
+  pkt.write_be(Int(dst_ip), 4)
+  pkt.write(l4)
+  pkt.freeze()
+}
+
+fn build_udp_segment(src_ip: UInt32, dst_ip: UInt32, src_port: Int, dst_port: Int, payload: Bytes) -> Bytes {
+  let udp_len = 8 + payload.len()
+  var b = BytesBuilder.with_capacity(udp_len)
+  b.write_be(src_port, 2)
+  b.write_be(dst_port, 2)
+  b.write_be(udp_len, 2)
+  b.write_be(0, 2)
+  b.write(payload)
+  let raw = b.freeze()
+  let csum = l4_pseudo_checksum(src_ip, dst_ip, IP_PROTO_UDP, raw)
+  var bb = raw.into_builder()
+  bb.put_be(6, if csum == 0 { 0xffff } else { csum }, 2)
+  bb.freeze()
+}
+
+fn build_tcp_segment(src_ip: UInt32, dst_ip: UInt32, src_port: Int, dst_port: Int, seq: UInt32, ack: UInt32, flags: Int, mss_opt: Bool, payload: Bytes) -> Bytes {
+  let hdr_len = if mss_opt { 24 } else { 20 }
+  let data_off = (hdr_len / 4) << 4
+  var b = BytesBuilder.with_capacity(hdr_len + payload.len())
+  b.write_be(src_port, 2)
+  b.write_be(dst_port, 2)
+  b.write_be(Int(seq), 4)
+  b.write_be(Int(ack), 4)
+  b.write_byte(UInt8(data_off))
+  b.write_byte(UInt8(flags))
+  b.write_be(65535, 2) // Window
+  b.write_be(0, 2)     // Checksum placeholder
+  b.write_be(0, 2)     // Urgent pointer
+  if mss_opt {
+    // Option: MSS = 1460 bytes
+    b.write_byte(2)
+    b.write_byte(4)
+    b.write_be(1460, 2)
+  }
+  b.write(payload)
+  let raw = b.freeze()
+  let csum = l4_pseudo_checksum(src_ip, dst_ip, IP_PROTO_TCP, raw)
+  var bb = raw.into_builder()
+  bb.put_be(16, csum, 2)
+  bb.freeze()
+}
+
+fn handle_arp(n: NatSwitch, frame: Bytes) -> Bytes? {
+  if frame.len() < 42 { return None }
+  let oper = be16(frame, 20)
+  if oper != 1 { return None } // only ARP Request
+  let sha = frame[22..28].clone()
+  let spa = be32(frame, 28)
+  let tpa = be32(frame, 38)
+  if tpa != GW_IP && tpa != DNS_IP { return None }
+
+  var arp = BytesBuilder.with_capacity(28)
+  arp.write_be(1, 2)      // Ethernet
+  arp.write_be(0x0800, 2) // IPv4
+  arp.write_byte(6)       // HLEN
+  arp.write_byte(4)       // PLEN
+  arp.write_be(2, 2)      // ARP Reply
+  arp.write(n.gw_mac)     // SHA
+  arp.write_be(Int(tpa), 4)
+  arp.write(sha)          // THA
+  arp.write_be(Int(spa), 4)
+  Some(wrap_eth(sha, n.gw_mac, ETH_TYPE_ARP, arp.freeze()))
+}
+
+fn (var n: NatSwitch) handle_icmp(src_mac: Bytes, src_ip: UInt32, dst_ip: UInt32, payload: Bytes) -> Bytes? {
+  if payload.len() < 8 { return None }
+  if payload[0] != 8 || payload[1] != 0 { return None } // Echo Request only
+  if dst_ip != GW_IP && dst_ip != DNS_IP { return None }
+
+  var bb = payload.into_builder()
+  bb.put_be(0, 0, 1) // Type = 0 (Echo Reply)
+  bb.put_be(2, 0, 2) // Clear checksum
+  let tmp = bb.freeze()
+  let csum = inet_checksum(tmp)
+  var bb2 = tmp.into_builder()
+  bb2.put_be(2, csum, 2)
+  Some(n.wrap_ipv4(src_mac, dst_ip, src_ip, IP_PROTO_ICMP, bb2.freeze()))
+}
+
+fn parse_dhcp_msg_type(bootp: Bytes) -> Int {
+  // Magic cookie 63.82.53.63 @ offset 236
+  if bootp.len() < 240 { return 0 }
+  if bootp[236] != 0x63 || bootp[237] != 0x82 || bootp[238] != 0x53 || bootp[239] != 0x63 {
+    return 0
+  }
+  var i = 240
+  while i < bootp.len() {
+    let opt = Int(bootp[i])
+    if opt == 255 { break }
+    if opt == 0 {
+      i = i + 1
+      continue
+    }
+    if i + 1 >= bootp.len() { break }
+    let olen = Int(bootp[i + 1])
+    if opt == 53 && olen >= 1 && i + 2 < bootp.len() {
+      return Int(bootp[i + 2])
+    }
+    i = i + 2 + olen
+  }
+  0
+}
+
+fn (var n: NatSwitch) handle_dhcp(src_mac: Bytes, bootp: Bytes) -> Bytes? {
+  if bootp.len() < 240 || bootp[0] != 1 { return None } // BOOTREQUEST only
+  let msg_type = parse_dhcp_msg_type(bootp)
+  let reply_type = match msg_type {
+    1 => 2 // DISCOVER -> OFFER
+    3 => 5 // REQUEST -> ACK
+    _ => return None
+  }
+
+  let flags = be16(bootp, 10)
+  var b = BytesBuilder.with_capacity(300)
+  b.write_byte(2) // BOOTREPLY
+  b.write_byte(1) // Ethernet
+  b.write_byte(6) // HLEN
+  b.write_byte(0) // HOPS
+  b.write(bootp[4..8].clone())  // XID
+  b.write_be(0, 2)              // SECS
+  b.write_be(flags, 2)          // FLAGS
+  b.write_be(0, 4)              // CIADDR
+  b.write_be(Int(GUEST_IP), 4)  // YIADDR = 10.0.2.15
+  b.write_be(Int(GW_IP), 4)     // SIADDR = 10.0.2.2
+  b.write_be(0, 4)              // GIADDR
+  b.write(bootp[28..44].clone()) // CHADDR (16 bytes)
+  for _ in 0..192 { b.write_byte(0) } // SNAME + FILE
+  // DHCP Magic Cookie
+  b.write_byte(0x63)
+  b.write_byte(0x82)
+  b.write_byte(0x53)
+  b.write_byte(0x63)
+  // Opt 53: DHCP Message Type
+  b.write_byte(53)
+  b.write_byte(1)
+  b.write_byte(UInt8(reply_type))
+  // Opt 54: Server Identifier
+  b.write_byte(54)
+  b.write_byte(4)
+  b.write_be(Int(GW_IP), 4)
+  // Opt 51: IP Address Lease Time (86400s)
+  b.write_byte(51)
+  b.write_byte(4)
+  b.write_be(86400, 4)
+  // Opt 1: Subnet Mask
+  b.write_byte(1)
+  b.write_byte(4)
+  b.write_be(Int(SUBNET_MASK), 4)
+  // Opt 3: Router
+  b.write_byte(3)
+  b.write_byte(4)
+  b.write_be(Int(GW_IP), 4)
+  // Opt 6: DNS Server
+  b.write_byte(6)
+  b.write_byte(4)
+  b.write_be(Int(DNS_IP), 4)
+  // Opt 255: End
+  b.write_byte(255)
+  while b.len() < 300 { b.write_byte(0) }
+
+  let is_bcast = (flags & 0x8000) != 0
+  let dst_mac = if is_bcast { broadcast_mac() } else { src_mac }
+  let dst_ip = if is_bcast { UInt32(0xffffffff) } else { GUEST_IP }
+  let udp_pkt = build_udp_segment(GW_IP, dst_ip, 67, 68, b.freeze())
+  Some(n.wrap_ipv4(dst_mac, GW_IP, dst_ip, IP_PROTO_UDP, udp_pkt))
+}
+
+struct DnsQuestion {
+  qname: Str
+  qtype: Int
+  end_off: Int
+}
+
+fn parse_dns_question(pkt: Bytes) -> DnsQuestion? {
+  if pkt.len() < 13 || be16(pkt, 4) < 1 { return None }
+  var i = 12
+  var name = ""
+  var guard = 0
+  while i < pkt.len() && guard < 128 {
+    guard = guard + 1
+    let lbl = Int(pkt[i])
+    if lbl == 0 {
+      i = i + 1
+      break
+    }
+    if (lbl & 0xc0) != 0 { return None } // malformed compressed query
+    i = i + 1
+    if i + lbl > pkt.len() { return None }
+    let seg = pkt[i..(i + lbl)].clone().to_str_lossy()
+    if name != "" { name = "${name}.${seg}" } else { name = seg }
+    i = i + lbl
+  }
+  if i + 4 > pkt.len() { return None }
+  let qtype = be16(pkt, i)
+  Some(DnsQuestion{qname: name, qtype: qtype, end_off: i + 4})
+}
+
+pub fn (var n: NatSwitch) build_dns_a_reply(query_pkt: Bytes, src_ip: UInt32, src_port: Int, dns_ip: UInt32, answer_ip: UInt32?) -> Bytes {
+  let q_end = match parse_dns_question(query_pkt) {
+    Some(q) => q.end_off
+    None => query_pkt.len()
+  }
+  var b = BytesBuilder.with_capacity(q_end + 32)
+  b.write(query_pkt[0..2].clone()) // ID
+  let req_flags = be16(query_pkt, 2)
+  let rd = req_flags & 0x0100
+  let rcode = match answer_ip {
+    Some(_) => 0
+    None => 3 // NXDOMAIN
+  }
+  b.write_be(0x8180 | rd | rcode, 2) // QR=1, RA=1
+  b.write(query_pkt[4..6].clone())   // QDCOUNT
+  b.write_be(match answer_ip {
+    Some(_) => 1
+    None => 0
+  }, 2) // ANCOUNT
+  b.write_be(0, 2) // NSCOUNT
+  b.write_be(0, 2) // ARCOUNT
+  if q_end > 12 {
+    b.write(query_pkt[12..q_end].clone())
+  }
+  match answer_ip {
+    Some(ip) => {
+      b.write_be(0xc00c, 2) // Name pointer to offset 12
+      b.write_be(1, 2)      // TYPE A
+      b.write_be(1, 2)      // CLASS IN
+      b.write_be(60, 4)     // TTL 60s
+      b.write_be(4, 2)      // RDLENGTH 4
+      b.write_be(Int(ip), 4)
+    }
+    None => {}
+  }
+  let udp_pkt = build_udp_segment(dns_ip, src_ip, 53, src_port, b.freeze())
+  n.wrap_ipv4(n.guest_mac, dns_ip, src_ip, IP_PROTO_UDP, udp_pkt)
+}
+
+pub fn (var n: NatSwitch) build_dns_empty_reply(query_pkt: Bytes, src_ip: UInt32, src_port: Int, dns_ip: UInt32, rcode: Int) -> Bytes {
+  let q_end = match parse_dns_question(query_pkt) {
+    Some(q) => q.end_off
+    None => query_pkt.len()
+  }
+  var b = BytesBuilder.with_capacity(q_end)
+  b.write(query_pkt[0..2].clone())
+  let rd = if query_pkt.len() >= 4 { be16(query_pkt, 2) & 0x0100 } else { 0 }
+  b.write_be(0x8180 | rd | (rcode & 0x0f), 2)
+  b.write(query_pkt[4..6].clone())
+  b.write_be(0, 2)
+  b.write_be(0, 2)
+  b.write_be(0, 2)
+  if q_end > 12 {
+    b.write(query_pkt[12..q_end].clone())
+  }
+  let udp_pkt = build_udp_segment(dns_ip, src_ip, 53, src_port, b.freeze())
+  n.wrap_ipv4(n.guest_mac, dns_ip, src_ip, IP_PROTO_UDP, udp_pkt)
+}
+
+fn (var n: NatSwitch) handle_udp(src_mac: Bytes, src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> List[NatAction] {
+  var actions: List[NatAction] = []
+  if seg.len() < 8 { return actions }
+  let sport = be16(seg, 0)
+  let dport = be16(seg, 2)
+  let ulen = be16(seg, 4)
+  if ulen < 8 || ulen > seg.len() { return actions }
+  let payload = seg[8..ulen].clone()
+
+  if dport == 67 && sport == 68 {
+    match n.handle_dhcp(src_mac, payload) {
+      Some(pkt) => actions.push(NatAction.SendRx(frame: pkt))
+      None => {}
+    }
+    return actions
+  }
+
+  if dport == 53 && (dst_ip == DNS_IP || dst_ip == GW_IP) {
+    match parse_dns_question(payload) {
+      Some(q) => {
+        if q.qtype == 28 {
+          // AAAA: return empty NOERROR cleanly so IPv4-only NAT avoids v6 lookup stalls.
+          actions.push(NatAction.SendRx(frame: n.build_dns_empty_reply(payload, src_ip, sport, dst_ip, 0)))
+          return actions
+        }
+        let lower = q.qname.to_lower()
+        if lower == "visor.local" || lower == "gateway.visor.local" {
+          actions.push(NatAction.SendRx(frame: n.build_dns_a_reply(payload, src_ip, sport, dst_ip, Some(GW_IP))))
+          return actions
+        }
+        if lower == "localhost" {
+          actions.push(NatAction.SendRx(frame: n.build_dns_a_reply(payload, src_ip, sport, dst_ip, Some(0x7f000001))))
+          return actions
+        }
+        if !n.policy.permits_host(q.qname) {
+          actions.push(NatAction.SendRx(frame: n.build_dns_empty_reply(payload, src_ip, sport, dst_ip, 5))) // REFUSED
+          return actions
+        }
+        actions.push(NatAction.DnsQuery(
+          query_pkt: payload,
+          qname: q.qname,
+          qtype: q.qtype,
+          src_ip: src_ip,
+          src_port: sport,
+          dst_ip: dst_ip,
+        ))
+      }
+      None => {}
+    }
+    return actions
+  }
+
+  // Forward outbound external UDP flows (skip local subnet broadcasts/multicast).
+  if dst_ip == 0xffffffff || (dst_ip & 0xf0000000) == 0xe0000000 || (dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) {
+    return actions
+  }
+  if n.policy.permits_ip(dst_ip) {
+    actions.push(NatAction.UdpSend(guest_port: sport, dst_ip: dst_ip, dst_port: dport, payload: payload))
+  }
+  actions
+}
+
+fn tcp_flow_key(src_ip: UInt32, sport: Int, dst_ip: UInt32, dport: Int) -> Str {
+  "${src_ip}:${sport}->${dst_ip}:${dport}"
+}
+
+fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> List[NatAction] {
+  var actions: List[NatAction] = []
+  if seg.len() < 20 { return actions }
+  let sport = be16(seg, 0)
+  let dport = be16(seg, 2)
+  let seq = be32(seg, 4)
+  let hdr_len = (Int(seg[12]) >> 4) * 4
+  if hdr_len < 20 || hdr_len > seg.len() { return actions }
+  let flags = Int(seg[13])
+  let is_syn = (flags & 0x02) != 0
+  let is_ack = (flags & 0x10) != 0
+  let is_fin = (flags & 0x01) != 0
+  let is_rst = (flags & 0x04) != 0
+  let payload = if seg.len() > hdr_len { seg[hdr_len..seg.len()].clone() } else { "".bytes() }
+
+  let key = tcp_flow_key(src_ip, sport, dst_ip, dport)
+
+  if is_syn && !is_ack {
+    // Close any stale flow with same 4-tuple first.
+    match n.tcp_by_key.get(key) {
+      Some(old_id) => {
+        n.tcp_by_key.remove(key)
+        n.tcp_flows.remove(old_id)
+        actions.push(NatAction.TcpClose(flow_id: old_id))
+      }
+      None => {}
+    }
+    if (dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) || !n.policy.permits_ip(dst_ip) {
+      let rst = build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, 1), 0x14, false, "".bytes())
+      actions.push(NatAction.SendRx(frame: n.wrap_ipv4(n.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rst)))
+      return actions
+    }
+    let fid = n.next_flow_id
+    n.next_flow_id = n.next_flow_id + 1
+    let isn = u32_wrap_add(UInt32(0x41000001), (fid & 0x7fff) * 0x10000)
+    let flow = TcpFlow{
+      id: fid,
+      key: key,
+      src_ip: src_ip,
+      dst_ip: dst_ip,
+      src_port: sport,
+      dst_port: dport,
+      guest_mac: n.guest_mac,
+      state: TCP_SYN_SENT,
+      guest_next_seq: u32_wrap_add(seq, 1),
+      host_seq: isn,
+      host_fin_sent: false,
+    }
+    n.tcp_flows[fid] = flow
+    n.tcp_by_key[key] = fid
+    actions.push(NatAction.TcpDial(flow_id: fid, dst_ip: dst_ip, dst_port: dport))
+    return actions
+  }
+
+  let fid = match n.tcp_by_key.get(key) {
+    Some(id) => id
+    None => {
+      if !is_rst {
+        let rst = build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, payload.len()), 0x14, false, "".bytes())
+        actions.push(NatAction.SendRx(frame: n.wrap_ipv4(n.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rst)))
+      }
+      return actions
+    }
+  }
+
+  var flow = match n.tcp_flows.get(fid) {
+    Some(f) => f
+    None => return actions
+  }
+
+  if is_rst {
+    n.tcp_by_key.remove(key)
+    n.tcp_flows.remove(fid)
+    actions.push(NatAction.TcpClose(flow_id: fid))
+    return actions
+  }
+
+  if flow.state == TCP_SYN_SENT { return actions }
+
+  var ack_needed = false
+  if payload.len() > 0 {
+    if seq == flow.guest_next_seq {
+      flow.guest_next_seq = u32_wrap_add(flow.guest_next_seq, payload.len())
+      actions.push(NatAction.TcpWrite(flow_id: fid, data: payload))
+      ack_needed = true
+    } else {
+      // Out-of-order or retransmit: reply with cumulative ACK.
+      ack_needed = true
+    }
+  }
+
+  if is_fin {
+    if u32_wrap_add(seq, payload.len()) == flow.guest_next_seq {
+      flow.guest_next_seq = u32_wrap_add(flow.guest_next_seq, 1)
+      flow.state = TCP_FIN_WAIT
+      actions.push(NatAction.TcpCloseWrite(flow_id: fid))
+      ack_needed = true
+    }
+  }
+
+  n.tcp_flows[fid] = flow
+  if ack_needed {
+    let ack_seg = build_tcp_segment(dst_ip, src_ip, dport, sport, flow.host_seq, flow.guest_next_seq, 0x10, false, "".bytes())
+    actions.push(NatAction.SendRx(frame: n.wrap_ipv4(flow.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, ack_seg)))
+  }
+  actions
+}
+
+pub fn (var n: NatSwitch) handle_tx(frame: Bytes) -> List[NatAction] {
+  var actions: List[NatAction] = []
+  if !n.policy.enabled || frame.len() < 14 { return actions }
+  let src_mac = frame[6..12].clone()
+  n.guest_mac = src_mac
+  let eth_type = be16(frame, 12)
+
+  if eth_type == ETH_TYPE_ARP {
+    match handle_arp(n, frame) {
+      Some(pkt) => actions.push(NatAction.SendRx(frame: pkt))
+      None => {}
+    }
+    return actions
+  }
+  if eth_type != ETH_TYPE_IPV4 || frame.len() < 34 { return actions }
+
+  let ip = frame[14..frame.len()].clone()
+  if (Int(ip[0]) >> 4) != 4 { return actions }
+  let ihl = (Int(ip[0]) & 0x0f) * 4
+  let tot_len = be16(ip, 2)
+  if ihl < 20 || tot_len < ihl || tot_len > ip.len() { return actions }
+
+  let proto = Int(ip[9])
+  let src_ip = be32(ip, 12)
+  let dst_ip = be32(ip, 16)
+  let l4 = ip[ihl..tot_len].clone()
+
+  if proto == IP_PROTO_ICMP {
+    match n.handle_icmp(src_mac, src_ip, dst_ip, l4) {
+      Some(pkt) => actions.push(NatAction.SendRx(frame: pkt))
+      None => {}
+    }
+  } else if proto == IP_PROTO_UDP {
+    return n.handle_udp(src_mac, src_ip, dst_ip, l4)
+  } else if proto == IP_PROTO_TCP {
+    return n.handle_tcp(src_ip, dst_ip, l4)
+  }
+  actions
+}
+
+pub fn (var n: NatSwitch) on_tcp_connected(flow_id: Int) -> Bytes? {
+  var flow = match n.tcp_flows.get(flow_id) {
+    Some(f) => f
+    None => return None
+  }
+  let syn_ack = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, flow.host_seq, flow.guest_next_seq, 0x12, true, "".bytes())
+  flow.host_seq = u32_wrap_add(flow.host_seq, 1)
+  flow.state = TCP_ESTABLISHED
+  n.tcp_flows[flow_id] = flow
+  Some(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, syn_ack))
+}
+
+pub fn (var n: NatSwitch) on_tcp_connect_failed(flow_id: Int) -> Bytes? {
+  let flow = match n.tcp_flows.get(flow_id) {
+    Some(f) => f
+    None => return None
+  }
+  n.tcp_by_key.remove(flow.key)
+  n.tcp_flows.remove(flow_id)
+  let rst = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, flow.host_seq, flow.guest_next_seq, 0x14, false, "".bytes())
+  Some(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, rst))
+}
+
+pub fn (var n: NatSwitch) on_tcp_data(flow_id: Int, data: Bytes) -> List[Bytes] {
+  var frames: List[Bytes] = []
+  var flow = match n.tcp_flows.get(flow_id) {
+    Some(f) => f
+    None => return frames
+  }
+  var off = 0
+  while off < data.len() {
+    let end = (off + 1460).min(data.len())
+    let chunk = data[off..end].clone()
+    let seg = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, flow.host_seq, flow.guest_next_seq, 0x18, false, chunk)
+    flow.host_seq = u32_wrap_add(flow.host_seq, chunk.len())
+    frames.push(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, seg))
+    off = end
+  }
+  n.tcp_flows[flow_id] = flow
+  frames
+}
+
+pub fn (var n: NatSwitch) on_tcp_eof(flow_id: Int) -> Bytes? {
+  var flow = match n.tcp_flows.get(flow_id) {
+    Some(f) => f
+    None => return None
+  }
+  if flow.host_fin_sent { return None }
+  let fin = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, flow.host_seq, flow.guest_next_seq, 0x11, false, "".bytes())
+  flow.host_seq = u32_wrap_add(flow.host_seq, 1)
+  flow.host_fin_sent = true
+  n.tcp_flows[flow_id] = flow
+  Some(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, fin))
+}
+
+pub fn (var n: NatSwitch) on_udp_reply(guest_port: Int, src_ip: UInt32, src_port: Int, payload: Bytes) -> Bytes {
+  let udp_pkt = build_udp_segment(src_ip, GUEST_IP, src_port, guest_port, payload)
+  n.wrap_ipv4(n.guest_mac, src_ip, GUEST_IP, IP_PROTO_UDP, udp_pkt)
+}
+
+// ---------------------------------------------------------------------------
+// Live Host NAT driver backed by Xo's capability-confined Net, udp, & task.Group.
+
+struct NatRuntime {
+  tx_chans: Map[Int, Chan[Bytes]]
+  udp_conns: Map[Str, udp.UdpConn]
+  dns_hosts: Map[UInt32, Str]
+  conns: Map[Int, Conn]
+}
+
+pub struct HostNat {
+  sw: Mutex[NatSwitch]
+  rt: Mutex[NatRuntime]
+  rx_chan: Chan[Bytes]
+  host_net: Net
+  grp: task.Group
+}
+
+pub fn host_nat_new(policy: NatPolicy, host_net: Net, grp: task.Group) -> HostNat {
+  let effective_net = if policy.allow_hosts.len() > 0 {
+    host_net.only(policy.allow_hosts)
+  } else {
+    host_net
+  }
+  HostNat{
+    sw: Mutex.new(nat_switch_new(policy)),
+    rt: Mutex.new(NatRuntime{
+      tx_chans: {},
+      udp_conns: {},
+      dns_hosts: {},
+      conns: {},
+    }),
+    rx_chan: Chan[Bytes].new(512),
+    host_net: effective_net,
+    grp: grp,
+  }
+}
+
+fn (h: HostNat) emit_rx(frame: Bytes) {
+  let _ = h.rx_chan.try_send(frame)
+}
+
+pub fn (h: HostNat) drain_rx() -> List[Bytes] {
+  var out: List[Bytes] = []
+  var guard = 0
+  while guard < 128 {
+    guard = guard + 1
+    match h.rx_chan.try_recv() {
+      Some(f) => out.push(f)
+      None => break
+    }
+  }
+  out
+}
+
+fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt32, src_port: Int, dst_ip: UInt32) uses (net, sync) {
+  let net_cap = h.host_net
+  let sw_mu = h.sw
+  let rt_mu = h.rt
+  let rx_ch = h.rx_chan
+  let _ = qtype
+  h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
+    var candidates: List[UInt32] = []
+    match net_cap.lookup_host(qname) {
+      Ok(addrs) => {
+        for addr in addrs {
+          match parse_ipv4(addr) {
+            Some(ip) => candidates.push(ip)
+            None => {}
+          }
+        }
+      }
+      Err(_) => {}
+    }
+    let (picked, reply) = sw_mu.with(fn(var sw) {
+      var found: UInt32? = None
+      for ip in candidates {
+        if sw.policy.permits_ip(ip) {
+          found = Some(ip)
+          break
+        }
+      }
+      (found, sw.build_dns_a_reply(query_pkt, src_ip, src_port, dst_ip, found))
+    })
+    match picked {
+      Some(ip) => rt_mu.with(fn(var rt) { rt.dns_hosts[ip] = qname })
+      None => {}
+    }
+    let _ = rx_ch.try_send(reply)
+  })
+}
+
+fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net, sync) {
+  let dial_host = h.rt.with_read(fn(rt) {
+    match rt.dns_hosts.get(dst_ip) {
+      Some(dom) => {
+        let need_dom = h.sw.with_read(fn(sw) { sw.policy.allow_hosts.len() > 0 })
+        if need_dom { dom } else { ipv4_str(dst_ip) }
+      }
+      None => ipv4_str(dst_ip)
+    }
+  })
+  let addr = "${dial_host}:${dst_port}"
+  let net_cap = h.host_net
+  let sw_mu = h.sw
+  let rt_mu = h.rt
+  let rx_ch = h.rx_chan
+  let tx_ch = Chan[Bytes].new(128)
+  h.rt.with(fn(var rt) { rt.tx_chans[flow_id] = tx_ch })
+
+  h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
+    match net_cap.dial_timeout(addr, 10s) {
+      Ok(conn) => {
+        rt_mu.with(fn(var rt) { rt.conns[flow_id] = conn })
+        match sw_mu.with(fn(var sw) { sw.on_tcp_connected(flow_id) }) {
+          Some(f) => { let _ = rx_ch.try_send(f) }
+          None => {
+            conn.close()
+            return
+          }
+        }
+        // Writer loop pushes guest TCP payloads cleanly without stalling VM exits.
+        h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
+          while {
+            match tx_ch.recv() {
+              Some(data) => {
+                match conn.write(data) {
+                  Ok(_) => {}
+                  Err(_) => break
+                }
+              }
+              None => {
+                conn.close_write().ignore_err("tcp close_write")
+                break
+              }
+            }
+          }
+        })
+        // Reader loop forwards host TCP segments back into guest RX ring.
+        while {
+          match conn.read(1460) {
+            Ok(Some(chunk)) => {
+              if chunk.len() > 0 {
+                let frames = sw_mu.with(fn(var sw) { sw.on_tcp_data(flow_id, chunk) })
+                for f in frames {
+                  let _ = rx_ch.try_send(f)
+                }
+              }
+            }
+            Ok(None) => {
+              match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
+                Some(f) => { let _ = rx_ch.try_send(f) }
+                None => {}
+              }
+              break
+            }
+            Err(_) => {
+              match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
+                Some(f) => { let _ = rx_ch.try_send(f) }
+                None => {}
+              }
+              break
+            }
+          }
+        }
+        tx_ch.close()
+        conn.close()
+        rt_mu.with(fn(var rt) {
+          rt.conns.remove(flow_id)
+          rt.tx_chans.remove(flow_id)
+        })
+      }
+      Err(_) => {
+        tx_ch.close()
+        rt_mu.with(fn(var rt) { rt.tx_chans.remove(flow_id) })
+        match sw_mu.with(fn(var sw) { sw.on_tcp_connect_failed(flow_id) }) {
+          Some(f) => { let _ = rx_ch.try_send(f) }
+          None => {}
+        }
+      }
+    }
+  })
+}
+
+fn (h: HostNat) send_udp(guest_port: Int, dst_ip: UInt32, dst_port: Int, payload: Bytes) uses (net, sync) {
+  let ukey = "${guest_port}->${dst_ip}:${dst_port}"
+  let existing = h.rt.with_read(fn(rt) { rt.udp_conns.get(ukey) })
+  match existing {
+    Some(uc) => {
+      uc.write(payload).ignore_err("udp write")
+      return
+    }
+    None => {}
+  }
+  let addr = "${ipv4_str(dst_ip)}:${dst_port}"
+  match udp.dial(h.host_net, addr) {
+    Ok(uc) => {
+      h.rt.with(fn(var rt) { rt.udp_conns[ukey] = uc })
+      let sw_mu = h.sw
+      let rx_ch = h.rx_chan
+      h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
+        while {
+          match uc.read(2048) {
+            Ok(pkt) => {
+              if pkt.len() > 0 {
+                let frame = sw_mu.with(fn(var sw) {
+                  sw.on_udp_reply(guest_port, dst_ip, dst_port, pkt)
+                })
+                let _ = rx_ch.try_send(frame)
+              }
+            }
+            Err(_) => break
+          }
+        }
+      })
+      uc.write(payload).ignore_err("udp first write")
+    }
+    Err(_) => {}
+  }
+}
+
+pub fn (h: HostNat) handle_tx(frame: Bytes) uses (net, sync) {
+  let actions = h.sw.with(fn(var sw) { sw.handle_tx(frame) })
+  for act in actions {
+    match act {
+      SendRx(f) => h.emit_rx(f)
+      DnsQuery(qp, qn, qt, sip, sp, dip) => h.spawn_dns(qp, qn, qt, sip, sp, dip)
+      UdpSend(gp, dip, dp, pl) => h.send_udp(gp, dip, dp, pl)
+      TcpDial(fid, dip, dp) => h.spawn_tcp(fid, dip, dp)
+      TcpWrite(fid, data) => {
+        match h.rt.with_read(fn(rt) { rt.tx_chans.get(fid) }) {
+          Some(ch) => { let _ = ch.try_send(data) }
+          None => {}
+        }
+      }
+      TcpCloseWrite(fid) => {
+        match h.rt.with_read(fn(rt) { rt.tx_chans.get(fid) }) {
+          Some(ch) => ch.close()
+          None => {}
+        }
+      }
+      TcpClose(fid) => {
+        h.rt.with(fn(var rt) {
+          match rt.tx_chans.get(fid) {
+            Some(ch) => {
+              ch.close()
+              let _ = rt.tx_chans.remove(fid)
+            }
+            None => {}
+          }
+          match rt.conns.get(fid) {
+            Some(c) => {
+              c.close()
+              let _ = rt.conns.remove(fid)
+            }
+            None => {}
+          }
+        })
+      }
+    }
+  }
+}
+
+pub fn (h: HostNat) close() {
+  h.rt.with(fn(var rt) {
+    for ch in rt.tx_chans.values() {
+      ch.close()
+    }
+    for c in rt.conns.values() {
+      c.close()
+    }
+    for u in rt.udp_conns.values() {
+      u.close()
+    }
+    rt.tx_chans = {}
+    rt.conns = {}
+    rt.udp_conns = {}
+  })
+}
