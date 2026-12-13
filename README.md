@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="assets/visor-logo.png" width="128" height="128" alt="Visor logo">
-</p>
-
-# Visor (`xo-lang/visor`)
+# <img src="assets/visor-logo.png" height="36" align="absmiddle" alt="Visor logo"> Visor (`xo-lang/visor`)
 
 A fast, memory-efficient **ARM64 virtual machine and airgapped AI-agent sandbox for macOS (Apple Silicon)** supporting **Windows 11 ARM64**, **Linux ARM64**, and **hardware-isolated Linux microVM sandboxes (`visor sandbox`)**, written primarily in [**Xo**](https://github.com/xo-lang/xo) with minimal C and Objective-C shims only where Apple's native ABI requires them.
 
