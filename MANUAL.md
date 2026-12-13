@@ -302,7 +302,8 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - Select **Red Hat VirtIO SCSI controller** (`E:\viostor\w11\ARM64\viostor.inf`) and click **Install**.
    - Your `64 GiB` unallocated drive (`Disk 0 Unallocated Space`) will appear — select it and click **Next**.
    - *(Optional: to have networking ready during Windows OOBE, click **Load Driver** once more right here and load **`E:\NetKVM\w11\ARM64`** before clicking **Next** — or on the "Let's connect you to a network" OOBE screen press `Shift + F10` and run `pnputil /add-driver E:\NetKVM\w11\ARM64\netkvm.inf /install`.)*
-7. After Windows reaches the desktop:
+7. During Windows 11 Pro initial setup (OOBE), **to install without a Microsoft account**, on the *"How would you like to set up this device?"* screen choose **Set up for work or school** → **Sign-in options** → **Domain join instead**. This allows you to create a local username and password (no domain required).
+8. After Windows reaches the desktop:
    - Run **`E:\virtio-win-guest-tools.exe`** from the `virtio-win` CD-ROM to install all remaining signed ARM64 drivers at once, or install individual drivers via **Device Manager** (or `pnputil`) using the reference table below.
    - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
 
