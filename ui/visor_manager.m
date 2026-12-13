@@ -272,14 +272,15 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   y += rh;
 
   [v addSubview:make_label(@"OS Preset:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 200, 26) pullsDown:NO];
+  self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 190, 26) pullsDown:NO];
   [self.presetPopup addItemsWithTitles:@[@"Windows 11 ARM64", @"Linux (UEFI)", @"Linux (Direct Kernel)"]];
   self.presetPopup.target = self;
   self.presetPopup.action = @selector(presetChanged:);
   [v addSubview:self.presetPopup];
-  NSButton *applyPresetBtn = make_button(@"Apply Preset Defaults", NSMakeRect(fx + 208, y, 154, 26), self, @selector(applyPresetDefaults:));
+  NSButton *applyPresetBtn = make_button(@"Apply Defaults", NSMakeRect(fx + 198, y, 118, 26), self, @selector(applyPresetDefaults:));
+  applyPresetBtn.toolTip = @"Apply recommended CPU, RAM, display, and boot defaults for the selected OS preset";
   [v addSubview:applyPresetBtn];
-  self.win11GuideBtn = make_button(@"Windows 11 Guide ↗", NSMakeRect(fx + 370, y, 144, 26), self, @selector(openWin11Guide:));
+  self.win11GuideBtn = make_button(@"Windows 11 Guide ↗", NSMakeRect(fx + 324, y, 146, 26), self, @selector(openWin11Guide:));
   self.win11GuideBtn.toolTip = @"Open the Windows 11 ARM64 setup and VirtIO driver manual";
   [v addSubview:self.win11GuideBtn];
   y += rh;

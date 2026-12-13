@@ -53,6 +53,8 @@
 #define VUI_MENU_RESET_SIZE 15
 #define VUI_MENU_RES_PRESET 16
 #define VUI_MENU_MOUNT_GUEST_TOOLS 17
+#define VUI_MENU_RESTART 18
+#define VUI_MENU_FORCE_RESTART 19
 
 typedef struct {
   uint32_t magic;
@@ -442,7 +444,33 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
 - (void)onMenuStartKey:(id)sender { (void)sender; send_menu(VUI_MENU_START_KEY, 0, 0, nil); }
 - (void)onMenuCtrlAltDel:(id)sender { (void)sender; send_menu(VUI_MENU_CTRL_ALT_DEL, 0, 0, nil); }
 - (void)onMenuShutdown:(id)sender { (void)sender; send_menu(VUI_MENU_SHUTDOWN, 0, 0, nil); }
-- (void)onMenuForceOff:(id)sender { (void)sender; send_menu(VUI_MENU_FORCE_OFF, 0, 0, nil); }
+- (void)onMenuRestart:(id)sender { (void)sender; send_menu(VUI_MENU_RESTART, 0, 0, nil); }
+- (void)onMenuForceOff:(id)sender {
+  (void)sender;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText = @"Force Power Off Virtual Machine?";
+  alert.informativeText = @"Forcing power off immediately stops the VM without shutting down the guest OS and could cause unsaved work or disk data loss.";
+  NSButton *btnForce = [alert addButtonWithTitle:@"Force Power Off"];
+  btnForce.hasDestructiveAction = YES;
+  [alert addButtonWithTitle:@"Cancel"];
+  if ([alert runModal] == NSAlertFirstButtonReturn) {
+    send_menu(VUI_MENU_FORCE_OFF, 0, 0, nil);
+  }
+}
+- (void)onMenuForceRestart:(id)sender {
+  (void)sender;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText = @"Force Restart Virtual Machine?";
+  alert.informativeText = @"Forcing a restart immediately resets the VM without shutting down the guest OS and could cause unsaved work or disk data loss.";
+  NSButton *btnForce = [alert addButtonWithTitle:@"Force Restart"];
+  btnForce.hasDestructiveAction = YES;
+  [alert addButtonWithTitle:@"Cancel"];
+  if ([alert runModal] == NSAlertFirstButtonReturn) {
+    send_menu(VUI_MENU_FORCE_RESTART, 0, 0, nil);
+  }
+}
 - (void)onMenuMountGuestTools:(id)sender {
   (void)sender;
   send_menu(VUI_MENU_MOUNT_GUEST_TOOLS, 0, 0, nil);
@@ -543,7 +571,24 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   [appMenu addItemWithTitle:@"Quit Visor" action:@selector(terminate:) keyEquivalent:@"q"];
   [appItem setSubmenu:appMenu];
 
-  // 2. Edit Menu (Mac Cmd+C/V/A -> Windows Ctrl+C/V/A)
+  // 2. File Menu (Graceful Shut Down / Restart + Force Power Off / Reset + Close)
+  NSMenuItem *fileItem = [[NSMenuItem alloc] init];
+  [menubar addItem:fileItem];
+  NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+  NSMenuItem *miFileSd = [fileMenu addItemWithTitle:@"Shut Down Guest" action:@selector(onMenuShutdown:) keyEquivalent:@""];
+  miFileSd.target = self;
+  NSMenuItem *miFileRestart = [fileMenu addItemWithTitle:@"Restart Guest" action:@selector(onMenuRestart:) keyEquivalent:@""];
+  miFileRestart.target = self;
+  [fileMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *miFileForceOff = [fileMenu addItemWithTitle:@"Force Power Off…" action:@selector(onMenuForceOff:) keyEquivalent:@""];
+  miFileForceOff.target = self;
+  NSMenuItem *miFileForceRestart = [fileMenu addItemWithTitle:@"Force Restart…" action:@selector(onMenuForceRestart:) keyEquivalent:@""];
+  miFileForceRestart.target = self;
+  [fileMenu addItem:[NSMenuItem separatorItem]];
+  [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+  [fileItem setSubmenu:fileMenu];
+
+  // 3. Edit Menu (Mac Cmd+C/V/A -> Windows Ctrl+C/V/A)
   NSMenuItem *editItem = [[NSMenuItem alloc] init];
   [menubar addItem:editItem];
   NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
@@ -560,6 +605,7 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   [menubar addItem:vmItem];
   NSMenu *vmMenu = [[NSMenu alloc] initWithTitle:@"VM"];
   g_pause_item = [vmMenu addItemWithTitle:@"Pause VM" action:@selector(onMenuPauseToggle:) keyEquivalent:@"p"];
+  g_pause_item.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
   g_pause_item.target = self;
   [vmMenu addItem:[NSMenuItem separatorItem]];
   NSMenuItem *miSave = [vmMenu addItemWithTitle:@"Save Snapshot…" action:@selector(onMenuSaveSnap:) keyEquivalent:@"s"];
@@ -576,8 +622,13 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   [vmMenu addItem:[NSMenuItem separatorItem]];
   NSMenuItem *miSd = [vmMenu addItemWithTitle:@"Shut Down Guest" action:@selector(onMenuShutdown:) keyEquivalent:@""];
   miSd.target = self;
-  NSMenuItem *miOff = [vmMenu addItemWithTitle:@"Force Power Off" action:@selector(onMenuForceOff:) keyEquivalent:@""];
+  NSMenuItem *miRestart = [vmMenu addItemWithTitle:@"Restart Guest" action:@selector(onMenuRestart:) keyEquivalent:@""];
+  miRestart.target = self;
+  [vmMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *miOff = [vmMenu addItemWithTitle:@"Force Power Off…" action:@selector(onMenuForceOff:) keyEquivalent:@""];
   miOff.target = self;
+  NSMenuItem *miForceRst = [vmMenu addItemWithTitle:@"Force Restart…" action:@selector(onMenuForceRestart:) keyEquivalent:@""];
+  miForceRst.target = self;
   [vmItem setSubmenu:vmMenu];
 
   // 4. Devices Menu (ISO CD-ROM hot-plug + Mac Share)
@@ -773,6 +824,42 @@ static void visor_apply_app_icon(void) {
       }
     }
   });
+}
+
+- (BOOL)confirmCloseRunningVM {
+  if (g_closed) return YES;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText = @"Virtual Machine Is Still Running";
+  alert.informativeText = @"Closing this window without shutting down the guest OS first will immediately power off the VM and could cause unsaved work or disk data loss.\n\nChoose Shut Down Guest to power off gracefully.";
+  [alert addButtonWithTitle:@"Shut Down Guest"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSButton *btnForce = [alert addButtonWithTitle:@"Force Power Off"];
+  btnForce.hasDestructiveAction = YES;
+
+  NSModalResponse r = [alert runModal];
+  if (r == NSAlertFirstButtonReturn) {
+    send_menu(VUI_MENU_SHUTDOWN, 0, 0, nil);
+    return NO;
+  }
+  if (r == NSAlertThirdButtonReturn) {
+    g_closed = YES;
+    vui_event e = {VUI_EV_CLOSED, 0, 0, 0, 0};
+    send_ev(e);
+    return YES;
+  }
+  return NO;
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+  (void)sender;
+  return [self confirmCloseRunningVM];
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+  (void)sender;
+  if (g_closed) return NSTerminateNow;
+  return [self confirmCloseRunningVM] ? NSTerminateNow : NSTerminateCancel;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {

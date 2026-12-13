@@ -105,6 +105,7 @@ pub struct VirtioGpu {
   pub scanout_synced_res: UInt32 = 0
   pub flush_count: Int
   pub reset_count: Int = 0
+  pub os_content_seen: Bool = false
   pub cursor_res_id: UInt32 = 0
   pub cursor_x: Int = 0
   pub cursor_y: Int = 0
@@ -157,6 +158,44 @@ pub fn (g: VirtioGpu) scanout_resource() -> GpuResource? {
   g.resources.get(g.scanout_res_id)
 }
 
+// Returns true once the guest OS display driver (reset_count >= 2) has an active scanout
+// that contains visible non-black content (or a hardware cursor). Prevents Visor from hiding
+// UEFI ramfb if Windows boots onto BasicDisplay while leaving a secondary VirtIO-GPU scanout
+// solid black (e.g., on the Windows Lock Screen in dual-display mode).
+pub fn (var g: VirtioGpu) has_visible_os_scanout() -> Bool {
+  if g.reset_count < 2 || g.scanout_res_id == 0 { return false }
+  if g.os_content_seen { return true }
+  if g.cursor_res_id != 0 {
+    g.os_content_seen = true
+    return true
+  }
+  match g.scanout_resource() {
+    None => false
+    Some(r) => {
+      if r.width <= 0 || r.height <= 0 || r.rows.len() == 0 { return false }
+      let step_y = if r.height >= 16 { r.height / 16 } else { 1 }
+      let step_x = if r.width >= 16 { r.width / 16 } else { 1 }
+      var y = 0
+      while y < r.height && y < r.rows.len() {
+        let row = r.rows[y]
+        var x = 0
+        while x < r.width {
+          let o = x * 4
+          if o + 2 < row.len() {
+            if row[o] != 0 || row[o + 1] != 0 || row[o + 2] != 0 {
+              g.os_content_seen = true
+              return true
+            }
+          }
+          x = x + step_x
+        }
+        y = y + step_y
+      }
+      false
+    }
+  }
+}
+
 pub fn (var g: VirtioGpu) resize_display(width: Int, height: Int) {
   if width < 64 || height < 64 { return }
   g.display_width = width
@@ -195,6 +234,7 @@ pub fn (var g: VirtioGpu) mmio_write_sink(bar_off: UInt64, val: UInt64, mem: Gue
   }
   if bar_off == 0x14 && (val & 0xff) == 0 {
     g.reset_count = g.reset_count + 1
+    g.os_content_seen = false
     g.scanout_res_id = 0
     g.scanout_synced_res = 0
     g.cursor_res_id = 0
@@ -434,6 +474,7 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
           if g.scanout_res_id == res_id {
             g.scanout_res_id = 0
             g.scanout_synced_res = 0
+            g.os_content_seen = false
           }
           if g.cursor_res_id == res_id {
             g.cursor_res_id = 0
@@ -446,6 +487,7 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
           if scanout_id == 0 {
             if g.scanout_res_id != res_id {
               g.scanout_synced_res = 0
+              if res_id == 0 { g.os_content_seen = false }
             }
             g.scanout_res_id = res_id
             if res_id != 0 { flushed = true }

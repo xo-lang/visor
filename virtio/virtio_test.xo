@@ -1024,6 +1024,34 @@ test "virtio-gpu scanout sink streams dirty rows and cursor moves skip full scan
   expect(gpu.cursor_x == 22 && gpu.cursor_y == 33)
 }
 
+test "virtio-gpu has_visible_os_scanout keeps ramfb active while OS scanout is solid black" {
+  var gpu = virtio_gpu_new(2, 16, 16)
+  let mem = fake_mem_new(0x10000)
+  let _ = gpu.mmio_write(0x14, 0, mem) // reset 1 (UEFI)
+  let _ = gpu.mmio_write(0x14, 0, mem) // reset 2 (OS driver)
+  let black = gpu_zero_bytes(16 * 16 * 4)
+  gpu.resources.put(1, gpu_resource_new(1, GPU_FMT_B8G8R8A8, 16, 16, black))
+  gpu.scanout_res_id = 1
+  // Solid-black OS scanout without a cursor must NOT hide UEFI ramfb.
+  expect(!gpu.has_visible_os_scanout())
+
+  // Once a non-black pixel is drawn, has_visible_os_scanout latches true.
+  var lit_b = BytesBuilder.with_capacity(16 * 16 * 4)
+  lit_b.write_byte(0x42)
+  lit_b.write_byte(0x00)
+  lit_b.write_byte(0x00)
+  lit_b.write_byte(0xff)
+  lit_b.write(gpu_zero_bytes(16 * 16 * 4 - 4))
+  gpu.resources.put(1, gpu_resource_new(1, GPU_FMT_B8G8R8A8, 16, 16, lit_b.freeze()))
+  expect(gpu.has_visible_os_scanout())
+  expect(gpu.os_content_seen)
+
+  // Device reset clears os_content_seen for clean fallback.
+  let _ = gpu.mmio_write(0x14, 0, mem)
+  expect(!gpu.os_content_seen)
+  expect(!gpu.has_visible_os_scanout())
+}
+
 test "virtio-net advertises CSUM/GUEST_CSUM/HOST_TSO4 and sets DATA_VALID on RX IPv4 TCP" {
   let mem = fake_mem_new(0x20000)
   var net = virtio_net_new(10, default_guest_mac(), true)

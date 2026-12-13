@@ -58,12 +58,77 @@ pub fn guest_tools_ps1_script() -> Str {
   "  Write-Host '[1/3] virtio-win.iso not mounted (skipping VirtIO driver install).' -ForegroundColor DarkYellow\r\n" +
   "}\r\n" +
   "\r\n" +
-  "# 2. Switch Windows to single-monitor VirtIO-GPU display (DisplaySwitch /internal selects viogpudo.sys).\r\n" +
+  "# 2. Switch Windows deterministically to single-monitor VirtIO-GPU (PCI VEN_1AF4&DEV_1050)\r\n" +
+  "#    using Win32 QueryDisplayConfig/SetDisplayConfig (never guesses /internal vs /external).\r\n" +
   "$gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue\r\n" +
   "$hasVirtioGpu = $gpus | Where-Object { $_.Name -like '*VirtIO*' }\r\n" +
   "if ($hasVirtioGpu) {\r\n" +
-  "  Write-Host '[2/3] Switching Windows to single-monitor VirtIO-GPU display...' -ForegroundColor Yellow\r\n" +
-  "  Start-Process -FilePath 'DisplaySwitch.exe' -ArgumentList '/internal' -NoNewWindow -ErrorAction SilentlyContinue\r\n" +
+  "  Write-Host '[2/3] Switching Windows to single-monitor VirtIO-GPU (PCI VEN_1AF4&DEV_1050)...' -ForegroundColor Yellow\r\n" +
+  "  $ccdCode = @'\r\n" +
+  "using System;\r\n" +
+  "using System.Runtime.InteropServices;\r\n" +
+  "public static class VisorDisplay {\r\n" +
+  "  [StructLayout(LayoutKind.Sequential)] public struct LUID { public uint LowPart; public int HighPart; }\r\n" +
+  "  [StructLayout(LayoutKind.Sequential)] public struct RATIONAL { public uint Numerator; public uint Denominator; }\r\n" +
+  "  [StructLayout(LayoutKind.Sequential)] public struct PATH_SOURCE_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint statusFlags; }\r\n" +
+  "  [StructLayout(LayoutKind.Sequential)] public struct PATH_TARGET_INFO {\r\n" +
+  "    public LUID adapterId; public uint id; public uint modeInfoIdx; public uint outputTechnology;\r\n" +
+  "    public uint rotation; public uint scaling; public RATIONAL refreshRate; public uint scanLineOrdering;\r\n" +
+  "    public int targetAvailable; public uint statusFlags;\r\n" +
+  "  }\r\n" +
+  "  [StructLayout(LayoutKind.Sequential)] public struct PATH_INFO { public PATH_SOURCE_INFO sourceInfo; public PATH_TARGET_INFO targetInfo; public uint flags; }\r\n" +
+  "  [StructLayout(LayoutKind.Sequential)] public struct MODE_INFO { public uint infoType; public uint id; public LUID adapterId; public long p0, p1, p2, p3, p4, p5; }\r\n" +
+  "  [StructLayout(LayoutKind.Sequential)] public struct DEVICE_INFO_HEADER { public uint type; public uint size; public LUID adapterId; public uint id; }\r\n" +
+  "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct ADAPTER_NAME {\r\n" +
+  "    public DEVICE_INFO_HEADER header;\r\n" +
+  "    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string adapterDevicePath;\r\n" +
+  "  }\r\n" +
+  "  [DllImport(\"user32.dll\")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint np, out uint nm);\r\n" +
+  "  [DllImport(\"user32.dll\")] static extern int QueryDisplayConfig(uint flags, ref uint np, [Out] PATH_INFO[] p, ref uint nm, [Out] MODE_INFO[] m, IntPtr top);\r\n" +
+  "  [DllImport(\"user32.dll\")] static extern int DisplayConfigGetDeviceInfo(ref ADAPTER_NAME req);\r\n" +
+  "  [DllImport(\"user32.dll\")] static extern int SetDisplayConfig(uint np, [In] PATH_INFO[] p, uint nm, IntPtr m, uint flags);\r\n" +
+  "  public static int SelectVirtioGpu() {\r\n" +
+  "    uint np = 0, nm = 0;\r\n" +
+  "    int rc = GetDisplayConfigBufferSizes(1u, out np, out nm);\r\n" +
+  "    if (rc != 0 || np == 0) return -1;\r\n" +
+  "    var paths = new PATH_INFO[np];\r\n" +
+  "    var modes = new MODE_INFO[nm];\r\n" +
+  "    rc = QueryDisplayConfig(1u, ref np, paths, ref nm, modes, IntPtr.Zero);\r\n" +
+  "    if (rc != 0) return -2;\r\n" +
+  "    int found = -1;\r\n" +
+  "    for (int i = 0; i < np; i++) {\r\n" +
+  "      var an = new ADAPTER_NAME();\r\n" +
+  "      an.header.type = 4u;\r\n" +
+  "      an.header.size = (uint)Marshal.SizeOf(typeof(ADAPTER_NAME));\r\n" +
+  "      an.header.adapterId = paths[i].sourceInfo.adapterId;\r\n" +
+  "      an.header.id = 0;\r\n" +
+  "      if (DisplayConfigGetDeviceInfo(ref an) == 0 && an.adapterDevicePath != null) {\r\n" +
+  "        if (an.adapterDevicePath.IndexOf(\"VEN_1AF4&DEV_1050\", StringComparison.OrdinalIgnoreCase) >= 0) {\r\n" +
+  "          if (paths[i].targetInfo.targetAvailable != 0) { found = i; break; }\r\n" +
+  "          if (found < 0) found = i;\r\n" +
+  "        }\r\n" +
+  "      }\r\n" +
+  "    }\r\n" +
+  "    if (found < 0) return -3;\r\n" +
+  "    var chosen = paths[found];\r\n" +
+  "    chosen.flags = 1u;\r\n" +
+  "    chosen.sourceInfo.modeInfoIdx = 0xffffffffu;\r\n" +
+  "    chosen.targetInfo.modeInfoIdx = 0xffffffffu;\r\n" +
+  "    return SetDisplayConfig(1u, new PATH_INFO[] { chosen }, 0u, IntPtr.Zero, 0x00000080u | 0x00000020u | 0x00000400u | 0x00000200u);\r\n" +
+  "  }\r\n" +
+  "}\r\n" +
+  "'@\r\n" +
+  "  try {\r\n" +
+  "    if (-not ('VisorDisplay' -as [type])) { Add-Type -TypeDefinition $ccdCode -Language CSharp }\r\n" +
+  "    $rc = [VisorDisplay]::SelectVirtioGpu()\r\n" +
+  "    if ($rc -eq 0) {\r\n" +
+  "      Write-Host '  Switched Windows exclusively to VirtIO-GPU.' -ForegroundColor Green\r\n" +
+  "    } else {\r\n" +
+  "      Write-Host \"  Note: SetDisplayConfig returned $rc\" -ForegroundColor DarkYellow\r\n" +
+  "    }\r\n" +
+  "  } catch {\r\n" +
+  "    Write-Host \"  Note: Display switch skipped ($($_.Exception.Message))\" -ForegroundColor DarkYellow\r\n" +
+  "  }\r\n" +
   "  Start-Sleep -Seconds 2\r\n" +
   "} else {\r\n" +
   "  Write-Host '[2/3] Display configuration OK.' -ForegroundColor Green\r\n" +

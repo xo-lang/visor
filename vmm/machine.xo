@@ -130,6 +130,7 @@ pub struct UefiConfig {
   pub balloon_auto: Bool = true
   pub balloon_target_mb: Int = 0
   pub enable_audio: Bool = false
+  pub enable_virtio_snd: Bool = true
   pub save_snapshot_dir: Str = ""
   pub restore_snapshot_dir: Str = ""
   pub control_addr: Str = ""
@@ -578,11 +579,11 @@ fn poll_ramfb_present(bus_mu: Mutex[MachineBus]) uses (ffi, sync) {
 }
 
 fn capture_active_rgba(bus_mu: Mutex[MachineBus], deps: MachineDeps) -> (Int, Int, Bytes)? uses (sync, ffi) {
-  let (gpu_snap, gpu_resets) = deps.gpu_mu.with_read(fn(g) { (g.scanout_rgba(), g.reset_count) })
+  let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba(), g.has_visible_os_scanout()) })
   let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
-  // Prefer VirtIO-GPU once the OS driver takes over (reset_count >= 2) or when ramfb is inactive.
-  // During UEFI / early Windows boot (reset_count < 2), ramfb holds live BasicDisplay output.
-  if !rfb.active || gpu_resets >= 2 {
+  // Prefer VirtIO-GPU once the OS driver draws visible content (reset_count >= 2 & non-black) or when ramfb is inactive.
+  // Keep ramfb visible if Windows is drawing to BasicDisplay while leaving a secondary VirtIO-GPU scanout black.
+  if !rfb.active || gpu_visible {
     match gpu_snap {
       Some(s) => return Some(s)
       None => {}
@@ -722,7 +723,7 @@ fn dispatch_mmio_write(
             set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
             let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat() } else { None }
             let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
-            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.scanout_res_id != 0 && g.reset_count >= 2)
+            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout())
           })
           if deps.os_display_active.get() != os_disp {
             deps.os_display_active.set(os_disp)
@@ -1545,14 +1546,19 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     }
   }
 
-  let has_snd = ucfg.enable_audio
+  let has_audio = ucfg.enable_audio
+  let has_snd = ucfg.enable_audio && ucfg.enable_virtio_snd
   let snd_dev = virtio.virtio_snd_new(11)
-  let audio_sink = HvAudioSink{enabled: has_snd}
-  defer { if has_snd { ui.audio_close() } }
-  if has_snd {
+  let audio_sink = HvAudioSink{enabled: has_audio}
+  defer { if has_audio { ui.audio_close() } }
+  if has_audio {
     xhci.attach_audio()
-    pcie.add_virtio_pci(11, virtio.VIRTIO_ID_SND, 0x040100)
-    os.stdio.eprintln("visor: attached USB Audio 1.0 (xHCI Port 5) + virtio-snd CoreAudio output")
+    if has_snd {
+      pcie.add_virtio_pci(11, virtio.VIRTIO_ID_SND, 0x040100)
+      os.stdio.eprintln("visor: attached USB Audio 1.0 (xHCI Port 5) + virtio-snd CoreAudio output")
+    } else {
+      os.stdio.eprintln("visor: attached USB Audio 1.0 (xHCI Port 5) CoreAudio output")
+    }
   }
 
   var cpus: List[hv.Vcpu] = []
@@ -1852,7 +1858,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   var clip_poll_ctr = 0
   var ramfb_poll_ctr = 0
   var usb_audio_opened = false
-  if has_snd {
+  if has_audio {
     let ok = audio_sink.open(48000, 2)
     usb_audio_opened = ok
     if !ok {
@@ -1920,7 +1926,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   // Dedicated USB Audio Isochronous pump fiber: ticks every 2 ms while streaming with
   // live 125 us MFINDEX resolution, locking only xhci_mu.
   let audio_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
-    if !has_snd { return }
+    if !has_audio { return }
     var opened = usb_audio_opened
     while !stopped.get() {
       let now_ns_aud = os.clock.now().unix_nanos()
@@ -2033,7 +2039,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           last_present_ms = os.clock.now().unix_millis()
           let rfb_active = deps.ramfb_active.get()
           let (meta_opt, snap_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
-            if rfb_active && g.reset_count < 2 {
+            if rfb_active && !g.has_visible_os_scanout() {
               return (None, None, None)
             }
             match g.scanout_meta() {
@@ -2244,7 +2250,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             }
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
-            os.stdio.eprintln("visor: requesting graceful Windows shutdown (Win+X -> U -> U)")
+            os.stdio.eprintln("visor: requesting graceful guest shutdown (Win+X -> U -> U)")
             pending_keys.push((0x37, true))
             pending_keys.push((0x07, true))
             pending_keys.push((0x07, false))
@@ -2256,6 +2262,34 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             for _ in 0..8 { pending_keys.push((-1, false)) }
             pending_keys.push((0x20, true))
             pending_keys.push((0x20, false))
+          } else if ev.code == ui.MENU_RESTART {
+            if is_direct_linux {
+              os.stdio.eprintln("visor: requesting graceful Linux restart (Ctrl+Alt+Del)")
+              pending_keys.push((0x3b, true))
+              pending_keys.push((0x3a, true))
+              pending_keys.push((0x75, true))
+              pending_keys.push((0x75, false))
+              pending_keys.push((0x3a, false))
+              pending_keys.push((0x3b, false))
+            } else {
+              os.stdio.eprintln("visor: requesting graceful guest restart (Win+X -> U -> R)")
+              pending_keys.push((0x37, true))
+              pending_keys.push((0x07, true))
+              pending_keys.push((0x07, false))
+              pending_keys.push((0x37, false))
+              // Brief pause between Quick Link menu and U -> R
+              for _ in 0..12 { pending_keys.push((-1, false)) }
+              pending_keys.push((0x20, true))
+              pending_keys.push((0x20, false))
+              for _ in 0..8 { pending_keys.push((-1, false)) }
+              pending_keys.push((0x0f, true))
+              pending_keys.push((0x0f, false))
+            }
+          } else if ev.code == ui.MENU_FORCE_RESTART {
+            os.stdio.eprintln("visor: force restart requested from menu")
+            bus_mu.with(fn(var st) { st.stop_reason = "PSCI SYSTEM_RESET" })
+            stopped.set(true)
+            break
           } else if ev.code == ui.MENU_FORCE_OFF {
             bus_mu.with(fn(var st) { st.stop_reason = "force power off from menu" })
             stopped.set(true)

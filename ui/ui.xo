@@ -81,6 +81,8 @@ pub const MENU_OPEN_SHARE: Int = 14
 pub const MENU_RESET_SIZE: Int = 15
 pub const MENU_RES_PRESET: Int = 16
 pub const MENU_MOUNT_GUEST_TOOLS: Int = 17
+pub const MENU_RESTART: Int = 18
+pub const MENU_FORCE_RESTART: Int = 19
 
 pub struct UiEvent {
   pub kind: Int

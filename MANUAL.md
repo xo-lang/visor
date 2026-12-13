@@ -307,7 +307,7 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - In the Visor VM window menu bar, click **Devices → Mount Visor Guest Tools (Windows)**.
    - Open File Explorer, open the **`VISOR_TOOLS`** CD drive, and double-click **`Install-Visor-Tools.cmd`**. It automatically:
      1. Installs all Microsoft-signed ARM64 VirtIO drivers (`viostor`, `NetKVM`, `viogpudo`, `vioinput`, `Balloon`, `vioscsi`, `viofs`, `viosock`) from your mounted `virtio-win.iso`.
-     2. Switches Windows cleanly to single-monitor VirtIO-GPU mode (`DisplaySwitch.exe /internal`), which Windows persists across future reboots.
+     2. Deterministically switches Windows to single-monitor VirtIO-GPU mode (selecting PCI `VEN_1AF4&DEV_1050` via Win32 `SetDisplayConfig`), which Windows persists across future reboots.
      3. Installs and starts `visor-agent.exe` (`C:\ProgramData\Visor\visor-agent.exe`) for Mac ↔ Windows clipboard and OpenURL sync.
      4. Automatically restarts Windows after 3 seconds so all drivers activate cleanly.
    - *(Manual alternative: open **Terminal (Admin)** / **PowerShell (Admin)** and run `Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }` — avoid `virtio-win-guest-tools.exe` on Windows 11 ARM64 because its bundled x64 MSI sub-installer fails on ARM64.)*
@@ -344,8 +344,9 @@ Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive lette
 ### Native VM Display Window Menu Bar
 
 When a VM runs in GUI mode (`bin/visor-ui`), its native macOS menu bar provides:
-- **Edit:** Copy, Paste (host ↔ guest).
-- **VM:** Pause / Resume, Save Snapshot, Restore Snapshot, Take Screenshot, Open Shared Folder in Finder, Graceful Shut Down.
+- **File:** **Shut Down Guest** (graceful shutdown), **Restart Guest** (graceful restart), **Force Power Off…**, **Force Restart…**, and **Close Window** (`⌘W`). Attempting to close or quit the VM window while the guest is still running displays a warning that unsaved work or disk data loss could occur, letting you trigger a graceful shutdown, cancel, or force power off.
+- **Edit:** Copy, Paste, Select All (host ↔ guest).
+- **VM:** Pause / Resume, Save Snapshot, Restore Snapshot, Save Screenshot, Send Start Key / Ctrl+Alt+Del, Shut Down Guest, Restart Guest, Force Power Off…, Force Restart….
 - **Devices:** Hot-mount or eject an ISO image as a USB CD-ROM while the VM is running, or click **Mount Visor Guest Tools (Windows)** to mount a one-click `VISOR_TOOLS` installer CD (`Install-Visor-Tools.cmd` + `visor-agent.exe`).
 - **View:** Resolution presets (`1280×800`, `1440×900`, `1920×1080`) with aspect-ratio-locked window resizing.
 

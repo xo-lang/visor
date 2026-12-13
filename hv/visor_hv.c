@@ -125,6 +125,17 @@ int64_t vhv_vm_create(void) {
 
 int64_t vhv_vm_destroy(void) {
   hv_return_t rc = hv_vm_destroy();
+  // Always release any mapped guest memory regions belonging to the destroyed VM so
+  // in-process reboots (PSCI SYSTEM_RESET) never leak RAM or leave stale g_mem[] slots
+  // shadowing fresh regions in resolve_gpa().
+  for (int i = 0; i < MAX_MEM_REGIONS; i++) {
+    if (g_mem[i].used) {
+      if (g_mem[i].host && g_mem[i].size > 0) {
+        munmap(g_mem[i].host, (size_t)g_mem[i].size);
+      }
+      memset(&g_mem[i], 0, sizeof(g_mem[i]));
+    }
+  }
   if (rc != HV_SUCCESS) {
     set_err("hv_vm_destroy", rc);
     return -1;

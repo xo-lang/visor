@@ -9,9 +9,9 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   let ps1 = guest_tools_ps1_script()
   expect(ps1.contains("w11\\ARM64\\*.inf"))
   expect(ps1.contains("pnputil.exe"))
-  expect(ps1.contains("DisplaySwitch.exe"))
-  expect(ps1.contains("/internal"))
-  expect(!ps1.contains("/external"))
+  expect(ps1.contains("VEN_1AF4&DEV_1050"))
+  expect(ps1.contains("SetDisplayConfig"))
+  expect(!ps1.contains("DisplaySwitch.exe"))
   expect(!ps1.contains("Read-Host"))
   expect(ps1.contains("visor-agent.exe"))
   expect(ps1.contains("Restart-Computer"))
@@ -27,4 +27,17 @@ test "VmConfig ramfb field defaults to true and round-trips false through JSON" 
     Ok(parsed) => expect(!parsed.ramfb)
     Err(_) => expect(false)
   }
+}
+
+test "Windows 11 preset omits PCI virtio-snd while keeping USB Audio enabled" {
+  let win_cfg = VmConfig{os_preset: "windows11", audio: true}
+  let win_uefi = bundle_to_uefi_config("/tmp/Win11.visorvm", "/tmp", win_cfg)
+  expect(win_uefi.enable_audio)
+  expect(!win_uefi.enable_virtio_snd)
+  expect(win_uefi.enable_ramfb)
+
+  let lin_cfg = VmConfig{os_preset: "linux-uefi", audio: true}
+  let lin_uefi = bundle_to_uefi_config("/tmp/Ubuntu.visorvm", "/tmp", lin_cfg)
+  expect(lin_uefi.enable_audio)
+  expect(lin_uefi.enable_virtio_snd)
 }
