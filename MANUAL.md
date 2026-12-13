@@ -346,4 +346,4 @@ XO_NOTARY_PROFILE="your-notary-profile" \
   ./scripts/release.sh v0.1.0 --sign --notarize --publish
 ```
 
-Tagging `v*` on GitHub also triggers `.github/workflows/release.yml`, which automatically signs and notarizes when `XO_SIGN_IDENTITY`, `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` are set as repository/org secrets (and falls back to ad-hoc signing otherwise).
+Tagging `v*` on GitHub also triggers `.github/workflows/release.yml`, which automatically signs and notarizes when `XO_SIGN_IDENTITY`, `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` are set as repository/org secrets (and skips overwriting any release already published locally). See [knowledgebase/infrastructure/releases-and-signing.md](knowledgebase/infrastructure/releases-and-signing.md) for the complete pre-release checklist, signing order, and verification steps.

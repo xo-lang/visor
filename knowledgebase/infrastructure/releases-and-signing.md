@@ -1,0 +1,106 @@
+# Releases, Packaging, and macOS Code Signing
+
+End-to-end procedure for building, packaging, signing, notarizing, and publishing **Visor** releases on Apple Silicon (`darwin/arm64`), aligned with `xo-lang/xo`'s signing conventions.
+
+## 1. Pre-Release Checklist
+
+Before cutting a `vX.Y.Z` release:
+
+1. Ensure `main` is clean and up to date (`git status`, `git pull`).
+2. Verify zero leaked host paths or secrets:
+   ```sh
+   ! git grep -nE '/Users/|~/xo-lead'
+   ```
+3. Run the full local test suite on bare-metal Apple Silicon (covers unit tests, builds, EL1/SMP/snapshot/NAT probes, sparse/CoW disks, `.visorvm` CRUD, `dtc` FDT check, and 4-vCPU UEFI boot):
+   ```sh
+   ./scripts/test.sh
+   ```
+4. Confirm GitHub Actions CI (`.github/workflows/ci.yml`) is green on `main`.
+
+## 2. Relocatable Packaging Architecture
+
+`scripts/build.sh` links local dev builds against absolute `$root/hv/libvisorhv.dylib` and `$root/ui/libvisorui.dylib` paths for fast iteration.
+
+For distribution, `scripts/package-app.sh` builds a self-contained `Visor.app` bundle:
+
+```text
+Visor.app/
+└── Contents/
+    ├── Info.plist                     # CFBundleIdentifier=dev.xolang.visor, .visorvm UTI
+    ├── MacOS/
+    │   ├── visor                      # Main Visor binary (com.apple.security.hypervisor)
+    │   └── visor-ui                   # Main-thread AppKit/Metal display & Manager UI helper
+    ├── Frameworks/
+    │   ├── libvisorhv.dylib           # Hypervisor.framework shim
+    │   └── libvisorui.dylib           # AppKit/Metal/CoreAudio shim
+    └── Resources/
+        └── visor-agent.exe            # Cross-compiled windows/arm64 guest agent
+```
+
+- `install_name_tool` rewrites `visor`'s dylib references to `@executable_path/../Frameworks/libvisorhv.dylib` and `@executable_path/../Frameworks/libvisorui.dylib`, and `package-app.sh` verifies that `otool -L` contains zero references to the build workspace.
+- `scripts/release.sh` also emits `visor-<tag>-darwin-arm64.tar.gz` with `bin/visor`, `bin/visor-ui`, `bin/visor-agent.exe`, and `Frameworks/libvisor*.dylib`. Because `bin/visor` resolves `@executable_path/../Frameworks/` identically to `Visor.app/Contents/MacOS/visor`, **the exact same Developer ID signed binaries work in both archives without re-signing**.
+
+## 3. Signing Order & Entitlements (`scripts/sign-macos.sh`)
+
+Apple requires inside-out signing with Hardened Runtime (`--options runtime`) and a secure timestamp (`--timestamp`):
+
+1. `Visor.app/Contents/Frameworks/libvisorhv.dylib`
+2. `Visor.app/Contents/Frameworks/libvisorui.dylib`
+3. `Visor.app/Contents/MacOS/visor-ui`
+4. `Visor.app/Contents/MacOS/visor` with `--entitlements entitlements.plist` (`com.apple.security.hypervisor`)
+5. `Visor.app` bundle with `--entitlements entitlements.plist`
+
+Every artifact is verified immediately with `codesign --verify --strict --verbose=2` (and `--deep --strict` on `Visor.app`).
+
+> **Note:** `com.apple.security.hypervisor` is a standard Apple Silicon entitlement compatible with Hardened Runtime, Developer ID signing, and Apple Notarization without special entitlement approval (because Visor uses pure-Xo userspace NAT rather than `vmnet.framework`; see ADR 0006).
+
+## 4. Cutting a Local Signed (& Notarized) Release
+
+This is the primary release workflow (matching `xo-lang/xo`), run on an Apple Silicon Mac with your **Developer ID Application** certificate installed in Keychain:
+
+```sh
+# Find your installed Developer ID Application identity:
+security find-identity -v -p codesigning
+
+# Option A: Developer ID signed release (no notarization)
+XO_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
+  ./scripts/release.sh vX.Y.Z --sign --publish
+
+# Option B: Developer ID signed + Apple Notarized + stapled release
+# (One-time setup: xcrun notarytool store-credentials xo-notary)
+XO_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
+XO_NOTARY_PROFILE="xo-notary" \
+  ./scripts/release.sh vX.Y.Z --sign --notarize --publish
+```
+
+Alternatively, `--notarize` also accepts App Store Connect API credentials via environment variables (`APPLE_API_KEY` path to `.p8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`) instead of `XO_NOTARY_PROFILE`.
+
+### Release Artifacts Produced (`build/release-<tag>/`)
+
+- `Visor-<tag>-darwin-arm64.zip` — Signed (and stapled, when `--notarize` is used) `Visor.app` bundle.
+- `visor-<tag>-darwin-arm64.tar.gz` — Relocatable CLI tarball with matching signed binaries.
+- `SHA256SUMS` — SHA-256 checksums for both archives.
+
+## 5. Post-Release Verification
+
+Before or immediately after publishing:
+
+```sh
+# Verify signatures, Hardened Runtime, timestamp, and hypervisor entitlement:
+codesign --verify --deep --strict --verbose=2 build/release-vX.Y.Z/Visor.app
+codesign -dv --entitlements - build/release-vX.Y.Z/Visor.app/Contents/MacOS/visor
+
+# Verify live Hypervisor.framework execution from the packaged bundle:
+build/release-vX.Y.Z/Visor.app/Contents/MacOS/visor probe
+
+# Verify checksums and published GitHub release assets:
+(cd build/release-vX.Y.Z && shasum -a 256 -c SHA256SUMS)
+gh release view vX.Y.Z
+```
+
+## 6. GitHub Actions CI & Automated Tag Releases
+
+- **CI (`.github/workflows/ci.yml`):** Runs on `macos-15` (Apple Silicon) for every push to `main` and every PR. Installs `xo`, compiles C/Obj-C shims and binaries (`./scripts/build.sh`), runs all Xo unit tests, validates FDT with `dtc`, runs `net-probe`, sparse/CoW disk tests, `.visorvm` bundle CLI CRUD, and `scripts/package-app.sh` linkage checks. *(Hosted `macos-15` runners do not expose nested virtualization, so `hv_vm_create` probes run locally via `./scripts/test.sh`.)*
+- **Release workflow (`.github/workflows/release.yml`):** Triggered on `v*` tags or `workflow_dispatch`.
+  - **Local-release safety guard:** If the GitHub Release for `vX.Y.Z` already exists (for example, published locally via `./scripts/release.sh --sign --publish`), the workflow skips uploading so CI never overwrites locally signed assets.
+  - **Optional CI signing & notarization:** If you configure the repository/org secrets `XO_SIGN_IDENTITY`, `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD` (and optionally `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`), pushing a `v*` tag imports the `.p12` into a temporary keychain, signs/notarizes/staples `Visor.app`, deletes the temporary keychain in `if: always()`, and publishes the GitHub Release automatically.
