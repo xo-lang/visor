@@ -230,7 +230,8 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                 })
               } else {
                 os.fs.remove("${bdir}/vm.err.txt").ignore_err("clear err")
-                match os.proc.cmd(visor_bin, ["run", bdir]).inherit().spawn() {
+                let log_path = "${bdir}/vm.log"
+                match os.proc.cmd("/bin/sh", ["-c", "exec \"$1\" run \"$2\" </dev/null >\"$3\" 2>&1", "--", visor_bin, bdir, log_path]).inherit().spawn() {
                   Ok(vm_child) => {
                     let cpid = vm_child.pid()
                     let child_exited = Atomic.new(false)
@@ -242,7 +243,7 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                         let _ = m.remove(bdir)
                       })
                       let cur_defs = defs_mu.with_read(fn(d) { d })
-                      let err_txt = match os.fs.read("${bdir}/vm.err.txt") {
+                      var err_txt = match os.fs.read("${bdir}/vm.err.txt") {
                         Ok(raw) => raw.to_str_lossy().trim()
                         Err(_) => ""
                       }
@@ -254,8 +255,26 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                         match wait_res {
                           Ok(code) => {
                             if code != 0 {
+                              var tail_err = ""
+                              match os.fs.read(log_path) {
+                                Ok(lraw) => {
+                                  let ltxt = lraw.to_str_lossy().trim()
+                                  for raw_l in ltxt.split("\n") {
+                                    let tl = raw_l.trim()
+                                    if tl.starts_with("fault:") || tl.starts_with("error:") || tl.starts_with("panic:") {
+                                      tail_err = tl
+                                    }
+                                  }
+                                }
+                                Err(_) => {}
+                              }
+                              let msg = if tail_err != "" {
+                                "VM exited unexpectedly (code ${code}): ${tail_err} (see ${log_path})"
+                              } else {
+                                "VM exited unexpectedly (code ${code}; see ${log_path})"
+                              }
                               ui_mu.with(fn(var _) {
-                                push_manager_state(ui_child, os, lib_dir, cur_defs, false, "VM exited unexpectedly (code ${code})")
+                                push_manager_state(ui_child, os, lib_dir, cur_defs, false, msg)
                               })
                             } else {
                               ui_mu.with(fn(var _) {

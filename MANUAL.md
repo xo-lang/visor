@@ -304,7 +304,12 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - *(Optional: to have networking ready during Windows OOBE, click **Load Driver** once more right here and load **`E:\NetKVM\w11\ARM64`** before clicking **Next** — or on the "Let's connect you to a network" OOBE screen press `Shift + F10` and run `pnputil /add-driver E:\NetKVM\w11\ARM64\netkvm.inf /install`.)*
 7. During Windows 11 Pro initial setup (OOBE), **to install without a Microsoft account**, on the *"How would you like to set up this device?"* screen choose **Set up for work or school** → **Sign-in options** → **Domain join instead**. This allows you to create a local username and password (no domain required).
 8. After Windows reaches the desktop:
-   - Run **`E:\virtio-win-guest-tools.exe`** from the `virtio-win` CD-ROM to install all remaining signed ARM64 drivers at once, or install individual drivers via **Device Manager** (or `pnputil`) using the reference table below.
+   - Open **Terminal (Admin)** / **PowerShell (Admin)** (right-click the Start button → **Terminal (Admin)**) and install all signed Windows 11 ARM64 VirtIO drivers in one shot:
+     ```powershell
+     Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }
+     ```
+     *(Replace `E:` if your VirtIO CD-ROM uses a different drive letter. Avoid `virtio-win-guest-tools.exe` on Windows 11 ARM64 — its bundled SPICE/QEMU MSI sub-installer fails on ARM64.)*
+   - Reboot Windows once so `viogpudo` switches to full Retina resolution and `vioinput` / `Balloon` activate cleanly.
    - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
 
 ### VirtIO Driver Reference (`virtio-win.iso`)
@@ -322,7 +327,7 @@ Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive lette
 | `E:\viofs\w11\ARM64` | `viofs.inf` | Shared macOS host folders (`VirtIO-FS`) | Desktop — when sharing a Mac folder via VirtIO-FS |
 | `E:\viosock\w11\ARM64` | `viosock.inf` | Host ↔ guest socket (`VirtIO-Vsock`) | Desktop — host/guest integration channel |
 
-- **One-shot installer (on desktop):** `E:\virtio-win-guest-tools.exe` installs the full VirtIO driver set automatically.
+- **One-shot install (PowerShell Admin):** `Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }` installs all Windows 11 ARM64 VirtIO drivers cleanly without `virtio-win-guest-tools.exe`'s ARM64 MSI issue.
 - **Audio:** Works out of the box with no extra driver via Windows's built-in USB Audio Class 1.0 driver (`usbaudio.sys`).
 
 ### Host ↔ Guest Integration (`visor-agent.exe`)

@@ -492,7 +492,8 @@ pub fn (var x: XhciController) push_mac_key(mac_kc: Int, down: Bool) {
       x.kbd_mod = x.kbd_mod | mod_bit
     } else {
       // Clear matching L/R pair bits so modifier state never sticks on mixed releases.
-      let pair = mod_bit | ((mod_bit << 4) & 0xf0) | ((mod_bit >> 4) & 0x0f)
+      let mb = Int(mod_bit)
+      let pair = UInt8((mb | ((mb << 4) & 0xf0) | ((mb >> 4) & 0x0f)) & 0xff)
       x.kbd_mod = x.kbd_mod & (0xff ^ pair)
     }
     x.kbd_pending.push(build_kbd_report(x.kbd_mod, x.kbd_keys))

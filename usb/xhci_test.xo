@@ -574,3 +574,14 @@ test "xhci UAC1 volume scaling, IDT SET_CUR, and FrameID-gated Isoch OUT" {
   let ns = if nu >= 32768 { nu - 65536 } else { nu }
   expect(ns < -4900 && ns > -5100)
 }
+
+test "xHCI push_mac_key handles all left and right modifier press and release without overflow" {
+  var x = xhci_new(9)
+  let mods = [0x3b, 0x38, 0x3a, 0x37, 0x3e, 0x3c, 0x3d, 0x36]
+  for kc in mods {
+    x.push_mac_key(kc, true)
+    expect(x.kbd_mod != 0)
+    x.push_mac_key(kc, false)
+    expect(x.kbd_mod == 0)
+  }
+}
