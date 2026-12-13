@@ -42,3 +42,17 @@ test "agent safe URL validation" {
   expect(!proto.is_safe_open_url("https://bad url/spaces"))
   expect(!proto.is_safe_open_url("https://bad\nnewline"))
 }
+
+test "agent clipboard helper handles WM_QUERYENDSESSION and WM_CLIPBOARDUPDATE" {
+  let ps1 = clip_helper_ps1_script()
+  expect(ps1.contains("WM_QUERYENDSESSION"))
+  expect(ps1.contains("WM_ENDSESSION"))
+  expect(ps1.contains("AddClipboardFormatListener"))
+  expect(ps1.contains("QUIT"))
+
+  let f = proto.encode_frame(proto.AgentMsg.PowerAction(action: "restart"))
+  match proto.decode_frame(f) {
+    Some(proto.AgentMsg.PowerAction(act)) => expect(act == "restart")
+    _ => expect(false)
+  }
+}

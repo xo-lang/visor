@@ -1,7 +1,8 @@
 // Visor Guest Agent binary (targets windows/arm64 inside the Windows 11 guest).
 // Speaks the shared AgentMsg protocol from guest/proto over Visor's host bridge
-// (10.0.2.2:5500) for bidirectional Mac <-> Windows clipboard sync, OpenURL on Mac,
-// and host-initiated Ping/Exec.
+// (10.0.2.2:5500) for event-driven bidirectional Mac <-> Windows clipboard sync,
+// OpenURL on Mac, graceful guest power actions, and clean Windows shutdown handling.
+use std/base64
 use github.com/xo-lang/visor/guest/proto
 
 pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg) -> proto.AgentMsg? uses proc {
@@ -27,36 +28,175 @@ pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg) -> proto.AgentMsg? uses pro
   }
 }
 
-fn read_guest_clipboard(os: Os) -> Str uses proc {
-  match os.proc.run("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard -Raw"]) {
-    Ok(out) => {
-      if out.code != 0 { return "" }
-      let s = out.stdout.to_str_lossy()
-      // PowerShell appends a trailing \r\n to Get-Clipboard -Raw output.
-      if s.ends_with("\r\n") { return s[0..(s.len() - 2)] }
-      if s.ends_with("\n") { return s[0..(s.len() - 1)] }
-      s
-    }
-    Err(_) => ""
-  }
+pub fn clip_helper_ps1_script() -> Str {
+  "$ErrorActionPreference = 'SilentlyContinue'\r\n" +
+  "Add-Type -AssemblyName System.Windows.Forms\r\n" +
+  "Add-Type -AssemblyName System.Drawing\r\n" +
+  "$code = @'\r\n" +
+  "using System;\r\n" +
+  "using System.Text;\r\n" +
+  "using System.Threading;\r\n" +
+  "using System.Windows.Forms;\r\n" +
+  "using System.Runtime.InteropServices;\r\n" +
+  "public class VisorClipForm : Form {\r\n" +
+  "  const int WM_QUERYENDSESSION = 0x0011;\r\n" +
+  "  const int WM_ENDSESSION = 0x0016;\r\n" +
+  "  const int WM_CLIPBOARDUPDATE = 0x031D;\r\n" +
+  "  [DllImport(\"user32.dll\", SetLastError = true)] static extern bool AddClipboardFormatListener(IntPtr hwnd);\r\n" +
+  "  [DllImport(\"user32.dll\", SetLastError = true)] static extern bool RemoveClipboardFormatListener(IntPtr hwnd);\r\n" +
+  "  string lastSet = \"\";\r\n" +
+  "  bool quitting = false;\r\n" +
+  "  public VisorClipForm() {\r\n" +
+  "    this.ShowInTaskbar = false;\r\n" +
+  "    this.WindowState = FormWindowState.Minimized;\r\n" +
+  "    this.FormBorderStyle = FormBorderStyle.None;\r\n" +
+  "    this.Opacity = 0;\r\n" +
+  "    this.Size = new System.Drawing.Size(1, 1);\r\n" +
+  "  }\r\n" +
+  "  protected override CreateParams CreateParams {\r\n" +
+  "    get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80; return cp; }\r\n" +
+  "  }\r\n" +
+  "  protected override void OnHandleCreated(EventArgs e) {\r\n" +
+  "    base.OnHandleCreated(e);\r\n" +
+  "    AddClipboardFormatListener(this.Handle);\r\n" +
+  "    var t = new Thread(ReadStdinLoop);\r\n" +
+  "    t.IsBackground = true;\r\n" +
+  "    t.Start();\r\n" +
+  "  }\r\n" +
+  "  void SignalQuit() {\r\n" +
+  "    if (quitting) return;\r\n" +
+  "    quitting = true;\r\n" +
+  "    try { RemoveClipboardFormatListener(this.Handle); } catch {}\r\n" +
+  "    try { Console.Out.WriteLine(\"QUIT\"); Console.Out.Flush(); } catch {}\r\n" +
+  "    try { Application.Exit(); } catch {}\r\n" +
+  "  }\r\n" +
+  "  void ReadStdinLoop() {\r\n" +
+  "    try {\r\n" +
+  "      string line;\r\n" +
+  "      while ((line = Console.In.ReadLine()) != null) {\r\n" +
+  "        if (line == \"QUIT\") { this.BeginInvoke((Action)(() => SignalQuit())); return; }\r\n" +
+  "        if (line.StartsWith(\"SET \")) {\r\n" +
+  "          string b64 = line.Substring(4);\r\n" +
+  "          this.BeginInvoke((Action)(() => {\r\n" +
+  "            try {\r\n" +
+  "              string txt = Encoding.UTF8.GetString(Convert.FromBase64String(b64));\r\n" +
+  "              if (txt != lastSet) {\r\n" +
+  "                lastSet = txt;\r\n" +
+  "                if (txt.Length > 0) Clipboard.SetText(txt);\r\n" +
+  "              }\r\n" +
+  "            } catch {}\r\n" +
+  "          }));\r\n" +
+  "        }\r\n" +
+  "      }\r\n" +
+  "    } catch {}\r\n" +
+  "    try { this.BeginInvoke((Action)(() => SignalQuit())); } catch {}\r\n" +
+  "  }\r\n" +
+  "  protected override void WndProc(ref Message m) {\r\n" +
+  "    if (m.Msg == WM_QUERYENDSESSION) { m.Result = (IntPtr)1; SignalQuit(); return; }\r\n" +
+  "    if (m.Msg == WM_ENDSESSION) { SignalQuit(); return; }\r\n" +
+  "    if (m.Msg == WM_CLIPBOARDUPDATE && !quitting) {\r\n" +
+  "      try {\r\n" +
+  "        if (Clipboard.ContainsText()) {\r\n" +
+  "          string txt = Clipboard.GetText();\r\n" +
+  "          if (txt != null && txt.Length > 0 && txt != lastSet) {\r\n" +
+  "            lastSet = txt;\r\n" +
+  "            string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(txt));\r\n" +
+  "            Console.Out.WriteLine(\"CLIP \" + b64);\r\n" +
+  "            Console.Out.Flush();\r\n" +
+  "          }\r\n" +
+  "        }\r\n" +
+  "      } catch {}\r\n" +
+  "    }\r\n" +
+  "    base.WndProc(ref m);\r\n" +
+  "  }\r\n" +
+  "}\r\n" +
+  "'@\r\n" +
+  "Add-Type -TypeDefinition $code -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing')\r\n" +
+  "[System.Windows.Forms.Application]::Run((New-Object VisorClipForm))\r\n"
 }
 
-fn write_guest_clipboard(os: Os, text: Str) uses (fs, proc) {
-  let clip_path = "C:\\Windows\\Temp\\visor_clip.txt"
-  match os.fs.write(clip_path, text.bytes()) {
-    Ok(_) => {
-      os.proc.run("powershell.exe", [
-        "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-        "Get-Content -Raw -Encoding UTF8 'C:\\Windows\\Temp\\visor_clip.txt' | Set-Clipboard",
-      ]).ignore_err("set clipboard")
-    }
-    Err(_) => {}
+fn spawn_clip_helper(os: Os) -> Child? uses (fs, proc) {
+  let helper_dir = "C:\\ProgramData\\Visor"
+  os.fs.create_dir_all(helper_dir).ignore_err("mkdir visor dir")
+  let helper_path = "${helper_dir}\\visor-clip-helper.ps1"
+  match os.fs.write(helper_path, clip_helper_ps1_script().bytes()) {
+    Ok(_) => {}
+    Err(_) => return None
+  }
+  match os.proc.cmd("powershell.exe", [
+    "-NoProfile", "-WindowStyle", "Hidden", "-STA",
+    "-ExecutionPolicy", "Bypass", "-File", helper_path,
+  ]).spawn() {
+    Ok(ch) => Some(ch)
+    Err(_) => None
   }
 }
 
 fn run_agent_loop(os: Os, addr: Str) uses (clock, fs, net, proc, sync) {
-  let last_clip = Mutex.new("")
-  while true {
+  let shutting_down = Atomic.new(false)
+  let clip_out_ch: Chan[Str] = Chan.new(16)
+  let helper_opt = spawn_clip_helper(os)
+  let helper_mu = Mutex.new(0)
+
+  // Persistent event-driven clipboard + Windows WM_QUERYENDSESSION watcher.
+  // Eliminates periodic powershell.exe spawns and exits cleanly on Windows shutdown.
+  match helper_opt {
+    Some(helper) => {
+      let _ = os.tasks.spawn_background(fn() uses (proc, sync) {
+        var line_buf = ""
+        while !shutting_down.get() {
+          match helper.read(4096) {
+            Ok(Some(chunk)) => {
+              line_buf = "${line_buf}${chunk.to_str_lossy()}"
+              while true {
+                var nl = -1
+                let bs = line_buf.bytes()
+                for i in 0..bs.len() {
+                  if bs[i] == 0x0a { nl = i; break }
+                }
+                if nl < 0 { break }
+                var line = line_buf[0..nl]
+                if line.ends_with("\r") { line = line[0..(line.len() - 1)] }
+                line_buf = line_buf[(nl + 1)..line_buf.len()]
+                if line == "QUIT" {
+                  shutting_down.set(true)
+                  os.proc.exit(0)
+                } else if line.starts_with("CLIP ") {
+                  let b64 = line[5..line.len()]
+                  match base64.decode(b64) {
+                    Ok(raw) => {
+                      let _ = clip_out_ch.try_send(raw.to_str_lossy())
+                    }
+                    Err(_) => {}
+                  }
+                }
+              }
+            }
+            Ok(None) | Err(_) => {
+              // Helper exited cleanly (e.g., Windows session shutdown); exit visor-agent cleanly too.
+              shutting_down.set(true)
+              os.proc.exit(0)
+            }
+          }
+        }
+      })
+    }
+    None => {}
+  }
+
+  let send_set_clip = fn(text: Str) uses (proc, sync) {
+    match helper_opt {
+      Some(helper) => {
+        let b64 = base64.encode(text.bytes())
+        helper_mu.with(fn(var _) {
+          let _ = helper.write("SET ${b64}\n".bytes()).ignore_err("set clip helper")
+        })
+      }
+      None => ()
+    }
+  }
+
+  while !shutting_down.get() {
     match os.net.dial_timeout(addr, 5s) {
       Err(_) => {
         os.clock.sleep(2s)
@@ -74,30 +214,24 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, fs, net, proc, sync) {
             conn.close()
           }
           var stream = proto.frame_stream_new()
-          while alive.get() {
+          while alive.get() && !shutting_down.get() {
             match conn.read(4096) {
               Ok(Some(chunk)) => {
                 let msgs = stream.push(chunk)
                 for m in msgs {
                   match m {
                     proto.AgentMsg.SetClipboard(text) => {
-                      let write_needed = last_clip.with(fn(var cur) {
-                        if text != cur {
-                          cur = text
-                          true
-                        } else {
-                          false
-                        }
-                      })
-                      if write_needed {
-                        write_guest_clipboard(os, text)
-                      }
+                      send_set_clip(text)
                     }
                     proto.AgentMsg.PowerAction(action) => {
                       if action == "shutdown" {
+                        shutting_down.set(true)
                         os.proc.cmd("shutdown.exe", ["/s", "/t", "0"]).spawn().ignore_err("agent shutdown")
+                        os.proc.exit(0)
                       } else if action == "restart" {
+                        shutting_down.set(true)
                         os.proc.cmd("shutdown.exe", ["/r", "/t", "0"]).spawn().ignore_err("agent restart")
+                        os.proc.exit(0)
                       }
                     }
                     proto.AgentMsg.Ping(_) | proto.AgentMsg.ExecReq(_, _, _) => {
@@ -120,22 +254,11 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, fs, net, proc, sync) {
           }
         })
 
-        // Poll Windows clipboard every 750ms and push changes to macOS host.
-        while alive.get() {
-          os.clock.sleep(750ms)
-          if !alive.get() { break }
-          let cur = read_guest_clipboard(os)
-          if cur != "" {
-            let changed = last_clip.with(fn(var prev) {
-              if cur != prev {
-                prev = cur
-                true
-              } else {
-                false
-              }
-            })
-            if changed {
-              let f = proto.encode_frame(proto.AgentMsg.SetClipboard(text: cur))
+        // Forward event-driven guest clipboard changes to macOS host (0% idle CPU).
+        while alive.get() && !shutting_down.get() {
+          match clip_out_ch.try_recv() {
+            Some(txt) => {
+              let f = proto.encode_frame(proto.AgentMsg.SetClipboard(text: txt))
               let ok = write_mu.with(fn(var _x) {
                 match conn.write(f) {
                   Ok(_) => true
@@ -147,9 +270,11 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, fs, net, proc, sync) {
                 break
               }
             }
+            None => os.clock.sleep(100ms)
           }
         }
         conn.close()
+        if shutting_down.get() { break }
         os.clock.sleep(1s)
       }
     }
@@ -194,10 +319,10 @@ fn main(os: Os) ! {
       }
     }
   }
+
   if args.len() >= 2 && args[0] == "--addr" {
     addr = args[1]
   }
-  os.stdio.println("visor-agent connecting to ${addr}")
   run_agent_loop(os, addr)
   Ok(())
 }

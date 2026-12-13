@@ -145,8 +145,10 @@ pub fn guest_tools_ps1_script() -> Str {
   "  Start-Sleep -Milliseconds 300\r\n" +
   "  $destExe = Join-Path $destDir 'visor-agent.exe'\r\n" +
   "  Copy-Item -Force $agentSrc $destExe\r\n" +
-  "  Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'VisorAgent' -Value \"`\"$destExe`\"\"\r\n" +
-  "  Start-Process -FilePath $destExe -WindowStyle Hidden\r\n" +
+  "  $vbsPath = Join-Path $destDir 'Launch-Visor-Agent.vbs'\r\n" +
+  "  Set-Content -Path $vbsPath -Encoding ASCII -Value 'CreateObject(\"WScript.Shell\").Run \"\"\"C:\\ProgramData\\Visor\\visor-agent.exe\"\"\", 0, False'\r\n" +
+  "  Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'VisorAgent' -Value \"wscript.exe `\"$vbsPath`\"\"\r\n" +
+  "  Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$vbsPath`\"\" -WindowStyle Hidden\r\n" +
   "  Write-Host \"  Installed and started $destExe\" -ForegroundColor Green\r\n" +
   "} else {\r\n" +
   "  Write-Host '[3/3] visor-agent.exe not present on ISO (skipped).' -ForegroundColor DarkYellow\r\n" +
