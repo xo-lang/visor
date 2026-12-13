@@ -20,9 +20,14 @@ See [WHY_VISOR.md](WHY_VISOR.md) for how Visor compares to Docker and other micr
 - **Host ↔ Guest desktop integration:** Single shared Xo codebase compiled for both `darwin/arm64` and `windows/arm64` (`visor-agent.exe`) providing bidirectional clipboard sync, host OpenURL, and a WebDAV/HTTP shared folder bridge.
 - **Efficiency & storage:** Sparse APFS disk images, instant APFS `clonefile` Copy-on-Write VM cloning, sparse VM memory snapshots/restore, automatic balloon memory reclamation, and zero-CPU idle auto-freeze.
 
+## Supported Operating Systems
+
+- **Host (macOS):** Apple Silicon (`arm64`) Macs running **macOS 15 (Sequoia) or newer** — including macOS 15 Sequoia, macOS 26 Tahoe, and macOS 27 Golden Gate (`hv_gic_create` requires macOS 15+). Prebuilt Developer ID signed `Visor.app` and CLI releases are available on the [Releases](https://github.com/xo-lang/visor/releases) page.
+- **Guests:** **Windows 11 ARM64** (UEFI Secure Boot + vTPM 2.0), **Linux ARM64** (EDK2 UEFI or Direct Kernel Boot — Debian, Alpine, Ubuntu, Fedora, or custom ARM64 kernels/images), and **Linux ARM64 microVM sandboxes** (`visor sandbox`).
+
 ## Quick Start
 
-Requires an Apple Silicon Mac (`arm64` macOS), Xcode Command Line Tools (`clang`), and [**Xo**](https://github.com/xo-lang/xo) (`>= 0.60.0`).
+Building from source requires an Apple Silicon Mac running **macOS 15+**, Xcode Command Line Tools (`clang`), and [**Xo**](https://github.com/xo-lang/xo) (`>= 0.60.0`).
 
 ```sh
 # Build bin/visor, bin/visor-ui, bin/visor-agent.exe, and bin/visor-sandboxd

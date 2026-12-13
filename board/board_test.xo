@@ -264,3 +264,59 @@ test "fdt linux direct boot populates chosen bootargs and initrd bounds" {
   })
   expect(sb_dtb.to_str_lossy().contains("pl011@9040000"))
 }
+
+test "acpi PPTT groups all vCPUs into 1 physical socket with L1/L2 caches" {
+  var cfg = default_board_config(4096)
+  cfg.num_vcpus = 4
+  let pptt = build_pptt(cfg)
+  expect(pptt[0..4].to_str_lossy() == "PPTT")
+  expect(pptt[8] == 2) // ACPI 6.3 PPTT rev 2
+  var sum = 0
+  for i in 0..pptt.len() { sum = (sum + Int(pptt[i])) & 0xff }
+  expect(sum == 0)
+  expect(pptt[36] == 0)
+  expect(pptt[37] == 24)
+  expect(pptt[40] == 0x11)
+  expect(pptt[52] == 1)
+  expect(pptt[56] == 60)
+
+  let acpi = build_acpi_bundle(cfg)
+  expect(acpi.tables.to_str_lossy().contains("PPTT"))
+}
+
+test "smbios 3.0 bundle builds valid _SM3_ anchor and system/processor/memory tables" {
+  let sb = build_smbios_bundle(SmbiosConfig{
+    vm_name: "Windows 11 ARM64",
+    cpu_brand: "Apple M5 Ultra",
+    num_vcpus: 4,
+    ram_base: 0x40000000,
+    ram_mb: 8192,
+  })
+  expect(sb.anchor.len() == 24)
+  expect(sb.anchor[0..5].to_str_lossy() == "_SM3_")
+  expect(sb.anchor[6] == 24)
+  expect(sb.anchor[7] == 3)
+  var sum = 0
+  for i in 0..sb.anchor.len() { sum = (sum + Int(sb.anchor[i])) & 0xff }
+  expect(sum == 0)
+
+  let txt = sb.tables.to_str_lossy()
+  expect(txt.contains("Visor ARM64 Virtual Machine"))
+  expect(txt.contains("VISOR-ARM64"))
+  expect(txt.contains("Apple M5 Ultra (Visor ARM64)"))
+  expect(txt.contains("DIMM 0"))
+  let n = sb.tables.len()
+  expect(n > 200)
+  expect(sb.tables[n - 6] == 127)
+  expect(sb.tables[n - 5] == 4)
+  expect(sb.tables[n - 2] == 0 && sb.tables[n - 1] == 0)
+
+  let sb2 = build_smbios_bundle(SmbiosConfig{
+    vm_name: "Windows 11 ARM64",
+    cpu_brand: "Apple M5 Ultra",
+    num_vcpus: 4,
+    ram_base: 0x40000000,
+    ram_mb: 8192,
+  })
+  expect(sb.tables == sb2.tables)
+}

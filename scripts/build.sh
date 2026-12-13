@@ -1,15 +1,17 @@
 #!/bin/sh
 # Builds hv/libvisorhv.dylib and compiles bin/visor with the hypervisor entitlement.
+# Targets macOS 15.0+ (Sequoia, Tahoe, Golden Gate, etc.) regardless of the build host OS.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
+export MACOSX_DEPLOYMENT_TARGET=15.0
 
-clang -O2 -Wall -Wextra -fPIC -shared -framework Hypervisor \
+clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fPIC -shared -framework Hypervisor \
   -install_name "$root/hv/libvisorhv.dylib" \
   -o "$root/hv/libvisorhv.dylib.tmp" \
   "$root/hv/visor_hv.c"
 mv -f "$root/hv/libvisorhv.dylib.tmp" "$root/hv/libvisorhv.dylib"
 
-clang -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \
+clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \
   -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox \
   -install_name "$root/ui/libvisorui.dylib" \
   -o "$root/ui/libvisorui.dylib.tmp" \
@@ -17,7 +19,7 @@ clang -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \
 mv -f "$root/ui/libvisorui.dylib.tmp" "$root/ui/libvisorui.dylib"
 
 mkdir -p "$root/bin"
-clang -O2 -Wall -Wextra -fobjc-arc \
+clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fobjc-arc \
   -framework Cocoa -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers \
   -o "$root/bin/visor-ui.tmp" \
   "$root/ui/visor_ui_app.m" "$root/ui/visor_manager.m"

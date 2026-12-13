@@ -609,9 +609,28 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   [NSApp setMainMenu:menubar];
 }
 
+static void visor_apply_app_icon(void) {
+  NSString *exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+  NSArray<NSString *> *candidates = @[
+    [[NSBundle mainBundle] pathForResource:@"Visor" ofType:@"icns"] ?: @"",
+    [exeDir stringByAppendingPathComponent:@"../Resources/Visor.icns"],
+    [exeDir stringByAppendingPathComponent:@"../ui/Visor.icns"],
+  ];
+  for (NSString *p in candidates) {
+    if (p.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:p]) {
+      NSImage *img = [[NSImage alloc] initWithContentsOfFile:p];
+      if (img) {
+        [NSApp setApplicationIconImage:img];
+        return;
+      }
+    }
+  }
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+  visor_apply_app_icon();
   [self buildMenuBar];
 
   g_device = MTLCreateSystemDefaultDevice();

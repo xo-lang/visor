@@ -462,6 +462,69 @@ fn build_tpm2() -> Bytes {
   finalize_table(b.freeze())
 }
 
+// Builds ACPI 6.3 PPTT (Processor Properties Topology Table, revision 2)
+// grouping all vCPUs into 1 physical socket with shared L2 cache and per-core
+// private L1D/L1I caches so Windows 11 reports 1 Socket x N Cores.
+fn write_pptt_cache(var b: BytesBuilder, size_bytes: Int, sets: Int, assoc: Int, attrs: Int, line_size: Int) {
+  b.write_byte(1)          // 0: Type = Cache Type Structure
+  b.write_byte(24)         // 1: Length = 24
+  b.write_le(0, 2)         // 2..4: Reserved
+  b.write_le(0x7f, 4)      // 4..8: Flags (all cache fields valid)
+  b.write_le(0, 4)         // 8..12: Next Level of Cache (none)
+  b.write_le(size_bytes, 4) // 12..16: Size (bytes)
+  b.write_le(sets, 4)      // 16..20: Number of Sets
+  b.write_byte(UInt8(assoc)) // 20: Associativity
+  b.write_byte(UInt8(attrs)) // 21: Attributes (allocation | cache type | write policy)
+  b.write_le(line_size, 2) // 22..24: Line Size (bytes)
+}
+
+pub fn build_pptt(cfg: BoardConfig) -> Bytes {
+  let ncpus = if cfg.num_vcpus > 0 { cfg.num_vcpus } else { 1 }
+  var body = BytesBuilder.with_capacity(64 + ncpus * 76)
+
+  // Node 0 at table offset 36 (length 24): Physical Package (Socket 0) with 1 shared L2 cache resource.
+  let pkg_off = 36
+  let l2_off = pkg_off + 24 // 60
+  body.write_byte(0)       // 0: Type = Processor Hierarchy Node
+  body.write_byte(24)      // 1: Length = 20 + 1*4
+  body.write_le(0, 2)      // 2..4: Reserved
+  body.write_le(0x11, 4)   // 4..8: Flags = Physical Package (0x01) | Identical Implementation (0x10)
+  body.write_le(0, 4)      // 8..12: Parent = 0 (root)
+  body.write_le(0, 4)      // 12..16: ACPI Processor ID (unused)
+  body.write_le(1, 4)      // 16..20: Number of private resources = 1 (shared L2)
+  body.write_le(l2_off, 4) // 20..24: Resource[0] -> shared L2 cache
+
+  // Shared 16 MiB Unified L2 cache at offset 60 (length 24).
+  // Attributes: Unified (0x02 << 2 = 0x08) | RW-allocate (0x02) | Write-Back (0x00) = 0x0a.
+  write_pptt_cache(body, 16 * 1024 * 1024, 16384, 16, 0x0a, 64)
+
+  // Per-core private L1D (128 KiB) + L1I (192 KiB) + Core Hierarchy Node (length 28).
+  for i in 0..ncpus {
+    let l1d_off = 36 + body.len()
+    write_pptt_cache(body, 128 * 1024, 256, 8, 0x02, 64)  // Data (0x00<<2) | RW-allocate (0x02)
+    let l1i_off = 36 + body.len()
+    write_pptt_cache(body, 192 * 1024, 512, 6, 0x06, 64)  // Instruction (0x01<<2) | RW-allocate (0x02)
+
+    body.write_byte(0)       // 0: Type = Processor Hierarchy Node
+    body.write_byte(28)      // 1: Length = 20 + 2*4
+    body.write_le(0, 2)      // 2..4: Reserved
+    // 4..8: Flags = ACPI Processor ID valid (0x02) | Node is a Leaf (0x08) | Identical (0x10)
+    body.write_le(0x1a, 4)
+    body.write_le(pkg_off, 4) // 8..12: Parent -> Physical Package (Socket 0)
+    body.write_le(i, 4)       // 12..16: ACPI Processor ID (matches MADT GICC & DSDT _UID)
+    body.write_le(2, 4)       // 16..20: Number of private resources = 2 (L1D, L1I)
+    body.write_le(l1d_off, 4) // 20..24: Resource[0] -> L1D
+    body.write_le(l1i_off, 4) // 24..28: Resource[1] -> L1I
+  }
+
+  let body_b = body.freeze()
+  let total = 36 + body_b.len()
+  var out = BytesBuilder.with_capacity(total)
+  write_acpi_hdr(out, "PPTT", total, 2)
+  out.write(body_b)
+  finalize_table(out.freeze())
+}
+
 // --- QEMU etc/table-loader entry builders (128 bytes each) ---
 
 fn loader_allocate(file: Str, align: Int, zone: Int) -> Bytes {
@@ -555,9 +618,15 @@ pub fn build_acpi_bundle(cfg: BoardConfig) -> AcpiBundle {
   tbl.write(tpm2)
   pad8(tbl)
 
-  // 7. XSDT (entries = FADT, MADT, GTDT, MCFG, SPCR, TPM2)
+  // 6c. PPTT (Processor Properties Topology Table: 1 socket x N cores + L1/L2 caches)
+  let pptt_off = tbl.len()
+  let pptt = build_pptt(cfg)
+  tbl.write(pptt)
+  pad8(tbl)
+
+  // 7. XSDT (entries = FADT, MADT, GTDT, MCFG, SPCR, TPM2, PPTT)
   let xsdt_off = tbl.len()
-  let entry_offs: List[Int] = [fadt_off, madt_off, gtdt_off, mcfg_off, spcr_off, tpm2_off]
+  let entry_offs: List[Int] = [fadt_off, madt_off, gtdt_off, mcfg_off, spcr_off, tpm2_off, pptt_off]
   let xsdt_len = 36 + entry_offs.len() * 8
   var xsdt_b = BytesBuilder.with_capacity(xsdt_len)
   write_acpi_hdr(xsdt_b, "XSDT", xsdt_len, 1)

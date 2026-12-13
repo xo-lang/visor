@@ -1222,9 +1222,28 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   });
 }
 
+static void manager_apply_app_icon(void) {
+  NSString *exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+  NSArray<NSString *> *candidates = @[
+    [[NSBundle mainBundle] pathForResource:@"Visor" ofType:@"icns"] ?: @"",
+    [exeDir stringByAppendingPathComponent:@"../Resources/Visor.icns"],
+    [exeDir stringByAppendingPathComponent:@"../ui/Visor.icns"],
+  ];
+  for (NSString *p in candidates) {
+    if (p.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:p]) {
+      NSImage *img = [[NSImage alloc] initWithContentsOfFile:p];
+      if (img) {
+        [NSApp setApplicationIconImage:img];
+        return;
+      }
+    }
+  }
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+  manager_apply_app_icon();
   [self buildMainMenu];
   [self buildWindow];
   [self.window makeKeyAndOrderFront:nil];

@@ -36,6 +36,19 @@ fi
 if [ -f "$root/bin/visor-sandboxd" ]; then
   cp -p "$root/bin/visor-sandboxd" "$app/Contents/Resources/visor-sandboxd"
 fi
+if [ -f "$root/ui/Visor.icns" ]; then
+  cp -p "$root/ui/Visor.icns" "$app/Contents/Resources/Visor.icns"
+fi
+
+# Verify all macOS Mach-O binaries target macOS 15.0 (Sequoia/Tahoe/Golden Gate compatible).
+for bin in "$app/Contents/MacOS/visor" "$app/Contents/MacOS/visor-ui" \
+           "$app/Contents/Frameworks/libvisorhv.dylib" "$app/Contents/Frameworks/libvisorui.dylib"; do
+  minos=$(otool -l "$bin" | awk '/LC_BUILD_VERSION/,/sdk/ {if ($1 == "minos") {print $2; exit}}')
+  if [ "$minos" != "15.0" ]; then
+    echo "package-app.sh: ERROR: $bin has minos=$minos (expected 15.0); rebuild with ./scripts/build.sh" >&2
+    exit 1
+  fi
+done
 
 # Rewrite absolute build-tree dylib install names to relocatable @executable_path paths.
 hv_old=$(otool -L "$app/Contents/MacOS/visor" | awk '/libvisorhv\.dylib/ {print $1; exit}')
@@ -68,6 +81,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <string>Visor</string>
   <key>CFBundleExecutable</key>
   <string>visor</string>
+  <key>CFBundleIconFile</key>
+  <string>Visor</string>
   <key>CFBundleIdentifier</key>
   <string>dev.xolang.visor</string>
   <key>CFBundleInfoDictionaryVersion</key>

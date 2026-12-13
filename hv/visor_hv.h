@@ -153,4 +153,7 @@ int64_t vhv_tty_poll_winch(void);
 // Polls STDIN_FILENO for readability up to timeout_ms: 1 = ready, 0 = timeout, -1 = closed/error.
 int64_t vhv_tty_poll_stdin(int64_t timeout_ms);
 
+// Host CPU brand string (e.g. "Apple M5 Ultra") from sysctlbyname("machdep.cpu.brand_string").
+const char *vhv_host_cpu_brand(void);
+
 #endif

@@ -468,3 +468,8 @@ pub fn tty_poll_winch() -> Bool uses ffi {
 pub fn tty_poll_stdin(timeout_ms: Int) -> Int uses ffi {
   Int(raw.vhv_tty_poll_stdin(timeout_ms))
 }
+
+// Returns the host CPU brand string (e.g. "Apple M5 Ultra") from sysctl.
+pub fn host_cpu_brand() -> Str uses ffi {
+  raw.vhv_host_cpu_brand()
+}

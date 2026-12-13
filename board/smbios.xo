@@ -1,0 +1,370 @@
+// Pure-Xo SMBIOS 3.0 (64-bit) table generator for ARM64 EDK2 UEFI via QEMU fw_cfg
+// (`etc/smbios/smbios-anchor` + `etc/smbios/smbios-tables`).
+//
+// Populates clean, spec-compliant system identity for Windows 11 ARM64 (`msinfo32`,
+// Task Manager) and Linux (`dmidecode`):
+//   - Type 0:   BIOS Information (Visor UEFI version & release date)
+//   - Type 1:   System Information (Manufacturer, Product, SKU, stable per-VM UUID)
+//   - Type 2:   Baseboard Information
+//   - Type 3:   System Enclosure / Chassis (Desktop)
+//   - Type 4:   Processor Information (1 Socket x N Cores, ARMv8, host Apple Silicon brand)
+//   - Type 16:  Physical Memory Array
+//   - Type 17:  Memory Device (DIMM size & speed)
+//   - Type 19:  Memory Array Mapped Address
+//   - Type 32:  System Boot Information
+//   - Type 127: End-of-Table
+use std/crypto
+
+pub struct SmbiosConfig {
+  pub vm_name: Str = ""
+  pub cpu_brand: Str = ""        // e.g. "Apple M5 Ultra" (auto-detected from host sysctl)
+  pub num_vcpus: Int = 1
+  pub ram_base: UInt64 = 0x40000000
+  pub ram_mb: Int = 4096
+  pub bios_version: Str = "Visor UEFI 0.3"
+  pub bios_date: Str = "12/13/2026"
+}
+
+pub struct SmbiosBundle {
+  pub anchor: Bytes // 24-byte SMBIOS 3.0 entry point (`etc/smbios/smbios-anchor`)
+  pub tables: Bytes // concatenated structures ending in Type 127 (`etc/smbios/smbios-tables`)
+}
+
+fn smbios_checksum(b: Bytes) -> UInt8 {
+  var sum = 0
+  for i in 0..b.len() {
+    sum = (sum + Int(b[i])) & 0xff
+  }
+  UInt8((256 - sum) & 0xff)
+}
+
+fn append_smbios_strings(var b: BytesBuilder, strings: List[Str]) {
+  if strings.len() == 0 {
+    b.write_byte(0)
+    b.write_byte(0)
+    return
+  }
+  for s in strings {
+    let raw = s.bytes()
+    for i in 0..raw.len() {
+      let c = raw[i]
+      if c != 0 { b.write_byte(c) }
+    }
+    b.write_byte(0)
+  }
+  b.write_byte(0)
+}
+
+// Deterministic RFC-4122 UUID (16 bytes) derived from SHA-256 of the VM name so each VM
+// keeps a stable System UUID and Serial Number across reboots.
+fn deterministic_vm_uuid(seed: Str) -> Bytes {
+  let label = if seed != "" { seed } else { "Visor ARM64" }
+  let digest = crypto.sha256("visor-vm:${label}".bytes())
+  var out = digest[0..16].clone()
+  // Set RFC 4122 version (5) and variant (10xx) bits.
+  out.put_le(6, (Int(out[6]) & 0x0f) | 0x50, 1)
+  out.put_le(8, (Int(out[8]) & 0x3f) | 0x80, 1)
+  out
+}
+
+fn hex_nibble_upper(v: Int) -> UInt8 {
+  let n = v & 0xf
+  if n < 10 { UInt8(48 + n) } else { UInt8(65 + n - 10) }
+}
+
+fn serial_from_uuid(uuid: Bytes) -> Str {
+  var b = BytesBuilder.with_capacity(16)
+  b.write_str("VSR-")
+  for i in 0..6 {
+    let x = Int(uuid[i])
+    b.write_byte(hex_nibble_upper(x >> 4))
+    b.write_byte(hex_nibble_upper(x))
+  }
+  b.freeze().to_str_lossy()
+}
+
+fn build_type0_bios(cfg: SmbiosConfig) -> Bytes {
+  var b = BytesBuilder.with_capacity(96)
+  b.write_byte(0)          // 0: Type 0 (BIOS Information)
+  b.write_byte(24)         // 1: Formatted length (0x18)
+  b.write_le(0x0000, 2)    // 2..4: Handle
+  b.write_byte(1)          // 4: Vendor = "Visor"
+  b.write_byte(2)          // 5: BIOS Version
+  b.write_le(0x0000, 2)    // 6..8: Starting Address Segment
+  b.write_byte(3)          // 8: Release Date (MM/DD/YYYY)
+  b.write_byte(0xff)       // 9: BIOS ROM Size (>= 16 MiB)
+  // 10..18: BIOS Characteristics: PCI (bit 7), Boot from CD (bit 15), Selectable boot (bit 16)
+  b.write_le(0x00018080, 4)
+  b.write_le(0x00000000, 4)
+  b.write_byte(0x01)       // 18: Ext 1: ACPI supported
+  b.write_byte(0x1c)       // 19: Ext 2: Targeted content (0x04) | UEFI (0x08) | Virtual Machine (0x10)
+  b.write_byte(0)          // 20: System BIOS Major Release
+  b.write_byte(3)          // 21: System BIOS Minor Release
+  b.write_byte(0xff)       // 22: Embedded Controller Major (N/A)
+  b.write_byte(0xff)       // 23: Embedded Controller Minor (N/A)
+  append_smbios_strings(b, [
+    "Visor",
+    if cfg.bios_version != "" { cfg.bios_version } else { "Visor UEFI 0.3" },
+    if cfg.bios_date != "" { cfg.bios_date } else { "12/13/2026" },
+  ])
+  b.freeze()
+}
+
+fn build_type1_system(uuid: Bytes, serial: Str) -> Bytes {
+  var b = BytesBuilder.with_capacity(128)
+  b.write_byte(1)          // 0: Type 1 (System Information)
+  b.write_byte(27)         // 1: Formatted length (0x1b)
+  b.write_le(0x0100, 2)    // 2..4: Handle
+  b.write_byte(1)          // 4: Manufacturer = "Visor"
+  b.write_byte(2)          // 5: Product Name = "Visor ARM64 Virtual Machine"
+  b.write_byte(3)          // 6: Version = "1.0"
+  b.write_byte(4)          // 7: Serial Number
+  b.write(uuid)            // 8..24: 16-byte UUID
+  b.write_byte(0x06)       // 24: Wake-up Type = Power Switch
+  b.write_byte(5)          // 25: SKU Number = "VISOR-ARM64"
+  b.write_byte(6)          // 26: Family = "Visor ARM64"
+  append_smbios_strings(b, [
+    "Visor",
+    "Visor ARM64 Virtual Machine",
+    "1.0",
+    serial,
+    "VISOR-ARM64",
+    "Visor ARM64",
+  ])
+  b.freeze()
+}
+
+fn build_type2_baseboard(serial: Str) -> Bytes {
+  var b = BytesBuilder.with_capacity(96)
+  b.write_byte(2)          // 0: Type 2 (Baseboard Information)
+  b.write_byte(15)         // 1: Formatted length (0x0f)
+  b.write_le(0x0200, 2)    // 2..4: Handle
+  b.write_byte(1)          // 4: Manufacturer = "Visor"
+  b.write_byte(2)          // 5: Product = "Visor ARM64 Virtual Board"
+  b.write_byte(3)          // 6: Version = "1.0"
+  b.write_byte(4)          // 7: Serial Number
+  b.write_byte(0)          // 8: Asset Tag (none)
+  b.write_byte(0x09)       // 9: Feature Flags (Hosting board | Replaceable)
+  b.write_byte(0)          // 10: Location in Chassis
+  b.write_le(0x0300, 2)    // 11..13: Chassis Handle
+  b.write_byte(0x0a)       // 13: Board Type = Motherboard
+  b.write_byte(0)          // 14: Number of Contained Object Handles
+  append_smbios_strings(b, [
+    "Visor",
+    "Visor ARM64 Virtual Board",
+    "1.0",
+    serial,
+  ])
+  b.freeze()
+}
+
+fn build_type3_chassis() -> Bytes {
+  var b = BytesBuilder.with_capacity(64)
+  b.write_byte(3)          // 0: Type 3 (System Enclosure / Chassis)
+  b.write_byte(22)         // 1: Formatted length (0x16)
+  b.write_le(0x0300, 2)    // 2..4: Handle
+  b.write_byte(1)          // 4: Manufacturer = "Visor"
+  b.write_byte(0x03)       // 5: Type = Desktop
+  b.write_byte(2)          // 6: Version = "1.0"
+  b.write_byte(0)          // 7: Serial Number
+  b.write_byte(0)          // 8: Asset Tag
+  b.write_byte(0x03)       // 9: Boot-up State = Safe
+  b.write_byte(0x03)       // 10: Power Supply State = Safe
+  b.write_byte(0x03)       // 11: Thermal State = Safe
+  b.write_byte(0x03)       // 12: Security Status = None
+  b.write_le(0, 4)         // 13..17: OEM-defined
+  b.write_byte(0)          // 17: Height (unspecified)
+  b.write_byte(1)          // 18: Number of Power Cords
+  b.write_byte(0)          // 19: Contained Element Count
+  b.write_byte(0)          // 20: Contained Element Record Length
+  b.write_byte(0)          // 21: SKU Number
+  append_smbios_strings(b, ["Visor", "1.0"])
+  b.freeze()
+}
+
+fn build_type4_processor(cfg: SmbiosConfig) -> Bytes {
+  let ncpus = if cfg.num_vcpus > 0 { cfg.num_vcpus } else { 1 }
+  let core_u8 = if ncpus > 255 { 255 } else { ncpus }
+  let brand = cfg.cpu_brand.trim()
+  let cpu_mfr = if brand.starts_with("Apple") { "Apple" } else { "Visor" }
+  let cpu_ver = if brand != "" { "${brand} (Visor ARM64)" } else { "Visor ARM64 Virtual CPU" }
+
+  var b = BytesBuilder.with_capacity(128)
+  b.write_byte(4)          // 0: Type 4 (Processor Information)
+  b.write_byte(48)         // 1: Formatted length (0x30, SMBIOS 3.0)
+  b.write_le(0x0400, 2)    // 2..4: Handle
+  b.write_byte(1)          // 4: Socket Designation = "CPU0"
+  b.write_byte(0x03)       // 5: Processor Type = Central Processor
+  b.write_byte(0xfe)       // 6: Processor Family = see Processor Family 2 (offset 40)
+  b.write_byte(2)          // 7: Processor Manufacturer
+  b.write_le(0, 4)         // 8..12: Processor ID low
+  b.write_le(0, 4)         // 12..16: Processor ID high
+  b.write_byte(3)          // 16: Processor Version (brand string shown in msinfo32)
+  b.write_byte(0x80)       // 17: Voltage (auto)
+  b.write_le(24, 2)        // 18..20: External Clock (24 MHz Apple Silicon reference clock)
+  b.write_le(3500, 2)      // 20..22: Max Speed (MHz)
+  b.write_le(3500, 2)      // 22..24: Current Speed (MHz)
+  b.write_byte(0x41)       // 24: Status = Populated (0x40) | Enabled (0x01)
+  b.write_byte(0x06)       // 25: Processor Upgrade = None
+  b.write_le(0xffff, 2)    // 26..28: L1 Cache Handle (not provided; see ACPI PPTT)
+  b.write_le(0xffff, 2)    // 28..30: L2 Cache Handle (not provided; see ACPI PPTT)
+  b.write_le(0xffff, 2)    // 30..32: L3 Cache Handle (not provided)
+  b.write_byte(0)          // 32: Serial Number
+  b.write_byte(0)          // 33: Asset Tag
+  b.write_byte(0)          // 34: Part Number
+  b.write_byte(UInt8(core_u8)) // 35: Core Count
+  b.write_byte(UInt8(core_u8)) // 36: Core Enabled
+  b.write_byte(UInt8(core_u8)) // 37: Thread Count
+  // 38..40: Characteristics: 64-bit (0x04) | Multi-Core (0x08) | Execute Protection (0x20) | Power/Perf (0x80)
+  b.write_le(0x00ac, 2)
+  b.write_le(0x0101, 2)    // 40..42: Processor Family 2 = 257 (ARMv8)
+  b.write_le(ncpus, 2)     // 42..44: Core Count 2
+  b.write_le(ncpus, 2)     // 44..46: Core Enabled 2
+  b.write_le(ncpus, 2)     // 46..48: Thread Count 2
+  append_smbios_strings(b, ["CPU0", cpu_mfr, cpu_ver])
+  b.freeze()
+}
+
+fn build_type16_mem_array(ram_mb: Int) -> Bytes {
+  let ram_kib = UInt64(ram_mb) * 1024
+  let use_ext = ram_kib >= 0x80000000
+  let max_cap_kib: UInt64 = if use_ext { 0x80000000 } else { ram_kib }
+  let ext_cap_bytes: UInt64 = if use_ext { UInt64(ram_mb) * 1024 * 1024 } else { 0 }
+
+  var b = BytesBuilder.with_capacity(32)
+  b.write_byte(16)         // 0: Type 16 (Physical Memory Array)
+  b.write_byte(23)         // 1: Formatted length (0x17)
+  b.write_le(0x1000, 2)    // 2..4: Handle
+  b.write_byte(0x03)       // 4: Location = System board
+  b.write_byte(0x03)       // 5: Use = System memory
+  b.write_byte(0x03)       // 6: Error Correction = None
+  b.write_le(Int(max_cap_kib & 0xffffffff), 4) // 7..11: Maximum Capacity (KiB)
+  b.write_le(0xfffe, 2)    // 11..13: Memory Error Info Handle (not provided)
+  b.write_le(1, 2)         // 13..15: Number of Memory Devices
+  write_u64_le(b, ext_cap_bytes) // 15..23: Extended Maximum Capacity (bytes)
+  append_smbios_strings(b, [])
+  b.freeze()
+}
+
+fn build_type17_mem_device(ram_mb: Int) -> Bytes {
+  let size16 = if ram_mb >= 0x7fff { 0x7fff } else { ram_mb }
+  let ext_mb = if ram_mb >= 0x7fff { ram_mb } else { 0 }
+
+  var b = BytesBuilder.with_capacity(80)
+  b.write_byte(17)         // 0: Type 17 (Memory Device)
+  b.write_byte(40)         // 1: Formatted length (0x28, SMBIOS 2.8/3.0)
+  b.write_le(0x1100, 2)    // 2..4: Handle
+  b.write_le(0x1000, 2)    // 4..6: Physical Memory Array Handle
+  b.write_le(0xfffe, 2)    // 6..8: Memory Error Info Handle (not provided)
+  b.write_le(64, 2)        // 8..10: Total Width (bits)
+  b.write_le(64, 2)        // 10..12: Data Width (bits)
+  b.write_le(size16, 2)    // 12..14: Size (MiB)
+  b.write_byte(0x09)       // 14: Form Factor = DIMM
+  b.write_byte(0)          // 15: Device Set
+  b.write_byte(1)          // 16: Device Locator = "DIMM 0"
+  b.write_byte(2)          // 17: Bank Locator = "BANK 0"
+  b.write_byte(0x1e)       // 18: Memory Type = LPDDR4 (valid in SMBIOS 3.0)
+  b.write_le(0x0080, 2)    // 19..21: Type Detail = Synchronous
+  b.write_le(6400, 2)      // 21..23: Speed (MT/s)
+  b.write_byte(3)          // 23: Manufacturer = "Visor"
+  b.write_byte(0)          // 24: Serial Number
+  b.write_byte(0)          // 25: Asset Tag
+  b.write_byte(0)          // 26: Part Number
+  b.write_byte(0)          // 27: Attributes
+  b.write_le(ext_mb, 4)    // 28..32: Extended Size (MiB)
+  b.write_le(6400, 2)      // 32..34: Configured Memory Speed (MT/s)
+  b.write_le(0, 2)         // 34..36: Minimum voltage
+  b.write_le(0, 2)         // 36..38: Maximum voltage
+  b.write_le(0, 2)         // 38..40: Configured voltage
+  append_smbios_strings(b, ["DIMM 0", "BANK 0", "Visor"])
+  b.freeze()
+}
+
+fn build_type19_mem_mapped(ram_base: UInt64, ram_mb: Int) -> Bytes {
+  let ram_bytes = UInt64(ram_mb) * 1024 * 1024
+  let start_kib = ram_base / 1024
+  let end_kib = (ram_base + ram_bytes - 1) / 1024
+  let use_ext = end_kib >= 0xffffffff
+
+  var b = BytesBuilder.with_capacity(40)
+  b.write_byte(19)         // 0: Type 19 (Memory Array Mapped Address)
+  b.write_byte(31)         // 1: Formatted length (0x1f)
+  b.write_le(0x1300, 2)    // 2..4: Handle
+  if use_ext {
+    b.write_le(0xffffffff, 4)
+    b.write_le(0xffffffff, 4)
+  } else {
+    b.write_le(Int(start_kib & 0xffffffff), 4)
+    b.write_le(Int(end_kib & 0xffffffff), 4)
+  }
+  b.write_le(0x1000, 2)    // 12..14: Memory Array Handle
+  b.write_byte(1)          // 14: Partition Width
+  if use_ext {
+    write_u64_le(b, ram_base)
+    write_u64_le(b, ram_base + ram_bytes - 1)
+  } else {
+    write_u64_le(b, 0)
+    write_u64_le(b, 0)
+  }
+  append_smbios_strings(b, [])
+  b.freeze()
+}
+
+fn build_type32_boot() -> Bytes {
+  var b = BytesBuilder.with_capacity(16)
+  b.write_byte(32)         // 0: Type 32 (System Boot Information)
+  b.write_byte(11)         // 1: Formatted length (0x0b)
+  b.write_le(0x2000, 2)    // 2..4: Handle
+  for _ in 0..6 { b.write_byte(0) } // 4..10: Reserved
+  b.write_byte(0)          // 10: Boot Status = No errors detected
+  append_smbios_strings(b, [])
+  b.freeze()
+}
+
+fn build_type127_end() -> Bytes {
+  var b = BytesBuilder.with_capacity(8)
+  b.write_byte(127)        // 0: Type 127 (End-of-Table)
+  b.write_byte(4)          // 1: Formatted length
+  b.write_le(0x7f00, 2)    // 2..4: Handle
+  append_smbios_strings(b, [])
+  b.freeze()
+}
+
+// Builds the SMBIOS 3.0 entry point (`etc/smbios/smbios-anchor`) and concatenated
+// structure table (`etc/smbios/smbios-tables`) for EDK2 `SmbiosPlatformDxe`.
+pub fn build_smbios_bundle(cfg: SmbiosConfig) -> SmbiosBundle {
+  let ram_mb = if cfg.ram_mb > 0 { cfg.ram_mb } else { 512 }
+  let uuid = deterministic_vm_uuid(cfg.vm_name)
+  let serial = serial_from_uuid(uuid)
+
+  var tbl = BytesBuilder.with_capacity(1024)
+  tbl.write(build_type0_bios(cfg))
+  tbl.write(build_type1_system(uuid, serial))
+  tbl.write(build_type2_baseboard(serial))
+  tbl.write(build_type3_chassis())
+  tbl.write(build_type4_processor(cfg))
+  tbl.write(build_type16_mem_array(ram_mb))
+  tbl.write(build_type17_mem_device(ram_mb))
+  tbl.write(build_type19_mem_mapped(cfg.ram_base, ram_mb))
+  tbl.write(build_type32_boot())
+  tbl.write(build_type127_end())
+  let tables = tbl.freeze()
+
+  // 24-byte SMBIOS 3.0 (64-bit) Entry Point Structure (_SM3_)
+  var ep = BytesBuilder.with_capacity(24)
+  ep.write_str("_SM3_")              // 0..5: Anchor String
+  ep.write_byte(0)                   // 5: Checksum (filled below)
+  ep.write_byte(24)                  // 6: Entry Point Length (0x18)
+  ep.write_byte(3)                   // 7: SMBIOS Major Version
+  ep.write_byte(0)                   // 8: SMBIOS Minor Version
+  ep.write_byte(0)                   // 9: SMBIOS Docrev
+  ep.write_byte(1)                   // 10: Entry Point Revision (SMBIOS 3.0)
+  ep.write_byte(0)                   // 11: Reserved
+  ep.write_le(tables.len(), 4)       // 12..16: Structure Table Maximum Size
+  write_u64_le(ep, 0)                // 16..24: Structure Table Address (patched by EDK2)
+  var anchor = ep.freeze()
+  let ck = smbios_checksum(anchor)
+  anchor.put_le(5, Int(ck), 1)
+
+  SmbiosBundle{anchor: anchor, tables: tables}
+}

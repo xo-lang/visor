@@ -1376,6 +1376,15 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   fwcfg.add_file("etc/acpi/tables", acpi.tables)
   fwcfg.add_file("etc/acpi/rsdp", acpi.rsdp)
   fwcfg.add_file("etc/table-loader", acpi.loader)
+  let smbios = board.build_smbios_bundle(board.SmbiosConfig{
+    vm_name: ucfg.vm_name,
+    cpu_brand: hv.host_cpu_brand(),
+    num_vcpus: ncpus,
+    ram_base: bcfg.ram_base,
+    ram_mb: ucfg.ram_mb,
+  })
+  fwcfg.add_file("etc/smbios/smbios-anchor", smbios.anchor)
+  fwcfg.add_file("etc/smbios/smbios-tables", smbios.tables)
   fwcfg.add_ramfb()
   var pcie = board.pcie_new()
   let gmem = HvGuestMem{}

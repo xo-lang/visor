@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #define MAX_MEM_REGIONS 64
@@ -1302,4 +1303,19 @@ int64_t vhv_tty_poll_stdin(int64_t timeout_ms) {
   if (pfd.revents & POLLIN) return 1;
   if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return -1;
   return 0;
+}
+
+const char *vhv_host_cpu_brand(void) {
+  static char brand[128] = {0};
+  static int loaded = 0;
+  if (!loaded) {
+    size_t len = sizeof(brand) - 1;
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &len, NULL, 0) != 0) {
+      brand[0] = '\0';
+    } else {
+      brand[sizeof(brand) - 1] = '\0';
+    }
+    loaded = 1;
+  }
+  return brand;
 }
