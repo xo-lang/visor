@@ -19,6 +19,10 @@ int64_t vui_present(const unsigned char *pixels, int64_t n,
 int64_t vui_fb_write_row(int64_t fb_w, int64_t fb_h, int64_t rx, int64_t ry,
                          const unsigned char *row, int64_t n);
 
+// Writes a contiguous block of full-width scanlines into the zero-copy shared framebuffer (slot 0).
+int64_t vui_fb_write_rows(int64_t fb_w, int64_t fb_h, int64_t ry,
+                          const unsigned char *rows, int64_t n);
+
 // Presents the current zero-copy shared framebuffer (slot 0) with a 24-byte IPC notify.
 int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra);
 

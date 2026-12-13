@@ -42,7 +42,7 @@ typedef struct vhv_exit {
 typedef struct vhv_step_out {
   int64_t status;
   uint32_t reason;
-  uint32_t _pad;
+  uint32_t has_mmu_regs;
   uint64_t syndrome;
   uint64_t va;
   uint64_t pa;
@@ -52,6 +52,10 @@ typedef struct vhv_step_out {
   uint64_t x1;
   uint64_t x2;
   uint64_t x3;
+  uint64_t sctlr;
+  uint64_t tcr;
+  uint64_t ttbr0;
+  uint64_t ttbr1;
 } vhv_step_out;
 
 // Last error message from a failed vhv_* call ("" if none).

@@ -255,6 +255,19 @@ pub fn (var b: PcieBus) ecam_write(offset: UInt64, width: Int, val: UInt64) {
   }
 }
 
+// Returns (slot, fast_bar0_base) when slot has MSE enabled and a single 0x4000-byte BAR0,
+// or (slot, 0) otherwise so callers can keep a lock-free BAR0 lookup table in sync.
+pub fn (b: PcieBus) slot_fast_bar0(slot: Int) -> UInt64 {
+  if slot < 1 || slot >= b.devs.len() { return 0 }
+  let dev = b.devs[slot]
+  if !dev.present { return 0 }
+  let cmd = read_cfg_le(dev.cfg, 0x04, 2)
+  if (cmd & 0x2) == 0 { return 0 }
+  let bar0 = dev.bars[0]
+  if bar0.size != 0x4000 || bar0.base == 0 { return 0 }
+  bar0.base
+}
+
 // Resolves a guest physical address against all enabled PCI BARs.
 pub fn (b: PcieBus) find_bar(pa: UInt64) -> BarHit? {
   for slot in 1..b.devs.len() {

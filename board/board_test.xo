@@ -231,4 +231,11 @@ test "pcie slots 1..15 map to dedicated unshared GIC SPIs 35..49 below MSI range
   expect(Int(bus.ecam_read(UInt64(2 << 15) + 0x3c, 1)) == 36)
   expect(Int(bus.ecam_read(UInt64(9 << 15) + 0x3c, 1)) == 43)
   expect(Int(bus.ecam_read(UInt64(10 << 15) + 0x3c, 1)) == 44)
+
+  // slot_fast_bar0 returns 0 before MSE + BAR0 programming, then exact BAR0 base once programmed.
+  expect(bus.slot_fast_bar0(1) == 0)
+  bus.ecam_write(UInt64(1 << 15) + 0x10, 4, 0x10040000)
+  expect(bus.slot_fast_bar0(1) == 0) // MSE still disabled
+  bus.ecam_write(UInt64(1 << 15) + 0x04, 2, 0x0006)
+  expect(bus.slot_fast_bar0(1) == 0x10040000)
 }

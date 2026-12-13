@@ -87,6 +87,7 @@ pub struct VcpuExit {
 
 pub struct VcpuStep {
   pub reason: UInt32
+  pub has_mmu_regs: Bool
   pub syndrome: UInt64
   pub va: UInt64
   pub pa: UInt64
@@ -96,6 +97,10 @@ pub struct VcpuStep {
   pub x1: UInt64
   pub x2: UInt64
   pub x3: UInt64
+  pub sctlr: UInt64
+  pub tcr: UInt64
+  pub ttbr0: UInt64
+  pub ttbr1: UInt64
 }
 
 pub struct MemRegion {
@@ -372,6 +377,7 @@ pub fn (c: Vcpu) step(set_pc: Bool, next_pc: UInt64, wr_reg: UInt32, wr_val: UIn
   if s.status != 0 { return Err(last_err("vhv_vcpu_step failed")) }
   Ok(VcpuStep{
     reason: s.reason,
+    has_mmu_regs: s.has_mmu_regs != 0,
     syndrome: s.syndrome,
     va: s.va,
     pa: s.pa,
@@ -381,6 +387,10 @@ pub fn (c: Vcpu) step(set_pc: Bool, next_pc: UInt64, wr_reg: UInt32, wr_val: UIn
     x1: s.x1,
     x2: s.x2,
     x3: s.x3,
+    sctlr: s.sctlr,
+    tcr: s.tcr,
+    ttbr0: s.ttbr0,
+    ttbr1: s.ttbr1,
   })
 }
 

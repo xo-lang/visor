@@ -318,6 +318,20 @@ int64_t vui_fb_write_row(int64_t fb_w, int64_t fb_h, int64_t rx, int64_t ry,
   return 0;
 }
 
+int64_t vui_fb_write_rows(int64_t fb_w, int64_t fb_h, int64_t ry,
+                          const unsigned char *rows, int64_t n) {
+  if (!g_window_open || !g_shm || !rows || n <= 0) return 0;
+  if (fb_w <= 0 || fb_h <= 0 || fb_w > 8192 || fb_h > 8192) return -1;
+  if (ry < 0 || ry >= fb_h) return 0;
+  uint64_t off = (uint64_t)ry * (uint64_t)fb_w * 4ull;
+  uint64_t max_rem = ((uint64_t)fb_h - (uint64_t)ry) * (uint64_t)fb_w * 4ull;
+  uint64_t copy_n = (uint64_t)n;
+  if (copy_n > max_rem) copy_n = max_rem;
+  if (off + copy_n > VUI_SHM_SLOT_BYTES) return -1;
+  memcpy(g_shm + off, rows, (size_t)copy_n);
+  return 0;
+}
+
 int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra) {
   if (!g_window_open || g_sock_fd < 0 || !g_shm) return -1;
   if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;

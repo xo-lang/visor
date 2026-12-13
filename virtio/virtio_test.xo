@@ -858,12 +858,19 @@ test "virtio-gpu build_edid_128 produces valid VESA EDID 1.4 block" {
 
 struct RecordingScanoutSink {
   rows: Mutex[List[(Int, Int, Int)]] // (rx, ry, byte_len)
+  batches: Mutex[List[(Int, Int)]]    // (ry, byte_len)
 }
 
 fn (s: RecordingScanoutSink) write_row(fb_w: Int, fb_h: Int, rx: Int, ry: Int, data: Bytes) uses ffi {
   let _ = fb_w
   let _ = fb_h
   s.rows.with(fn(var xs) { xs.push((rx, ry, data.len())) })
+}
+
+fn (s: RecordingScanoutSink) write_rows(fb_w: Int, fb_h: Int, ry: Int, data: Bytes) uses ffi {
+  let _ = fb_w
+  let _ = fb_h
+  s.batches.with(fn(var xs) { xs.push((ry, data.len())) })
 }
 
 test "virtio-blk async split pop/execute/complete path runs I/O unlocked" {
@@ -920,7 +927,7 @@ test "virtio-blk async split pop/execute/complete path runs I/O unlocked" {
 test "virtio-gpu scanout sink streams dirty rows and cursor moves skip full scanout" {
   let mem = fake_mem_new(0x20000)
   var gpu = virtio_gpu_new(2, 4, 4)
-  let sink = RecordingScanoutSink{rows: Mutex.new([])}
+  let sink = RecordingScanoutSink{rows: Mutex.new([]), batches: Mutex.new([])}
   let s_res = gpu_resource_new(1, GPU_FMT_B8G8R8X8, 4, 4, "".bytes())
   gpu.resources.put(1, s_res)
   gpu.scanout_res_id = 1
@@ -940,11 +947,30 @@ test "virtio-gpu scanout sink streams dirty rows and cursor moves skip full scan
   let _ = gpu.mmio_write_sink(0x30, 0x3400, mem, sink)
   let _ = gpu.mmio_write_sink(0x1c, 1, mem, sink)
 
-  var sr = gpu.resources.get_or_fault(1, "res 1")
-  sr.backing = [GpuMemEntry{addr: 0x8000, len: 64}]
-  gpu.resources.put(1, sr)
+  // RESOURCE_ATTACH_BACKING with two adjacent 32-byte pages must coalesce to 1 64-byte entry.
+  let _ = mem.write_u32(0x7000, 0x0106) // GPU_CMD_RESOURCE_ATTACH_BACKING
+  let _ = mem.write_u32(0x7018, 1)      // res_id = 1
+  let _ = mem.write_u32(0x701c, 2)      // nr_entries = 2
+  let _ = mem.write_u32(0x7020, 0x8000) // entry 0: addr=0x8000, len=32
+  let _ = mem.write_u32(0x7028, 32)
+  let _ = mem.write_u32(0x7030, 0x8020) // entry 1: addr=0x8020, len=32 (contiguous!)
+  let _ = mem.write_u32(0x7038, 32)
+  let _ = mem.write_u32(0x1000, 0x7000)
+  let _ = mem.write_u32(0x1008, 64)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 24)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+  let _ = gpu.mmio_write_sink(0x1000, 0, mem, sink)
+  let attached = gpu.resources.get_or_fault(1, "res 1").backing
+  expect(attached.len() == 1)
+  expect(attached[0].addr == 0x8000 && attached[0].len == 64)
 
-  // TRANSFER_TO_HOST_2D for 2 rows at rx=1, ry=1, rw=2, rh=2 -> sink receives 2 row writes of 8 bytes each
+  // Partial TRANSFER_TO_HOST_2D (rx=1, ry=1, rw=2, rh=2) -> sink receives 2 row writes + updates rows[y] in-place.
+  let _ = mem.write_u32(0x8014, 0x11223344)
   let _ = mem.write_u32(0x4000, 0x0105)
   let _ = mem.write_u32(0x4018, 1)
   let _ = mem.write_u32(0x401c, 1)
@@ -959,13 +985,28 @@ test "virtio-gpu scanout sink streams dirty rows and cursor moves skip full scan
   let _ = mem.write_u32(0x1010, 0x5000)
   let _ = mem.write_u32(0x1018, 24)
   let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE)
-  let _ = mem.write_u16(0x2004, 0)
-  let _ = mem.write_u16(0x2002, 1)
+  let _ = mem.write_u16(0x2006, 0)
+  let _ = mem.write_u16(0x2002, 2)
   let _ = gpu.mmio_write_sink(0x1000, 0, mem, sink)
   let written_rows = sink.rows.with_read(fn(xs) { xs })
   expect(written_rows.len() == 2)
   expect(written_rows[0] == (1, 1, 8))
   expect(written_rows[1] == (1, 2, 8))
+  let row1_b = gpu.resources.get_or_fault(1, "res 1").rows[1]
+  expect(row1_b[4] == 0x44 && row1_b[7] == 0x11)
+
+  // Full-width multi-row TRANSFER_TO_HOST_2D (rx=0, ry=0, rw=4, rh=4) -> single batched write_rows(0, 64) call!
+  let _ = mem.write_u32(0x4018, 0)
+  let _ = mem.write_u32(0x401c, 0)
+  let _ = mem.write_u32(0x4020, 4)
+  let _ = mem.write_u32(0x4024, 4)
+  let _ = mem.write_u32(0x4028, 0)
+  let _ = mem.write_u16(0x2008, 0)
+  let _ = mem.write_u16(0x2002, 3)
+  let _ = gpu.mmio_write_sink(0x1000, 0, mem, sink)
+  let batched = sink.batches.with_read(fn(xs) { xs })
+  expect(batched.len() == 1)
+  expect(batched[0] == (0, 64))
 
   // MOVE_CURSOR on queue 1 bumps cursor_pos_seq without marking scanout dirty (mmio_write_sink returns false).
   let pos_before = gpu.cursor_pos_seq

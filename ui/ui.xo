@@ -30,6 +30,10 @@ pub fn fb_write_row(fb_w: Int, fb_h: Int, rx: Int, ry: Int, row: Bytes) uses ffi
   let _ = raw.vui_fb_write_row(fb_w, fb_h, rx, ry, row)
 }
 
+pub fn fb_write_rows(fb_w: Int, fb_h: Int, ry: Int, rows: Bytes) uses ffi {
+  let _ = raw.vui_fb_write_rows(fb_w, fb_h, ry, rows)
+}
+
 pub fn present_shm(width: Int, height: Int, is_bgra: Bool) -> () ! UiErr uses ffi {
   let flag = if is_bgra { 1 } else { 0 }
   if raw.vui_present_shm(width, height, flag) != 0 {

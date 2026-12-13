@@ -62,14 +62,14 @@ For each item, record:
 7. **Stage 2 performance, zero-copy DMA, and VM snapshots (`hv/` + `virtio/blk.xo` + `storage/snapshot.xo` + `vmm/machine.xo`):**
    - `std/prelude` `MutBytes` (`{void *p; int64_t n}`) + `open_direct` + `read_ranges(List[ReadReq])` worked cleanly on native ARM64 for zero-copy `virtio-blk` DMA directly into guest RAM (`blk_zc=24` live EDK2 transfers).
    - `Chan.try_send`/`try_recv` + `Atomic[Bool].swap` enabled clean zero-CPU vCPU freeze/wake signaling in pure Xo (`--idle-freeze-ms`).
-   - Xo `0.61.0` tracking items confirmed by `lead` for Visor: `#2092` (scoped guest memory/MMIO ergonomics), `#2093` (ADR 0815), `#2094` (ADR 0816 `task.pin_main()`), `#2099` (`Ok(())` pattern on native backends), `#2100` (`{}` arm in `match`), `#2101` (`UInt32 <<` overflow trap vs wrapping shift, ADR 0818), `#2102` (`Mutex.with` CoW of large `Bytes`), and `#2103` (atomic loads/stores on `MutBytes` for virtqueue ring polling, ADR 0817).
+   - Xo `0.61.0` tracking items confirmed by `lead` for Visor: `#2092` (scoped guest memory/MMIO ergonomics), `#2093` (ADR 0815), `#2094` (ADR 0816 `task.pin_main()`), `#2099` (`Ok(())` pattern on native backends), `#2100` (`{}` arm in `match`), `#2101` (`UInt32 <<` overflow trap vs wrapping shift, ADR 0818), `#2102` (`Mutex.with` CoW of large `Bytes`), and `#2103` (atomic loads/stores on `MutBytes` for virtqueue ring polling, **ADR 0817 — landed on Xo `main` at `14ef2dc5b2` for `0.61.0`**).
 
-8. **Bulk copy & fill on `MutBytes` for zero-copy DMA / framebuffer blits (`Observed 2026-12-13`, Xo `#2121` approved for `0.61.0`):**
-   - *Area:* Stdlib (`std/prelude` `MutBytes`) / Compiler
-   - *Symptom / Need:* `MutBytes` (`{ void *p; int64_t n }`) already supports `.len()`, `.slice(at, n)`, `fs.read_ranges`, and (`ADR 0817`) scalar atomic loads/stores, but has no bulk memory copy or fill. When `virtio/gpu.xo` blits dirty rectangles from guest RAM (`hv.gpa_mut_bytes`) straight into a shared zero-copy framebuffer (`IOSurface` / unified-memory `MTLBuffer` via `ui`), or when `virtio/net.xo` / `storage/snapshot.xo` move bulk guest DMA buffers, Xo must either allocate an intermediate `Bytes` buffer or write a C helper coupling `hv/` and `ui/`.
-   - *Current Workaround:* Copy via `hv.gpa_read` → `Bytes` → C shim `memcpy` into shared framebuffer.
-   - *Proposed Xo Improvement:* Add three bounds-checked bulk methods on `MutBytes` (no new type needed):
-     - `dst.copy_from_mut(src: MutBytes) -> Int` (bounds-checked `memmove` of `min(dst.len(), src.len())` bytes)
-     - `dst.copy_from(src: Bytes) -> Int` (bounds-checked `memcpy` from immutable `Bytes`)
-     - `dst.fill(byte: UInt8)` (bounds-checked `memset`)
-   - Combined with `#2102` (`Mutex.with` CoW fix), this lets Visor keep zero-copy GPU/network/snapshot DMA pipelines 100% in pure Xo without introducing a separate owned mutable byte buffer type.
+8. **Bulk copy & fill on `MutBytes` for zero-copy DMA / framebuffer blits (`Landed on Xo main at fdfb212daa — ADR 0819 for 0.61.0`):**
+   - *Area:* Stdlib (`std/prelude` `MutBytes`) / Compiler (`#2121`)
+   - *Symptom / Need:* `MutBytes` (`{ void *p; int64_t n }`) already supports `.len()`, `.slice(at, n)`, `fs.read_ranges`, and (`ADR 0817`) scalar atomic loads/stores, but lacked bulk memory copy or fill. When `virtio/gpu.xo` blits dirty rectangles from guest RAM (`hv.gpa_mut_bytes`) straight into a shared zero-copy framebuffer (`IOSurface` / unified-memory `MTLBuffer` via `ui`), or when `virtio/net.xo` / `storage/snapshot.xo` move bulk guest DMA buffers, Xo previously had to allocate intermediate `Bytes` buffers or cross C shims.
+   - *Current Workaround (Visor `0.60.0`):* Copy via `hv.gpa_read` → `Bytes` → `ui.fb_write_row` (`vui_fb_write_row` `memcpy` into unified-memory SHM `MTLBuffer`).
+   - *Landed Solution (ADR 0819, `fdfb212daa`, Xo `0.61.0`):* Three bounds-checked methods on `MutBytes`:
+     - `dst.copy_from_mut(src: MutBytes) -> Int` (overlap-safe `memmove` from offset 0)
+     - `dst.copy_from(src: Bytes) -> Int` (`memcpy` from offset 0)
+     - `dst.fill(byte: UInt8)` (`memset`, low 8 bits)
+   - Combined with `#2102` (`Mutex.with` CoW fix) and ADR `0817` (`load_acquire_`/`store_release_` + `fence`), Visor can adopt 100% pure-Xo zero-copy GPU/network/virtqueue/snapshot paths as soon as the `0.61.0` seed lands.

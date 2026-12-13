@@ -765,6 +765,14 @@ static hv_return_t exec_step_on_thread(vcpu_slot *s, uint32_t set_pc, uint64_t n
         if (srt < 31) {
           hv_vcpu_get_reg(s->vcpu, (hv_reg_t)srt, &out->srt_val);
         }
+      } else if ((syn & (1ULL << 24)) == 0) {
+        // ISV=0: capture EL1 MMU translation sysregs inline on the owning vCPU thread,
+        // eliminating 4 cross-thread pthread mailbox round-trips per insn walk.
+        out->has_mmu_regs = 1;
+        hv_vcpu_get_sys_reg(s->vcpu, HV_SYS_REG_SCTLR_EL1, &out->sctlr);
+        hv_vcpu_get_sys_reg(s->vcpu, HV_SYS_REG_TCR_EL1, &out->tcr);
+        hv_vcpu_get_sys_reg(s->vcpu, HV_SYS_REG_TTBR0_EL1, &out->ttbr0);
+        hv_vcpu_get_sys_reg(s->vcpu, HV_SYS_REG_TTBR1_EL1, &out->ttbr1);
       }
     } else if (ec == 0x16 || ec == 0x17) {
       hv_vcpu_get_reg(s->vcpu, HV_REG_X0, &out->x0);
