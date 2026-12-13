@@ -675,7 +675,7 @@ fn process_mmio_write(
           for tf in tx_frames {
             deps.nat.handle_tx(tf)
           }
-          let net_room = 192 - st.net_dev.rx_pending_len()
+          let net_room = 384 - st.net_dev.rx_pending_len()
           if net_room > 0 {
             let rx_frames = deps.nat.drain_rx_max(net_room)
             for rf in rx_frames {
@@ -1413,6 +1413,35 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       os.stdio.eprintln("visor: warning: CoreAudio output open(48000, 2) failed")
     }
   }
+  // Event-driven VirtIO-NET RX delivery fiber: wakes in <0.1 ms whenever host TCP/UDP/DNS
+  // frames arrive instead of waiting for the 8 ms main-loop poll tick.
+  let net_rx_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+    if !has_net { return }
+    while !stopped.get() {
+      let room = 384 - bus_mu.with_read(fn(st) { st.net_dev.rx_pending_len() })
+      if room <= 0 {
+        os.clock.sleep(1ms)
+        continue
+      }
+      let lim = if room > 256 { 256 } else { room }
+      match nat_router.recv_rx_batch(lim) {
+        Some(rx_frames) => {
+          if stopped.get() { break }
+          if rx_frames.len() > 0 {
+            bus_mu.with(fn(var st) {
+              for rf in rx_frames { st.net_dev.enqueue_rx(rf) }
+              if st.net_dev.flush_rx(deps.gmem) {
+                sync_pcie_irqs(st)
+              }
+            })
+            wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "net-rx", os)
+          }
+        }
+        None => break
+      }
+    }
+  })
+
   var manual_paused = false
   let start_ms = os.clock.now().unix_millis()
   var last_audio_ms = start_ms
@@ -1849,20 +1878,6 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
     }
 
-    if has_net {
-      let room = 192 - bus_mu.with_read(fn(st) { st.net_dev.rx_pending_len() })
-      let rx_frames = if room > 0 { nat_router.drain_rx_max(room) } else { [] }
-      if rx_frames.len() > 0 {
-        bus_mu.with(fn(var st) {
-          for rf in rx_frames { st.net_dev.enqueue_rx(rf) }
-          if st.net_dev.flush_rx(deps.gmem) {
-            sync_pcie_irqs(st)
-          }
-        })
-        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "net-rx", os)
-      }
-    }
-
     if ucfg.idle_freeze_ms > 0 && !frozen.get() {
       let now_ms = os.clock.now().unix_millis()
       if now_ms - last_active_ms.get() >= ucfg.idle_freeze_ms {
@@ -1890,6 +1905,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
 
+  nat_router.close()
+  net_rx_task.await
   for sch in start_chs { sch.close() }
   for wch in wake_chs { wch.close() }
   for c in cpus { c.exit_now().ignore_err("shutdown") }

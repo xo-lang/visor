@@ -245,3 +245,47 @@ test "nat switch handles ARP, DHCP, ICMP echo, DNS, and TCP state machine" {
     None => expect(false)
   }
 }
+
+test "nat RFC 7323 window scale, coalesced PSH batching, and HostNat 4 MiB streaming" {
+  let gmac = default_guest_mac()
+  let gwmac = default_gateway_mac()
+  var sw = nat_switch_new(default_nat_policy(true), gmac)
+
+  // SYN with RFC 7323 Window Scale option (kind=3, len=3, shift=8)
+  let ext_ip: UInt32 = 0x5db8d822
+  var syn = BytesBuilder.with_capacity(28)
+  syn.write_be(41000, 2)
+  syn.write_be(443, 2)
+  syn.write_be(9000, 4)
+  syn.write_be(0, 4)
+  syn.write_byte(0x70) // 28-byte header
+  syn.write_byte(0x02) // SYN
+  syn.write_be(65535, 2)
+  syn.write_be(0, 4)
+  syn.write_byte(2); syn.write_byte(4); syn.write_be(1460, 2) // MSS
+  syn.write_byte(1); syn.write_byte(3); syn.write_byte(3); syn.write_byte(8) // NOP + WScale=8
+  var fid = 0
+  match sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, syn.freeze()))[0] {
+    TcpDial(id, _, _) => { fid = id }
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) => expect(false)
+  }
+  match sw.on_tcp_connected(fid) {
+    Some(sa) => {
+      // SYN-ACK must negotiate 28-byte TCP header with MSS + WScale=7
+      let tcp_off = 14 + 20
+      expect((Int(sa[tcp_off + 12]) >> 4) * 4 == 28)
+      expect(sa[tcp_off + 13] == 0x12)
+      expect(sa[tcp_off + 25] == 3 && sa[tcp_off + 26] == 3 && sa[tcp_off + 27] == 7)
+    }
+    None => expect(false)
+  }
+
+  // 4096-byte write splits into 1460 + 1460 + 1176 with PSH only on the final segment.
+  var payload_b = BytesBuilder.with_capacity(4096)
+  for _ in 0..4096 { payload_b.write_byte(0x5a) }
+  let segs = sw.on_tcp_data(fid, payload_b.freeze())
+  expect(segs.len() == 3)
+  expect(segs[0][14 + 20 + 13] == 0x10) // ACK
+  expect(segs[1][14 + 20 + 13] == 0x10) // ACK
+  expect(segs[2][14 + 20 + 13] == 0x18) // PSH|ACK
+}

@@ -9,7 +9,7 @@ const VIRTIO_NET_S_LINK_UP: UInt16 = 1
 const VIRTIO_NET_HDR_LEN: Int = 12
 const NET_Q_RX: Int = 0
 const NET_Q_TX: Int = 1
-const MAX_RX_PENDING: Int = 256
+const MAX_RX_PENDING: Int = 512
 
 pub fn default_guest_mac() -> Bytes {
   var b = BytesBuilder.with_capacity(6)
@@ -37,7 +37,7 @@ pub fn virtio_net_new(pci_slot: Int, mac: Bytes, link_up: Bool) -> VirtioNet {
   let features = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1
   VirtioNet{
     pci_slot: pci_slot,
-    transport: transport_new(features, 2, 256),
+    transport: transport_new(features, 2, 512),
     mac: mac,
     link_up: link_up,
     rx_pending: [],

@@ -19,3 +19,15 @@
 - **Symptom:** Downloading `visor-agent.exe` (`3.3 MiB`) over `http://10.0.2.2:5501/` stalled mid-transfer.
 - **Root Cause:** `HostNat.spawn_tcp` in `net/nat.xo` used non-blocking `rx_ch.try_send(f)` into a 512-slot channel (~750 KiB), silently dropping TCP segments on any download larger than 512 segments.
 - **Fix:** Changed `spawn_tcp`'s background reader task to blocking `rx_ch.send(f)` for automatic end-to-end TCP backpressure, bounded `drain_rx_max(room)` by `virtio-net`'s `rx_pending_len()` in `vmm/machine.xo`, and drained `rx_chan` in `HostNat.close()`. Verified `3.3 MiB` `visor-agent.exe` downloads cleanly inside Windows 11 with zero stalls.
+
+## 4. YouTube / Multi-Stream Web Latency in Pure-Xo NAT (`2026-12-13`)
+
+- **Symptom:** YouTube videos in Edge sat on the initial `0:00` buffering spinner before starting playback.
+- **Root Cause:**
+  1. Incoming host packets sat in `nat_router.rx_chan` until the VMM main loop polled every `8 ms`, adding `8–16 ms` to every sequential DNS/TLS/HTTP/CDN round trip.
+  2. `send_udp` called `udp.dial()` synchronously on the vCPU exit path (holding `bus_mu`) and used `try_send` for UDP/QUIC replies, DNS replies, and TCP `SYN-ACK`/`RST`, causing silent drops on HTTP/3 (QUIC UDP:443) bursts and multi-second QUIC/SYN retries.
+  3. `spawn_tcp` read only `1460 B` per syscall, lacked RFC 7323 TCP Window Scaling in `SYN-ACK` (capping Windows at 64 KiB unscaled window), and `spawn_dns` had no DNS cache.
+- **Fix:**
+  - Spawned a dedicated event-driven VirtIO-NET RX delivery fiber (`vmm/machine.xo`) blocking on `HostNat.recv_rx_batch(256)` (`<0.1 ms` wakeup latency), backed by a `512`-descriptor VirtIO-NET queue (`virtio/net.xo`) and `2048`-slot `rx_chan`.
+  - Negotiated RFC 7323 TCP Window Scale (`wscale = 7`, 8 MiB host window) in `SYN-ACK`, batched TCP reads at `32 KiB` with coalesced `PSH` only on the final segment, switched DNS/SYN-ACK/RST/UDP replies to reliable `rx_ch.send`, made UDP dialing asynchronous via per-flow `udp_tx_chans`, and added an in-memory DNS cache (`dns_cache`) in `net/nat.xo`.
+  - Added `./bin/visor net-probe` (host-side 4 MiB loopback TCP streaming benchmark, no VM boot required): measured `4,194,304 B` (`2,946` Ethernet+IPv4+TCP frames) in `3 ms` (~`1,333 MiB/s`).

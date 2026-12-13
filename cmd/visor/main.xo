@@ -1,6 +1,7 @@
 // Visor CLI entry point.
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/net as vnet
 use github.com/xo-lang/visor/storage
 use github.com/xo-lang/visor/vmm
 
@@ -333,6 +334,108 @@ fn run_snapshot_probe(os: Os, snap_dir: Str) -> () ! hv.HvErr uses (ffi, fs, std
   Ok(())
 }
 
+// Fast host-side HostNat streaming benchmark (zero VM boot required):
+// exercises RFC 7323 Window Scale, 32 KiB batched TCP reads, and event-driven recv_rx_batch
+// across a 4 MiB local TCP transfer.
+fn run_net_probe(os: Os) -> () ! hv.HvErr uses (net, sync, clock, stdio) {
+  let gmac = vnet.default_guest_mac()
+  let gwmac = vnet.default_gateway_mac()
+  let ln = os.net.listen("127.0.0.1:0").map_err(fn(e) { hv.HvErr.Failed(msg: "net-probe listen: ${e.display()}") })?
+  let parts = ln.addr().split(":")
+  let host_port = parse_int_or(parts[parts.len() - 1], 0)
+  if host_port <= 0 {
+    ln.close()
+    return Err(hv.HvErr.Failed(msg: "net-probe bad port"))
+  }
+
+  let total_bytes = 4 * 1024 * 1024
+  let srv = os.tasks.spawn(fn() -> () uses net {
+    match ln.accept() {
+      Ok(c) => {
+        var blk = BytesBuilder.with_capacity(65536)
+        for _ in 0..65536 { blk.write_byte(0x42) }
+        let chunk = blk.freeze()
+        var sent = 0
+        while sent < total_bytes {
+          match c.write(chunk) {
+            Ok(_) => { sent = sent + chunk.len() }
+            Err(_) => break
+          }
+        }
+        c.close()
+      }
+      Err(_) => {}
+    }
+    ln.close()
+  })
+
+  var fwds: Map[Int, Int] = {}
+  fwds.put(8080, host_port)
+  let pol = vnet.NatPolicy{enabled: true, allow_hosts: [], deny_hosts: [], host_forwards: fwds}
+  let nat = vnet.host_nat_new(pol, os.net, os.tasks)
+
+  // Build guest Ethernet + IPv4 + TCP SYN (with MSS=1460 + WScale=8) to 10.0.2.2:8080.
+  var syn = BytesBuilder.with_capacity(28)
+  syn.write_be(50000, 2)
+  syn.write_be(8080, 2)
+  syn.write_be(100, 4)
+  syn.write_be(0, 4)
+  syn.write_byte(0x70)
+  syn.write_byte(0x02)
+  syn.write_be(65535, 2)
+  syn.write_be(0, 4)
+  syn.write_byte(2); syn.write_byte(4); syn.write_be(1460, 2)
+  syn.write_byte(1); syn.write_byte(3); syn.write_byte(3); syn.write_byte(8)
+  let tcp_syn = syn.freeze()
+  let tot_len = 20 + tcp_syn.len()
+  var ip_hdr = BytesBuilder.with_capacity(20)
+  ip_hdr.write_byte(0x45); ip_hdr.write_byte(0); ip_hdr.write_be(tot_len, 2); ip_hdr.write_be(1, 2)
+  ip_hdr.write_be(0x4000, 2); ip_hdr.write_byte(64); ip_hdr.write_byte(UInt8(vnet.IP_PROTO_TCP)); ip_hdr.write_be(0, 2)
+  ip_hdr.write_be(Int(vnet.GUEST_IP), 4); ip_hdr.write_be(Int(vnet.GW_IP), 4)
+  let ip_csum = vnet.inet_checksum(ip_hdr.freeze())
+  var eth = BytesBuilder.with_capacity(14 + tot_len)
+  eth.write(gwmac); eth.write(gmac); eth.write_be(vnet.ETH_TYPE_IPV4, 2)
+  eth.write_byte(0x45); eth.write_byte(0); eth.write_be(tot_len, 2); eth.write_be(1, 2)
+  eth.write_be(0x4000, 2); eth.write_byte(64); eth.write_byte(UInt8(vnet.IP_PROTO_TCP)); eth.write_be(ip_csum, 2)
+  eth.write_be(Int(vnet.GUEST_IP), 4); eth.write_be(Int(vnet.GW_IP), 4)
+  eth.write(tcp_syn)
+
+  let t0 = os.clock.now().unix_millis()
+  nat.handle_tx(eth.freeze())
+
+  var got_synack = false
+  var got_fin = false
+  var rx_bytes = 0
+  var rx_frames = 0
+  while !got_fin {
+    match nat.recv_rx_batch(256) {
+      Some(frames) => {
+        for f in frames {
+          rx_frames = rx_frames + 1
+          let tcp_off = 14 + 20
+          let hdr_len = (Int(f[tcp_off + 12]) >> 4) * 4
+          let flags = Int(f[tcp_off + 13])
+          if (flags & 0x12) == 0x12 { got_synack = true }
+          let plen = f.len() - (tcp_off + hdr_len)
+          if plen > 0 { rx_bytes = rx_bytes + plen }
+          if (flags & 0x01) != 0 { got_fin = true }
+        }
+      }
+      None => break
+    }
+  }
+  let elapsed_ms = os.clock.now().unix_millis() - t0
+  nat.close()
+  srv.await
+  if !got_synack || !got_fin || rx_bytes != total_bytes {
+    return Err(hv.HvErr.Failed(msg: "net-probe mismatch: synack=${got_synack} fin=${got_fin} rx=${rx_bytes}/${total_bytes}"))
+  }
+  let ms_safe = if elapsed_ms > 0 { elapsed_ms } else { 1 }
+  let mbps = (rx_bytes / 1024) * 1000 / (ms_safe * 1024)
+  os.stdio.println("net-probe OK: streamed ${rx_bytes} B (${rx_frames} frames) in ${elapsed_ms} ms (~${mbps} MiB/s) via event-driven HostNat")
+  Ok(())
+}
+
 fn parse_int_or(s: Str, def: Int) -> Int {
   let b = s.bytes()
   if b.len() == 0 { return def }
@@ -389,6 +492,10 @@ fn main(os: Os) ! {
     "snapshot-probe" => {
       let dir = if args.len() >= 2 { args[1] } else { "work/snap-test" }
       run_snapshot_probe(os, dir)?
+      return Ok(())
+    }
+    "net-probe" => {
+      run_net_probe(os)?
       return Ok(())
     }
     "create-disk" => {
