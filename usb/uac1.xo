@@ -242,3 +242,74 @@ pub fn (var st: Uac1State) handle_set(bm_req: UInt8, b_req: UInt8, w_val: UInt16
     }
   }
 }
+
+// Converts UAC1 signed 1/256 dB attenuation (0 dB .. -32 dB) into a Q15 linear gain (0 .. 32768).
+// Returns 32768 (1.0x bit-exact) for >= 0 dB and 0 for <= -32 dB.
+pub fn uac1_gain_q15(vol_q8: Int) -> Int {
+  if vol_q8 >= 0 { return 32768 }
+  let neg_db = (-vol_q8 + 128) / 256
+  if neg_db <= 0 { return 32768 }
+  if neg_db >= 32 { return 0 }
+  // round(32768 * 10^(-dB / 20)) for dB = 0..31
+  match neg_db {
+    0 => 32768
+    1 => 29205
+    2 => 26029
+    3 => 23198
+    4 => 20675
+    5 => 18427
+    6 => 16423
+    7 => 14637
+    8 => 13045
+    9 => 11627
+    10 => 10362
+    11 => 9235
+    12 => 8231
+    13 => 7336
+    14 => 6538
+    15 => 5827
+    16 => 5193
+    17 => 4628
+    18 => 4125
+    19 => 3677
+    20 => 3277
+    21 => 2920
+    22 => 2603
+    23 => 2320
+    24 => 2068
+    25 => 1843
+    26 => 1642
+    27 => 1464
+    28 => 1305
+    29 => 1163
+    30 => 1036
+    _ => 924
+  }
+}
+
+// Scales interleaved 16-bit signed LE stereo PCM by UAC1 left/right volume attenuation.
+pub fn uac1_apply_volume(pcm: Bytes, vol_l: Int, vol_r: Int) -> Bytes {
+  let gl = uac1_gain_q15(vol_l)
+  let gr = uac1_gain_q15(vol_r)
+  if gl == 32768 && gr == 32768 { return pcm }
+  var out = BytesBuilder.with_capacity(pcm.len())
+  var i = 0
+  while i + 3 < pcm.len() {
+    let ul = Int(pcm[i]) | (Int(pcm[i + 1]) << 8)
+    let sl = if ul >= 32768 { ul - 65536 } else { ul }
+    let ur = Int(pcm[i + 2]) | (Int(pcm[i + 3]) << 8)
+    let sr = if ur >= 32768 { ur - 65536 } else { ur }
+    let nl = (sl * gl) >> 15
+    let nr = (sr * gr) >> 15
+    out.write_byte(UInt8(nl & 0xff))
+    out.write_byte(UInt8((nl >> 8) & 0xff))
+    out.write_byte(UInt8(nr & 0xff))
+    out.write_byte(UInt8((nr >> 8) & 0xff))
+    i = i + 4
+  }
+  while i < pcm.len() {
+    out.write_byte(pcm[i])
+    i = i + 1
+  }
+  out.freeze()
+}

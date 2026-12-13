@@ -408,3 +408,85 @@ test "xhci live CD-ROM hot-plug and eject update PORTSC and post event" {
   expect((p3_off & 1) == 0)          // CCS = 0 (ejected)
   expect((p3_off & (1 << 17)) != 0)  // CSC = 1
 }
+
+test "xhci UAC1 volume scaling, IDT SET_CUR, and FrameID-gated Isoch OUT" {
+  // Volume Q15 curve: 0 dB is exact passthrough, -6 dB is ~0.5x, -32 dB is silent.
+  expect(uac1_gain_q15(0) == 32768)
+  expect(uac1_gain_q15(-6 * 256) == 16423)
+  expect(uac1_gain_q15(-32 * 256) == 0)
+
+  var raw_b = BytesBuilder.with_capacity(4)
+  raw_b.write_le(10000, 2)
+  raw_b.write_le(10000, 2)
+  let raw_pcm = raw_b.freeze()
+  expect(uac1_apply_volume(raw_pcm, 0, 0) == raw_pcm)
+  let half = uac1_apply_volume(raw_pcm, -6 * 256, -6 * 256)
+  let sl = Int(half[0]) | (Int(half[1]) << 8)
+  expect(sl > 4900 && sl < 5100)
+
+  // Full xHCI UAC1 Isoch OUT FrameID pacing across 11-bit wrap (2047 -> 2) + IDT=1 Mute toggle.
+  let mem = usb_test_mem_new(0x40000)
+  var x = xhci_new(9)
+  x.attach_audio()
+  let dcbaa: UInt64 = 0x1000
+  let cmd_ring: UInt64 = 0x2000
+  let erst: UInt64 = 0x3000
+  let ev_ring: UInt64 = 0x4000
+  let in_ctx: UInt64 = 0x5000
+  let out_ctx: UInt64 = 0x6000
+  let ep0_ring: UInt64 = 0x7000
+  let ep1_out: UInt64 = 0x8000
+  let pcm_buf: UInt64 = 0x9000
+
+  let _ = mem.write_u32(dcbaa + 8, UInt32(out_ctx))
+  let _ = mem.write_u32(erst, UInt32(ev_ring))
+  let _ = mem.write_u32(erst + 8, 32)
+  x.mmio_write(0x58, 4, 8, mem)
+  x.mmio_write(0x50, 8, dcbaa, mem)
+  x.mmio_write(0x38, 8, cmd_ring | 1, mem)
+  x.mmio_write(0x1028, 4, 1, mem)
+  x.mmio_write(0x1030, 8, erst, mem)
+  x.mmio_write(0x1020, 4, 2, mem)
+  x.mmio_write(0x20, 4, 5, mem)
+
+  write_trb(mem, cmd_ring, 0, 0, UInt32((9 << 10) | 1))
+  let _ = mem.write_u32(in_ctx + 4, 3)
+  let _ = mem.write_u32(in_ctx + 32 + 4, UInt32(5 << 16)) // Port 5 = Audio
+  let _ = mem.write_u32(in_ctx + 64 + 8, UInt32(ep0_ring | 1))
+  write_trb(mem, cmd_ring + 16, in_ctx, 0, UInt32((1 << 24) | (11 << 10) | 1))
+  x.mmio_write(0x2000, 4, 0, mem)
+
+  let _ = mem.write_u32(in_ctx + 4, UInt32((1 << 0) | (1 << 2)))
+  let _ = mem.write_u32(in_ctx + 32 + 2 * 32 + 8, UInt32(ep1_out | 1))
+  write_trb(mem, cmd_ring + 32, in_ctx, 0, UInt32((1 << 24) | (12 << 10) | 1))
+  x.mmio_write(0x2000, 4, 0, mem)
+
+  // EP0 SET_CUR Mute=1 via IDT=1 (param=1), then Mute=0 via IDT=1 (param=0).
+  let set_mute: UInt64 = UInt64(0x21) | (UInt64(0x01) << 8) | (UInt64(0x0100) << 16) | (UInt64(0x0200) << 32) | (UInt64(1) << 48)
+  write_trb(mem, ep0_ring, set_mute, 8, UInt32((2 << 10) | (1 << 6) | 1))
+  write_trb(mem, ep0_ring + 16, 1, 1, UInt32((3 << 10) | (1 << 6) | 1)) // IDT=1, data=1 (muted)
+  write_trb(mem, ep0_ring + 32, 0, 0, UInt32((4 << 10) | (1 << 5) | 1))
+  x.mmio_write(0x2004, 4, 1, mem)
+  expect(x.audio_muted)
+  expect(x.audio_idt_count == 1)
+
+  write_trb(mem, ep0_ring + 48, set_mute, 8, UInt32((2 << 10) | (1 << 6) | 1))
+  write_trb(mem, ep0_ring + 64, 0, 1, UInt32((3 << 10) | (1 << 6) | 1)) // IDT=1, data=0 (unmuted)
+  write_trb(mem, ep0_ring + 80, 0, 0, UInt32((4 << 10) | (1 << 5) | 1))
+  x.mmio_write(0x2004, 4, 1, mem)
+  expect(!x.audio_muted)
+  expect(x.audio_idt_count == 2)
+
+  // Queue an Isoch OUT TD scheduled for FrameID=2 while MFINDEX is at Frame 2046 (4 ms earlier across 2048 wrap).
+  let _ = mem.write_bytes(pcm_buf, raw_pcm)
+  write_trb(mem, ep1_out, pcm_buf, 4, UInt32((2 << 20) | (5 << 10) | (1 << 5) | 1))
+  x.tick_mfindex(2046)
+  expect(!x.pump_audio_isoch(mem, 8))
+  expect(x.audio_tx_frames == 0)
+
+  // Advance MFINDEX across wrap to Frame 2 -> TD must execute now!
+  x.tick_mfindex(2050) // 2050 & 0x7ff = 2
+  expect(x.pump_audio_isoch(mem, 8))
+  expect(x.audio_tx_frames == 1)
+  expect(x.audio_peak_sample == 10000)
+}

@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <signal.h>
@@ -402,48 +403,110 @@ int64_t vui_set_clipboard(const unsigned char *s, int64_t n) {
 }
 
 int64_t vui_open_url(const char *url) {
-  if (!url) return -1;
+  if (!url || !url[0]) return -1;
   @autoreleasepool {
     NSString *s = [NSString stringWithUTF8String:url];
     if (!s) return -1;
-    NSURL *u = (url[0] == '/') ? [NSURL fileURLWithPath:s] : [NSURL URLWithString:s];
+    NSURL *u = nil;
+    if (strstr(url, "://") != NULL) {
+      u = [NSURL URLWithString:s];
+    } else {
+      char resolved[PATH_MAX];
+      NSString *pathStr = nil;
+      if (realpath(url, resolved) != NULL) {
+        pathStr = [NSString stringWithUTF8String:resolved];
+      } else if (url[0] == '/') {
+        pathStr = s;
+      } else {
+        NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];
+        pathStr = [cwd stringByAppendingPathComponent:s];
+      }
+      if (pathStr) u = [NSURL fileURLWithPath:pathStr];
+    }
     if (!u) return -1;
     BOOL ok = [[NSWorkspace sharedWorkspace] openURL:u];
     return ok ? 0 : -1;
   }
 }
 
-#define VUI_AQ_BUFS 24
-#define VUI_AQ_BUF_BYTES 16384
+#define VUI_AUDIO_RING_BYTES 131072u /* 128 KiB (~682 ms at 48 kHz S16LE stereo) */
+#define VUI_AUDIO_RING_MASK (VUI_AUDIO_RING_BYTES - 1u)
+#define VUI_AUDIO_PREROLL_BYTES 4608u /* 24 ms jitter absorption pre-roll */
 
-static pthread_mutex_t g_aq_mu = PTHREAD_MUTEX_INITIALIZER;
-static AudioQueueRef g_aq = NULL;
-static AudioQueueBufferRef g_aq_all[VUI_AQ_BUFS];
-static AudioQueueBufferRef g_aq_free[VUI_AQ_BUFS];
-static int g_aq_free_cnt = 0;
+static pthread_mutex_t g_au_mu = PTHREAD_MUTEX_INITIALIZER;
+static AudioUnit g_au = NULL;
+static uint8_t g_au_ring[VUI_AUDIO_RING_BYTES];
+static uint32_t g_au_r = 0;
+static uint32_t g_au_w = 0;
+static uint32_t g_au_count = 0;
+static uint32_t g_au_frame_bytes = 4;
+static int g_au_primed = 0;
 
-static void vui_audio_cb(void *user_data, AudioQueueRef aq, AudioQueueBufferRef buf) {
-  (void)user_data;
-  (void)aq;
-  pthread_mutex_lock(&g_aq_mu);
-  if (g_aq && g_aq_free_cnt < VUI_AQ_BUFS) {
-    g_aq_free[g_aq_free_cnt++] = buf;
+static OSStatus vui_au_render_cb(void *inRefCon,
+                                 AudioUnitRenderActionFlags *ioActionFlags,
+                                 const AudioTimeStamp *inTimeStamp,
+                                 UInt32 inBusNumber,
+                                 UInt32 inNumberFrames,
+                                 AudioBufferList *ioData) {
+  (void)inRefCon;
+  (void)inTimeStamp;
+  (void)inBusNumber;
+  if (!ioData || ioData->mNumberBuffers == 0) return noErr;
+  uint8_t *dst = (uint8_t *)ioData->mBuffers[0].mData;
+  uint32_t need = inNumberFrames * g_au_frame_bytes;
+  if (need > ioData->mBuffers[0].mDataByteSize) {
+    need = ioData->mBuffers[0].mDataByteSize;
   }
-  pthread_mutex_unlock(&g_aq_mu);
+  if (!dst || need == 0) return noErr;
+
+  pthread_mutex_lock(&g_au_mu);
+  if (!g_au_primed && g_au_count >= VUI_AUDIO_PREROLL_BYTES) {
+    g_au_primed = 1;
+  }
+  uint32_t take = 0;
+  if (g_au_primed && g_au_count > 0) {
+    take = (g_au_count < need) ? g_au_count : need;
+    if (g_au_frame_bytes > 0) {
+      take -= (take % g_au_frame_bytes);
+    }
+    uint32_t first = VUI_AUDIO_RING_BYTES - g_au_r;
+    if (first > take) first = take;
+    memcpy(dst, g_au_ring + g_au_r, first);
+    if (take > first) {
+      memcpy(dst + first, g_au_ring, take - first);
+    }
+    g_au_r = (g_au_r + take) & VUI_AUDIO_RING_MASK;
+    g_au_count -= take;
+    if (g_au_count == 0) {
+      g_au_primed = 0;
+    }
+  }
+  pthread_mutex_unlock(&g_au_mu);
+
+  if (take == 0) {
+    memset(dst, 0, need);
+    if (ioActionFlags) *ioActionFlags |= kAudioUnitRenderAction_OutputIsSilence;
+  } else if (take < need) {
+    memset(dst + take, 0, need - take);
+  }
+  ioData->mBuffers[0].mDataByteSize = need;
+  return noErr;
 }
 
 void vui_audio_close(void) {
-  AudioQueueRef aq = NULL;
-  pthread_mutex_lock(&g_aq_mu);
-  aq = g_aq;
-  g_aq = NULL;
-  g_aq_free_cnt = 0;
-  memset(g_aq_all, 0, sizeof(g_aq_all));
-  memset(g_aq_free, 0, sizeof(g_aq_free));
-  pthread_mutex_unlock(&g_aq_mu);
-  if (aq) {
-    AudioQueueStop(aq, true);
-    AudioQueueDispose(aq, true);
+  AudioUnit au = NULL;
+  pthread_mutex_lock(&g_au_mu);
+  au = g_au;
+  g_au = NULL;
+  g_au_r = 0;
+  g_au_w = 0;
+  g_au_count = 0;
+  g_au_primed = 0;
+  pthread_mutex_unlock(&g_au_mu);
+  if (au) {
+    AudioOutputUnitStop(au);
+    AudioUnitUninitialize(au);
+    AudioComponentInstanceDispose(au);
   }
 }
 
@@ -452,6 +515,18 @@ int64_t vui_audio_open(int64_t sample_rate, int64_t channels) {
     return -1;
   }
   vui_audio_close();
+
+  AudioComponentDescription desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.componentType = kAudioUnitType_Output;
+  desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+  desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+
+  AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+  if (!comp) return -1;
+
+  AudioUnit au = NULL;
+  if (AudioComponentInstanceNew(comp, &au) != noErr || !au) return -1;
 
   AudioStreamBasicDescription fmt;
   memset(&fmt, 0, sizeof(fmt));
@@ -464,26 +539,36 @@ int64_t vui_audio_open(int64_t sample_rate, int64_t channels) {
   fmt.mBytesPerFrame = (UInt32)(channels * 2);
   fmt.mBytesPerPacket = fmt.mBytesPerFrame;
 
-  AudioQueueRef aq = NULL;
-  OSStatus st = AudioQueueNewOutput(&fmt, vui_audio_cb, NULL, NULL, NULL, 0, &aq);
-  if (st != noErr || !aq) return -1;
-
-  pthread_mutex_lock(&g_aq_mu);
-  g_aq = aq;
-  g_aq_free_cnt = 0;
-  for (int i = 0; i < VUI_AQ_BUFS; i++) {
-    AudioQueueBufferRef buf = NULL;
-    if (AudioQueueAllocateBuffer(aq, VUI_AQ_BUF_BYTES, &buf) != noErr || !buf) {
-      pthread_mutex_unlock(&g_aq_mu);
-      vui_audio_close();
-      return -1;
-    }
-    g_aq_all[i] = buf;
-    g_aq_free[g_aq_free_cnt++] = buf;
+  if (AudioUnitSetProperty(au, kAudioUnitProperty_StreamFormat,
+                           kAudioUnitScope_Input, 0, &fmt, sizeof(fmt)) != noErr) {
+    AudioComponentInstanceDispose(au);
+    return -1;
   }
-  pthread_mutex_unlock(&g_aq_mu);
 
-  if (AudioQueueStart(aq, NULL) != noErr) {
+  AURenderCallbackStruct cb;
+  cb.inputProc = vui_au_render_cb;
+  cb.inputProcRefCon = NULL;
+  if (AudioUnitSetProperty(au, kAudioUnitProperty_SetRenderCallback,
+                           kAudioUnitScope_Input, 0, &cb, sizeof(cb)) != noErr) {
+    AudioComponentInstanceDispose(au);
+    return -1;
+  }
+
+  if (AudioUnitInitialize(au) != noErr) {
+    AudioComponentInstanceDispose(au);
+    return -1;
+  }
+
+  pthread_mutex_lock(&g_au_mu);
+  g_au = au;
+  g_au_r = 0;
+  g_au_w = 0;
+  g_au_count = 0;
+  g_au_frame_bytes = fmt.mBytesPerFrame;
+  g_au_primed = 0;
+  pthread_mutex_unlock(&g_au_mu);
+
+  if (AudioOutputUnitStart(au) != noErr) {
     vui_audio_close();
     return -1;
   }
@@ -492,35 +577,37 @@ int64_t vui_audio_open(int64_t sample_rate, int64_t channels) {
 
 int64_t vui_audio_write(const unsigned char *pcm, int64_t n) {
   if (!pcm || n <= 0) return 0;
-  int64_t off = 0;
-  while (off < n) {
-    AudioQueueRef aq = NULL;
-    AudioQueueBufferRef buf = NULL;
-    pthread_mutex_lock(&g_aq_mu);
-    aq = g_aq;
-    if (aq && g_aq_free_cnt > 0) {
-      buf = g_aq_free[--g_aq_free_cnt];
-    }
-    pthread_mutex_unlock(&g_aq_mu);
-    if (!aq) return -1;
-    if (!buf) {
-      // Non-blocking drop when CoreAudio output queue is saturated so vCPU never stalls.
-      return 0;
-    }
-    int64_t take = n - off;
-    if (take > VUI_AQ_BUF_BYTES) take = VUI_AQ_BUF_BYTES;
-    memcpy(buf->mAudioData, pcm + off, (size_t)take);
-    buf->mAudioDataByteSize = (UInt32)take;
-    if (AudioQueueEnqueueBuffer(aq, buf, 0, NULL) != noErr) {
-      pthread_mutex_lock(&g_aq_mu);
-      if (g_aq == aq && g_aq_free_cnt < VUI_AQ_BUFS) {
-        g_aq_free[g_aq_free_cnt++] = buf;
-      }
-      pthread_mutex_unlock(&g_aq_mu);
-      return -1;
-    }
-    off += take;
+  pthread_mutex_lock(&g_au_mu);
+  if (!g_au) {
+    pthread_mutex_unlock(&g_au_mu);
+    return -1;
   }
+  uint32_t fb = g_au_frame_bytes ? g_au_frame_bytes : 4u;
+  uint32_t len = (n > (int64_t)VUI_AUDIO_RING_BYTES) ? VUI_AUDIO_RING_BYTES : (uint32_t)n;
+  len -= (len % fb);
+  if (len == 0) {
+    pthread_mutex_unlock(&g_au_mu);
+    return 0;
+  }
+  // Cap buffered backlog at ~200 ms (38400 B at 48 kHz stereo) so latency stays tight.
+  uint32_t max_buf = 38400u;
+  if (max_buf > VUI_AUDIO_RING_BYTES) max_buf = VUI_AUDIO_RING_BYTES;
+  if (g_au_count + len > max_buf) {
+    uint32_t drop = (g_au_count + len) - max_buf;
+    drop += (fb - (drop % fb)) % fb;
+    if (drop > g_au_count) drop = g_au_count;
+    g_au_r = (g_au_r + drop) & VUI_AUDIO_RING_MASK;
+    g_au_count -= drop;
+  }
+  uint32_t first = VUI_AUDIO_RING_BYTES - g_au_w;
+  if (first > len) first = len;
+  memcpy(g_au_ring + g_au_w, pcm, first);
+  if (len > first) {
+    memcpy(g_au_ring, pcm + first, len - first);
+  }
+  g_au_w = (g_au_w + len) & VUI_AUDIO_RING_MASK;
+  g_au_count += len;
+  pthread_mutex_unlock(&g_au_mu);
   return 0;
 }
 

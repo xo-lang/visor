@@ -81,6 +81,7 @@ struct XhciSlotState {
   config_val: Int
   ep0: EpRingState
   ep1_out: EpRingState // DCI 2 (Bulk OUT for MSC / Isoch OUT for UAC1)
+  ep1_out_stopped: Bool
   ep1_in: EpRingState  // DCI 3 (Interrupt IN for HID / Bulk IN for MSC)
   bot: BotState
   uac1: Uac1State
@@ -152,6 +153,12 @@ pub struct XhciController {
   mfindex_val: UInt32 = 0
   pub audio_tx_frames: Int = 0
   pub audio_tx_bytes: Int = 0
+  pub audio_peak_sample: Int = 0
+  pub audio_muted: Bool = false
+  pub audio_alt_setting: Int = 0
+  pub audio_vol_l: Int = 0
+  pub audio_set_cur_count: Int = 0
+  pub audio_idt_count: Int = 0
 }
 
 fn (x: XhciController) port_has_device(pidx: Int) -> Bool {
@@ -241,6 +248,7 @@ fn empty_slot() -> XhciSlotState {
     config_val: 0,
     ep0: EpRingState{dequeue_ptr: 0, cycle: 1},
     ep1_out: EpRingState{dequeue_ptr: 0, cycle: 1},
+    ep1_out_stopped: false,
     ep1_in: EpRingState{dequeue_ptr: 0, cycle: 1},
     bot: bot_state_new(),
     uac1: uac1_state_new(),
@@ -1000,10 +1008,16 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
           if (add_flags & (1 << 2)) != 0 {
             let ep_tr = mem.read_u64(param + 32 + 2 * 32 + 8)
             sl.ep1_out = EpRingState{dequeue_ptr: ep_tr & 0xfffffffffffffff0, cycle: UInt32(ep_tr & 1)}
+            sl.ep1_out_stopped = false
+          } else if (drop_flags & (1 << 2)) != 0 {
+            sl.ep1_out = EpRingState{dequeue_ptr: 0, cycle: 1}
+            sl.ep1_out_stopped = true
           }
           if (add_flags & (1 << 3)) != 0 {
             let ep_tr = mem.read_u64(param + 32 + 3 * 32 + 8)
             sl.ep1_in = EpRingState{dequeue_ptr: ep_tr & 0xfffffffffffffff0, cycle: UInt32(ep_tr & 1)}
+          } else if (drop_flags & (1 << 3)) != 0 {
+            sl.ep1_in = EpRingState{dequeue_ptr: 0, cycle: 1}
           }
           sl.bot.reset()
           sl.config_val = 1
@@ -1025,6 +1039,7 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
           }
         }
         sl.ep1_out = EpRingState{dequeue_ptr: 0, cycle: 1}
+        sl.ep1_out_stopped = true
         sl.ep1_in = EpRingState{dequeue_ptr: 0, cycle: 1}
         sl.bot.reset()
         sl.config_val = 0
@@ -1033,7 +1048,12 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
     } else if trb_type == TRB_STOP_EP || trb_type == TRB_RESET_EP {
       if comp_slot >= 1 && comp_slot <= MAX_SLOTS {
         let ep_id = Int((ctrl >> 16) & 0x1f)
-        let sl = x.slots[comp_slot - 1]
+        let si = comp_slot - 1
+        var sl = x.slots[si]
+        if ep_id == 2 {
+          sl.ep1_out_stopped = true
+          x.slots[si] = sl
+        }
         if sl.out_ctx_ptr != 0 && ep_id >= 1 && ep_id < 16 {
           let off = UInt64(ep_id * 32)
           let ep_dw0 = (mem.read_u32(sl.out_ctx_ptr + off) & 0xfffffff8) | 3 // Stopped(3)
@@ -1050,6 +1070,7 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
           sl.ep0 = next
         } else if ep_id == 2 {
           sl.ep1_out = next
+          sl.ep1_out_stopped = false
         } else if ep_id == 3 {
           sl.ep1_in = next
         }
@@ -1511,6 +1532,16 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
         ptr = p_param & 0xfffffffffffffff0
         continue
       }
+      // Respect explicit Isochronous Frame ID (xHCI §4.11.2.3) when SIA (bit 31) is 0.
+      if p_type == TRB_ISOCH && (p_ctrl & 0x80000000) == 0 {
+        let frame_id = (p_ctrl >> 20) & 0x7ff
+        let cur_frame = (x.mfindex_val >> 3) & 0x7ff
+        let diff = (cur_frame + 0x800 - frame_id) & 0x7ff
+        // If frame_id is still in the future (diff >= 1024 in 11-bit modular arithmetic), wait.
+        if diff >= 1024 {
+          break
+        }
+      }
       have_trb = true
       break
     }
@@ -1560,12 +1591,21 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
 
     any_done = true
     x.transfer_count = x.transfer_count + 1
-    let pcm = pcm_b.freeze()
+    let raw_pcm = pcm_b.freeze()
+    let pcm = if raw_pcm.len() > 0 { uac1_apply_volume(raw_pcm, sl.uac1.vol_l, sl.uac1.vol_r) } else { raw_pcm }
     if pcm.len() > 0 {
       sl.uac1.tx_frames = sl.uac1.tx_frames + 1
       sl.uac1.tx_bytes = sl.uac1.tx_bytes + pcm.len()
       x.audio_tx_frames = x.audio_tx_frames + 1
       x.audio_tx_bytes = x.audio_tx_bytes + pcm.len()
+      var si2 = 0
+      while si2 + 1 < pcm.len() {
+        let u = Int(pcm[si2]) | (Int(pcm[si2 + 1]) << 8)
+        let s = if u >= 32768 { u - 65536 } else { u }
+        let a = if s < 0 { -s } else { s }
+        if a > x.audio_peak_sample { x.audio_peak_sample = a }
+        si2 = si2 + 2
+      }
       if x.audio_pcm_queue.len() < 256 {
         x.audio_pcm_queue.push(pcm)
       }
@@ -1587,7 +1627,7 @@ pub fn (var x: XhciController) pump_audio_isoch(mem: virtio.GuestMem, max_tds: I
   var any_done = false
   for si in 0..MAX_SLOTS {
     let sl = x.slots[si]
-    if sl.enabled && sl.port_num == PORT_KIND_AUDIO && sl.ep1_out.dequeue_ptr != 0 {
+    if sl.enabled && sl.port_num == PORT_KIND_AUDIO && !sl.ep1_out_stopped && sl.ep1_out.dequeue_ptr != 0 {
       if x.process_audio_isoch_out(si, si + 1, mem, max_tds) {
         any_done = true
       }
@@ -1606,7 +1646,10 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
     return
   }
   if dci == 2 && port == PORT_KIND_AUDIO {
-    // Pace Isoch OUT at real-time (1 ms on doorbell; periodic 8ms loop drains the rest).
+    var asl = x.slots[si]
+    asl.ep1_out_stopped = false
+    x.slots[si] = asl
+    // Pace Isoch OUT via FrameID against MFINDEX; periodic loop drains frames as their FrameID arrives.
     let _ = x.process_audio_isoch_out(si, slot_id, mem, 1)
     return
   }
@@ -1688,8 +1731,19 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
           x.post_event(mem, cur_trb, ev_status, (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24))
         }
       } else {
-        if !data_dir_in && data_buf != 0 && data_len > 0 {
-          data_out = mem.read_bytes(data_buf, data_len)
+        let idt = (ctrl & (1 << 6)) != 0
+        if !data_dir_in && data_len > 0 {
+          if idt {
+            x.audio_idt_count = x.audio_idt_count + 1
+            let n = if data_len > 8 { 8 } else { data_len }
+            var ib = BytesBuilder.with_capacity(n)
+            for k in 0..n {
+              ib.write_byte(UInt8((param >> UInt64(k * 8)) & 0xff))
+            }
+            data_out = ib.freeze()
+          } else if data_buf != 0 {
+            data_out = mem.read_bytes(data_buf, data_len)
+          }
         }
         edtla = edtla + UInt32(data_len)
         if !chained && (ctrl & (1 << 5)) != 0 {
@@ -1701,6 +1755,10 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
         sl.config_val = Int(setup_wval & 0xff)
       } else if sl.port_num == PORT_KIND_AUDIO {
         sl.uac1.handle_set(setup_bm, setup_breq, setup_wval, setup_widx, data_out)
+        x.audio_muted = sl.uac1.muted
+        x.audio_alt_setting = sl.uac1.alt_setting
+        x.audio_vol_l = sl.uac1.vol_l
+        x.audio_set_cur_count = x.audio_set_cur_count + 1
       } else if setup_breq == 0xff && setup_bm == 0x21 {
         // BULK_ONLY_MASS_STORAGE_RESET
         sl.bot.reset()
