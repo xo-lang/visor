@@ -236,14 +236,17 @@ For a graphical Linux desktop via direct kernel boot, omit `--no-gpu`, pass `--g
 
 ### UEFI ISO Installation (Ubuntu, Debian, Fedora, Alpine)
 
-Download an official ARM64 (`aarch64`) Linux ISO:
-- **Alpine Linux (Virtual ARM64):** [alpinelinux.org/downloads](https://alpinelinux.org/downloads/)
-- **Debian ARM64:** [debian.org/distrib](https://www.debian.org/distrib/)
-- **Ubuntu ARM64:** [ubuntu.com/download/server/arm](https://ubuntu.com/download/server/arm)
-
-*(For Linux UEFI firmware, click **`Download…`** next to **UEFI Firmware** in the Manager UI or run `./bin/visor firmware pull` to install `~/Visor/AAVMF_CODE.fd`; Visor also auto-detects Homebrew QEMU's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` if present.)*
+**Required before first boot:**
+1. **Linux UEFI Firmware (`AAVMF_CODE.fd`):** Click **`Download…`** next to **UEFI Firmware** in the Manager UI or run `./bin/visor firmware pull` (Visor also auto-detects Homebrew QEMU's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` if installed).
+2. **Virtual Hard Drive (`disk.img`):** In the Manager UI, clicking **Create VM** automatically creates a `32` GiB APFS sparse `disk.img` inside the `.visorvm` bundle if it does not exist yet (or click **`Create Sparse…`** for a custom size). On the CLI, pass `--disk-gb 32`.
+3. **ARM64 Linux Installer ISO:** Download an official `aarch64` / `arm64` ISO:
+   - **Alpine Linux (Virtual ARM64):** [alpinelinux.org/downloads](https://alpinelinux.org/downloads/)
+   - **Debian ARM64:** [debian.org/distrib](https://www.debian.org/distrib/)
+   - **Ubuntu ARM64:** [ubuntu.com/download/server/arm](https://ubuntu.com/download/server/arm)
 
 ```sh
+./bin/visor firmware pull
+
 ./bin/visor vm create "Ubuntu ARM64" \
   --preset linux-uefi \
   --cpus 4 --ram-mb 4096 --disk-gb 32 \
@@ -252,7 +255,7 @@ Download an official ARM64 (`aarch64`) Linux ISO:
 ./bin/visor run "Ubuntu ARM64"
 ```
 
-After installation completes, clear `cdrom_path` in the Manager UI (or in `~/Visor/Ubuntu ARM64.visorvm/config.json`) so subsequent boots launch directly from `disk.img`.
+After installation completes, clear **CD-ROM ISO** in the Manager UI (or `cdrom_path` in `~/Visor/Ubuntu ARM64.visorvm/config.json`) so subsequent boots launch directly from `disk.img`.
 
 ### Mounting a Shared Host Folder in Linux
 
@@ -267,17 +270,32 @@ sudo mount -t virtiofs visor /mnt/host
 
 ## 8. Windows 11 ARM64 & Host ↔ Guest Integration
 
-### Creating a Windows 11 ARM64 VM
+### Required Before First Boot
 
-1. Download the required official media:
-   - **Windows 11 ARM64 ISO:** [Microsoft Windows 11 Arm64 Download](https://www.microsoft.com/en-us/software-download/windows11arm64) (multi-edition ISO for Arm-based PCs).
-   - **Signed `virtio-win.iso` ARM64 drivers:** Direct stable ISO from Fedora/KVM ([virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso); source & release archive at [virtio-win/virtio-win-pkg-scripts](https://github.com/virtio-win/virtio-win-pkg-scripts)).
-   - **Secure Boot UEFI firmware (`AAVMF_CODE.ms.fd` & `AAVMF_VARS.ms.fd`):** Click **`Download…`** next to **UEFI Firmware** in the Visor Manager UI (or run `./bin/visor firmware pull`) to automatically download and extract the latest official Debian [`qemu-efi-aarch64`](https://packages.debian.org/stable/qemu-efi-aarch64) firmware into `~/Visor/` — no manual `.deb` extraction needed.
-2. In `Visor.app` (or `./bin/visor`), click **`+ New VM ▾` → `Windows 11 ARM64 (UEFI)`**:
-   - Set vCPUs (`4`+) and RAM (`4096` or `8192` MiB).
-   - Under **Boot & Storage**, verify **UEFI Firmware** points to `~/Visor/AAVMF_CODE.ms.fd` (or click **`Download…`** to fetch/update it), click **`Create Sparse…`** (e.g. `64` GiB), browse to your Windows 11 ISO under **CD-ROM ISO**, and browse to `virtio-win.iso` under **VirtIO Driver ISO**.
-   - Click **Create VM**, then **Start VM**.
-3. During Windows Setup, load `viostor` (storage) from the VirtIO CD-ROM; after install, install the remaining signed drivers (`viogpudo`, `netkvm`, `balloon`, `viofs`, `viosock`) for full Retina display, networking, and ballooning. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
+To boot and install Windows 11 ARM64, four things must be in place on the **Boot & Storage** tab:
+
+| Item | Required? | How to Get / Create It |
+| --- | --- | --- |
+| **1. Secure Boot UEFI Firmware** (`AAVMF_CODE.ms.fd` + `AAVMF_VARS.ms.fd`) | **Required** | Click **`Download…`** next to **UEFI Firmware** in the Manager UI (or run `./bin/visor firmware pull`). Automatically downloads and extracts Debian's official [`qemu-efi-aarch64`](https://packages.debian.org/stable/qemu-efi-aarch64) firmware into `~/Visor/` — no manual `.deb` extraction needed. |
+| **2. Virtual Hard Drive** (`disk.img`) | **Required** | **Must exist on disk before booting.** When you click **Create VM** (or **Save VM**) in the Manager UI, Visor automatically creates a `64` GiB APFS sparse `disk.img` inside `~/Visor/<VM>.visorvm/` if it does not exist yet (uses ~0 bytes on macOS until Windows writes to it). To pick a custom size (e.g. `128` GiB), click **`Create Sparse…`** next to **Primary Disk**. On the CLI, pass `--disk-gb 64` (or run `./bin/visor create-disk ... 64`). |
+| **3. Windows 11 ARM64 ISO** (**CD-ROM ISO**) | **Required for install** | Download from [Microsoft Windows 11 Arm64 Download](https://www.microsoft.com/en-us/software-download/windows11arm64) (multi-edition ISO for Arm-based PCs) and attach under **CD-ROM ISO**. Clear this field after Windows is installed. |
+| **4. Signed `virtio-win.iso`** (**VirtIO Driver ISO**) | **Required for install** | Download the direct stable ISO from Fedora/KVM ([virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso); archive at [virtio-win/virtio-win-pkg-scripts](https://github.com/virtio-win/virtio-win-pkg-scripts)) and attach under **VirtIO Driver ISO**. Windows Setup needs `viostor` from this ISO to detect the virtual hard drive. |
+
+### Step-by-Step: Creating and Installing Windows 11 ARM64
+
+1. Open `Visor.app` (or `./bin/visor`) and click **`+ New VM ▾` → `Windows 11 ARM64 (UEFI)`**.
+2. On the **General** tab, set **vCPUs** (`4` or more) and **Memory** (`4096` or `8192` MiB).
+3. Switch to the **Boot & Storage** tab:
+   - **UEFI Firmware:** If blank (or to update to the latest version), click **`Download…`**. Visor installs `~/Visor/AAVMF_CODE.ms.fd` and `AAVMF_VARS.ms.fd` automatically and fills in the field.
+   - **Primary Disk:** Leave as `disk.img` (Visor will automatically create a `64` GiB APFS sparse virtual drive when you save), or click **`Create Sparse…`** to choose a custom size (e.g. `128` GiB).
+   - **CD-ROM ISO:** Click **Browse…** and select your downloaded Windows 11 ARM64 `.iso`.
+   - **VirtIO Driver ISO:** Click **Browse…** and select `virtio-win.iso`.
+4. Click **Create VM** (then verify the status bar confirms the VM and sparse disk were created), and click **Start VM**.
+5. When UEFI prompts *"Press any key to boot from CD or DVD…"*, click inside the VM window and press a key.
+6. During Windows Setup, when no disk appears on the drive selection screen, click **Load driver** → browse the VirtIO CD-ROM → select **`viostor\w11\ARM64`** so Windows Setup sees your `disk.img` virtual drive.
+7. After Windows finishes installing:
+   - Install the remaining signed ARM64 drivers from `virtio-win.iso` (`viogpudo`, `netkvm`, `balloon`, `viofs`, `viosock`) for Retina display, networking, and memory reclamation. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
+   - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
 
 ### Host ↔ Guest Integration (`visor-agent.exe`)
 

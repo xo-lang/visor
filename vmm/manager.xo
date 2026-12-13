@@ -147,6 +147,15 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                           Ok(_) => { msg = "Saved '${cfg.name}' + created ${req.disk_gb} GiB sparse disk" }
                           Err(de) => { msg = "Saved '${cfg.name}', disk error: ${de.display()}" }
                         }
+                      } else if cfg.disk_path != "" && !cfg.disk_path.starts_with("/") {
+                        let full_disk = "${target_dir}/${cfg.disk_path}"
+                        if !(os.fs.exists(full_disk) ?? _ => false) {
+                          let auto_gb = if cfg.os_preset == "windows11" { 64 } else { 32 }
+                          match create_bundle_sparse_disk(target_dir, cfg.disk_path, auto_gb) {
+                            Ok(_) => { msg = "Saved '${cfg.name}' + created ${auto_gb} GiB sparse disk" }
+                            Err(de) => { msg = "Saved '${cfg.name}', disk error: ${de.display()}" }
+                          }
+                        }
                       }
                       ui_mu.with(fn(var _) {
                         push_manager_state(ui_child, os, lib_dir, defs, true, msg)

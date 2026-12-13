@@ -95,7 +95,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface VisorManagerAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@interface VisorManagerAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate>
 @property (nonatomic, strong) NSString *libDir;
 @property (nonatomic, strong) NSDictionary *hostDefaults;
 @property (nonatomic, strong) NSArray<NSDictionary *> *vms;
@@ -104,12 +104,17 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, assign) BOOL isCreatingNew;
 @property (nonatomic, assign) BOOL hasLoadedInitialState;
 @property (nonatomic, assign) BOOL suppressSelectionReload;
+@property (nonatomic, assign) BOOL isPopulatingForm;
+@property (nonatomic, assign) BOOL hasUnsavedChanges;
+@property (nonatomic, assign) BOOL pendingQuitAfterSave;
+@property (nonatomic, assign) BOOL pendingStartAfterSave;
 
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSTextField *libSubtitleLabel;
 @property (nonatomic, strong) NSTableView *tableView;
 @property (nonatomic, strong) NSTabView *tabView;
 @property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSTextField *unsavedBadge;
 
 // Header/Footer buttons
 @property (nonatomic, strong) NSButton *startStopTopBtn;
@@ -128,6 +133,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSTextField *cpusField;
 @property (nonatomic, strong) NSStepper *cpusStepper;
 @property (nonatomic, strong) NSTextField *ramField;
+@property (nonatomic, strong) NSPopUpButton *ramPopup;
 @property (nonatomic, strong) NSTextField *widthField;
 @property (nonatomic, strong) NSTextField *heightField;
 @property (nonatomic, strong) NSButton *guiCheck;
@@ -296,15 +302,21 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 
   [lower addSubview:make_label(@"Memory (MiB):", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
   self.ramField = make_field(NSMakeRect(fx, ly, 100, 24), @"4096");
+  self.ramField.target = self;
+  self.ramField.action = @selector(ramFieldChanged:);
   [lower addSubview:self.ramField];
-  NSArray<NSNumber *> *ramPresets = @[@1024, @2048, @4096, @8192];
-  CGFloat rx = fx + 112;
+  self.ramPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx + 110, ly - 1, 130, 26) pullsDown:NO];
+  NSArray<NSNumber *> *ramPresets = @[@1024, @2048, @4096, @8192, @16384, @32768, @65536, @131072];
   for (NSNumber *mb in ramPresets) {
-    NSButton *b = make_button([NSString stringWithFormat:@"%@ GiB", @(mb.integerValue / 1024)], NSMakeRect(rx, ly - 1, 64, 26), self, @selector(quickRam:));
-    b.tag = mb.integerValue;
-    [lower addSubview:b];
-    rx += 70;
+    NSString *title = [NSString stringWithFormat:@"%@ GiB", @(mb.integerValue / 1024)];
+    [self.ramPopup addItemWithTitle:title];
+    self.ramPopup.lastItem.tag = mb.integerValue;
   }
+  [self.ramPopup addItemWithTitle:@"Custom"];
+  self.ramPopup.lastItem.tag = 0;
+  self.ramPopup.target = self;
+  self.ramPopup.action = @selector(ramPresetChanged:);
+  [lower addSubview:self.ramPopup];
   ly += rh + 8;
 
   [lower addSubview:make_label(@"Display Size:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
@@ -675,9 +687,15 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   footer.autoresizingMask = NSViewWidthSizable;
   [root addSubview:footer];
 
-  self.statusLabel = make_label(@"Loading library…", NSMakeRect(16, 14, W - 260, 20), NO, [NSColor secondaryLabelColor]);
+  self.statusLabel = make_label(@"Loading library…", NSMakeRect(16, 14, W - 380, 20), NO, [NSColor secondaryLabelColor]);
   self.statusLabel.autoresizingMask = NSViewWidthSizable;
   [footer addSubview:self.statusLabel];
+
+  self.unsavedBadge = make_label(@"● Unsaved changes", NSMakeRect(W - 356, 14, 134, 20), YES, [NSColor systemOrangeColor]);
+  self.unsavedBadge.alignment = NSTextAlignmentRight;
+  self.unsavedBadge.autoresizingMask = NSViewMinXMargin;
+  self.unsavedBadge.hidden = YES;
+  [footer addSubview:self.unsavedBadge];
 
   self.startStopBottomBtn = make_button(@"Start VM", NSMakeRect(W - 114, 10, 98, 28), self, @selector(toggleStartStop:));
   self.startStopBottomBtn.autoresizingMask = NSViewMinXMargin;
@@ -687,8 +705,68 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.saveBtn.autoresizingMask = NSViewMinXMargin;
   [footer addSubview:self.saveBtn];
 
+  for (NSTabViewItem *item in self.tabView.tabViewItems) {
+    [self wireDirtyTrackingForView:item.view];
+  }
+  NSArray<NSButton *> *dirtyChecks = @[
+    self.guiCheck, self.gpuCheck, self.audioCheck,
+    self.diskRoCheck, self.shareRoCheck, self.traceMmioCheck,
+  ];
+  for (NSButton *cb in dirtyChecks) {
+    cb.target = self;
+    cb.action = @selector(formCheckboxChanged:);
+  }
+
   [self loadPresetIntoForm:@"linux-uefi" name:@"New Linux VM" clearBundle:YES];
+  [self setDirty:NO];
   [self updateButtonStates];
+}
+
+- (void)wireDirtyTrackingForView:(NSView *)view {
+  for (NSView *sub in view.subviews) {
+    if ([sub isKindOfClass:[NSTextField class]]) {
+      NSTextField *tf = (NSTextField *)sub;
+      if (tf.editable) {
+        tf.delegate = self;
+      }
+    } else if (sub.subviews.count > 0) {
+      [self wireDirtyTrackingForView:sub];
+    }
+  }
+}
+
+- (void)setDirty:(BOOL)dirty {
+  self.hasUnsavedChanges = dirty;
+  self.window.documentEdited = dirty;
+  self.window.title = dirty ? @"Visor — Virtual Machines — Edited" : @"Visor — Virtual Machines";
+  self.unsavedBadge.hidden = !dirty;
+  if (dirty) {
+    self.saveBtn.bezelColor = [NSColor controlAccentColor];
+    self.saveBtn.keyEquivalent = @"\r";
+  } else {
+    self.saveBtn.bezelColor = nil;
+    self.saveBtn.keyEquivalent = @"";
+  }
+  [self updateButtonStates];
+}
+
+- (void)markDirty {
+  if (self.isPopulatingForm) return;
+  if (!self.hasUnsavedChanges) {
+    [self setDirty:YES];
+  }
+}
+
+- (void)controlTextDidChange:(NSNotification *)obj {
+  if (obj.object == self.ramField) {
+    [self syncRamPopupToMiB:self.ramField.integerValue];
+  }
+  [self markDirty];
+}
+
+- (void)formCheckboxChanged:(id)sender {
+  (void)sender;
+  [self markDirty];
 }
 
 - (NSDictionary *)selectedVmEntry {
@@ -713,7 +791,11 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.cloneBtn.enabled = hasSaved && !running;
   self.revealBtn.enabled = hasSaved;
   self.deleteBtn.enabled = hasSaved && !running;
-  self.saveBtn.title = self.isCreatingNew ? @"Create VM" : @"Save VM";
+  if (self.isCreatingNew) {
+    self.saveBtn.title = @"Create VM";
+  } else {
+    self.saveBtn.title = self.hasUnsavedChanges ? @"Save VM*" : @"Save VM";
+  }
 }
 
 - (void)updateBootFieldHints {
@@ -753,6 +835,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 }
 
 - (void)populateFormFromConfig:(NSDictionary *)cfg bundleDir:(NSString *)bdir {
+  self.isPopulatingForm = YES;
   self.nameField.stringValue = json_str(cfg, @"name", @"New VM");
   NSString *preset = json_str(cfg, @"os_preset", @"linux-uefi");
   if ([preset isEqualToString:@"windows11"]) [self.presetPopup selectItemAtIndex:0];
@@ -766,7 +849,9 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   if (cpus < 1) cpus = 1;
   self.cpusField.stringValue = [NSString stringWithFormat:@"%ld", (long)cpus];
   self.cpusStepper.integerValue = cpus;
-  self.ramField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"ram_mb", 4096)];
+  NSInteger ramMb = json_int(cfg, @"ram_mb", 4096);
+  self.ramField.stringValue = [NSString stringWithFormat:@"%ld", (long)ramMb];
+  [self syncRamPopupToMiB:ramMb];
   self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"width", 1280)];
   self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"height", 800)];
   self.guiCheck.state = json_bool(cfg, @"gui", YES) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -802,6 +887,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     self.bundlePathField.stringValue = @"(Unsaved — click Create VM to save in ~/Visor)";
   }
   [self updateBootFieldHints];
+  self.isPopulatingForm = NO;
+  [self setDirty:NO];
 }
 
 - (NSDictionary *)collectConfigFromForm {
@@ -962,6 +1049,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   else if (self.presetPopup.indexOfSelectedItem == 2) preset = @"linux-direct";
   NSString *curName = self.nameField.stringValue.length > 0 ? self.nameField.stringValue : @"New VM";
   [self loadPresetIntoForm:preset name:curName clearBundle:self.isCreatingNew];
+  [self markDirty];
 }
 
 - (void)presetChanged:(id)sender {
@@ -981,6 +1069,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     [self.bootModePopup selectItemAtIndex:1];
   }
   [self updateBootFieldHints];
+  [self markDirty];
 }
 
 - (void)bootModeChanged:(id)sender {
@@ -993,16 +1082,19 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     }
   }
   [self updateBootFieldHints];
+  [self markDirty];
 }
 
 - (void)netModeChanged:(id)sender {
   (void)sender;
   [self updateBootFieldHints];
+  [self markDirty];
 }
 
 - (void)balloonAutoChanged:(id)sender {
   (void)sender;
   [self updateBootFieldHints];
+  [self markDirty];
 }
 
 - (void)downloadFirmware:(id)sender {
@@ -1016,11 +1108,33 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 - (void)cpusStepperChanged:(id)sender {
   (void)sender;
   self.cpusField.stringValue = [NSString stringWithFormat:@"%ld", (long)self.cpusStepper.integerValue];
+  [self markDirty];
 }
 
-- (void)quickRam:(id)sender {
-  NSButton *b = (NSButton *)sender;
-  self.ramField.stringValue = [NSString stringWithFormat:@"%ld", (long)b.tag];
+- (void)syncRamPopupToMiB:(NSInteger)ramMb {
+  for (NSInteger i = 0; i < self.ramPopup.numberOfItems; i++) {
+    NSMenuItem *item = [self.ramPopup itemAtIndex:i];
+    if (item.tag > 0 && item.tag == ramMb) {
+      [self.ramPopup selectItemAtIndex:i];
+      return;
+    }
+  }
+  [self.ramPopup selectItemAtIndex:(self.ramPopup.numberOfItems - 1)];
+}
+
+- (void)ramPresetChanged:(id)sender {
+  (void)sender;
+  NSInteger mb = self.ramPopup.selectedItem.tag;
+  if (mb > 0) {
+    self.ramField.stringValue = [NSString stringWithFormat:@"%ld", (long)mb];
+    [self markDirty];
+  }
+}
+
+- (void)ramFieldChanged:(id)sender {
+  (void)sender;
+  [self syncRamPopupToMiB:self.ramField.integerValue];
+  [self markDirty];
 }
 
 - (void)quickRes:(id)sender {
@@ -1029,6 +1143,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSInteger h = b.tag & 0xffff;
   self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)w];
   self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)h];
+  [self markDirty];
 }
 
 - (void)browseFile:(id)sender {
@@ -1049,6 +1164,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       case 7: self.virtioIsoField.stringValue = p; break;
       default: break;
     }
+    [self markDirty];
   }
 }
 
@@ -1060,6 +1176,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   panel.allowsMultipleSelection = NO;
   if ([panel runModal] == NSModalResponseOK && panel.URL) {
     self.shareDirField.stringValue = panel.URL.path;
+    [self markDirty];
   }
 }
 
@@ -1108,6 +1225,21 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSDictionary *entry = [self selectedVmEntry];
   if (!entry) return;
   BOOL running = json_bool(entry, @"running", NO);
+  if (!running && self.hasUnsavedChanges) {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Save Changes Before Starting?";
+    alert.informativeText = @"You have unsaved configuration changes for this VM. Save them before starting?";
+    [alert addButtonWithTitle:@"Save & Start"];
+    [alert addButtonWithTitle:@"Start Without Saving"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSModalResponse r = [alert runModal];
+    if (r == NSAlertThirdButtonReturn) return;
+    if (r == NSAlertFirstButtonReturn) {
+      self.pendingStartAfterSave = YES;
+      [self saveVM:nil];
+      return;
+    }
+  }
   [self sendRequest:@{
     @"action": running ? @"stop" : @"start",
     @"bundle_dir": self.selectedBundleDir,
@@ -1220,11 +1352,13 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       NSString *fwPath = isWindows
         ? json_str(self.hostDefaults, @"win11_fw", @"")
         : json_str(self.hostDefaults, @"uefi_fw", @"");
-      if (fwPath.length > 0) {
+      if (fwPath.length > 0 && ![self.fwField.stringValue isEqualToString:fwPath]) {
         self.fwField.stringValue = fwPath;
+        [self markDirty];
       }
       if (self.varsField.stringValue.length == 0) {
         self.varsField.stringValue = @"vars.fd";
+        [self markDirty];
       }
     }
     return;
@@ -1277,6 +1411,25 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     [self populateFormFromConfig:entry[@"config"] bundleDir:json_str(entry, @"bundle_dir", @"")];
   }
   [self updateButtonStates];
+
+  if (ok && [msg hasPrefix:@"Saved"]) {
+    [self setDirty:NO];
+    if (self.pendingQuitAfterSave) {
+      self.pendingQuitAfterSave = NO;
+      [NSApp terminate:nil];
+      return;
+    }
+    if (self.pendingStartAfterSave && self.selectedBundleDir.length > 0) {
+      self.pendingStartAfterSave = NO;
+      [self sendRequest:@{
+        @"action": @"start",
+        @"bundle_dir": self.selectedBundleDir,
+      }];
+    }
+  } else if (!ok) {
+    self.pendingQuitAfterSave = NO;
+    self.pendingStartAfterSave = NO;
+  }
 }
 
 // --- NSTableViewDataSource / Delegate ---
@@ -1334,6 +1487,27 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   return cell;
 }
 
+- (BOOL)selectionShouldChangeInTableView:(NSTableView *)tableView {
+  (void)tableView;
+  if (self.suppressSelectionReload || !self.hasUnsavedChanges) return YES;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Unsaved Changes";
+  alert.informativeText = @"Save your changes to the current VM before switching?";
+  [alert addButtonWithTitle:@"Save Changes"];
+  [alert addButtonWithTitle:@"Discard Changes"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSModalResponse r = [alert runModal];
+  if (r == NSAlertFirstButtonReturn) {
+    [self saveVM:nil];
+    return NO;
+  }
+  if (r == NSAlertSecondButtonReturn) {
+    [self setDirty:NO];
+    return YES;
+  }
+  return NO;
+}
+
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
   (void)notification;
   if (self.suppressSelectionReload) return;
@@ -1368,6 +1542,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     }
     free(line);
     dispatch_async(dispatch_get_main_queue(), ^{
+      self.hasUnsavedChanges = NO;
       [NSApp terminate:nil];
     });
   });
@@ -1400,6 +1575,52 @@ static void manager_apply_app_icon(void) {
   [self.window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
   [self startStdinReader];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+  (void)sender;
+  if (!self.hasUnsavedChanges) return YES;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText = @"You Have Unsaved VM Changes";
+  alert.informativeText = @"Do you want to save your changes before quitting Visor?";
+  [alert addButtonWithTitle:@"Save & Quit"];
+  [alert addButtonWithTitle:@"Quit Without Saving"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSModalResponse r = [alert runModal];
+  if (r == NSAlertFirstButtonReturn) {
+    self.pendingQuitAfterSave = YES;
+    [self saveVM:nil];
+    return NO;
+  }
+  if (r == NSAlertSecondButtonReturn) {
+    [self setDirty:NO];
+    return YES;
+  }
+  return NO;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+  (void)sender;
+  if (!self.hasUnsavedChanges) return NSTerminateNow;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText = @"You Have Unsaved VM Changes";
+  alert.informativeText = @"Do you want to save your changes before quitting Visor?";
+  [alert addButtonWithTitle:@"Save & Quit"];
+  [alert addButtonWithTitle:@"Quit Without Saving"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSModalResponse r = [alert runModal];
+  if (r == NSAlertFirstButtonReturn) {
+    self.pendingQuitAfterSave = YES;
+    [self saveVM:nil];
+    return NSTerminateCancel;
+  }
+  if (r == NSAlertSecondButtonReturn) {
+    [self setDirty:NO];
+    return NSTerminateNow;
+  }
+  return NSTerminateCancel;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
