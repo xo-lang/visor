@@ -1,0 +1,95 @@
+name: Bug Report
+description: Report a crash, VM boot issue, UI glitch, or sandbox/MCP bug in Visor
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Including `vm.log` and your environment details below makes it much faster to reproduce and fix.
+
+  - type: input
+    id: visor_version
+    attributes:
+      label: Visor Version
+      description: Find this in **Visor → About Visor** or run `visor version` in Terminal.
+      placeholder: "e.g. v0.3.8 (or commit hash if built from source)"
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version & Apple Silicon Chip
+      description: Find this in **Apple Menu → About This Mac** (or `sw_vers` + `sysctl -n machdep.cpu.brand_string`).
+      placeholder: "e.g. macOS 26.0 Tahoe, Apple M4 Max, 64 GB"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Guest / Feature Area
+      options:
+        - Windows 11 ARM64 VM
+        - Linux ARM64 VM (UEFI)
+        - Linux ARM64 VM (Direct Kernel)
+        - Agent Sandbox (`visor sandbox`)
+        - MCP Server (`visor mcp`)
+        - Manager UI / Built-in Updater
+        - Packaging / Signing / CLI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, including what you were doing right before it occurred.
+      placeholder: "Describe what went wrong..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps (or CLI command) to reproduce the issue.
+      placeholder: |
+        1. Open Visor and create/start ...
+        2. Click / run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: vm_log
+    attributes:
+      label: VM Log (`vm.log`) / Terminal Output
+      description: |
+        **Where to find VM logs:**
+        - In the **Visor Manager UI**, select your VM and click **Finder** in the top bar (or open `~/Visor/<VM Name>.visorvm/`).
+        - Copy the contents of **`vm.log`** (and **`vm.err.txt`** if present) below.
+        - For CLI / `visor sandbox` / `visor mcp` issues, paste the terminal stderr/stdout output.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: vm_config
+    attributes:
+      label: VM Configuration (`config.json`) or CLI Command
+      description: |
+        Paste `~/Visor/<VM Name>.visorvm/config.json` (redact any private paths if desired) or the exact `visor` command line you ran.
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or Additional Context
+      description: Drag and drop screenshots (e.g., Windows BSOD stop code, Manager UI dialog) or add any other helpful context.
+    validations:
+      required: false

@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Visor Manual (Setup & Troubleshooting)
+    url: https://github.com/xo-lang/visor/blob/main/MANUAL.md
+    about: Step-by-step guides for Windows 11 ARM64, Linux ARM64, VirtIO drivers, and CLI flags.
+  - name: AI Agent Workflows (Sandbox & MCP)
+    url: https://github.com/xo-lang/visor/blob/main/AGENT_WORKFLOWS.md
+    about: End-to-end recipes for visor sandbox and visor mcp with Claude Code, Cursor, and local models.
+  - name: Report a Security Vulnerability Privately
+    url: https://github.com/xo-lang/visor/security/advisories/new
+    about: Please report security issues privately rather than opening a public issue.
