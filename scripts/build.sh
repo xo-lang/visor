@@ -15,6 +15,11 @@ clang -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \
   "$root/ui/visor_ui.m"
 
 mkdir -p "$root/bin"
+clang -O2 -Wall -Wextra -fobjc-arc \
+  -framework Cocoa -framework Metal -framework QuartzCore \
+  -o "$root/bin/visor-ui" \
+  "$root/ui/visor_ui_app.m"
+
 xo build --entitlement=com.apple.security.hypervisor -o "$root/bin/visor" "$root/cmd/visor"
 xo build --targets=windows/arm64 -o "$root/bin/visor-agent" "$root/guest/agent"
-echo "built $root/bin/visor and $root/bin/visor-agent.exe"
+echo "built $root/bin/visor, $root/bin/visor-ui, and $root/bin/visor-agent.exe"

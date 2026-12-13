@@ -2,73 +2,52 @@
 
 #import <AudioToolbox/AudioToolbox.h>
 #import <Cocoa/Cocoa.h>
-#import <Metal/Metal.h>
-#import <QuartzCore/CAMetalLayer.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-static void push_ev(vui_event e);
+extern char **environ;
 
-@interface VisorWindowDelegate : NSObject <NSWindowDelegate>
-@property (nonatomic, assign) BOOL closed;
-@end
+#define VUI_FRAME_MAGIC 0x56554946u /* 'VUIF' */
+#define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
+#define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
+#define VUI_EV_CLOSED 99
 
-@implementation VisorWindowDelegate
-- (void)windowWillClose:(NSNotification *)notification {
-  (void)notification;
-  self.closed = YES;
-}
+typedef struct {
+  uint32_t magic;
+  uint32_t width;
+  uint32_t height;
+  uint32_t is_bgra;
+  uint32_t slot;
+  uint32_t bytes;
+} VuiFrameMsg;
 
-- (void)windowDidResize:(NSNotification *)notification {
-  NSWindow *win = notification.object;
-  if (!win || !win.contentView) return;
-  NSRect backing = [win.contentView convertRectToBacking:win.contentView.bounds];
-  int32_t w = (int32_t)backing.size.width;
-  int32_t h = (int32_t)backing.size.height;
-  CGFloat scale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 1.0;
-  int32_t dpi = (int32_t)(scale * 96.0);
-  if (w >= 64 && h >= 64) {
-    vui_event e = {4, dpi, 0, w, h};
-    push_ev(e);
-  }
-}
-
-- (void)windowDidMiniaturize:(NSNotification *)notification {
-  (void)notification;
-  vui_event e = {5, 0, 0, 0, 0};
-  push_ev(e);
-}
-
-- (void)windowDidDeminiaturize:(NSNotification *)notification {
-  (void)notification;
-  vui_event e = {5, 0, 1, 0, 0};
-  push_ev(e);
-}
-
-- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
-  NSWindow *win = notification.object;
-  if (!win) return;
-  int32_t visible = ((win.occlusionState & NSWindowOcclusionStateVisible) != 0 && !win.miniaturized) ? 1 : 0;
-  vui_event e = {5, 0, visible, 0, 0};
-  push_ev(e);
-}
-@end
-
-static NSWindow *g_window = nil;
-static VisorWindowDelegate *g_delegate = nil;
-static CAMetalLayer *g_layer = nil;
-static id<MTLDevice> g_device = nil;
-static id<MTLCommandQueue> g_queue = nil;
-static id<MTLTexture> g_staging = nil;
-static int64_t g_tex_w = 0;
-static int64_t g_tex_h = 0;
-static int64_t g_tex_bgra = 1;
+static int g_sock_fd = -1;
+static pid_t g_child_pid = -1;
+static unsigned char *g_shm = NULL;
+static char g_shm_name[64] = {0};
+static uint32_t g_frame_seq = 0;
+static uint32_t g_shm_seq = 0;
+static int g_window_open = 0;
 
 #define VUI_EV_CAP 256
 static vui_event g_evs[VUI_EV_CAP];
 static int g_ev_head = 0;
 static int g_ev_tail = 0;
+static unsigned char g_ev_buf[sizeof(vui_event)];
+static size_t g_ev_buf_len = 0;
 
 static void push_ev(vui_event e) {
   int next = (g_ev_tail + 1) % VUI_EV_CAP;
@@ -85,154 +64,201 @@ vui_event vui_next_event(void) {
   return e;
 }
 
-int64_t vui_init(const char *title, int64_t width, int64_t height) {
-  @autoreleasepool {
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-
-    g_device = MTLCreateSystemDefaultDevice();
-    if (!g_device) return -1;
-    g_queue = [g_device newCommandQueue];
-    if (!g_queue) return -1;
-
-    NSRect frame = NSMakeRect(0, 0, (CGFloat)width, (CGFloat)height);
-    NSWindowStyleMask style = NSWindowStyleMaskTitled |
-                              NSWindowStyleMaskClosable |
-                              NSWindowStyleMaskMiniaturizable |
-                              NSWindowStyleMaskResizable;
-    g_window = [[NSWindow alloc] initWithContentRect:frame
-                                           styleMask:style
-                                             backing:NSBackingStoreBuffered
-                                               defer:NO];
-    g_delegate = [[VisorWindowDelegate alloc] init];
-    g_window.delegate = g_delegate;
-    g_window.title = title ? [NSString stringWithUTF8String:title] : @"Visor";
-    [g_window center];
-
-    g_layer = [CAMetalLayer layer];
-    g_layer.device = g_device;
-    g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-    g_layer.framebufferOnly = NO;
-    g_layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
-
-    NSView *view = g_window.contentView;
-    view.wantsLayer = YES;
-    view.layer = g_layer;
-
-    [g_window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-    return 0;
+static int find_helper_path(char *out, size_t out_cap) {
+  // 1. Sibling `visor-ui` beside the running `visor` executable (`bin/visor-ui`).
+  char exe_path[1024];
+  uint32_t sz = (uint32_t)sizeof(exe_path);
+  if (_NSGetExecutablePath(exe_path, &sz) == 0) {
+    char *slash = strrchr(exe_path, '/');
+    if (slash) {
+      *slash = '\0';
+      int n = snprintf(out, out_cap, "%s/visor-ui", exe_path);
+      if (n > 0 && (size_t)n < out_cap && access(out, X_OK) == 0) {
+        return 0;
+      }
+    }
   }
+  // 2. Fallback relative to `ui/libvisorui.dylib` -> `../bin/visor-ui`.
+  Dl_info info;
+  if (dladdr((const void *)vui_init, &info) != 0 && info.dli_fname) {
+    char dylib_path[1024];
+    snprintf(dylib_path, sizeof(dylib_path), "%s", info.dli_fname);
+    char *slash = strrchr(dylib_path, '/');
+    if (slash) {
+      *slash = '\0';
+      int n = snprintf(out, out_cap, "%s/../bin/visor-ui", dylib_path);
+      if (n > 0 && (size_t)n < out_cap && access(out, X_OK) == 0) {
+        return 0;
+      }
+    }
+  }
+  return -1;
+}
+
+int64_t vui_init(const char *title, int64_t width, int64_t height) {
+  vui_close();
+
+  char helper[1024];
+  if (find_helper_path(helper, sizeof(helper)) != 0) {
+    fprintf(stderr, "visor: cannot find visor-ui helper binary (run ./scripts/build.sh)\n");
+    return -1;
+  }
+
+  g_shm_seq++;
+  snprintf(g_shm_name, sizeof(g_shm_name), "/vfb_%d_%u", (int)getpid(), g_shm_seq);
+  shm_unlink(g_shm_name);
+  int shm_fd = shm_open(g_shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (shm_fd < 0) {
+    perror("visor: shm_open");
+    g_shm_name[0] = '\0';
+    return -1;
+  }
+  if (ftruncate(shm_fd, (off_t)VUI_SHM_TOTAL_BYTES) != 0) {
+    perror("visor: ftruncate shm");
+    close(shm_fd);
+    shm_unlink(g_shm_name);
+    g_shm_name[0] = '\0';
+    return -1;
+  }
+  void *addr = mmap(NULL, VUI_SHM_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+  close(shm_fd);
+  if (addr == MAP_FAILED) {
+    perror("visor: mmap shm");
+    shm_unlink(g_shm_name);
+    g_shm_name[0] = '\0';
+    return -1;
+  }
+  g_shm = (unsigned char *)addr;
+
+  int fds[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+    perror("visor: socketpair");
+    munmap(g_shm, VUI_SHM_TOTAL_BYTES);
+    g_shm = NULL;
+    shm_unlink(g_shm_name);
+    g_shm_name[0] = '\0';
+    return -1;
+  }
+
+  // Parent end is non-blocking, CLOEXEC, and SIGPIPE-safe.
+  int one = 1;
+  setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+  fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  int fl = fcntl(fds[0], F_GETFL, 0);
+  if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+
+  // Child end is inherited across posix_spawn.
+  fcntl(fds[1], F_SETFD, 0);
+
+  char fd_str[32], w_str[32], h_str[32];
+  snprintf(fd_str, sizeof(fd_str), "%d", fds[1]);
+  snprintf(w_str, sizeof(w_str), "%lld", (long long)(width > 64 ? width : 1280));
+  snprintf(h_str, sizeof(h_str), "%lld", (long long)(height > 64 ? height : 800));
+  const char *t = (title && title[0]) ? title : "Visor — ARM64";
+
+  char *argv[] = {
+    helper,
+    "--fd", fd_str,
+    "--shm", g_shm_name,
+    "--title", (char *)t,
+    "--width", w_str,
+    "--height", h_str,
+    NULL
+  };
+
+  pid_t pid = -1;
+  int rc = posix_spawn(&pid, helper, NULL, NULL, argv, environ);
+  close(fds[1]);
+  if (rc != 0) {
+    fprintf(stderr, "visor: posix_spawn(%s) failed: %s\n", helper, strerror(rc));
+    close(fds[0]);
+    munmap(g_shm, VUI_SHM_TOTAL_BYTES);
+    g_shm = NULL;
+    shm_unlink(g_shm_name);
+    g_shm_name[0] = '\0';
+    return -1;
+  }
+
+  g_sock_fd = fds[0];
+  g_child_pid = pid;
+  g_frame_seq = 0;
+  g_ev_head = 0;
+  g_ev_tail = 0;
+  g_ev_buf_len = 0;
+  g_window_open = 1;
+  return 0;
 }
 
 int64_t vui_present(const unsigned char *pixels, int64_t n,
                     int64_t width, int64_t height, int64_t is_bgra) {
-  if (!g_layer || !g_device || !g_queue || !pixels) return -1;
-  if (width <= 0 || height <= 0 || n < width * height * 4) return -1;
+  if (!g_window_open || g_sock_fd < 0 || !g_shm || !pixels) return -1;
+  if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;
+  uint64_t need = (uint64_t)width * (uint64_t)height * 4ull;
+  if (need > VUI_SHM_SLOT_BYTES || (uint64_t)n < need) return -1;
 
-  @autoreleasepool {
-    MTLPixelFormat fmt = is_bgra ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
-    if (!g_staging || g_tex_w != width || g_tex_h != height || g_tex_bgra != is_bgra) {
-      MTLTextureDescriptor *desc =
-          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                             width:(NSUInteger)width
-                                                            height:(NSUInteger)height
-                                                         mipmapped:NO];
-      desc.usage = MTLTextureUsageShaderRead;
-      g_staging = [g_device newTextureWithDescriptor:desc];
-      if (!g_staging) return -1;
-      g_tex_w = width;
-      g_tex_h = height;
-      g_tex_bgra = is_bgra;
-      g_layer.pixelFormat = fmt;
-      g_layer.drawableSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+  uint32_t slot = g_frame_seq & 1u;
+  g_frame_seq++;
+  memcpy(g_shm + ((size_t)slot * VUI_SHM_SLOT_BYTES), pixels, (size_t)need);
+
+  VuiFrameMsg msg;
+  msg.magic = VUI_FRAME_MAGIC;
+  msg.width = (uint32_t)width;
+  msg.height = (uint32_t)height;
+  msg.is_bgra = is_bgra ? 1u : 0u;
+  msg.slot = slot;
+  msg.bytes = (uint32_t)need;
+
+  const unsigned char *p = (const unsigned char *)&msg;
+  size_t left = sizeof(msg);
+  while (left > 0) {
+    ssize_t w = write(g_sock_fd, p, left);
+    if (w > 0) {
+      p += w;
+      left -= (size_t)w;
+    } else if (w < 0 && errno == EINTR) {
+      continue;
+    } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      // Helper is momentarily busy presenting a previous frame; skip if nothing sent yet.
+      if (left == sizeof(msg)) return 0;
+      usleep(500);
+    } else {
+      g_window_open = 0;
+      return -1;
     }
-
-    MTLRegion region = MTLRegionMake2D(0, 0, (NSUInteger)width, (NSUInteger)height);
-    [g_staging replaceRegion:region
-                 mipmapLevel:0
-                   withBytes:pixels
-                 bytesPerRow:(NSUInteger)(width * 4)];
-
-    id<CAMetalDrawable> drawable = [g_layer nextDrawable];
-    if (!drawable) return 0;
-
-    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    NSUInteger cw = MIN((NSUInteger)width, drawable.texture.width);
-    NSUInteger ch = MIN((NSUInteger)height, drawable.texture.height);
-    [blit copyFromTexture:g_staging
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(cw, ch, 1)
-                toTexture:drawable.texture
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-    [cb presentDrawable:drawable];
-    [cb commit];
-    return 0;
   }
+  return 0;
 }
 
 int64_t vui_poll(void) {
-  if (!g_window || (g_delegate && g_delegate.closed)) return 0;
-  @autoreleasepool {
-    NSEvent *ev = nil;
-    while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                    untilDate:[NSDate distantPast]
-                                       inMode:NSDefaultRunLoopMode
-                                      dequeue:YES]) != nil) {
-      NSEventType t = ev.type;
-      if (t == NSEventTypeKeyDown || t == NSEventTypeKeyUp) {
-        vui_event e = {1, (int32_t)ev.keyCode, t == NSEventTypeKeyDown ? 1 : 0, 0, 0};
-        push_ev(e);
-        continue; // don't trigger macOS system beep on unhandled keyDown
-      } else if (t == NSEventTypeFlagsChanged) {
-        uint16_t kc = ev.keyCode;
-        NSEventModifierFlags flags = ev.modifierFlags;
-        int32_t down = -1;
-        if (kc == 56 || kc == 60) {
-          down = (flags & NSEventModifierFlagShift) != 0 ? 1 : 0;
-        } else if (kc == 59 || kc == 62) {
-          down = (flags & NSEventModifierFlagControl) != 0 ? 1 : 0;
-        } else if (kc == 58 || kc == 61) {
-          down = (flags & NSEventModifierFlagOption) != 0 ? 1 : 0;
-        } else if (kc == 55 || kc == 54) {
-          down = (flags & NSEventModifierFlagCommand) != 0 ? 1 : 0;
-        } else if (kc == 57) {
-          down = (flags & NSEventModifierFlagCapsLock) != 0 ? 1 : 0;
+  if (!g_window_open || g_sock_fd < 0) return 0;
+
+  while (1) {
+    ssize_t r = read(g_sock_fd, g_ev_buf + g_ev_buf_len, sizeof(vui_event) - g_ev_buf_len);
+    if (r > 0) {
+      g_ev_buf_len += (size_t)r;
+      if (g_ev_buf_len == sizeof(vui_event)) {
+        vui_event ev;
+        memcpy(&ev, g_ev_buf, sizeof(ev));
+        g_ev_buf_len = 0;
+        if (ev.kind == VUI_EV_CLOSED) {
+          g_window_open = 0;
+          return 0;
         }
-        if (down >= 0) {
-          vui_event e = {1, (int32_t)kc, down, 0, 0};
-          push_ev(e);
-        }
-      } else if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged ||
-                 t == NSEventTypeRightMouseDragged) {
-        NSPoint p = ev.locationInWindow;
-        NSSize sz = g_window.contentView.bounds.size;
-        if (sz.width > 0 && sz.height > 0) {
-          int32_t nx = (int32_t)((p.x / sz.width) * 32767.0);
-          int32_t ny = (int32_t)(((sz.height - p.y) / sz.height) * 32767.0);
-          if (nx < 0) nx = 0; if (nx > 32767) nx = 32767;
-          if (ny < 0) ny = 0; if (ny > 32767) ny = 32767;
-          vui_event e = {2, 0, 0, nx, ny};
-          push_ev(e);
-        }
-      } else if (t == NSEventTypeLeftMouseDown || t == NSEventTypeLeftMouseUp ||
-                 t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) {
-        int32_t btn = (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) ? 1 : 0;
-        int32_t down = (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown) ? 1 : 0;
-        vui_event e = {3, btn, down, 0, 0};
-        push_ev(e);
+        push_ev(ev);
       }
-      [NSApp sendEvent:ev];
+    } else if (r == 0) {
+      g_window_open = 0;
+      return 0;
+    } else if (errno == EINTR) {
+      continue;
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      break;
+    } else {
+      g_window_open = 0;
+      return 0;
     }
-    [NSApp updateWindows];
   }
-  return (g_delegate && g_delegate.closed) ? 0 : 1;
+  return g_window_open ? 1 : 0;
 }
 
 static char *g_clip_buf = NULL;
@@ -403,22 +429,39 @@ int64_t vui_audio_write(const unsigned char *pcm, int64_t n) {
 
 void vui_close(void) {
   vui_audio_close();
-  @autoreleasepool {
-    if (g_window) {
-      [g_window close];
-      g_window = nil;
+  g_window_open = 0;
+  if (g_sock_fd >= 0) {
+    close(g_sock_fd);
+    g_sock_fd = -1;
+  }
+  if (g_child_pid > 0) {
+    int status = 0;
+    int reaped = 0;
+    for (int i = 0; i < 50; i++) {
+      pid_t r = waitpid(g_child_pid, &status, WNOHANG);
+      if (r == g_child_pid || r < 0) {
+        reaped = 1;
+        break;
+      }
+      usleep(10000);
     }
-    g_delegate = nil;
-    g_staging = nil;
-    g_layer = nil;
-    g_queue = nil;
-    g_device = nil;
-    g_tex_w = 0;
-    g_tex_h = 0;
-    if (g_clip_buf) {
-      free(g_clip_buf);
-      g_clip_buf = NULL;
-      g_clip_cap = 0;
+    if (!reaped) {
+      kill(g_child_pid, SIGTERM);
+      waitpid(g_child_pid, &status, 0);
     }
+    g_child_pid = -1;
+  }
+  if (g_shm) {
+    munmap(g_shm, VUI_SHM_TOTAL_BYTES);
+    g_shm = NULL;
+  }
+  if (g_shm_name[0]) {
+    shm_unlink(g_shm_name);
+    g_shm_name[0] = '\0';
+  }
+  if (g_clip_buf) {
+    free(g_clip_buf);
+    g_clip_buf = NULL;
+    g_clip_cap = 0;
   }
 }
