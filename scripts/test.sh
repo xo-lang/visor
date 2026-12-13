@@ -5,16 +5,19 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-echo "==> Unit tests (board, vmm, virtio, tpm, usb, net, guest/agent)"
-xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./guest/agent
+echo "==> Unit tests (board, vmm, virtio, tpm, usb, net, storage, guest/agent)"
+xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
 
 echo "==> Build visor (darwin/arm64) + visor-agent (windows/arm64)"
 ./scripts/build.sh
 file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
 
-echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON probe"
+echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON + live VM snapshot/restore probes"
 ./bin/visor probe
 ./bin/visor smp-probe
+rm -rf work/snap-test
+./bin/visor snapshot-probe work/snap-test
+rm -rf work/snap-test
 
 echo "==> Sparse disk creation test (64 GiB)"
 mkdir -p work

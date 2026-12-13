@@ -1,0 +1,62 @@
+// Unit tests for sparse RAM & vCPU state snapshot encoding/decoding.
+
+test "sparse RAM snapshot skips zero pages and preserves non-zero pages cleanly" {
+  var zero_page_b = BytesBuilder.with_capacity(4096)
+  for _ in 0..4096 { zero_page_b.write_byte(0) }
+  let zpage = zero_page_b.freeze()
+
+  var nz_b = BytesBuilder.with_capacity(4096)
+  nz_b.write_str("VISOR_PAGE_1")
+  for _ in 12..4096 { nz_b.write_byte(0) }
+  let nzpage = nz_b.freeze()
+
+  let blob = encode_sparse_ram(0x40000000, 0x4000, 4096, [
+    (UInt64(0x0000), zpage),
+    (UInt64(0x1000), nzpage),
+    (UInt64(0x2000), zpage),
+    (UInt64(0x3000), nzpage),
+  ])
+  // Only 2 non-zero pages should be serialized (32B header + 2 * (8 + 4096)).
+  expect(blob.len() == 32 + 2 * (8 + 4096))
+
+  match decode_sparse_ram(blob) {
+    Ok(img) => {
+      expect(img.ram_base == 0x40000000)
+      expect(img.ram_size == 0x4000)
+      expect(img.page_size == 4096)
+      expect(img.pages.len() == 2)
+      let (off0, d0) = img.pages[0]
+      let (off1, d1) = img.pages[1]
+      expect(off0 == 0x1000)
+      expect(off1 == 0x3000)
+      expect(d0[0..12].clone().to_str_lossy() == "VISOR_PAGE_1")
+      expect(d1[0..12].clone().to_str_lossy() == "VISOR_PAGE_1")
+    }
+    Err(_) => expect(false)
+  }
+}
+
+test "vCPU register state encodes and decodes GPRs and system registers round-trip" {
+  var gprs: List[UInt64] = []
+  for i in 0..35 { gprs.push(UInt64(0x1000 + i)) }
+  let st = VcpuRegState{
+    gprs: gprs,
+    sysregs: [
+      (UInt32(0xc080), UInt64(0x30d00800)),
+      (UInt32(0xc100), UInt64(0x41234000)),
+    ],
+  }
+  let blob = encode_vcpus([st])
+  match decode_vcpus(blob) {
+    Ok(got) => {
+      expect(got.len() == 1)
+      expect(got[0].gprs.len() == 35)
+      expect(got[0].gprs[31] == 0x1000 + 31)
+      expect(got[0].sysregs.len() == 2)
+      let (enc0, val0) = got[0].sysregs[0]
+      expect(enc0 == 0xc080)
+      expect(val0 == 0x30d00800)
+    }
+    Err(_) => expect(false)
+  }
+}

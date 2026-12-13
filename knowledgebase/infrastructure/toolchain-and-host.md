@@ -10,8 +10,8 @@
 ## Build & Test Commands
 
 ```sh
-./scripts/build.sh   # Builds hv/libvisorhv.dylib and bin/visor with hypervisor entitlement
-./scripts/test.sh    # Runs xo test, visor probe, dtc FDT validation, and EDK2 UEFI boot + PSCI shutdown
+./scripts/build.sh   # Builds hv/libvisorhv.dylib, ui/libvisorui.dylib, bin/visor, and bin/visor-agent.exe
+./scripts/test.sh    # Runs xo test, visor probe/smp-probe/snapshot-probe, dtc FDT check, and EDK2 UEFI boot
 ```
 
 ## Codesigning & Entitlements

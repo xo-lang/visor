@@ -1,0 +1,277 @@
+// VM state serialization for fast sub-second resume:
+// - Sparse 16 KiB host-page guest RAM image ("VSNP" skipping all-zero pages)
+// - vCPU general + EL1/EL0 system registers ("VCPU")
+// - Apple Hypervisor GICv3 distributor/redistributor state (`hv.gic_save_state` / `hv_gic_set_state`)
+
+use github.com/xo-lang/visor/hv
+
+const VSNP_MAGIC: Str = "VSNP"
+const VCPU_MAGIC: Str = "VCPU"
+const SNAP_VERSION: Int = 1
+
+pub enum SnapshotErr {
+  Invalid(msg: Str)
+  Io(msg: Str)
+  Hv(err: hv.HvErr)
+}
+
+pub fn (e: SnapshotErr) display() -> Str {
+  match e {
+    Invalid(msg) => "invalid snapshot: ${msg}"
+    Io(msg) => "snapshot io: ${msg}"
+    Hv(err) => "snapshot hv: ${err.display()}"
+  }
+}
+
+pub struct VcpuRegState {
+  pub gprs: List[UInt64]
+  pub sysregs: List[(UInt32, UInt64)]
+}
+
+pub struct SparseRamImage {
+  pub ram_base: UInt64
+  pub ram_size: UInt64
+  pub page_size: Int
+  pub pages: List[(UInt64, Bytes)]
+}
+
+pub struct SnapshotStats {
+  pub total_pages: Int
+  pub saved_pages: Int
+  pub gic_bytes: Int
+}
+
+fn read_le_u32(b: Bytes, at: Int) -> UInt32 {
+  UInt32(b[at]) | (UInt32(b[at + 1]) << 8) | (UInt32(b[at + 2]) << 16) | (UInt32(b[at + 3]) << 24)
+}
+
+fn read_le_u64(b: Bytes, at: Int) -> UInt64 {
+  UInt64(read_le_u32(b, at)) | (UInt64(read_le_u32(b, at + 4)) << 32)
+}
+
+pub fn is_all_zero(b: Bytes) -> Bool {
+  for byte in b {
+    if byte != 0 { return false }
+  }
+  true
+}
+
+// Encodes non-zero guest RAM pages cleanly; all-zero pages are omitted so freshly
+// allocated sparse mmap memory starts uncommitted on restore.
+pub fn encode_sparse_ram(ram_base: UInt64, ram_size: UInt64, page_size: Int, pages: List[(UInt64, Bytes)]) -> Bytes {
+  var non_zero: List[(UInt64, Bytes)] = []
+  for (off, data) in pages {
+    if data.len() == page_size && !is_all_zero(data) {
+      non_zero.push((off, data))
+    }
+  }
+  var b = BytesBuilder.with_capacity(32 + non_zero.len() * (8 + page_size))
+  b.write_str(VSNP_MAGIC)
+  b.write_le(SNAP_VERSION, 4)
+  b.write_le(Int(ram_base), 8)
+  b.write_le(Int(ram_size), 8)
+  b.write_le(page_size, 4)
+  b.write_le(non_zero.len(), 4)
+  for (off, data) in non_zero {
+    b.write_le(Int(off), 8)
+    b.write(data)
+  }
+  b.freeze()
+}
+
+pub fn decode_sparse_ram(blob: Bytes) -> SparseRamImage ! SnapshotErr {
+  if blob.len() < 32 {
+    return Err(SnapshotErr.Invalid(msg: "truncated ram header"))
+  }
+  if blob[0..4].clone().to_str_lossy() != VSNP_MAGIC {
+    return Err(SnapshotErr.Invalid(msg: "bad ram magic"))
+  }
+  let ver = Int(read_le_u32(blob, 4))
+  if ver != SNAP_VERSION {
+    return Err(SnapshotErr.Invalid(msg: "unsupported version ${ver}"))
+  }
+  let ram_base = read_le_u64(blob, 8)
+  let ram_size = read_le_u64(blob, 16)
+  let page_size = Int(read_le_u32(blob, 24))
+  let count = Int(read_le_u32(blob, 28))
+  if page_size <= 0 || count < 0 {
+    return Err(SnapshotErr.Invalid(msg: "invalid page geometry"))
+  }
+  let expected = 32 + count * (8 + page_size)
+  if blob.len() != expected {
+    return Err(SnapshotErr.Invalid(msg: "ram payload length mismatch"))
+  }
+  var out_pages: List[(UInt64, Bytes)] = []
+  var pos = 32
+  for _ in 0..count {
+    let off = read_le_u64(blob, pos)
+    let page_bytes = blob[(pos + 8)..(pos + 8 + page_size)].clone()
+    out_pages.push((off, page_bytes))
+    pos = pos + 8 + page_size
+  }
+  Ok(SparseRamImage{ram_base: ram_base, ram_size: ram_size, page_size: page_size, pages: out_pages})
+}
+
+pub fn encode_vcpus(states: List[VcpuRegState]) -> Bytes {
+  var b = BytesBuilder.with_capacity(12 + states.len() * 512)
+  b.write_str(VCPU_MAGIC)
+  b.write_le(SNAP_VERSION, 4)
+  b.write_le(states.len(), 4)
+  for st in states {
+    b.write_le(st.gprs.len(), 4)
+    b.write_le(st.sysregs.len(), 4)
+    for g in st.gprs {
+      b.write_le(Int(g), 8)
+    }
+    for (enc, val) in st.sysregs {
+      b.write_le(Int(enc), 4)
+      b.write_le(0, 4)
+      b.write_le(Int(val), 8)
+    }
+  }
+  b.freeze()
+}
+
+pub fn decode_vcpus(blob: Bytes) -> List[VcpuRegState] ! SnapshotErr {
+  if blob.len() < 12 {
+    return Err(SnapshotErr.Invalid(msg: "truncated vcpu header"))
+  }
+  if blob[0..4].clone().to_str_lossy() != VCPU_MAGIC {
+    return Err(SnapshotErr.Invalid(msg: "bad vcpu magic"))
+  }
+  let ver = Int(read_le_u32(blob, 4))
+  if ver != SNAP_VERSION {
+    return Err(SnapshotErr.Invalid(msg: "unsupported vcpu version ${ver}"))
+  }
+  let count = Int(read_le_u32(blob, 8))
+  var pos = 12
+  var states: List[VcpuRegState] = []
+  for _ in 0..count {
+    if pos + 8 > blob.len() { return Err(SnapshotErr.Invalid(msg: "truncated vcpu entry")) }
+    let ngpr = Int(read_le_u32(blob, pos))
+    let nsys = Int(read_le_u32(blob, pos + 4))
+    pos = pos + 8
+    let need = ngpr * 8 + nsys * 16
+    if pos + need > blob.len() { return Err(SnapshotErr.Invalid(msg: "truncated vcpu reg payload")) }
+    var gprs: List[UInt64] = []
+    for _ in 0..ngpr {
+      gprs.push(read_le_u64(blob, pos))
+      pos = pos + 8
+    }
+    var sysregs: List[(UInt32, UInt64)] = []
+    for _ in 0..nsys {
+      let enc = read_le_u32(blob, pos)
+      let val = read_le_u64(blob, pos + 8)
+      sysregs.push((enc, val))
+      pos = pos + 16
+    }
+    states.push(VcpuRegState{gprs: gprs, sysregs: sysregs})
+  }
+  Ok(states)
+}
+
+fn snapshot_sysreg_list() -> List[UInt32] {
+  [
+    hv.SYS_MPIDR_EL1,
+    hv.SYS_SCTLR_EL1,
+    hv.SYS_CPACR_EL1,
+    hv.SYS_TTBR0_EL1,
+    hv.SYS_TTBR1_EL1,
+    hv.SYS_TCR_EL1,
+    hv.SYS_SPSR_EL1,
+    hv.SYS_ELR_EL1,
+    hv.SYS_SP_EL0,
+    hv.SYS_SP_EL1,
+    hv.SYS_MAIR_EL1,
+    hv.SYS_VBAR_EL1,
+    hv.SYS_TPIDR_EL1,
+    hv.SYS_TPIDR_EL0,
+    hv.SYS_TPIDRRO_EL0,
+    hv.SYS_CNTV_CTL_EL0,
+    hv.SYS_CNTV_CVAL_EL0,
+  ]
+}
+
+pub fn capture_vcpu_state(cpu: hv.Vcpu) -> VcpuRegState uses ffi {
+  var gprs: List[UInt64] = []
+  for r in 0..35 {
+    gprs.push(cpu.get_reg(UInt32(r)))
+  }
+  var sysregs: List[(UInt32, UInt64)] = []
+  for enc in snapshot_sysreg_list() {
+    sysregs.push((enc, cpu.get_sys_reg(enc)))
+  }
+  VcpuRegState{gprs: gprs, sysregs: sysregs}
+}
+
+pub fn restore_vcpu_state(cpu: hv.Vcpu, st: VcpuRegState) -> () ! SnapshotErr uses ffi {
+  for r in 0..st.gprs.len() {
+    cpu.set_reg(UInt32(r), st.gprs[r]).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  }
+  for (enc, val) in st.sysregs {
+    cpu.set_sys_reg(enc, val).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  }
+  Ok(())
+}
+
+// Saves a live VM snapshot into `dir` (`ram.vsnap`, `vcpus.bin`, `gic.bin`).
+// Caller must have stopped all vCPUs prior to calling (required by hv_gic_state_create).
+pub fn save_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vcpu], page_size: Int) -> SnapshotStats ! SnapshotErr uses (ffi, fs) {
+  fs.create_dir_all(dir).map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+  let ps = if page_size > 0 { page_size } else { 16384 }
+  let total_pages = Int(ram.size / UInt64(ps))
+  var non_zero_pages: List[(UInt64, Bytes)] = []
+  for p in 0..total_pages {
+    let off = UInt64(p * ps)
+    if !ram.is_zero(off, UInt64(ps)) {
+      non_zero_pages.push((off, ram.read_bytes(off, ps)))
+    }
+  }
+  let ram_blob = encode_sparse_ram(ram.ipa, ram.size, ps, non_zero_pages)
+  fs.write("${dir}/ram.vsnap", ram_blob).map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+
+  var cpu_states: List[VcpuRegState] = []
+  for c in cpus {
+    cpu_states.push(capture_vcpu_state(c))
+  }
+  fs.write("${dir}/vcpus.bin", encode_vcpus(cpu_states)).map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+
+  let gic_blob = hv.gic_save_state().map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  fs.write("${dir}/gic.bin", gic_blob).map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+
+  Ok(SnapshotStats{
+    total_pages: total_pages,
+    saved_pages: non_zero_pages.len(),
+    gic_bytes: gic_blob.len(),
+  })
+}
+
+pub fn restore_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vcpu]) -> SnapshotStats ! SnapshotErr uses (ffi, fs.read) {
+  let ram_blob = fs.read("${dir}/ram.vsnap").map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+  let img = decode_sparse_ram(ram_blob)?
+  if img.ram_size != ram.size {
+    return Err(SnapshotErr.Invalid(msg: "ram size mismatch (${img.ram_size} vs ${ram.size})"))
+  }
+  for (off, data) in img.pages {
+    ram.write_bytes(off, data).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  }
+
+  let gic_blob = fs.read("${dir}/gic.bin").map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+  hv.gic_restore_state(gic_blob).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+
+  let cpu_blob = fs.read("${dir}/vcpus.bin").map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+  let cpu_states = decode_vcpus(cpu_blob)?
+  if cpu_states.len() != cpus.len() {
+    return Err(SnapshotErr.Invalid(msg: "vcpu count mismatch (${cpu_states.len()} vs ${cpus.len()})"))
+  }
+  for i in 0..cpus.len() {
+    restore_vcpu_state(cpus[i], cpu_states[i])?
+  }
+
+  let total_pages = Int(img.ram_size / UInt64(img.page_size))
+  Ok(SnapshotStats{
+    total_pages: total_pages,
+    saved_pages: img.pages.len(),
+    gic_bytes: gic_blob.len(),
+  })
+}

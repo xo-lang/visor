@@ -113,6 +113,7 @@ pub struct UefiConfig {
   pub net_mode: Str = "nat"
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
+  pub idle_freeze_ms: Int = 0
 }
 
 pub enum VmErr {
@@ -204,6 +205,7 @@ struct MachineDeps {
 
 struct StepOutcome {
   keep_running: Bool
+  active: Bool
   dirty_gpu: Bool
   tx_bytes: Bytes
   cpu_starts: List[(Int, UInt64, UInt64)]
@@ -217,6 +219,7 @@ struct StepOutcome {
 }
 
 fn step_cont(
+  active: Bool = false,
   dirty_gpu: Bool = false,
   tx_bytes: Bytes = "".bytes(),
   cpu_starts: List[(Int, UInt64, UInt64)] = [],
@@ -230,6 +233,7 @@ fn step_cont(
 ) -> StepOutcome {
   StepOutcome{
     keep_running: keep_running,
+    active: active,
     dirty_gpu: dirty_gpu,
     tx_bytes: tx_bytes,
     cpu_starts: cpu_starts,
@@ -246,6 +250,7 @@ fn step_cont(
 fn step_stop(err_msg: Str) -> StepOutcome {
   StepOutcome{
     keep_running: false,
+    active: false,
     dirty_gpu: false,
     tx_bytes: "".bytes(),
     cpu_starts: [],
@@ -256,6 +261,26 @@ fn step_stop(err_msg: Str) -> StepOutcome {
     wr_reg: hv.NO_REG,
     wr_val: 0,
     unmask_vtimer: false,
+  }
+}
+
+fn wake_vcpus(
+  frozen: Atomic[Bool],
+  last_active_ms: Atomic[Int],
+  wake_chs: List[Chan[()]],
+  now_ms: Int,
+  trace_mmio: Bool,
+  reason: Str,
+  os: Os,
+) uses (sync, stdio) {
+  last_active_ms.set(now_ms)
+  if frozen.swap(false) {
+    for wch in wake_chs {
+      let _ = wch.try_send(())
+    }
+    if trace_mmio {
+      os.stdio.eprintln("visor: woke from idle freeze (${reason})")
+    }
   }
 }
 
@@ -645,6 +670,7 @@ fn handle_vcpu_exit(
     let wr_reg = if has_ret { hv.REG_X0 } else { hv.NO_REG }
     let adv_pc = has_ret && ec == EC_SMC64
     return step_cont(
+      active: true,
       cpu_starts: starts,
       set_pc: adv_pc,
       next_pc: ex.pc + 4,
@@ -732,7 +758,8 @@ fn handle_vcpu_exit(
       }
       cpu.set_reg(wb_rn, next_val).ignore_err("mmio wb")
     }
-    return step_cont(dirty_gpu: dirty_gpu, tx_bytes: tx_bytes, set_pc: true, next_pc: pc + 4, wr_reg: wr_reg, wr_val: wr_val)
+    let is_active = da.is_write || dirty_gpu || tx_bytes.len() > 0
+    return step_cont(active: is_active, dirty_gpu: dirty_gpu, tx_bytes: tx_bytes, set_pc: true, next_pc: pc + 4, wr_reg: wr_reg, wr_val: wr_val)
   }
 
   step_stop("cpu ${cpu_id} unhandled EC=0x${hex64(ec)} ESR=0x${hex64(ex.syndrome)} PA=0x${hex64(ex.pa)} PC=0x${hex64(ex.pc)}")
@@ -987,12 +1014,19 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   let stopped = Atomic.new(false)
   let gpu_dirty = Atomic.new(false)
+  let frozen = Atomic.new(false)
+  let last_active_ms = Atomic.new(os.clock.now().unix_millis())
+  var wake_chs: List[Chan[()]] = []
+  for _ in 0..ncpus {
+    wake_chs.push(Chan.new(1))
+  }
   let done_ch: Chan[Str] = Chan.new(ncpus)
 
   var tasks: List[Task[(), Never]] = []
   for id in 0..ncpus {
     let cpu_handle = cpus[id]
     let sch = start_chs[id]
+    let wch = wake_chs[id]
     let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync, net) {
       if id > 0 {
         match sch.recv() {
@@ -1015,6 +1049,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       var pending_unmask = false
 
       while !stopped.get() {
+        while frozen.get() && !stopped.get() {
+          match wch.recv() {
+            Some(_) => {}
+            None => break
+          }
+        }
+        if stopped.get() { break }
         match cpu_handle.step(pending_set_pc, pending_pc, pending_wr_reg, pending_wr_val, pending_unmask) {
           Err(e) => {
             if !stopped.get() {
@@ -1033,6 +1074,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
             pending_wr_reg = out.wr_reg
             pending_wr_val = out.wr_val
             pending_unmask = out.unmask_vtimer
+            if out.active {
+              last_active_ms.set(os.clock.now().unix_millis())
+            }
             if out.tx_bytes.len() > 0 {
               os.stdio.write(out.tx_bytes).ignore_err("stdout")
             }
@@ -1062,6 +1106,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     tasks.push(t)
   }
 
+  var freeze_count = 0
   let start_ms = os.clock.now().unix_millis()
   while !stopped.get() {
     if ucfg.gui {
@@ -1070,9 +1115,11 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         stopped.set(true)
         break
       }
+      var had_gui_ev = false
       while true {
         let ev = ui.next_event()
         if ev.kind == ui.EV_NONE { break }
+        had_gui_ev = true
         bus_mu.with(fn(var st) {
           if ev.kind == ui.EV_KEY {
             st.kbd.push_event(virtio.EV_KEY, UInt16(ev.code & 0xffff), UInt32(ev.value))
@@ -1127,6 +1174,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
         })
       }
+      if had_gui_ev {
+        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui", os)
+      }
       if gpu_dirty.swap(false) {
         bus_mu.with_read(fn(st) {
           match st.gpu.scanout_resource() {
@@ -1154,6 +1204,28 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
             }
           }
         })
+        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "net-rx", os)
+      }
+    }
+
+    if ucfg.idle_freeze_ms > 0 && !frozen.get() {
+      let now_ms = os.clock.now().unix_millis()
+      if now_ms - last_active_ms.get() >= ucfg.idle_freeze_ms {
+        for wch in wake_chs {
+          var drained = false
+          while !drained {
+            match wch.try_recv() {
+              Some(_) => {}
+              None => { drained = true }
+            }
+          }
+        }
+        frozen.set(true)
+        freeze_count = freeze_count + 1
+        for c in cpus { c.exit_now().ignore_err("freeze") }
+        if ucfg.trace_mmio {
+          os.stdio.eprintln("visor: entered zero-cpu idle freeze (#${freeze_count})")
+        }
       }
     }
 
@@ -1166,10 +1238,15 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
     }
 
-    os.clock.sleep(8ms)
+    if frozen.get() && !ucfg.gui {
+      os.clock.sleep(25ms)
+    } else {
+      os.clock.sleep(8ms)
+    }
   }
 
   for sch in start_chs { sch.close() }
+  for wch in wake_chs { wch.close() }
   for c in cpus { c.exit_now().ignore_err("shutdown") }
 
   var first_err = ""
@@ -1191,6 +1268,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   if first_err != "" {
     return Err(VmErr.Guest(msg: first_err))
+  }
+  if ucfg.idle_freeze_ms > 0 {
+    os.stdio.eprintln("visor: idle-freeze count=${freeze_count}")
   }
   if ucfg.trace_mmio {
     os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}, net tx=${net_tx}, rx=${net_rx}, blk_zc=${blk_zc}")

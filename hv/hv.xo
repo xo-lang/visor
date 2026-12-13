@@ -27,8 +27,20 @@ pub const SYS_MPIDR_EL1: UInt32 = 0xc005
 pub const SYS_ID_AA64MMFR0_EL1: UInt32 = 0xc038
 pub const SYS_SCTLR_EL1: UInt32 = 0xc080
 pub const SYS_ACTLR_EL1: UInt32 = 0xc081
+pub const SYS_CPACR_EL1: UInt32 = 0xc082
+pub const SYS_TTBR0_EL1: UInt32 = 0xc100
+pub const SYS_TTBR1_EL1: UInt32 = 0xc101
+pub const SYS_TCR_EL1: UInt32 = 0xc102
+pub const SYS_SPSR_EL1: UInt32 = 0xc200
+pub const SYS_ELR_EL1: UInt32 = 0xc201
 pub const SYS_SP_EL0: UInt32 = 0xc208
+pub const SYS_MAIR_EL1: UInt32 = 0xc510
 pub const SYS_VBAR_EL1: UInt32 = 0xc600
+pub const SYS_TPIDR_EL1: UInt32 = 0xc684
+pub const SYS_TPIDR_EL0: UInt32 = 0xde82
+pub const SYS_TPIDRRO_EL0: UInt32 = 0xde83
+pub const SYS_CNTV_CTL_EL0: UInt32 = 0xdf19
+pub const SYS_CNTV_CVAL_EL0: UInt32 = 0xdf1a
 pub const SYS_SP_EL1: UInt32 = 0xe208
 
 // hv_exit_reason_t values.
@@ -226,6 +238,10 @@ pub fn (m: MemRegion) madvise_dontneed(offset: UInt64, len: UInt64) -> () ! HvEr
     return Err(last_err("madvise failed"))
   }
   Ok(())
+}
+
+pub fn (m: MemRegion) is_zero(offset: UInt64, len: UInt64) -> Bool uses ffi {
+  raw.vhv_mem_is_zero(m.handle, offset, len) != 0
 }
 
 pub fn gpa_read(ipa: UInt64, n: Int) -> Bytes uses ffi {

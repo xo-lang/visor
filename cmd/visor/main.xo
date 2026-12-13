@@ -1,6 +1,7 @@
 // Visor CLI entry point.
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/storage
 use github.com/xo-lang/visor/vmm
 
 const UART_BASE: UInt64 = 0x09000000
@@ -210,6 +211,128 @@ fn run_smp_probe(os: Os) -> () ! hv.HvErr uses (ffi, stdio, sync) {
   Ok(())
 }
 
+fn step_snapshot_probe_cpu(cpu: hv.Vcpu, stop_hvc_imm: UInt64) -> Str ! hv.HvErr uses ffi {
+  var out = BytesBuilder.new()
+  var pending_pc = false
+  var next_pc: UInt64 = 0
+  var steps = 0
+  while steps < 32 {
+    steps = steps + 1
+    let st = cpu.step(pending_pc, next_pc, hv.NO_REG, 0, false)?
+    pending_pc = false
+    if st.reason != hv.EXIT_EXCEPTION {
+      return Err(hv.HvErr.Failed(msg: "snapshot-probe: unexpected exit reason ${st.reason}"))
+    }
+    let ec = vmm.exception_class(st.syndrome)
+    if ec == vmm.EC_DATA_ABORT_LOWER && (st.pa & 0xffff_f000) == UART_BASE {
+      out.write_byte(UInt8(st.srt_val & 0xff))
+      pending_pc = true
+      next_pc = st.pc + 4
+    } else if ec == vmm.EC_HVC64 {
+      let imm = st.syndrome & 0xffff
+      if imm == stop_hvc_imm {
+        return Ok(out.freeze().to_str_lossy())
+      }
+      return Err(hv.HvErr.Failed(msg: "snapshot-probe: unexpected hvc #${imm} (expected #${stop_hvc_imm})"))
+    } else {
+      return Err(hv.HvErr.Failed(msg: "snapshot-probe: unexpected ec=0x${vmm.hex64(ec)} pa=0x${vmm.hex64(st.pa)} pc=0x${vmm.hex64(st.pc)}"))
+    }
+  }
+  Err(hv.HvErr.Failed(msg: "snapshot-probe: step budget exceeded"))
+}
+
+fn init_probe_gic() -> () ! hv.HvErr uses ffi {
+  let gp = hv.gic_query()?
+  let msi_count: UInt32 = if gp.spi_count > 64 { 64 } else { 0 }
+  hv.gic_create(0x08000000, 0x0a000000, 0x08020000, gp.spi_base + 32, msi_count)
+}
+
+fn snapshot_save_probe_vm(os: Os, snap_dir: Str) -> storage.SnapshotStats ! hv.HvErr uses (ffi, fs) {
+  hv.vm_create()?
+  defer { hv.vm_destroy().ignore_err("teardown") }
+  init_probe_gic()?
+
+  let ram = hv.mem_alloc(RAM_BASE, RAM_SIZE, hv.MEM_RWX)?
+  defer { ram.free().ignore_err("teardown") }
+
+  // Guest executes: str w4,[x3] ('S'); str x9,[x8] (magic to page at +0x8000); hvc #0;
+  // [snapshot & destroy VM 1 here]; str w5,[x3] ('O'); str w6,[x3] ('K');
+  // str w7,[x3] ('\n'); ldr x10,[x8]; hvc #1.
+  let code: List[UInt32] = [
+    0xb9000064,
+    0xf9000109,
+    0xd4000002,
+    0xb9000065,
+    0xb9000066,
+    0xb9000067,
+    0xf940010a,
+    0xd4000022,
+  ]
+  for i in 0..code.len() {
+    ram.write_u32(UInt64(i * 4), code[i])?
+  }
+
+  let cpu = hv.vcpu_create_pinned()?
+  defer { cpu.destroy().ignore_err("teardown") }
+
+  cpu.set_reg(hv.REG_CPSR, hv.CPSR_EL1H)?
+  cpu.set_reg(hv.REG_PC, RAM_BASE)?
+  cpu.set_reg(3, UART_BASE)?
+  cpu.set_reg(4, 0x53)?
+  cpu.set_reg(5, 0x4f)?
+  cpu.set_reg(6, 0x4b)?
+  cpu.set_reg(7, 0x0a)?
+  cpu.set_reg(8, RAM_BASE + 0x8000)?
+  cpu.set_reg(9, 0x123456789abcdef0)?
+  cpu.set_sys_reg(hv.SYS_VBAR_EL1, 0x40002000)?
+
+  let pre_out = step_snapshot_probe_cpu(cpu, 0)?
+  if pre_out != "S" {
+    return Err(hv.HvErr.Failed(msg: "snapshot-probe: pre-snapshot serial mismatch (${pre_out})"))
+  }
+  if ram.read_u64(0x8000) != 0x123456789abcdef0 {
+    return Err(hv.HvErr.Failed(msg: "snapshot-probe: pre-snapshot scratch RAM write failed"))
+  }
+  hv.gic_set_spi(33, true)?
+  storage.save_vm_snapshot(os.fs, snap_dir, ram, [cpu], hv.page_size()).map_err(fn(e) { hv.HvErr.Failed(msg: e.display()) })
+}
+
+fn snapshot_restore_probe_vm(os: Os, snap_dir: Str) -> storage.SnapshotStats ! hv.HvErr uses (ffi, fs.read) {
+  hv.vm_create()?
+  defer { hv.vm_destroy().ignore_err("teardown") }
+  init_probe_gic()?
+
+  let ram = hv.mem_alloc(RAM_BASE, RAM_SIZE, hv.MEM_RWX)?
+  defer { ram.free().ignore_err("teardown") }
+
+  let cpu = hv.vcpu_create_pinned()?
+  defer { cpu.destroy().ignore_err("teardown") }
+
+  let stats = storage.restore_vm_snapshot(os.fs, snap_dir, ram, [cpu]).map_err(fn(e) { hv.HvErr.Failed(msg: e.display()) })?
+  if cpu.get_sys_reg(hv.SYS_VBAR_EL1) != 0x40002000 {
+    return Err(hv.HvErr.Failed(msg: "snapshot-probe: restored VBAR_EL1 mismatch"))
+  }
+
+  let post_out = step_snapshot_probe_cpu(cpu, 1)?
+  if post_out != "OK\n" {
+    return Err(hv.HvErr.Failed(msg: "snapshot-probe: post-restore serial mismatch (${post_out})"))
+  }
+  if cpu.get_reg(10) != 0x123456789abcdef0 {
+    return Err(hv.HvErr.Failed(msg: "snapshot-probe: restored memory/X10 mismatch (0x${vmm.hex64(cpu.get_reg(10))})"))
+  }
+  if stats.saved_pages < 2 || stats.saved_pages >= stats.total_pages || stats.gic_bytes <= 0 {
+    return Err(hv.HvErr.Failed(msg: "snapshot-probe: unexpected stats saved=${stats.saved_pages}/${stats.total_pages} gic=${stats.gic_bytes}"))
+  }
+  Ok(stats)
+}
+
+fn run_snapshot_probe(os: Os, snap_dir: Str) -> () ! hv.HvErr uses (ffi, fs, stdio) {
+  let save_stats = snapshot_save_probe_vm(os, snap_dir)?
+  let rst_stats = snapshot_restore_probe_vm(os, snap_dir)?
+  os.stdio.println("snapshot-probe OK: resumed across fresh VM+GIC+RAM (pages=${rst_stats.saved_pages}/${save_stats.total_pages}, gic=${rst_stats.gic_bytes} B, out=OK)")
+  Ok(())
+}
+
 fn parse_int_or(s: Str, def: Int) -> Int {
   let b = s.bytes()
   if b.len() == 0 { return def }
@@ -263,6 +386,11 @@ fn main(os: Os) ! {
       run_smp_probe(os)?
       return Ok(())
     }
+    "snapshot-probe" => {
+      let dir = if args.len() >= 2 { args[1] } else { "work/snap-test" }
+      run_snapshot_probe(os, dir)?
+      return Ok(())
+    }
     "create-disk" => {
       if args.len() < 3 {
         os.stdio.eprintln("usage: visor create-disk PATH SIZE_GB")
@@ -307,6 +435,7 @@ fn main(os: Os) ! {
       var net_mode = "nat"
       var net_allow: List[Str] = []
       var net_deny: List[Str] = []
+      var idle_freeze_ms = 0
       var i = 1
       while i < args.len() {
         let a = args[i]
@@ -378,6 +507,9 @@ fn main(os: Os) ! {
             if trimmed != "" { net_deny.push(trimmed) }
           }
           i = i + 2
+        } else if a == "--idle-freeze-ms" && i + 1 < args.len() {
+          idle_freeze_ms = parse_int_or(args[i + 1], 0)
+          i = i + 2
         } else if a == "--trace-mmio" {
           trace_mmio = true
           i = i + 1
@@ -412,12 +544,13 @@ fn main(os: Os) ! {
         net_mode: net_mode,
         net_allow: net_allow,
         net_deny: net_deny,
+        idle_freeze_ms: idle_freeze_ms,
       }
       vmm.boot_uefi(os, cfg)?
       return Ok(())
     }
     _ => {
-      os.stdio.println("usage: visor <probe | smp-probe | create-disk PATH GB | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--gpu] [--gui] [--screenshot PATH]>")
+      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--gpu] [--gui] [--screenshot PATH]>")
       return Ok(())
     }
   }

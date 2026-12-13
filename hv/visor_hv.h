@@ -90,6 +90,7 @@ uint32_t vhv_mem_read_u32(int64_t handle, uint64_t offset);
 int64_t vhv_mem_write_u64(int64_t handle, uint64_t offset, uint64_t val);
 uint64_t vhv_mem_read_u64(int64_t handle, uint64_t offset);
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len);
+int64_t vhv_mem_is_zero(int64_t handle, uint64_t offset, uint64_t len);
 
 // Guest Physical Address (GPA) helpers across all mapped regions (used by VirtIO DMA).
 vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n);

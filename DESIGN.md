@@ -96,25 +96,23 @@ Making macOS stay snappy while Windows is available on demand is a primary goal:
 - Implement `board/` minimal GPA layout, FDT generator, PL011 UART, and EDK2 ARM64 flash loader.
 - **Exit criterion:** `visor run --uefi` boots EDK2 ARM64 cleanly to the interactive UEFI shell over terminal serial I/O with multiple vCPUs passing timer & GICv3 interrupt tests.
 
-### Stage 2: Boot Windows 11 ARM64 to a 2D Retina Desktop
-- Add PCIe ECAM + VirtIO-PCI modern transport (`virtio/`).
-- Implement ACPI table generator (`RSDP`, `XSDT`, `FADT`, `MADT`, `GTDT`, `MCFG`, `TPM2`).
-- Implement `tpm/` CRB MMIO device backed by `libtpms` (vTPM 2.0 + persistent state).
-- Implement `virtio-scsi` / `virtio-blk` for disk + Windows 11 ARM64 ISO + `virtio-win` ISO.
-- Implement minimal `xHCI` USB keyboard & absolute tablet pointer (works in Windows Setup).
-- Implement `virtio-gpu` 2D + `ui/` Objective-C `NSWindow` + Metal `CAMetalLayer` dirty-rect scanout.
-- **Exit criterion:** Unmodified Windows 11 ARM64 ISO installs (passing TPM 2.0 & Secure Boot checks), loads `viogpudo`, and boots to a responsive HiDPI 2D desktop in a macOS window.
+### Stage 2: Boot Windows 11 ARM64 to a 2D Retina Desktop *(device stack built & EDK2-verified; Windows ISO test pending)*
+- [x] PCIe ECAM + VirtIO-PCI modern transport (`virtio/`), SMP PSCI `CPU_ON`, batched `vhv_vcpu_step` exit loop, and `MutBytes` `read_ranges` zero-copy `virtio-blk` DMA.
+- [x] ACPI 2.0 table generator (`RSDP`, `XSDT`, `FADT`, `MADT`, `GTDT`, `MCFG`, `TPM2`, `SPCR`, `DSDT`).
+- [x] `tpm/` CRB MMIO device state machine (`libtpms` C FFI integration remains for live Windows 11 installer cryptographic endorsement).
+- [x] `virtio-blk` / `virtio-scsi` for disk + ISO CD-ROM (`edk2` FAT + UDF boot verified).
+- [x] Minimal `xHCI` USB 3.0 HID keyboard (incl. AppKit modifiers) & absolute tablet pointer (`XhciDxe` + `UsbKbDxe` verified).
+- [x] `virtio-gpu` 2D + `ui/` Objective-C `NSWindow` + Metal `CAMetalLayer` dirty-rect scanout + PNG screenshot export.
+- [ ] **Exit criterion:** Boot an unmodified Windows 11 ARM64 ISO, pass TPM 2.0 & Secure Boot checks, load `viogpudo`, and verify a responsive HiDPI 2D desktop.
 
-### Stage 3: Daily-Driver Polish, Memory Efficiency & Shared Xo Guest Agent
-- Add `virtio-net` (macOS `vmnet.framework` or user-space NAT — evaluate in an ADR before implementing).
-- Add `virtio-fs` for fast macOS ↔ Windows shared directories.
-- Add `virtio-balloon` + `madvise` reclamation + macOS memory-pressure listener.
-- Add audio (inbox Intel HDA / USB audio or WASAPI-over-`vsock`).
-- Add `virtio-vsock` + `guest/agent/` compiled natively for `windows/arm64`:
-  - Bidirectional clipboard sync
-  - Live Retina resolution & DPI resize on macOS window resize
-  - Open URLs on host Mac, drag-and-drop file transfer, host CLI `visor exec`
-- Add auto-freeze when hidden/idle and VM snapshot/restore (`visor snapshot save|restore`).
+### Stage 3: Daily-Driver Polish, Memory Efficiency & Shared Xo Guest Agent *(in progress)*
+- [x] `virtio-net` + pure-Xo Sans-I/O user-space NAT (`net/nat.xo`, ARP/DHCP/ICMP/DNS/UDP/TCP, `--net-allow`/`--net-deny`, ADR 0006; `VirtioNetDxe` attach verified).
+- [x] `virtio-fs` capability-confined Mac shared folders (`--share`, EDK2 read verified).
+- [x] `virtio-balloon` (`madvise` 16 KiB reclamation) + `virtio-input` + `virtio-vsock` + dual-target `visor-agent.exe` scaffold.
+- [x] Zero-CPU idle auto-freeze (`--idle-freeze-ms`) and sparse RAM + vCPU + `hv_gic_state_*` snapshot engine (`storage/snapshot.xo`, live `snapshot-probe` verified).
+- [ ] Audio output/mic (USB Audio or WASAPI-over-`vsock`).
+- [ ] Host ↔ guest desktop UX over `virtio-vsock` + `visor-agent.exe`: clipboard sync, dynamic Retina DPI resize, URL open, drag-and-drop, and `visor exec`.
+- [ ] User-facing CLI `visor snapshot save|restore` + macOS memory-pressure listener + APFS `clonefile` disk snapshots.
 - **Exit criterion:** Daily-driver Windows 11 desktop with snappy 60/120 Hz UI, automatic RAM reclamation, 0% idle CPU when hidden, and seamless Mac integration.
 
 ---

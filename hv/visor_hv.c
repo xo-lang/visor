@@ -470,6 +470,26 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) 
   return 0;
 }
 
+int64_t vhv_mem_is_zero(int64_t handle, uint64_t offset, uint64_t len) {
+  mem_region *r = get_mem(handle);
+  if (!r || offset > r->size || len > r->size - offset) return 0;
+  const unsigned char *p = (const unsigned char *)r->host + offset;
+  uint64_t i = 0;
+  if (((uintptr_t)p & 7) == 0) {
+    const uint64_t *w = (const uint64_t *)p;
+    uint64_t words = len >> 3;
+    for (uint64_t wi = 0; wi < words; wi++) {
+      if (w[wi] != 0) return 0;
+    }
+    i = words << 3;
+  }
+  while (i < len) {
+    if (p[i] != 0) return 0;
+    i++;
+  }
+  return 1;
+}
+
 static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
   for (int i = 0; i < MAX_MEM_REGIONS; i++) {
     mem_region *r = &g_mem[i];
