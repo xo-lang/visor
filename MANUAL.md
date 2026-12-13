@@ -330,7 +330,7 @@ Mouse coordinates use normalized absolute tablet units `0..32767`.
 
 - **Airgapped by default (`--net none`):** No network interface is attached unless you pass `--net-allow <domains>` (enables filtered NAT strictly for the listed hosts/wildcards) or `--net nat`.
 - **Scoped workspace (`/workspace`):** Mounts only `--dir` (default: current directory) via VirtIO-FS. Use `--ro` for read-only access, `--copy` for an instant APFS CoW disposable copy that never touches your host folder, or `--no-dir` to mount nothing.
-- **Images (`~/Visor/sandboxes/images/`):** Supports `debian` (default — Debian 12 glibc ARM64, `~0.74 s` cached cold boot, for full compatibility with Node, Python wheels, Go, Rust, and CLI agents), `alpine` (Alpine 3.25 musl, `~0.51 s` cached cold boot, `~2 s` full ISO login), or any custom ARM64 Linux ext4 disk image (`--image /path/to/rootfs.raw`) and/or `--kernel`/`--initrd`.
+- **Images (`~/Visor/sandboxes/images/`):** Supports `debian` (default — Debian 12 glibc ARM64, `~0.73 s` mean cached cold boot, for full compatibility with Node, Python wheels, Go, Rust, and CLI agents), `alpine` (Alpine 3.25 musl, `~0.48 s` mean cached cold boot, `~1.6 s` mean full ISO login), or any custom ARM64 Linux ext4 disk image (`--image /path/to/rootfs.raw`) and/or `--kernel`/`--initrd`. See [knowledgebase/infrastructure/sandbox-benchmarks.md](knowledgebase/infrastructure/sandbox-benchmarks.md) for the test machine, exact commands, and per-run timings.
 
 ### Ephemeral One-Shot & Interactive Modes
 
