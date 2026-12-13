@@ -307,9 +307,9 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - In the Visor VM window menu bar, click **Devices → Mount Visor Guest Tools (Windows)**.
    - Open File Explorer, open the **`VISOR_TOOLS`** CD drive, and double-click **`Install-Visor-Tools.cmd`**. It automatically:
      1. Installs all Microsoft-signed ARM64 VirtIO drivers (`viostor`, `NetKVM`, `viogpudo`, `vioinput`, `Balloon`, `vioscsi`, `viofs`, `viosock`) from your mounted `virtio-win.iso`.
-     2. Switches Windows cleanly to single-monitor VirtIO-GPU mode (`DisplaySwitch.exe /external`), which Windows persists across future reboots.
+     2. Switches Windows cleanly to single-monitor VirtIO-GPU mode (`DisplaySwitch.exe /internal`), which Windows persists across future reboots.
      3. Installs and starts `visor-agent.exe` (`C:\ProgramData\Visor\visor-agent.exe`) for Mac ↔ Windows clipboard and OpenURL sync.
-     4. Offers to restart Windows so all drivers activate cleanly.
+     4. Automatically restarts Windows after 3 seconds so all drivers activate cleanly.
    - *(Manual alternative: open **Terminal (Admin)** / **PowerShell (Admin)** and run `Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }` — avoid `virtio-win-guest-tools.exe` on Windows 11 ARM64 because its bundled x64 MSI sub-installer fails on ARM64.)*
    - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
 

@@ -30,7 +30,8 @@ pub fn guest_tools_cmd_script() -> Str {
   "  exit /b\r\n" +
   ")\r\n" +
   "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0Install-Visor-Tools.ps1\"\r\n" +
-  "pause\r\n"
+  "if %errorlevel% neq 0 pause\r\n" +
+  "exit /b %errorlevel%\r\n"
 }
 
 pub fn guest_tools_ps1_script() -> Str {
@@ -52,18 +53,18 @@ pub fn guest_tools_ps1_script() -> Str {
   "    & pnputil.exe /add-driver $inf.FullName /install | Out-Null\r\n" +
   "  }\r\n" +
   "  Write-Host '  VirtIO drivers installed.' -ForegroundColor Green\r\n" +
+  "  Start-Sleep -Seconds 2\r\n" +
   "} else {\r\n" +
   "  Write-Host '[1/3] virtio-win.iso not mounted (skipping VirtIO driver install).' -ForegroundColor DarkYellow\r\n" +
   "}\r\n" +
   "\r\n" +
-  "# 2. If both UEFI BasicDisplay and VirtIO-GPU are active, switch immediately to VirtIO-GPU only.\r\n" +
+  "# 2. Switch Windows to single-monitor VirtIO-GPU display (DisplaySwitch /internal selects viogpudo.sys).\r\n" +
   "$gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue\r\n" +
   "$hasVirtioGpu = $gpus | Where-Object { $_.Name -like '*VirtIO*' }\r\n" +
-  "$hasBasicGpu  = $gpus | Where-Object { $_.Name -like '*Basic Display*' }\r\n" +
-  "if ($hasVirtioGpu -and $hasBasicGpu) {\r\n" +
+  "if ($hasVirtioGpu) {\r\n" +
   "  Write-Host '[2/3] Switching Windows to single-monitor VirtIO-GPU display...' -ForegroundColor Yellow\r\n" +
-  "  Start-Process -FilePath 'DisplaySwitch.exe' -ArgumentList '/external' -NoNewWindow -ErrorAction SilentlyContinue\r\n" +
-  "  Start-Sleep -Seconds 1\r\n" +
+  "  Start-Process -FilePath 'DisplaySwitch.exe' -ArgumentList '/internal' -NoNewWindow -ErrorAction SilentlyContinue\r\n" +
+  "  Start-Sleep -Seconds 2\r\n" +
   "} else {\r\n" +
   "  Write-Host '[2/3] Display configuration OK.' -ForegroundColor Green\r\n" +
   "}\r\n" +
@@ -89,10 +90,9 @@ pub fn guest_tools_ps1_script() -> Str {
   "Write-Host 'Done! Note: Mac shared folders (when enabled) are available at http://10.0.2.2:5501/' -ForegroundColor Cyan\r\n" +
   "Write-Host 'Windows display topology has been set to single-monitor VirtIO-GPU.' -ForegroundColor Cyan\r\n" +
   "Write-Host ''\r\n" +
-  "$ans = Read-Host 'Restart Windows now to finish activating all drivers? [Y/n]'\r\n" +
-  "if ($ans -eq '' -or $ans -match '^[Yy]') {\r\n" +
-  "  Restart-Computer -Force\r\n" +
-  "}\r\n"
+  "Write-Host 'Restarting Windows in 3 seconds to finish activating all drivers...' -ForegroundColor Yellow\r\n" +
+  "Start-Sleep -Seconds 3\r\n" +
+  "Restart-Computer -Force\r\n"
 }
 
 fn guest_tools_readme() -> Str {

@@ -10,6 +10,9 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(ps1.contains("w11\\ARM64\\*.inf"))
   expect(ps1.contains("pnputil.exe"))
   expect(ps1.contains("DisplaySwitch.exe"))
+  expect(ps1.contains("/internal"))
+  expect(!ps1.contains("/external"))
+  expect(!ps1.contains("Read-Host"))
   expect(ps1.contains("visor-agent.exe"))
   expect(ps1.contains("Restart-Computer"))
 }
