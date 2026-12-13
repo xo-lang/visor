@@ -10,6 +10,11 @@ typedef struct vhv_bytes {
   int64_t n;
 } vhv_bytes;
 
+typedef struct vhv_mut_bytes {
+  void *p;
+  int64_t n;
+} vhv_mut_bytes;
+
 typedef struct vhv_gic_params {
   int64_t status;
   uint64_t dist_size;
@@ -34,6 +39,21 @@ typedef struct vhv_exit {
   uint64_t pa;
 } vhv_exit;
 
+typedef struct vhv_step_out {
+  int64_t status;
+  uint32_t reason;
+  uint32_t _pad;
+  uint64_t syndrome;
+  uint64_t va;
+  uint64_t pa;
+  uint64_t pc;
+  uint64_t srt_val;
+  uint64_t x0;
+  uint64_t x1;
+  uint64_t x2;
+  uint64_t x3;
+} vhv_step_out;
+
 // Last error message from a failed vhv_* call ("" if none).
 const char *vhv_last_error(void);
 
@@ -54,6 +74,8 @@ int64_t vhv_gic_create(uint64_t dist_base, uint64_t redist_base,
 int64_t vhv_gic_set_spi(uint32_t intid, int64_t level);
 int64_t vhv_gic_send_msi(uint64_t msi_addr, uint32_t intid);
 int64_t vhv_gic_reset(void);
+vhv_bytes vhv_gic_save_state(void);
+int64_t vhv_gic_restore_state(int64_t flags, const unsigned char *data, int64_t n);
 
 // Guest memory regions (handles are 1-based; 0 = failure).
 // flags bitmask: 1 = READ, 2 = WRITE, 4 = EXEC.
@@ -71,6 +93,7 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len);
 
 // Guest Physical Address (GPA) helpers across all mapped regions (used by VirtIO DMA).
 vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n);
+vhv_mut_bytes vhv_gpa_mut_bytes(uint64_t ipa, int64_t n);
 int64_t vhv_gpa_write(uint64_t ipa, const unsigned char *data, int64_t n);
 uint16_t vhv_gpa_read_u16(uint64_t ipa);
 uint32_t vhv_gpa_read_u32(uint64_t ipa);
@@ -95,6 +118,8 @@ int64_t vhv_vcpu_create(void);
 int64_t vhv_vcpu_create_pinned(void);
 int64_t vhv_vcpu_destroy(int64_t handle);
 vhv_exit vhv_vcpu_run(int64_t handle);
+vhv_step_out vhv_vcpu_step(int64_t handle, uint32_t set_pc, uint64_t next_pc,
+                           uint32_t wr_reg, uint64_t wr_val, int64_t unmask_vtimer);
 int64_t vhv_vcpu_exit_one(int64_t handle);
 
 // General registers: 0..30 = X0..X30, 31 = PC, 32 = FPCR, 33 = FPSR, 34 = CPSR.

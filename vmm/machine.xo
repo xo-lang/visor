@@ -41,6 +41,9 @@ fn (m: HvGuestMem) write_u32(ipa: UInt64, val: UInt32) -> Bool uses ffi {
     Err(_) => false
   }
 }
+fn (m: HvGuestMem) mut_bytes(ipa: UInt64, n: Int) -> MutBytes uses ffi {
+  hv.gpa_mut_bytes(ipa, n)
+}
 
 struct HvPageReclaimer {
   ram: hv.MemRegion
@@ -187,6 +190,7 @@ struct MachineDeps {
   gmem: HvGuestMem
   reclaimer: HvPageReclaimer
   blk_disk: hv.FileDisk?
+  blk_direct: File?
   scsi_backends: HvScsiBackends
   tpm_backend: tpm.SoftTpm2
   has_blk: Bool
@@ -205,6 +209,54 @@ struct StepOutcome {
   cpu_starts: List[(Int, UInt64, UInt64)]
   stop_all: Bool
   err_msg: Str
+  set_pc: Bool
+  next_pc: UInt64
+  wr_reg: UInt32
+  wr_val: UInt64
+  unmask_vtimer: Bool
+}
+
+fn step_cont(
+  dirty_gpu: Bool = false,
+  tx_bytes: Bytes = "".bytes(),
+  cpu_starts: List[(Int, UInt64, UInt64)] = [],
+  set_pc: Bool = false,
+  next_pc: UInt64 = 0,
+  wr_reg: UInt32 = hv.NO_REG,
+  wr_val: UInt64 = 0,
+  unmask_vtimer: Bool = false,
+  keep_running: Bool = true,
+  stop_all: Bool = false,
+) -> StepOutcome {
+  StepOutcome{
+    keep_running: keep_running,
+    dirty_gpu: dirty_gpu,
+    tx_bytes: tx_bytes,
+    cpu_starts: cpu_starts,
+    stop_all: stop_all,
+    err_msg: "",
+    set_pc: set_pc,
+    next_pc: next_pc,
+    wr_reg: wr_reg,
+    wr_val: wr_val,
+    unmask_vtimer: unmask_vtimer,
+  }
+}
+
+fn step_stop(err_msg: Str) -> StepOutcome {
+  StepOutcome{
+    keep_running: false,
+    dirty_gpu: false,
+    tx_bytes: "".bytes(),
+    cpu_starts: [],
+    stop_all: true,
+    err_msg: err_msg,
+    set_pc: false,
+    next_pc: 0,
+    wr_reg: hv.NO_REG,
+    wr_val: 0,
+    unmask_vtimer: false,
+  }
 }
 
 fn read_guest_insn(pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt32? uses ffi {
@@ -290,7 +342,7 @@ fn process_mmio_write(
         if deps.has_blk && hit.slot == st.blk.pci_slot && hit.bar_idx == 0 {
           match deps.blk_disk {
             Some(fd) => {
-              let _ = st.blk.mmio_write(hit.offset, wval, deps.gmem, fd)
+              let _ = st.blk.mmio_write_direct(hit.offset, wval, deps.gmem, deps.gmem, deps.blk_direct, fd)
               let lvl = st.blk.transport.irq_level()
               if lvl != st.blk_irq_high {
                 st.blk_irq_high = lvl
@@ -539,31 +591,27 @@ fn process_mmio_read(
 fn handle_vcpu_exit(
   cpu_id: Int,
   cpu: hv.Vcpu,
-  ex: hv.VcpuExit,
+  ex: hv.VcpuStep,
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   os: Os,
 ) -> StepOutcome uses (ffi, fs, clock, stdio, sync, net) {
   if ex.reason == hv.EXIT_CANCELED {
-    return StepOutcome{keep_running: true, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: false, err_msg: ""}
+    return step_cont()
   }
   if ex.reason == hv.EXIT_VTIMER_ACTIVATED {
-    cpu.set_vtimer_mask(false).ignore_err("unmask vtimer")
-    return StepOutcome{keep_running: true, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: false, err_msg: ""}
+    return step_cont(unmask_vtimer: true)
   }
   if ex.reason != hv.EXIT_EXCEPTION {
-    return StepOutcome{
-      keep_running: false, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: true,
-      err_msg: "cpu ${cpu_id} unexpected exit reason ${ex.reason} at PC=0x${hex64(cpu.get_reg(hv.REG_PC))}",
-    }
+    return step_stop("cpu ${cpu_id} unexpected exit reason ${ex.reason} at PC=0x${hex64(ex.pc)}")
   }
 
   let ec = exception_class(ex.syndrome)
   if ec == EC_HVC64 || ec == EC_SMC64 {
-    let fn_id = cpu.get_reg(hv.REG_X0)
-    let arg1 = cpu.get_reg(hv.REG_X1)
-    let arg2 = cpu.get_reg(hv.REG_X2)
-    let arg3 = cpu.get_reg(hv.REG_X3)
+    let fn_id = ex.x0
+    let arg1 = ex.x1
+    let arg2 = ex.x2
+    let arg3 = ex.x3
 
     let (keep, stop_all, ret_val, has_ret, starts) = bus_mu.with(fn(var st) {
       st.total_exits = st.total_exits + 1
@@ -594,34 +642,31 @@ fn handle_vcpu_exit(
       }
     })
 
-    if has_ret {
-      cpu.set_reg(hv.REG_X0, ret_val).ignore_err("psci x0")
-      if ec == EC_SMC64 {
-        let pc = cpu.get_reg(hv.REG_PC)
-        cpu.set_reg(hv.REG_PC, pc + 4).ignore_err("smc pc")
-      }
-    }
-    return StepOutcome{keep_running: keep, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: starts, stop_all: stop_all, err_msg: ""}
+    let wr_reg = if has_ret { hv.REG_X0 } else { hv.NO_REG }
+    let adv_pc = has_ret && ec == EC_SMC64
+    return step_cont(
+      cpu_starts: starts,
+      set_pc: adv_pc,
+      next_pc: ex.pc + 4,
+      wr_reg: wr_reg,
+      wr_val: ret_val,
+      keep_running: keep,
+      stop_all: stop_all,
+    )
   }
 
   if ec == EC_WFX {
-    let pc = cpu.get_reg(hv.REG_PC)
-    cpu.set_reg(hv.REG_PC, pc + 4).ignore_err("wfx pc")
-    return StepOutcome{keep_running: true, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: false, err_msg: ""}
+    return step_cont(set_pc: true, next_pc: ex.pc + 4)
   }
 
   if ec == EC_SYSREG {
     let is_read = (ex.syndrome & 1) == 1
     let rt = UInt32((ex.syndrome >> 5) & 0x1f)
     if deps.ucfg.trace_mmio {
-      os.stdio.eprintln("visor: cpu ${cpu_id} trapped sysreg ESR=0x${hex64(ex.syndrome)} PC=0x${hex64(cpu.get_reg(hv.REG_PC))}")
+      os.stdio.eprintln("visor: cpu ${cpu_id} trapped sysreg ESR=0x${hex64(ex.syndrome)} PC=0x${hex64(ex.pc)}")
     }
-    if is_read && rt != 31 {
-      cpu.set_reg(rt, 0).ignore_err("sysreg rt")
-    }
-    let pc = cpu.get_reg(hv.REG_PC)
-    cpu.set_reg(hv.REG_PC, pc + 4).ignore_err("sysreg pc")
-    return StepOutcome{keep_running: true, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: false, err_msg: ""}
+    let wr_reg = if is_read && rt != 31 { rt } else { hv.NO_REG }
+    return step_cont(set_pc: true, next_pc: ex.pc + 4, wr_reg: wr_reg, wr_val: 0)
   }
 
   if ec == EC_DATA_ABORT_LOWER {
@@ -629,17 +674,14 @@ fn handle_vcpu_exit(
     var has_wb = false
     var wb_rn: UInt32 = 0
     var wb_delta = 0
-    let pc = cpu.get_reg(hv.REG_PC)
+    let pc = ex.pc
 
     if !da.isv {
       match read_guest_insn(pc, deps.flash0, deps.ram) {
         Some(insn) => {
           let dec = decode_ldst_insn(insn)
           if !dec.ok {
-            return StepOutcome{
-              keep_running: false, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: true,
-              err_msg: "cpu ${cpu_id} unhandled ISV=0 abort PC=0x${hex64(pc)} insn=0x${hex64(UInt64(insn))} PA=0x${hex64(ex.pa)}",
-            }
+            return step_stop("cpu ${cpu_id} unhandled ISV=0 abort PC=0x${hex64(pc)} insn=0x${hex64(UInt64(insn))} PA=0x${hex64(ex.pa)}")
           }
           da = dec.abort
           has_wb = dec.has_writeback
@@ -647,18 +689,23 @@ fn handle_vcpu_exit(
           wb_delta = dec.wb_delta
         }
         None => {
-          return StepOutcome{
-            keep_running: false, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: true,
-            err_msg: "cpu ${cpu_id} ISV=0 abort unmapped PC=0x${hex64(pc)} PA=0x${hex64(ex.pa)}",
-          }
+          return step_stop("cpu ${cpu_id} ISV=0 abort unmapped PC=0x${hex64(pc)} PA=0x${hex64(ex.pa)}")
         }
       }
     }
 
     var dirty_gpu = false
     var tx_bytes = "".bytes()
+    var wr_reg = hv.NO_REG
+    var wr_val: UInt64 = 0
     if da.is_write {
-      let wval: UInt64 = if da.srt == 31 { 0 } else { cpu.get_reg(da.srt) }
+      let wval: UInt64 = if da.srt == 31 {
+        0
+      } else if da.isv {
+        ex.srt_val
+      } else {
+        cpu.get_reg(da.srt)
+      }
       let (dg, tx) = bus_mu.with(fn(var st) {
         st.total_exits = st.total_exits + 1
         process_mmio_write(st, deps, os, ex.pa, da.size, wval, pc)
@@ -671,8 +718,8 @@ fn handle_vcpu_exit(
         process_mmio_read(st, deps, os, ex.pa, da.size, pc)
       })
       if da.srt != 31 {
-        let final_val = if da.sign_ext { apply_sign_extend(rval, da.size, da.sf) } else { rval }
-        cpu.set_reg(da.srt, final_val).ignore_err("mmio rd")
+        wr_reg = da.srt
+        wr_val = if da.sign_ext { apply_sign_extend(rval, da.size, da.sf) } else { rval }
       }
     }
 
@@ -685,14 +732,10 @@ fn handle_vcpu_exit(
       }
       cpu.set_reg(wb_rn, next_val).ignore_err("mmio wb")
     }
-    cpu.set_reg(hv.REG_PC, pc + 4).ignore_err("mmio pc")
-    return StepOutcome{keep_running: true, dirty_gpu: dirty_gpu, tx_bytes: tx_bytes, cpu_starts: [], stop_all: false, err_msg: ""}
+    return step_cont(dirty_gpu: dirty_gpu, tx_bytes: tx_bytes, set_pc: true, next_pc: pc + 4, wr_reg: wr_reg, wr_val: wr_val)
   }
 
-  StepOutcome{
-    keep_running: false, dirty_gpu: false, tx_bytes: "".bytes(), cpu_starts: [], stop_all: true,
-    err_msg: "cpu ${cpu_id} unhandled EC=0x${hex64(ec)} ESR=0x${hex64(ex.syndrome)} PA=0x${hex64(ex.pa)} PC=0x${hex64(cpu.get_reg(hv.REG_PC))}",
-  }
+  step_stop("cpu ${cpu_id} unhandled EC=0x${hex64(ec)} ESR=0x${hex64(ex.syndrome)} PA=0x${hex64(ex.pa)} PC=0x${hex64(ex.pc)}")
 }
 
 fn destroy_cpus(cpus: List[hv.Vcpu]) uses ffi {
@@ -757,16 +800,22 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   var has_blk = false
   var blk = virtio.virtio_blk_new(1, 0, true)
   var blk_disk_opt: hv.FileDisk? = None
+  var blk_direct_opt: File? = None
   if ucfg.disk_path != "" {
     let fd = hv.disk_open(ucfg.disk_path, ucfg.disk_ro)
       .map_err(fn(e) { VmErr.Hv(err: e) })?
     pcie.add_virtio_pci(1, virtio.VIRTIO_ID_BLK, 0x010000)
     blk = virtio.virtio_blk_new(1, fd.size_bytes(), ucfg.disk_ro)
     blk_disk_opt = Some(fd)
+    blk_direct_opt = open_direct(os.fs, ucfg.disk_path).ok()
     has_blk = true
     os.stdio.eprintln("visor: attached virtio-blk at PCI 00:01.0 (${ucfg.disk_path}, ${fd.size_bytes()} B)")
   }
   defer {
+    match blk_direct_opt {
+      Some(df) => df.close().ignore_err("teardown")
+      None => {}
+    }
     match blk_disk_opt {
       Some(fd) => fd.close().ignore_err("teardown")
       None => {}
@@ -925,6 +974,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     gmem: gmem,
     reclaimer: reclaimer,
     blk_disk: blk_disk_opt,
+    blk_direct: blk_direct_opt,
     scsi_backends: scsi_backends,
     tpm_backend: tpm_backend,
     has_blk: has_blk,
@@ -958,8 +1008,14 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         }
       }
 
+      var pending_set_pc = false
+      var pending_pc: UInt64 = 0
+      var pending_wr_reg = hv.NO_REG
+      var pending_wr_val: UInt64 = 0
+      var pending_unmask = false
+
       while !stopped.get() {
-        match cpu_handle.run() {
+        match cpu_handle.step(pending_set_pc, pending_pc, pending_wr_reg, pending_wr_val, pending_unmask) {
           Err(e) => {
             if !stopped.get() {
               stopped.set(true)
@@ -972,6 +1028,11 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
           Ok(ex) => {
             let out = handle_vcpu_exit(id, cpu_handle, ex, bus_mu, deps, os)
+            pending_set_pc = out.set_pc
+            pending_pc = out.next_pc
+            pending_wr_reg = out.wr_reg
+            pending_wr_val = out.wr_val
+            pending_unmask = out.unmask_vtimer
             if out.tx_bytes.len() > 0 {
               os.stdio.write(out.tx_bytes).ignore_err("stdout")
             }
@@ -1122,8 +1183,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   for t in tasks { t.await }
 
-  let (exits, stop_reason, flush_cnt, scan_id, snap_rgba, xhci_cmds, xhci_xfers, net_tx, net_rx) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba(), st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets)
+  let (exits, stop_reason, flush_cnt, scan_id, snap_rgba, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba(), st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads)
   })
   if stop_reason != "" {
     os.stdio.eprintln("\nvisor: stopped (${stop_reason}) after ${exits} exits")
@@ -1132,7 +1193,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     return Err(VmErr.Guest(msg: first_err))
   }
   if ucfg.trace_mmio {
-    os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}, net tx=${net_tx}, rx=${net_rx}")
+    os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}, net tx=${net_tx}, rx=${net_rx}, blk_zc=${blk_zc}")
   }
   if has_gpu {
     os.stdio.eprintln("visor: virtio-gpu flushes=${flush_cnt}, scanout_res=${scan_id}")

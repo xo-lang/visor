@@ -61,11 +61,26 @@ pub struct GicParams {
   pub ptimer_intid: UInt32
 }
 
+pub const NO_REG: UInt32 = 0xffffffff
+
 pub struct VcpuExit {
   pub reason: UInt32
   pub syndrome: UInt64
   pub va: UInt64
   pub pa: UInt64
+}
+
+pub struct VcpuStep {
+  pub reason: UInt32
+  pub syndrome: UInt64
+  pub va: UInt64
+  pub pa: UInt64
+  pub pc: UInt64
+  pub srt_val: UInt64
+  pub x0: UInt64
+  pub x1: UInt64
+  pub x2: UInt64
+  pub x3: UInt64
 }
 
 pub struct MemRegion {
@@ -143,6 +158,19 @@ pub fn gic_send_msi(msi_addr: UInt64, intid: UInt32) -> () ! HvErr uses ffi {
   Ok(())
 }
 
+pub fn gic_save_state() -> Bytes ! HvErr uses ffi {
+  let b = raw.vhv_gic_save_state()
+  if b.len() == 0 { return Err(last_err("hv_gic_save_state failed")) }
+  Ok(b)
+}
+
+pub fn gic_restore_state(data: Bytes) -> () ! HvErr uses ffi {
+  if raw.vhv_gic_restore_state(0, data) != 0 {
+    return Err(last_err("hv_gic_set_state failed"))
+  }
+  Ok(())
+}
+
 pub fn mem_alloc(ipa: UInt64, size: UInt64, flags: UInt32) -> MemRegion ! HvErr uses ffi {
   let h = raw.vhv_mem_alloc(ipa, size, flags)
   if h <= 0 { return Err(last_err("vhv_mem_alloc failed")) }
@@ -202,6 +230,10 @@ pub fn (m: MemRegion) madvise_dontneed(offset: UInt64, len: UInt64) -> () ! HvEr
 
 pub fn gpa_read(ipa: UInt64, n: Int) -> Bytes uses ffi {
   raw.vhv_gpa_read(ipa, n)
+}
+
+pub fn gpa_mut_bytes(ipa: UInt64, n: Int) -> MutBytes uses ffi {
+  raw.vhv_gpa_mut_bytes(ipa, n)
 }
 
 pub fn gpa_write(ipa: UInt64, data: Bytes) -> () ! HvErr uses ffi {
@@ -312,6 +344,25 @@ pub fn (c: Vcpu) run() -> VcpuExit ! HvErr uses ffi {
   let ex = raw.vhv_vcpu_run(c.handle)
   if ex.status != 0 { return Err(last_err("hv_vcpu_run failed")) }
   Ok(VcpuExit{reason: ex.reason, syndrome: ex.syndrome, va: ex.va, pa: ex.pa})
+}
+
+pub fn (c: Vcpu) step(set_pc: Bool, next_pc: UInt64, wr_reg: UInt32, wr_val: UInt64, unmask_vtimer: Bool) -> VcpuStep ! HvErr uses ffi {
+  let spc: UInt32 = if set_pc { 1 } else { 0 }
+  let um: Int = if unmask_vtimer { 1 } else { 0 }
+  let s = raw.vhv_vcpu_step(c.handle, spc, next_pc, wr_reg, wr_val, um)
+  if s.status != 0 { return Err(last_err("vhv_vcpu_step failed")) }
+  Ok(VcpuStep{
+    reason: s.reason,
+    syndrome: s.syndrome,
+    va: s.va,
+    pa: s.pa,
+    pc: s.pc,
+    srt_val: s.srt_val,
+    x0: s.x0,
+    x1: s.x1,
+    x2: s.x2,
+    x3: s.x3,
+  })
 }
 
 pub fn (c: Vcpu) get_reg(reg: UInt32) -> UInt64 uses ffi {

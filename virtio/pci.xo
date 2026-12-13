@@ -29,6 +29,11 @@ pub interface GuestMem {
   fn write_u32(self, ipa: UInt64, val: UInt32) -> Bool uses ffi
 }
 
+// Optional writable host view over guest RAM for zero-copy DMA (`fs.read_ranges`).
+pub interface ZeroCopyMem {
+  fn mut_bytes(self, ipa: UInt64, n: Int) -> MutBytes uses ffi
+}
+
 pub struct VringDesc {
   pub addr: UInt64
   pub len: UInt32

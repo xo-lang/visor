@@ -6,6 +6,7 @@
 #include <os/object.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -31,6 +32,7 @@ typedef enum {
   VCPU_OP_SET_SYS_REG,
   VCPU_OP_SET_VTIMER_MASK,
   VCPU_OP_GET_REDIST_BASE,
+  VCPU_OP_STEP,
   VCPU_OP_DESTROY
 } vcpu_op_kind;
 
@@ -49,10 +51,19 @@ typedef struct {
   vcpu_op_kind op;
   uint32_t arg_reg;
   uint64_t arg_val;
+  uint32_t step_set_pc;
+  uint64_t step_next_pc;
+  uint32_t step_wr_reg;
+  uint64_t step_wr_val;
+  int step_unmask_vtimer;
   uint64_t rsp_val;
   hv_return_t rsp_rc;
   vhv_exit rsp_exit;
+  vhv_step_out rsp_step;
 } vcpu_slot;
+
+static void *g_gic_state_buf = NULL;
+static size_t g_gic_state_cap = 0;
 
 static mem_region g_mem[MAX_MEM_REGIONS];
 static vcpu_slot g_vcpu[MAX_VCPUS];
@@ -242,6 +253,63 @@ int64_t vhv_gic_reset(void) {
   return 0;
 }
 
+vhv_bytes vhv_gic_save_state(void) {
+  vhv_bytes out = {NULL, 0};
+  if (__builtin_available(macOS 15.0, *)) {
+    hv_gic_state_t st = hv_gic_state_create();
+    if (!st) {
+      snprintf(g_err, sizeof(g_err), "hv_gic_state_create returned NULL");
+      return out;
+    }
+    size_t sz = 0;
+    hv_return_t rc = hv_gic_state_get_size(st, &sz);
+    if (rc != HV_SUCCESS || sz == 0) {
+      set_err("hv_gic_state_get_size", rc);
+      os_release(st);
+      return out;
+    }
+    if (sz > g_gic_state_cap) {
+      void *next = realloc(g_gic_state_buf, sz);
+      if (!next) {
+        snprintf(g_err, sizeof(g_err), "hv_gic_save_state: out of memory");
+        os_release(st);
+        return out;
+      }
+      g_gic_state_buf = next;
+      g_gic_state_cap = sz;
+    }
+    rc = hv_gic_state_get_data(st, g_gic_state_buf);
+    os_release(st);
+    if (rc != HV_SUCCESS) {
+      set_err("hv_gic_state_get_data", rc);
+      return out;
+    }
+    out.p = g_gic_state_buf;
+    out.n = (int64_t)sz;
+    return out;
+  }
+  snprintf(g_err, sizeof(g_err), "hv_gic_state requires macOS 15.0+");
+  return out;
+}
+
+int64_t vhv_gic_restore_state(int64_t flags, const unsigned char *data, int64_t n) {
+  (void)flags;
+  if (!data || n <= 0) {
+    snprintf(g_err, sizeof(g_err), "vhv_gic_restore_state: empty state");
+    return -1;
+  }
+  if (__builtin_available(macOS 15.0, *)) {
+    hv_return_t rc = hv_gic_set_state(data, (size_t)n);
+    if (rc != HV_SUCCESS) {
+      set_err("hv_gic_set_state", rc);
+      return -1;
+    }
+    return 0;
+  }
+  snprintf(g_err, sizeof(g_err), "hv_gic_set_state requires macOS 15.0+");
+  return -1;
+}
+
 static mem_region *get_mem(int64_t handle) {
   if (handle < 1 || handle > MAX_MEM_REGIONS) return NULL;
   mem_region *r = &g_mem[handle - 1];
@@ -415,6 +483,16 @@ static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
 
 vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n) {
   vhv_bytes out = {NULL, 0};
+  if (n <= 0) return out;
+  unsigned char *p = resolve_gpa(ipa, (uint64_t)n);
+  if (!p) return out;
+  out.p = p;
+  out.n = n;
+  return out;
+}
+
+vhv_mut_bytes vhv_gpa_mut_bytes(uint64_t ipa, int64_t n) {
+  vhv_mut_bytes out = {NULL, 0};
   if (n <= 0) return out;
   unsigned char *p = resolve_gpa(ipa, (uint64_t)n);
   if (!p) return out;
@@ -626,6 +704,54 @@ static vcpu_slot *get_vcpu(int64_t handle) {
   return s->used ? s : NULL;
 }
 
+static hv_return_t exec_step_on_thread(vcpu_slot *s, uint32_t set_pc, uint64_t next_pc,
+                                        uint32_t wr_reg, uint64_t wr_val, int unmask_vtimer,
+                                        vhv_step_out *out) {
+  memset(out, 0, sizeof(*out));
+  hv_return_t rc = HV_SUCCESS;
+  if (unmask_vtimer) {
+    rc = hv_vcpu_set_vtimer_mask(s->vcpu, false);
+    if (rc != HV_SUCCESS) { out->status = -1; return rc; }
+  }
+  if (wr_reg < 35) {
+    rc = hv_vcpu_set_reg(s->vcpu, (hv_reg_t)wr_reg, wr_val);
+    if (rc != HV_SUCCESS) { out->status = -1; return rc; }
+  }
+  if (set_pc) {
+    rc = hv_vcpu_set_reg(s->vcpu, HV_REG_PC, next_pc);
+    if (rc != HV_SUCCESS) { out->status = -1; return rc; }
+  }
+  rc = hv_vcpu_run(s->vcpu);
+  if (rc != HV_SUCCESS) {
+    out->status = -1;
+    return rc;
+  }
+  out->status = 0;
+  out->reason = (uint32_t)s->exit->reason;
+  if (s->exit->reason == HV_EXIT_REASON_EXCEPTION) {
+    uint64_t syn = s->exit->exception.syndrome;
+    out->syndrome = syn;
+    out->va = s->exit->exception.virtual_address;
+    out->pa = s->exit->exception.physical_address;
+    hv_vcpu_get_reg(s->vcpu, HV_REG_PC, &out->pc);
+    uint32_t ec = (uint32_t)((syn >> 26) & 0x3f);
+    if (ec == 0x24) {
+      if ((syn & (1ULL << 6)) != 0 && (syn & (1ULL << 24)) != 0) {
+        uint32_t srt = (uint32_t)((syn >> 16) & 0x1f);
+        if (srt < 31) {
+          hv_vcpu_get_reg(s->vcpu, (hv_reg_t)srt, &out->srt_val);
+        }
+      }
+    } else if (ec == 0x16 || ec == 0x17) {
+      hv_vcpu_get_reg(s->vcpu, HV_REG_X0, &out->x0);
+      hv_vcpu_get_reg(s->vcpu, HV_REG_X1, &out->x1);
+      hv_vcpu_get_reg(s->vcpu, HV_REG_X2, &out->x2);
+      hv_vcpu_get_reg(s->vcpu, HV_REG_X3, &out->x3);
+    }
+  }
+  return HV_SUCCESS;
+}
+
 static void *pinned_vcpu_thread(void *arg) {
   vcpu_slot *s = (vcpu_slot *)arg;
   hv_return_t rc = hv_vcpu_create(&s->vcpu, &s->exit, NULL);
@@ -646,12 +772,19 @@ static void *pinned_vcpu_thread(void *arg) {
     vcpu_op_kind op = s->op;
     uint32_t reg = s->arg_reg;
     uint64_t val = s->arg_val;
+    uint32_t step_set_pc = s->step_set_pc;
+    uint64_t step_next_pc = s->step_next_pc;
+    uint32_t step_wr_reg = s->step_wr_reg;
+    uint64_t step_wr_val = s->step_wr_val;
+    int step_unmask = s->step_unmask_vtimer;
     pthread_mutex_unlock(&s->mu);
 
     hv_return_t op_rc = HV_SUCCESS;
     uint64_t out_val = 0;
     vhv_exit out_exit;
+    vhv_step_out out_step;
     memset(&out_exit, 0, sizeof(out_exit));
+    memset(&out_step, 0, sizeof(out_step));
 
     switch (op) {
       case VCPU_OP_RUN: {
@@ -690,6 +823,10 @@ static void *pinned_vcpu_thread(void *arg) {
         out_val = (uint64_t)addr;
         break;
       }
+      case VCPU_OP_STEP:
+        op_rc = exec_step_on_thread(s, step_set_pc, step_next_pc, step_wr_reg,
+                                    step_wr_val, step_unmask, &out_step);
+        break;
       case VCPU_OP_DESTROY:
         op_rc = hv_vcpu_destroy(s->vcpu);
         pthread_mutex_lock(&s->mu);
@@ -706,6 +843,7 @@ static void *pinned_vcpu_thread(void *arg) {
     s->rsp_rc = op_rc;
     s->rsp_val = out_val;
     s->rsp_exit = out_exit;
+    s->rsp_step = out_step;
     s->op = VCPU_OP_NONE;
     pthread_cond_signal(&s->rsp_cv);
   }
@@ -862,6 +1000,46 @@ vhv_exit vhv_vcpu_run(int64_t handle) {
     out.syndrome = s->exit->exception.syndrome;
     out.va = s->exit->exception.virtual_address;
     out.pa = s->exit->exception.physical_address;
+  }
+  return out;
+}
+
+vhv_step_out vhv_vcpu_step(int64_t handle, uint32_t set_pc, uint64_t next_pc,
+                           uint32_t wr_reg, uint64_t wr_val, int64_t unmask_vtimer) {
+  vhv_step_out out;
+  memset(&out, 0, sizeof(out));
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) {
+    snprintf(g_err, sizeof(g_err), "vhv_vcpu_step: invalid handle");
+    out.status = -1;
+    return out;
+  }
+  if (s->pinned) {
+    pthread_mutex_lock(&s->mu);
+    s->step_set_pc = set_pc;
+    s->step_next_pc = next_pc;
+    s->step_wr_reg = wr_reg;
+    s->step_wr_val = wr_val;
+    s->step_unmask_vtimer = unmask_vtimer != 0;
+    s->op = VCPU_OP_STEP;
+    pthread_cond_signal(&s->req_cv);
+    while (s->op != VCPU_OP_NONE) {
+      pthread_cond_wait(&s->rsp_cv, &s->mu);
+    }
+    hv_return_t rc = s->rsp_rc;
+    out = s->rsp_step;
+    pthread_mutex_unlock(&s->mu);
+    if (rc != HV_SUCCESS) {
+      set_err("vhv_vcpu_step", rc);
+      out.status = -1;
+    }
+    return out;
+  }
+  hv_return_t rc = exec_step_on_thread(s, set_pc, next_pc, wr_reg, wr_val,
+                                       unmask_vtimer != 0, &out);
+  if (rc != HV_SUCCESS) {
+    set_err("vhv_vcpu_step", rc);
+    out.status = -1;
   }
   return out;
 }

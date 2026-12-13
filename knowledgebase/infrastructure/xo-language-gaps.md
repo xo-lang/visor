@@ -29,9 +29,10 @@ For each item, record:
    - *Current Workaround:* Use non-`var` interface parameters (`d: BlockBackend`) with interior `Mutex[T]` or OS handle mutability.
    - *Proposed Xo Improvement:* Either box/unbox concrete `var` arguments at `var` interface call sites in SSA lowering, or reject concrete→`var` interface widening cleanly in typechecking with an actionable diagnostic.
 
-1. **Low-level memory & MMIO primitives (`Watchlist`):**
-   - *Need:* Unaligned/aligned little-endian loads & stores on raw guest RAM pointers, volatile/atomic loads & stores for VirtIO rings (`avail`/`used` descriptor barriers), and `madvise(MADV_DONTNEED / MADV_FREE)` flags in `std/mmap`.
-   - *What to measure:* Whether `std/mmap` + raw/atomic primitives compile down to clean single ARM64 instructions under `--backend=llvm` without bounds/RC overhead in hot VirtIO/VM-exit loops.
+1. **Low-level memory & MMIO primitives (`Observed 2026-12-12` — `MutBytes` + `--backend=llvm` validated):**
+   - *Observed:* Returning `{ void *p; int64_t n; }` by value from `use c` (`vhv_gpa_mut_bytes`) directly yields Xo's `@move_only MutBytes` window over guest RAM (`ZeroCopyMem`), and `open_direct` (`F_NOCACHE`) + `read_ranges(List[ReadReq])` transfers scatter-gather VirtIO-BLK reads directly into guest physical memory with zero `Bytes` copy (`24` live EDK2 `VirtioBlkDxe` zero-copy transfers observed on boot).
+   - *Benchmark (`--backend=llvm` vs native `arm64`):* On an identical 4-vCPU EDK2 boot (~81.2k exits incl. 5s shell countdown), native `arm64` finished in `11.33s` (`user 5.68s, sys 0.62s`) and `xo build --backend=llvm` finished in `11.57s` (`user 5.75s, sys 0.69s`) — native `arm64` already matches LLVM on Visor's VM-exit loop while compiling much faster.
+   - *Remaining Need:* Unaligned/aligned scalar atomic loads/stores on `MutBytes` for VirtIO packed/split ring descriptor polling without crossing FFI per-descriptor.
 
 2. **C-FFI callbacks & opaque pointers (`Watchlist`):**
    - *Need:* Clean, low-overhead interop between Xo and `hv/` (`Hypervisor.framework`), `ui/` (`NSWindow`/`NSEvent` callbacks), and `tpm/` (`libtpms` state callbacks).
@@ -41,8 +42,8 @@ For each item, record:
    - *Area:* Stdlib (`std/task`) / Runtime
    - *Tracking:* `xo-lang/xo` task `#2094` (Proposed ADR pending Visor OK)
    - *Symptom / Need:* `Hypervisor.framework` requires `hv_vcpu_create` and `hv_vcpu_run` to run on the same OS thread, and macOS `AppKit` requires OS thread 0. Xo `0.60.0` `std/task` has no `lock_os_thread()` primitive yet.
-   - *Current Workaround:* `hv/visor_hv.c` provides `vhv_vcpu_create_pinned()`, which owns a dedicated `pthread` per vCPU and marshals calls safely from any Xo M:N `os.tasks.spawn` task.
-   - *Proposed Xo Improvement:* Pin a task to its OS thread (e.g. `task.lock_os_thread()` or a pinned-thread task option) so VMM/GUI loops can bind directly without a C `pthread` mailbox.
+   - *Current Workaround:* `hv/visor_hv.c` provides `vhv_vcpu_create_pinned()` + batched `vhv_vcpu_step()` (applying PC/register/vtimer updates and capturing `pc`/`srt_val`/`x0..x3` in one mailbox round-trip), cutting 4-vCPU EDK2 boot kernel `sys` time by 3.2x (`2.01s -> 0.62s`, `12.89s -> 11.33s` wall-clock).
+   - *Proposed Xo Improvement:* Approved ADR `0816` (`Scope.spawn_pinned` + `task.pin_main()`), which will eliminate the C `pthread` mailbox completely once landed.
 
 4. **Packed binary structs & bitfields (`Watchlist`):**
    - *Need:* Clean construction and parsing of ACPI tables, PCIe config space headers, VirtIO split/packed ring descriptors, xHCI TRBs, and ARM64 ESR_EL2 syndrome bitfields.
