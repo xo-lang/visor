@@ -3,6 +3,7 @@
 // Speaks newline-delimited JSON over stdin (ManagerResp) and stdout (ManagerReq).
 
 #import <Cocoa/Cocoa.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1752,16 +1753,55 @@ static void manager_apply_app_icon(void) {
   }
 }
 
+static NSString *resolve_real_bundle_path(NSString *bundlePath) {
+  if (!bundlePath || bundlePath.length == 0) return bundlePath;
+  void *sec = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+  if (!sec) return bundlePath;
+  typedef Boolean (*IsTranslocatedFn)(CFURLRef path, bool *isTranslocated, CFErrorRef *error);
+  typedef CFURLRef (*CreateOriginalFn)(CFURLRef translocatedPath, CFErrorRef *error);
+  IsTranslocatedFn isTransFn = (IsTranslocatedFn)dlsym(sec, "SecTranslocateIsTranslocatedURL");
+  CreateOriginalFn origFn = (CreateOriginalFn)dlsym(sec, "SecTranslocateCreateOriginalPathForURL");
+  if (!isTransFn || !origFn) return bundlePath;
+
+  NSURL *url = [NSURL fileURLWithPath:bundlePath];
+  bool isTrans = false;
+  CFErrorRef err = NULL;
+  Boolean ok = isTransFn((__bridge CFURLRef)url, &isTrans, &err);
+  if (err) {
+    CFRelease(err);
+    err = NULL;
+  }
+  if (ok && isTrans) {
+    CFURLRef origURL = origFn((__bridge CFURLRef)url, &err);
+    if (err) {
+      CFRelease(err);
+      err = NULL;
+    }
+    if (origURL) {
+      NSString *origPath = [(__bridge_transfer NSURL *)origURL path];
+      if (origPath && origPath.length > 0) {
+        return origPath;
+      }
+    }
+  }
+  return bundlePath;
+}
+
 - (void)promptMoveToApplicationsIfNeeded {
   NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
   if (!bundlePath || ![bundlePath hasSuffix:@".app"]) return;
 
-  NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
-  if ([bundlePath hasPrefix:@"/Applications/"] || [bundlePath hasPrefix:[userApps stringByAppendingString:@"/"]]) {
+  NSString *realBundlePath = resolve_real_bundle_path(bundlePath);
+  NSString *standardizedReal = [realBundlePath stringByStandardizingPath];
+  NSString *userApps = [[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"] stringByStandardizingPath];
+  if ([standardizedReal hasPrefix:@"/Applications/"] ||
+      [standardizedReal hasPrefix:[userApps stringByAppendingString:@"/"]] ||
+      [bundlePath hasPrefix:@"/Applications/"] ||
+      [bundlePath hasPrefix:[userApps stringByAppendingString:@"/"]]) {
     return;
   }
   // Skip developer build outputs (e.g. ./build/Visor.app or ./build/release-v*/Visor.app).
-  if ([bundlePath containsString:@"/build/"]) {
+  if ([standardizedReal containsString:@"/build/"] || [bundlePath containsString:@"/build/"]) {
     return;
   }
 
@@ -1856,8 +1896,11 @@ static void manager_apply_app_icon(void) {
     [fm removeItemAtPath:backupPath error:nil];
   }
 
-  if (!isTranslocated) {
-    [fm trashItemAtURL:[NSURL fileURLWithPath:bundlePath] resultingItemURL:nil error:nil];
+  NSString *standardizedDest = [destPath stringByStandardizingPath];
+  if (![standardizedReal containsString:@"/AppTranslocation/"] &&
+      ![standardizedReal isEqualToString:standardizedDest] &&
+      [fm fileExistsAtPath:standardizedReal]) {
+    [fm trashItemAtURL:[NSURL fileURLWithPath:standardizedReal] resultingItemURL:nil error:nil];
   }
 
   // Relaunch from /Applications/Visor.app and quit this instance.
