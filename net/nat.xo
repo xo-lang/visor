@@ -115,6 +115,11 @@ fn u32_wrap_add(a: UInt32, b: Int) -> UInt32 {
   UInt32((UInt64(a) + UInt64(b)) & 0xffffffff)
 }
 
+fn u32_seq_diff(a: UInt32, b: UInt32) -> Int {
+  let d = (UInt64(a) + 0x100000000 - UInt64(b)) & 0xffffffff
+  if d >= 0x80000000 { Int(d) - 0x100000000 } else { Int(d) }
+}
+
 fn cidr_matches(cidr: Str, ip: UInt32) -> Bool {
   let slash = cidr.split("/")
   if slash.len() != 2 { return false }
@@ -178,11 +183,18 @@ pub enum NatAction {
   TcpWrite(flow_id: Int, data: Bytes)
   TcpCloseWrite(flow_id: Int)
   TcpClose(flow_id: Int)
+  TcpWindowUpdate(flow_id: Int)
 }
 
 const TCP_SYN_SENT: Int = 1
 const TCP_ESTABLISHED: Int = 2
 const TCP_FIN_WAIT: Int = 3
+const TCP_MAX_IN_FLIGHT: Int = 262144 // 256 KiB per-flow in-flight cap (>1 GiB/s over virtual LAN)
+
+struct TcpUnackedSeg {
+  seq: UInt32
+  data: Bytes
+}
 
 struct TcpFlow {
   id: Int
@@ -195,8 +207,16 @@ struct TcpFlow {
   state: Int
   guest_next_seq: UInt32
   host_seq: UInt32
+  guest_ack: UInt32
+  guest_win: Int
+  guest_wscale: Int
   host_fin_sent: Bool
   use_wscale: Bool
+  unacked: List[TcpUnackedSeg]
+  unacked_head: Int
+  unacked_bytes: Int
+  dup_ack_count: Int
+  rto_ticks: Int
 }
 
 pub struct NatSwitch {
@@ -318,7 +338,8 @@ fn build_tcp_segment(src_ip: UInt32, dst_ip: UInt32, src_port: Int, dst_port: In
   bb.freeze()
 }
 
-fn syn_has_wscale_opt(seg: Bytes, hdr_len: Int) -> Bool {
+// Parses RFC 7323 Window Scale shift count (0..14) from SYN TCP options; returns -1 if absent.
+fn parse_syn_wscale(seg: Bytes, hdr_len: Int) -> Int {
   var i = 20
   while i < hdr_len {
     let kind = Int(seg[i])
@@ -330,12 +351,13 @@ fn syn_has_wscale_opt(seg: Bytes, hdr_len: Int) -> Bool {
     if i + 1 >= hdr_len { break }
     let olen = Int(seg[i + 1])
     if olen < 2 || i + olen > hdr_len { break }
-    if kind == 3 && olen == 3 {
-      return true
+    if kind == 3 && olen == 3 && i + 2 < hdr_len {
+      let sh = Int(seg[i + 2])
+      return if sh > 14 { 14 } else { sh }
     }
     i = i + olen
   }
-  false
+  -1
 }
 
 fn handle_arp(n: NatSwitch, frame: Bytes) -> Bytes? {
@@ -654,6 +676,8 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
     let fid = n.next_flow_id
     n.next_flow_id = n.next_flow_id + 1
     let isn = u32_wrap_add(UInt32(0x41000001), (fid & 0x7fff) * 0x10000)
+    let ws = parse_syn_wscale(seg, hdr_len)
+    let init_win = be16(seg, 14)
     let flow = TcpFlow{
       id: fid,
       key: key,
@@ -665,8 +689,16 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
       state: TCP_SYN_SENT,
       guest_next_seq: u32_wrap_add(seq, 1),
       host_seq: isn,
+      guest_ack: u32_wrap_add(isn, 1),
+      guest_win: if init_win > 0 { init_win } else { 65535 },
+      guest_wscale: if ws >= 0 { ws } else { 0 },
       host_fin_sent: false,
-      use_wscale: syn_has_wscale_opt(seg, hdr_len),
+      use_wscale: ws >= 0,
+      unacked: [],
+      unacked_head: 0,
+      unacked_bytes: 0,
+      dup_ack_count: 0,
+      rto_ticks: 0,
     }
     n.tcp_flows[fid] = flow
     n.tcp_by_key[key] = fid
@@ -699,6 +731,71 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
 
   if flow.state == TCP_SYN_SENT { return actions }
 
+  // Process guest ACK + advertised receive window (RFC 7323 scaled) + Fast Retransmit.
+  var win_opened = false
+  if is_ack {
+    let ack = be32(seg, 8)
+    let raw_win = be16(seg, 14)
+    let prev_win = flow.guest_win
+    let new_win = if flow.use_wscale { raw_win << flow.guest_wscale } else { raw_win }
+    flow.guest_win = new_win
+    if new_win > prev_win {
+      win_opened = true
+    }
+    let adv = u32_seq_diff(ack, flow.guest_ack)
+    if adv > 0 && u32_seq_diff(flow.host_seq, ack) >= 0 {
+      flow.guest_ack = ack
+      flow.dup_ack_count = 0
+      flow.rto_ticks = 0
+      win_opened = true
+      // Trim acknowledged bytes from the head of the unacked ring.
+      while flow.unacked_head < flow.unacked.len() {
+        var s = flow.unacked[flow.unacked_head]
+        let seg_end = u32_wrap_add(s.seq, s.data.len())
+        if u32_seq_diff(ack, seg_end) >= 0 {
+          flow.unacked_bytes = flow.unacked_bytes - s.data.len()
+          flow.unacked_head = flow.unacked_head + 1
+        } else {
+          let cut = u32_seq_diff(ack, s.seq)
+          if cut > 0 && cut < s.data.len() {
+            s.seq = ack
+            s.data = s.data[cut..s.data.len()].clone()
+            flow.unacked[flow.unacked_head] = s
+            flow.unacked_bytes = flow.unacked_bytes - cut
+          }
+          break
+        }
+      }
+      if flow.unacked_head >= flow.unacked.len() {
+        flow.unacked = []
+        flow.unacked_head = 0
+        flow.unacked_bytes = 0
+      } else if flow.unacked_head >= 64 {
+        var rem_segs: List[TcpUnackedSeg] = []
+        for idx in flow.unacked_head..flow.unacked.len() {
+          rem_segs.push(flow.unacked[idx])
+        }
+        flow.unacked = rem_segs
+        flow.unacked_head = 0
+      }
+    } else if adv == 0 && payload.len() == 0 && !is_fin && flow.unacked_bytes > 0 && new_win == prev_win {
+      flow.dup_ack_count = flow.dup_ack_count + 1
+      if flow.dup_ack_count >= 3 && (flow.dup_ack_count % 3) == 0 {
+        // Fast Retransmit up to 4 unacked segments starting at guest_ack.
+        var rtx = 0
+        var ridx = flow.unacked_head
+        while ridx < flow.unacked.len() && rtx < 4 {
+          let rs = flow.unacked[ridx]
+          let rseg = build_tcp_segment(dst_ip, src_ip, dport, sport, rs.seq, flow.guest_next_seq, 0x18, rs.data)
+          actions.push(NatAction.SendRx(frame: n.wrap_ipv4(flow.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rseg)))
+          ridx = ridx + 1
+          rtx = rtx + 1
+        }
+        flow.rto_ticks = 0
+      }
+    }
+  }
+
   var ack_needed = false
   if payload.len() > 0 {
     if seq == flow.guest_next_seq {
@@ -724,6 +821,9 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
   if ack_needed {
     let ack_seg = build_tcp_segment(dst_ip, src_ip, dport, sport, flow.host_seq, flow.guest_next_seq, 0x10, "".bytes())
     actions.push(NatAction.SendRx(frame: n.wrap_ipv4(flow.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, ack_seg)))
+  }
+  if win_opened {
+    actions.push(NatAction.TcpWindowUpdate(flow_id: fid))
   }
   actions
 }
@@ -776,6 +876,7 @@ pub fn (var n: NatSwitch) on_tcp_connected(flow_id: Int) -> Bytes? {
   let syn_opts = if flow.use_wscale { 0x0212 } else { 0x0112 }
   let syn_ack = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, flow.host_seq, flow.guest_next_seq, syn_opts, "".bytes())
   flow.host_seq = u32_wrap_add(flow.host_seq, 1)
+  flow.guest_ack = flow.host_seq
   flow.state = TCP_ESTABLISHED
   n.tcp_flows[flow_id] = flow
   Some(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, syn_ack))
@@ -792,6 +893,23 @@ pub fn (var n: NatSwitch) on_tcp_connect_failed(flow_id: Int) -> Bytes? {
   Some(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, rst))
 }
 
+// Returns (avail_bytes, in_flight_bytes) within the guest's advertised TCP receive window
+// (capped at TCP_MAX_IN_FLIGHT). Returns (-1, 0) if the flow is gone.
+pub fn (n: NatSwitch) tcp_send_window(flow_id: Int) -> (Int, Int) {
+  let flow = match n.tcp_flows.get(flow_id) {
+    Some(f) => f
+    None => return (-1, 0)
+  }
+  let cap = if flow.guest_win < TCP_MAX_IN_FLIGHT { flow.guest_win } else { TCP_MAX_IN_FLIGHT }
+  let avail = cap - flow.unacked_bytes
+  (if avail > 0 { avail } else { 0 }, flow.unacked_bytes)
+}
+
+pub fn (n: NatSwitch) tcp_send_avail(flow_id: Int) -> Int {
+  let (avail, _) = n.tcp_send_window(flow_id)
+  avail
+}
+
 pub fn (var n: NatSwitch) on_tcp_data(flow_id: Int, data: Bytes) -> List[Bytes] {
   var frames: List[Bytes] = []
   var flow = match n.tcp_flows.get(flow_id) {
@@ -803,13 +921,50 @@ pub fn (var n: NatSwitch) on_tcp_data(flow_id: Int, data: Bytes) -> List[Bytes] 
     let end = (off + 1460).min(data.len())
     let chunk = data[off..end].clone()
     let flags = if end >= data.len() { 0x18 } else { 0x10 } // PSH|ACK only on final segment of batch
-    let seg = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, flow.host_seq, flow.guest_next_seq, flags, chunk)
+    let seg_seq = flow.host_seq
+    let seg = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, seg_seq, flow.guest_next_seq, flags, chunk)
+    flow.unacked.push(TcpUnackedSeg{seq: seg_seq, data: chunk})
+    flow.unacked_bytes = flow.unacked_bytes + chunk.len()
     flow.host_seq = u32_wrap_add(flow.host_seq, chunk.len())
     frames.push(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, seg))
     off = end
   }
   n.tcp_flows[flow_id] = flow
   frames
+}
+
+// Periodic RTO tick (called every ~100 ms): retransmits the head unacked segment of any flow
+// stalled > 250 ms without ACK progress, or sends a Zero-Window Probe when guest_win == 0.
+pub fn (var n: NatSwitch) tick_rto() -> List[Bytes] {
+  var out: List[Bytes] = []
+  let fids = n.tcp_flows.keys()
+  for fid in fids {
+    var flow = match n.tcp_flows.get(fid) {
+      Some(f) => f
+      None => continue
+    }
+    if flow.state != TCP_ESTABLISHED { continue }
+    if flow.unacked_bytes > 0 && flow.unacked_head < flow.unacked.len() {
+      flow.rto_ticks = flow.rto_ticks + 1
+      if flow.rto_ticks >= 3 {
+        flow.rto_ticks = 0
+        let rs = flow.unacked[flow.unacked_head]
+        let rseg = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, rs.seq, flow.guest_next_seq, 0x18, rs.data)
+        out.push(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, rseg))
+      }
+      n.tcp_flows[fid] = flow
+    } else if flow.guest_win == 0 {
+      flow.rto_ticks = flow.rto_ticks + 1
+      if flow.rto_ticks >= 3 {
+        flow.rto_ticks = 0
+        let probe_seq = UInt32((UInt64(flow.host_seq) + 0xffffffff) & 0xffffffff)
+        let pseg = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, probe_seq, flow.guest_next_seq, 0x10, "".bytes())
+        out.push(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, pseg))
+      }
+      n.tcp_flows[fid] = flow
+    }
+  }
+  out
 }
 
 pub fn (var n: NatSwitch) on_tcp_eof(flow_id: Int) -> Bytes? {
@@ -835,6 +990,7 @@ pub fn (var n: NatSwitch) on_udp_reply(guest_port: Int, src_ip: UInt32, src_port
 
 struct NatRuntime {
   tx_chans: Map[Int, Chan[Bytes]]
+  win_chans: Map[Int, Chan[Bool]]
   udp_tx_chans: Map[Str, Chan[Bytes]]
   udp_conns: Map[Str, udp.UdpConn]
   dns_hosts: Map[UInt32, Str]
@@ -861,6 +1017,7 @@ pub fn host_nat_new(policy: NatPolicy, host_net: Net, grp: task.Group) -> HostNa
     sw: Mutex.new(nat_switch_new(policy)),
     rt: Mutex.new(NatRuntime{
       tx_chans: {},
+      win_chans: {},
       udp_tx_chans: {},
       udp_conns: {},
       dns_hosts: {},
@@ -871,6 +1028,14 @@ pub fn host_nat_new(policy: NatPolicy, host_net: Net, grp: task.Group) -> HostNa
     closed: Atomic.new(false),
     host_net: effective_net,
     grp: grp,
+  }
+}
+
+pub fn (h: HostNat) tick_rto() {
+  if h.closed.get() { return }
+  let rtx_frames = h.sw.with(fn(var sw) { sw.tick_rto() })
+  for f in rtx_frames {
+    h.emit_rx(f)
   }
 }
 
@@ -1005,7 +1170,11 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
   let rx_ch = h.rx_chan
   let closed = h.closed
   let tx_ch = Chan[Bytes].new(512)
-  h.rt.with(fn(var rt) { rt.tx_chans[flow_id] = tx_ch })
+  let win_ch = Chan[Bool].new(1)
+  h.rt.with(fn(var rt) {
+    rt.tx_chans[flow_id] = tx_ch
+    rt.win_chans[flow_id] = win_ch
+  })
 
   h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
     match net_cap.dial_timeout(addr, 10s) {
@@ -1016,7 +1185,14 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
             if !closed.get() { rx_ch.send(f) }
           }
           None => {
+            tx_ch.close()
+            win_ch.close()
             conn.close()
+            rt_mu.with(fn(var rt) {
+              rt.conns.remove(flow_id)
+              rt.tx_chans.remove(flow_id)
+              rt.win_chans.remove(flow_id)
+            })
             return
           }
         }
@@ -1037,9 +1213,31 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
             }
           }
         })
-        // Reader loop reads 32 KiB chunks to cut syscall/lock overhead 22x and forwards with backpressure.
+        // Reader loop paces reads strictly within the guest's advertised TCP receive window
+        // so Windows never drops out-of-window segments during multi-MiB YouTube bursts.
         while !closed.get() {
-          match conn.read(32768) {
+          var want = 0
+          var flow_gone = false
+          while !closed.get() {
+            let (avail, in_flight) = sw_mu.with_read(fn(sw) { sw.tcp_send_window(flow_id) })
+            if avail < 0 {
+              flow_gone = true
+              break
+            }
+            if avail >= 1460 || (avail > 0 && in_flight == 0) {
+              want = if avail > 32768 { 32768 } else { avail }
+              break
+            }
+            match win_ch.recv() {
+              Some(_) => {}
+              None => {
+                flow_gone = true
+                break
+              }
+            }
+          }
+          if flow_gone || closed.get() { break }
+          match conn.read(want) {
             Ok(Some(chunk)) => {
               if chunk.len() > 0 {
                 let frames = sw_mu.with(fn(var sw) { sw.on_tcp_data(flow_id, chunk) })
@@ -1070,15 +1268,21 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
           }
         }
         tx_ch.close()
+        win_ch.close()
         conn.close()
         rt_mu.with(fn(var rt) {
           rt.conns.remove(flow_id)
           rt.tx_chans.remove(flow_id)
+          rt.win_chans.remove(flow_id)
         })
       }
       Err(_) => {
         tx_ch.close()
-        rt_mu.with(fn(var rt) { rt.tx_chans.remove(flow_id) })
+        win_ch.close()
+        rt_mu.with(fn(var rt) {
+          rt.tx_chans.remove(flow_id)
+          rt.win_chans.remove(flow_id)
+        })
         match sw_mu.with(fn(var sw) { sw.on_tcp_connect_failed(flow_id) }) {
           Some(f) => {
             if !closed.get() { rx_ch.send(f) }
@@ -1186,6 +1390,13 @@ pub fn (h: HostNat) handle_tx(frame: Bytes) uses (net, sync) {
             }
             None => {}
           }
+          match rt.win_chans.get(fid) {
+            Some(wch) => {
+              wch.close()
+              let _ = rt.win_chans.remove(fid)
+            }
+            None => {}
+          }
           match rt.conns.get(fid) {
             Some(c) => {
               c.close()
@@ -1194,6 +1405,12 @@ pub fn (h: HostNat) handle_tx(frame: Bytes) uses (net, sync) {
             None => {}
           }
         })
+      }
+      TcpWindowUpdate(fid) => {
+        match h.rt.with_read(fn(rt) { rt.win_chans.get(fid) }) {
+          Some(wch) => { let _ = wch.try_send(true) }
+          None => {}
+        }
       }
     }
   }
@@ -1205,6 +1422,9 @@ pub fn (h: HostNat) close() {
     for ch in rt.tx_chans.values() {
       ch.close()
     }
+    for wch in rt.win_chans.values() {
+      wch.close()
+    }
     for uch in rt.udp_tx_chans.values() {
       uch.close()
     }
@@ -1215,6 +1435,7 @@ pub fn (h: HostNat) close() {
       u.close()
     }
     rt.tx_chans = {}
+    rt.win_chans = {}
     rt.udp_tx_chans = {}
     rt.conns = {}
     rt.udp_conns = {}

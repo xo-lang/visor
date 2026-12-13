@@ -85,7 +85,7 @@ test "nat policy allow/deny supports wildcard domains and CIDR ranges" {
 fn expect_send_rx(act: NatAction) -> Bytes {
   match act {
     SendRx(f) => f
-    DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) => "".bytes()
+    DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => "".bytes()
   }
 }
 
@@ -231,7 +231,7 @@ test "nat switch handles ARP, DHCP, ICMP echo, DNS, and TCP state machine" {
       expect(dip == ext_ip)
       expect(dp == 443)
     }
-    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) => expect(false)
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
   }
   match sw.on_tcp_connected(dial_fid) {
     Some(sa) => expect(sa[14 + 20 + 13] == 0x12) // SYN+ACK
@@ -267,8 +267,9 @@ test "nat RFC 7323 window scale, coalesced PSH batching, and HostNat 4 MiB strea
   var fid = 0
   match sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, syn.freeze()))[0] {
     TcpDial(id, _, _) => { fid = id }
-    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) => expect(false)
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
   }
+  var host_isn: UInt32 = 0
   match sw.on_tcp_connected(fid) {
     Some(sa) => {
       // SYN-ACK must negotiate 28-byte TCP header with MSS + WScale=7
@@ -276,11 +277,14 @@ test "nat RFC 7323 window scale, coalesced PSH batching, and HostNat 4 MiB strea
       expect((Int(sa[tcp_off + 12]) >> 4) * 4 == 28)
       expect(sa[tcp_off + 13] == 0x12)
       expect(sa[tcp_off + 25] == 3 && sa[tcp_off + 26] == 3 && sa[tcp_off + 27] == 7)
+      host_isn = be32(sa, tcp_off + 4)
     }
     None => expect(false)
   }
 
   // 4096-byte write splits into 1460 + 1460 + 1176 with PSH only on the final segment.
+  let avail0 = sw.tcp_send_avail(fid)
+  expect(avail0 == 65535)
   var payload_b = BytesBuilder.with_capacity(4096)
   for _ in 0..4096 { payload_b.write_byte(0x5a) }
   let segs = sw.on_tcp_data(fid, payload_b.freeze())
@@ -288,4 +292,46 @@ test "nat RFC 7323 window scale, coalesced PSH batching, and HostNat 4 MiB strea
   expect(segs[0][14 + 20 + 13] == 0x10) // ACK
   expect(segs[1][14 + 20 + 13] == 0x10) // ACK
   expect(segs[2][14 + 20 + 13] == 0x18) // PSH|ACK
+  expect(sw.tcp_send_avail(fid) == 65535 - 4096)
+
+  // 3 duplicate ACKs at host_isn + 1 must trigger Fast Retransmit of unacked segments!
+  var dup_ack = BytesBuilder.with_capacity(20)
+  dup_ack.write_be(41000, 2)
+  dup_ack.write_be(443, 2)
+  dup_ack.write_be(9001, 4)
+  dup_ack.write_be(Int(u32_wrap_add(host_isn, 1)), 4)
+  dup_ack.write_byte(0x50)
+  dup_ack.write_byte(0x10) // ACK
+  dup_ack.write_be(256, 2) // 256 << 8 = 65536 (opens window on first ACK, then dup-ACKs)
+  dup_ack.write_be(0, 4)
+  let ack_frame = make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, dup_ack.freeze())
+  let _ = sw.handle_tx(ack_frame) // window update (65535 -> 65536)
+  let _ = sw.handle_tx(ack_frame) // dup 1
+  let _ = sw.handle_tx(ack_frame) // dup 2
+  let rtx_acts = sw.handle_tx(ack_frame) // dup 3 -> Fast Retransmit!
+  expect(rtx_acts.len() == 3)
+  let rtx0 = expect_send_rx(rtx_acts[0])
+  expect(be32(rtx0, 14 + 20 + 4) == u32_wrap_add(host_isn, 1))
+
+  // RTO ticks: 3 ticks without ACK progress must retransmit the head unacked segment.
+  expect(sw.tick_rto().len() == 0)
+  expect(sw.tick_rto().len() == 0)
+  let rto_frames = sw.tick_rto()
+  expect(rto_frames.len() == 1)
+  expect(be32(rto_frames[0], 14 + 20 + 4) == u32_wrap_add(host_isn, 1))
+
+  // Cumulative ACK for all 4096 bytes clears unacked buffer and opens window (1024 << 8 = 262144).
+  var full_ack = BytesBuilder.with_capacity(20)
+  full_ack.write_be(41000, 2)
+  full_ack.write_be(443, 2)
+  full_ack.write_be(9001, 4)
+  full_ack.write_be(Int(u32_wrap_add(host_isn, 1 + 4096)), 4)
+  full_ack.write_byte(0x50)
+  full_ack.write_byte(0x10)
+  full_ack.write_be(1024, 2) // 1024 << 8 = 256 KiB
+  full_ack.write_be(0, 4)
+  let fa_acts = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, full_ack.freeze()))
+  expect(fa_acts.len() == 1)
+  expect(sw.tcp_send_avail(fid) == 262144)
+  expect(sw.tick_rto().len() == 0)
 }

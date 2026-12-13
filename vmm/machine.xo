@@ -1445,6 +1445,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   var manual_paused = false
   let start_ms = os.clock.now().unix_millis()
   var last_audio_ms = start_ms
+  var last_rto_ms = start_ms
   while !stopped.get() {
     var vsock_out_pkts: List[virtio.VsockPacket] = []
 
@@ -1875,6 +1876,14 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
           None => {}
         }
+      }
+    }
+
+    if has_net {
+      let now_ms_rto = os.clock.now().unix_millis()
+      if now_ms_rto - last_rto_ms >= 100 {
+        last_rto_ms = now_ms_rto
+        nat_router.tick_rto()
       }
     }
 
