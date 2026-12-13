@@ -562,3 +562,147 @@ test "virtio-net strips and prepends 12-byte virtio_net_hdr_v1 across TX and RX 
   expect(mem.read_u16(rx_buf + 10) == 1) // virtio_net_hdr_v1 num_buffers = 1
   expect(mem.read_bytes(rx_buf + 12, 14).to_str_lossy() == "ReplyEthFrame!")
 }
+
+struct FakeAudioState {
+  opened_rate: Int
+  opened_ch: Int
+  pcm_bytes: Int
+  closed: Bool
+}
+
+struct FakeAudioSink {
+  st: Mutex[FakeAudioState]
+}
+
+fn (a: FakeAudioSink) open(sample_rate: Int, channels: Int) -> Bool uses ffi {
+  a.st.with(fn(var s) {
+    s.opened_rate = sample_rate
+    s.opened_ch = channels
+    true
+  })
+}
+
+fn (a: FakeAudioSink) write_pcm(pcm: Bytes) -> Bool uses ffi {
+  a.st.with(fn(var s) {
+    s.pcm_bytes = s.pcm_bytes + pcm.len()
+    true
+  })
+}
+
+fn (a: FakeAudioSink) close() uses ffi {
+  a.st.with(fn(var s) { s.closed = true })
+}
+
+test "virtio-snd PCM control lifecycle and txq playback streaming" {
+  let mem = fake_mem_new(0x10000)
+  let sink = FakeAudioSink{
+    st: Mutex.new(FakeAudioState{opened_rate: 0, opened_ch: 0, pcm_bytes: 0, closed: false}),
+  }
+  var snd = virtio_snd_new(11)
+
+  // Config space @ 0x3000: jacks=0, streams=1, chmaps=1.
+  expect(snd.mmio_read(0x3000, 4) == 0)
+  expect(snd.mmio_read(0x3004, 4) == 1)
+  expect(snd.mmio_read(0x3008, 4) == 1)
+
+  // Configure controlq (0) and txq (2).
+  let c_desc: UInt64 = 0x1000
+  let c_avail: UInt64 = 0x1400
+  let c_used: UInt64 = 0x1800
+  let t_desc: UInt64 = 0x2000
+  let t_avail: UInt64 = 0x2400
+  let t_used: UInt64 = 0x2800
+  let req_buf: UInt64 = 0x3000
+  let rsp_buf: UInt64 = 0x3400
+
+  let _ = snd.mmio_write(0x16, 0, mem, sink)
+  let _ = snd.mmio_write(0x18, 16, mem, sink)
+  let _ = snd.mmio_write(0x20, c_desc, mem, sink)
+  let _ = snd.mmio_write(0x28, c_avail, mem, sink)
+  let _ = snd.mmio_write(0x30, c_used, mem, sink)
+  let _ = snd.mmio_write(0x1c, 1, mem, sink)
+
+  let _ = snd.mmio_write(0x16, 2, mem, sink)
+  let _ = snd.mmio_write(0x18, 16, mem, sink)
+  let _ = snd.mmio_write(0x20, t_desc, mem, sink)
+  let _ = snd.mmio_write(0x28, t_avail, mem, sink)
+  let _ = snd.mmio_write(0x30, t_used, mem, sink)
+  let _ = snd.mmio_write(0x1c, 1, mem, sink)
+
+  // 1. PCM_INFO query (16B req -> 36B resp).
+  let _ = mem.write_u32(req_buf, SND_R_PCM_INFO)
+  let _ = mem.write_u32(req_buf + 4, 0)
+  let _ = mem.write_u32(req_buf + 8, 1)
+  let _ = mem.write_u32(req_buf + 12, 32)
+  write_net_desc(mem, c_desc, 0, req_buf, 16, VRING_DESC_F_NEXT, 1)
+  write_net_desc(mem, c_desc, 1, rsp_buf, 64, VRING_DESC_F_WRITE, 0)
+  let _ = mem.write_u16(c_avail + 2, 1)
+  let _ = mem.write_u16(c_avail + 4, 0)
+  expect(snd.mmio_write(0x1000, 0, mem, sink))
+  expect(mem.read_u32(rsp_buf) == SND_S_OK)
+
+  // 2. SET_PARAMS (48 kHz, stereo S16).
+  let _ = mem.write_u32(req_buf, SND_R_PCM_SET_PARAMS)
+  let _ = mem.write_u32(req_buf + 4, 0)
+  let _ = mem.write_u32(req_buf + 8, 16384)
+  let _ = mem.write_u32(req_buf + 12, 4096)
+  let _ = mem.write_u32(req_buf + 16, 0)
+  let _ = mem.write_u32(req_buf + 20, UInt32(2) | (UInt32(SND_PCM_FMT_S16) << 8) | (UInt32(SND_PCM_RATE_48000) << 16))
+  write_net_desc(mem, c_desc, 2, req_buf, 24, VRING_DESC_F_NEXT, 3)
+  write_net_desc(mem, c_desc, 3, rsp_buf, 16, VRING_DESC_F_WRITE, 0)
+  let _ = mem.write_u16(c_avail + 6, 2)
+  let _ = mem.write_u16(c_avail + 2, 2)
+  expect(snd.mmio_write(0x1000, 0, mem, sink))
+  expect(mem.read_u32(rsp_buf) == SND_S_OK)
+
+  // 3. PREPARE + START.
+  let _ = mem.write_u32(req_buf, SND_R_PCM_PREPARE)
+  let _ = mem.write_u32(req_buf + 4, 0)
+  write_net_desc(mem, c_desc, 4, req_buf, 8, VRING_DESC_F_NEXT, 5)
+  write_net_desc(mem, c_desc, 5, rsp_buf, 16, VRING_DESC_F_WRITE, 0)
+  let _ = mem.write_u16(c_avail + 8, 4)
+  let _ = mem.write_u16(c_avail + 2, 3)
+  expect(snd.mmio_write(0x1000, 0, mem, sink))
+  expect(mem.read_u32(rsp_buf) == SND_S_OK)
+
+  let _ = mem.write_u32(req_buf, SND_R_PCM_START)
+  write_net_desc(mem, c_desc, 6, req_buf, 8, VRING_DESC_F_NEXT, 7)
+  write_net_desc(mem, c_desc, 7, rsp_buf, 16, VRING_DESC_F_WRITE, 0)
+  let _ = mem.write_u16(c_avail + 10, 6)
+  let _ = mem.write_u16(c_avail + 2, 4)
+  expect(snd.mmio_write(0x1000, 0, mem, sink))
+  expect(mem.read_u32(rsp_buf) == SND_S_OK)
+
+  // 4. Stream 256 bytes of S16LE PCM over txq (queue 2).
+  let tx_hdr: UInt64 = 0x4000
+  let tx_pcm: UInt64 = 0x4100
+  let tx_rsp: UInt64 = 0x4400
+  let _ = mem.write_u32(tx_hdr, 0) // stream_id = 0
+  let _ = mem.write_u32(tx_hdr + 4, 0)
+  write_net_desc(mem, t_desc, 0, tx_hdr, 8, VRING_DESC_F_NEXT, 1)
+  write_net_desc(mem, t_desc, 1, tx_pcm, 256, VRING_DESC_F_NEXT, 2)
+  write_net_desc(mem, t_desc, 2, tx_rsp, 8, VRING_DESC_F_WRITE, 0)
+  let _ = mem.write_u16(t_avail + 4, 0)
+  let _ = mem.write_u16(t_avail + 2, 1)
+  expect(snd.mmio_write(0x1000 + UInt64(2 * 4), 2, mem, sink))
+  expect(mem.read_u32(tx_rsp) == SND_S_OK)
+  expect(snd.tx_packets == 1)
+  expect(snd.tx_bytes_played == 256)
+
+  // 5. STOP + RELEASE closes audio sink.
+  let _ = mem.write_u32(req_buf, SND_R_PCM_RELEASE)
+  write_net_desc(mem, c_desc, 8, req_buf, 8, VRING_DESC_F_NEXT, 9)
+  write_net_desc(mem, c_desc, 9, rsp_buf, 16, VRING_DESC_F_WRITE, 0)
+  let _ = mem.write_u16(c_avail + 12, 8)
+  let _ = mem.write_u16(c_avail + 2, 5)
+  expect(snd.mmio_write(0x1000, 0, mem, sink))
+  expect(mem.read_u32(rsp_buf) == SND_S_OK)
+
+  let (rate, ch, played, closed) = sink.st.with_read(fn(s) {
+    (s.opened_rate, s.opened_ch, s.pcm_bytes, s.closed)
+  })
+  expect(rate == 48000)
+  expect(ch == 2)
+  expect(played == 256)
+  expect(closed)
+}

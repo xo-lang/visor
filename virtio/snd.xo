@@ -1,0 +1,309 @@
+// Modern VirtIO Sound device (Device ID 25, PCI 0x1059) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.14 (Sound Device).
+// Exposes 1 stereo S16LE playback stream (44.1 / 48 kHz) backed by an AudioSink
+// (macOS CoreAudio AudioQueue in live VMs, in-memory sink in unit tests).
+
+// VirtIO-SND control request codes.
+pub const SND_R_PCM_INFO: UInt32 = 0x0100
+pub const SND_R_PCM_SET_PARAMS: UInt32 = 0x0101
+pub const SND_R_PCM_PREPARE: UInt32 = 0x0102
+pub const SND_R_PCM_RELEASE: UInt32 = 0x0103
+pub const SND_R_PCM_START: UInt32 = 0x0104
+pub const SND_R_PCM_STOP: UInt32 = 0x0105
+pub const SND_R_CHMAP_INFO: UInt32 = 0x0200
+
+// VirtIO-SND response status codes.
+pub const SND_S_OK: UInt32 = 0x8000
+pub const SND_S_BAD_MSG: UInt32 = 0x8001
+pub const SND_S_NOT_SUPP: UInt32 = 0x8002
+pub const SND_S_IO_ERR: UInt32 = 0x8003
+
+// PCM stream constants (OASIS VirtIO 1.2 Section 5.14.6.6).
+pub const SND_D_OUTPUT: UInt8 = 0
+pub const SND_PCM_FMT_S16: UInt8 = 5
+pub const SND_PCM_RATE_44100: UInt8 = 6
+pub const SND_PCM_RATE_48000: UInt8 = 7
+
+// Channel map positions (FL=3, FR=4).
+const SND_CHMAP_FL: UInt8 = 3
+const SND_CHMAP_FR: UInt8 = 4
+
+pub interface AudioSink {
+  fn open(self, sample_rate: Int, channels: Int) -> Bool uses ffi
+  fn write_pcm(self, pcm: Bytes) -> Bool uses ffi
+  fn close(self) uses ffi
+}
+
+pub struct VirtioSnd {
+  pub pci_slot: Int
+  pub transport: VirtioTransport
+  pub config: Bytes
+  pub sample_rate: Int
+  pub channels: Int
+  pub prepared: Bool
+  pub running: Bool
+  pub tx_packets: Int
+  pub tx_bytes_played: Int
+}
+
+pub fn virtio_snd_new(pci_slot: Int) -> VirtioSnd {
+  // virtio_snd_config (12 bytes): jacks=0, streams=1, chmaps=1.
+  var cfg = BytesBuilder.with_capacity(12)
+  cfg.write_le(0, 4) // jacks
+  cfg.write_le(1, 4) // streams (stream 0 = stereo output)
+  cfg.write_le(1, 4) // chmaps
+  VirtioSnd{
+    pci_slot: pci_slot,
+    transport: transport_new(0, 4, 64), // 0=controlq, 1=eventq, 2=txq, 3=rxq
+    config: cfg.freeze(),
+    sample_rate: 48000,
+    channels: 2,
+    prepared: false,
+    running: false,
+    tx_packets: 0,
+    tx_bytes_played: 0,
+  }
+}
+
+fn snd_u32_le(b: Bytes, off: Int) -> UInt32 {
+  if off < 0 || off + 4 > b.len() { return 0 }
+  UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+}
+
+fn snd_rate_hz(code: UInt8) -> Int {
+  if code == SND_PCM_RATE_44100 { return 44100 }
+  if code == SND_PCM_RATE_48000 { return 48000 }
+  0
+}
+
+fn snd_write_resp(mem: GuestMem, writable: List[VringDesc], payload: Bytes) -> UInt32 uses ffi {
+  var pos = 0
+  for d in writable {
+    if pos >= payload.len() { break }
+    let cap = Int(d.len)
+    let rem = payload.len() - pos
+    let take = if rem < cap { rem } else { cap }
+    let _ = mem.write_bytes(d.addr, payload[pos..(pos + take)])
+    pos = pos + take
+  }
+  UInt32(pos)
+}
+
+fn snd_status_bytes(code: UInt32) -> Bytes {
+  var b = BytesBuilder.with_capacity(4)
+  b.write_le(Int(code), 4)
+  b.freeze()
+}
+
+fn (var s: VirtioSnd) handle_ctrl_cmd(req: Bytes, sink: AudioSink) -> Bytes uses ffi {
+  if req.len() < 4 { return snd_status_bytes(SND_S_BAD_MSG) }
+  let code = snd_u32_le(req, 0)
+
+  if code == SND_R_PCM_INFO {
+    // virtio_snd_query_info: hdr(4) + start_id(4) + count(4) + size(4)
+    if req.len() < 16 { return snd_status_bytes(SND_S_BAD_MSG) }
+    let start_id = snd_u32_le(req, 4)
+    let count = snd_u32_le(req, 8)
+    if start_id != 0 || count != 1 { return snd_status_bytes(SND_S_BAD_MSG) }
+    // Response: virtio_snd_hdr(4) + virtio_snd_pcm_info(32 bytes):
+    //   hdr.hda_fn_nid(4), features(4), formats(8), rates(8),
+    //   direction(1), channels_min(1), channels_max(1), padding(5)
+    let fmt_mask: UInt64 = UInt64(1) << UInt64(SND_PCM_FMT_S16)
+    let rate_mask: UInt64 = (UInt64(1) << UInt64(SND_PCM_RATE_44100)) | (UInt64(1) << UInt64(SND_PCM_RATE_48000))
+    var b = BytesBuilder.with_capacity(36)
+    b.write_le(Int(SND_S_OK), 4)
+    b.write_le(0, 4) // hda_fn_nid
+    b.write_le(0, 4) // features
+    b.write_le(Int(fmt_mask & 0xffffffff), 4)
+    b.write_le(Int((fmt_mask >> 32) & 0xffffffff), 4)
+    b.write_le(Int(rate_mask & 0xffffffff), 4)
+    b.write_le(Int((rate_mask >> 32) & 0xffffffff), 4)
+    b.write_byte(SND_D_OUTPUT)
+    b.write_byte(1) // channels_min
+    b.write_byte(2) // channels_max
+    for _ in 0..5 { b.write_byte(0) }
+    return b.freeze()
+  }
+
+  if code == SND_R_CHMAP_INFO {
+    if req.len() < 16 { return snd_status_bytes(SND_S_BAD_MSG) }
+    let start_id = snd_u32_le(req, 4)
+    let count = snd_u32_le(req, 8)
+    if start_id != 0 || count != 1 { return snd_status_bytes(SND_S_BAD_MSG) }
+    // Response: hdr(4) + virtio_snd_chmap_info (hda_fn_nid(4) + direction(1) + channels(1) + positions[18])
+    var b = BytesBuilder.with_capacity(28)
+    b.write_le(Int(SND_S_OK), 4)
+    b.write_le(0, 4) // hda_fn_nid
+    b.write_byte(SND_D_OUTPUT)
+    b.write_byte(2) // channels
+    b.write_byte(SND_CHMAP_FL)
+    b.write_byte(SND_CHMAP_FR)
+    for _ in 0..16 { b.write_byte(0) }
+    return b.freeze()
+  }
+
+  if code == SND_R_PCM_SET_PARAMS {
+    // virtio_snd_pcm_set_params (24 bytes):
+    //   code(4), stream_id(4), buffer_bytes(4), period_bytes(4),
+    //   features(4), channels(1), format(1), rate(1), padding(1)
+    if req.len() < 24 { return snd_status_bytes(SND_S_BAD_MSG) }
+    let stream_id = snd_u32_le(req, 4)
+    let ch = Int(req[20])
+    let fmt = req[21]
+    let rate = snd_rate_hz(req[22])
+    if stream_id != 0 || (ch != 1 && ch != 2) || fmt != SND_PCM_FMT_S16 || rate == 0 {
+      return snd_status_bytes(SND_S_NOT_SUPP)
+    }
+    s.channels = ch
+    s.sample_rate = rate
+    return snd_status_bytes(SND_S_OK)
+  }
+
+  if code == SND_R_PCM_PREPARE {
+    if req.len() < 8 || snd_u32_le(req, 4) != 0 { return snd_status_bytes(SND_S_BAD_MSG) }
+    if !sink.open(s.sample_rate, s.channels) {
+      return snd_status_bytes(SND_S_IO_ERR)
+    }
+    s.prepared = true
+    return snd_status_bytes(SND_S_OK)
+  }
+
+  if code == SND_R_PCM_START {
+    if req.len() < 8 || snd_u32_le(req, 4) != 0 { return snd_status_bytes(SND_S_BAD_MSG) }
+    if !s.prepared { return snd_status_bytes(SND_S_BAD_MSG) }
+    s.running = true
+    return snd_status_bytes(SND_S_OK)
+  }
+
+  if code == SND_R_PCM_STOP {
+    if req.len() < 8 || snd_u32_le(req, 4) != 0 { return snd_status_bytes(SND_S_BAD_MSG) }
+    s.running = false
+    return snd_status_bytes(SND_S_OK)
+  }
+
+  if code == SND_R_PCM_RELEASE {
+    if req.len() < 8 || snd_u32_le(req, 4) != 0 { return snd_status_bytes(SND_S_BAD_MSG) }
+    s.running = false
+    s.prepared = false
+    sink.close()
+    return snd_status_bytes(SND_S_OK)
+  }
+
+  snd_status_bytes(SND_S_NOT_SUPP)
+}
+
+fn (var s: VirtioSnd) process_ctrlq(mem: GuestMem, sink: AudioSink) -> Bool uses ffi {
+  var q = s.transport.queues[0]
+  var completed = false
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var req_b = BytesBuilder.new()
+        var writable: List[VringDesc] = []
+        var idx = head
+        var guard = 0
+        while guard < 64 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          if (d.flags & VRING_DESC_F_WRITE) != 0 {
+            writable.push(d)
+          } else if d.len > 0 {
+            req_b.write(mem.read_bytes(d.addr, Int(d.len)))
+          }
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+        let resp = s.handle_ctrl_cmd(req_b.freeze(), sink)
+        let written = snd_write_resp(mem, writable, resp)
+        q.push_used(mem, head, written)
+        completed = true
+      }
+    }
+  }
+
+  s.transport.queues[0] = q
+  if completed { s.transport.raise_irq() }
+  completed
+}
+
+fn (var s: VirtioSnd) process_txq(mem: GuestMem, sink: AudioSink) -> Bool uses ffi {
+  var q = s.transport.queues[2]
+  var completed = false
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var raw_b = BytesBuilder.new()
+        var writable: List[VringDesc] = []
+        var idx = head
+        var guard = 0
+        while guard < 64 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          if (d.flags & VRING_DESC_F_WRITE) != 0 {
+            writable.push(d)
+          } else if d.len > 0 {
+            raw_b.write(mem.read_bytes(d.addr, Int(d.len)))
+          }
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+        let raw = raw_b.freeze()
+        var status = SND_S_OK
+        if raw.len() < 8 {
+          status = SND_S_BAD_MSG
+        } else {
+          let stream_id = snd_u32_le(raw, 0)
+          if stream_id != 0 {
+            status = SND_S_BAD_MSG
+          } else if raw.len() > 8 {
+            let pcm = raw[8..raw.len()].clone()
+            if s.running {
+              let _ = sink.write_pcm(pcm)
+            }
+            s.tx_packets = s.tx_packets + 1
+            s.tx_bytes_played = s.tx_bytes_played + pcm.len()
+          }
+        }
+        // virtio_snd_pcm_status (8 bytes): status(4) + latency_bytes(4)
+        var sb = BytesBuilder.with_capacity(8)
+        sb.write_le(Int(status), 4)
+        sb.write_le(0, 4)
+        let written = snd_write_resp(mem, writable, sb.freeze())
+        q.push_used(mem, head, written)
+        completed = true
+      }
+    }
+  }
+
+  s.transport.queues[2] = q
+  if completed { s.transport.raise_irq() }
+  completed
+}
+
+pub fn (var s: VirtioSnd) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > s.config.len() { return 0 }
+    var res: UInt64 = 0
+    for i in 0..width {
+      res = res | (UInt64(s.config[off + i]) << UInt64(i * 8))
+    }
+    return res
+  }
+  s.transport.read_common_or_isr(bar_off)
+}
+
+pub fn (var s: VirtioSnd) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem, sink: AudioSink) -> Bool uses ffi {
+  match s.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 { return s.process_ctrlq(mem, sink) }
+      if qidx == 2 { return s.process_txq(mem, sink) }
+      false
+    }
+    None => false
+  }
+}

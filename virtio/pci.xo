@@ -8,6 +8,7 @@ pub const VIRTIO_ID_SCSI: Int = 8
 pub const VIRTIO_ID_GPU: Int = 16
 pub const VIRTIO_ID_INPUT: Int = 18
 pub const VIRTIO_ID_VSOCK: Int = 19
+pub const VIRTIO_ID_SND: Int = 25
 pub const VIRTIO_ID_FS: Int = 26
 
 pub const VIRTIO_F_VERSION_1: UInt64 = UInt64(1) << 32

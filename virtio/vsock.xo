@@ -224,7 +224,7 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               payload: "".bytes(),
             })
           } else if op == VSOCK_OP_REQUEST {
-            // Auto-accept guest connections to host listener ports.
+            // Auto-accept guest connections to host listener ports and notify host layer.
             v.enqueue_rx(VsockPacket{
               src_cid: VSOCK_CID_HOST,
               dst_cid: v.guest_cid,
@@ -233,6 +233,15 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               op: VSOCK_OP_RESPONSE,
               flags: 0,
               payload: "".bytes(),
+            })
+            v.tx_received.push(VsockPacket{
+              src_cid: src_cid,
+              dst_cid: dst_cid,
+              src_port: src_port,
+              dst_port: dst_port,
+              op: op,
+              flags: flags,
+              payload: payload,
             })
           } else {
             v.tx_received.push(VsockPacket{

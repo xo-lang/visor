@@ -414,3 +414,22 @@ pub fn (c: Vcpu) set_vtimer_mask(masked: Bool) -> () ! HvErr uses ffi {
 pub fn (c: Vcpu) redist_base() -> UInt64 uses ffi {
   raw.vhv_vcpu_get_redist_base(c.handle)
 }
+
+pub const MEM_PRESSURE_NORMAL: Int = 0
+pub const MEM_PRESSURE_WARN: Int = 1
+pub const MEM_PRESSURE_CRITICAL: Int = 2
+
+pub fn mem_pressure_init() uses ffi {
+  let _ = raw.vhv_mem_pressure_init()
+}
+
+pub fn mem_pressure_level() -> Int uses ffi {
+  Int(raw.vhv_mem_pressure_level())
+}
+
+pub fn apfs_clonefile(src: Str, dst: Str) -> () ! HvErr uses ffi {
+  if raw.vhv_apfs_clonefile(src, dst) != 0 {
+    return Err(last_err("clonefile failed"))
+  }
+  Ok(())
+}

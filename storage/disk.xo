@@ -1,0 +1,27 @@
+// Sparse & APFS copy-on-write disk helpers in pure Xo (thin clonefile C shim in hv/).
+use github.com/xo-lang/visor/hv
+
+pub enum CloneMethod {
+  ApfsClonefile
+  CopyFallback
+}
+
+pub fn (m: CloneMethod) label() -> Str {
+  match m {
+    ApfsClonefile => "APFS clonefile CoW"
+    CopyFallback => "byte copy fallback"
+  }
+}
+
+// Clones a disk image using macOS APFS `clonefile(2)` (instant, zero extra blocks),
+// falling back to a standard file copy across non-APFS or cross-volume destinations.
+pub fn clone_disk_cow(fs: Fs, src: Str, dst: Str) -> CloneMethod ! SnapshotErr uses (ffi, fs) {
+  match hv.apfs_clonefile(src, dst) {
+    Ok(_) => Ok(CloneMethod.ApfsClonefile)
+    Err(_) => {
+      let data = fs.read(src).map_err(fn(e) { SnapshotErr.Io(msg: "read ${src}: ${e.display()}") })?
+      fs.write(dst, data).map_err(fn(e) { SnapshotErr.Io(msg: "write ${dst}: ${e.display()}") })?
+      Ok(CloneMethod.CopyFallback)
+    }
+  }
+}

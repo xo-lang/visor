@@ -1,9 +1,14 @@
 #import "visor_ui.h"
 
+#import <AudioToolbox/AudioToolbox.h>
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+
+static void push_ev(vui_event e);
 
 @interface VisorWindowDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) BOOL closed;
@@ -13,6 +18,40 @@
 - (void)windowWillClose:(NSNotification *)notification {
   (void)notification;
   self.closed = YES;
+}
+
+- (void)windowDidResize:(NSNotification *)notification {
+  NSWindow *win = notification.object;
+  if (!win || !win.contentView) return;
+  NSRect backing = [win.contentView convertRectToBacking:win.contentView.bounds];
+  int32_t w = (int32_t)backing.size.width;
+  int32_t h = (int32_t)backing.size.height;
+  CGFloat scale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 1.0;
+  int32_t dpi = (int32_t)(scale * 96.0);
+  if (w >= 64 && h >= 64) {
+    vui_event e = {4, dpi, 0, w, h};
+    push_ev(e);
+  }
+}
+
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+  (void)notification;
+  vui_event e = {5, 0, 0, 0, 0};
+  push_ev(e);
+}
+
+- (void)windowDidDeminiaturize:(NSNotification *)notification {
+  (void)notification;
+  vui_event e = {5, 0, 1, 0, 0};
+  push_ev(e);
+}
+
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+  NSWindow *win = notification.object;
+  if (!win) return;
+  int32_t visible = ((win.occlusionState & NSWindowOcclusionStateVisible) != 0 && !win.miniaturized) ? 1 : 0;
+  vui_event e = {5, 0, visible, 0, 0};
+  push_ev(e);
 }
 @end
 
@@ -196,7 +235,174 @@ int64_t vui_poll(void) {
   return (g_delegate && g_delegate.closed) ? 0 : 1;
 }
 
+static char *g_clip_buf = NULL;
+static int64_t g_clip_cap = 0;
+
+int64_t vui_clipboard_change_count(void) {
+  @autoreleasepool {
+    return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+  }
+}
+
+vui_bytes vui_get_clipboard(void) {
+  vui_bytes out = {NULL, 0};
+  @autoreleasepool {
+    NSString *str = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+    if (!str) return out;
+    NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data || data.length == 0) return out;
+    int64_t n = (int64_t)data.length;
+    if (n > 4 * 1024 * 1024) n = 4 * 1024 * 1024;
+    if (n > g_clip_cap) {
+      char *nb = (char *)realloc(g_clip_buf, (size_t)n);
+      if (!nb) return out;
+      g_clip_buf = nb;
+      g_clip_cap = n;
+    }
+    memcpy(g_clip_buf, data.bytes, (size_t)n);
+    out.p = g_clip_buf;
+    out.n = n;
+    return out;
+  }
+}
+
+int64_t vui_set_clipboard(const unsigned char *s, int64_t n) {
+  if (!s || n < 0) return -1;
+  @autoreleasepool {
+    NSString *str = [[NSString alloc] initWithBytes:s length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+    if (!str) return -1;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:str forType:NSPasteboardTypeString];
+    return (int64_t)[pb changeCount];
+  }
+}
+
+int64_t vui_open_url(const char *url) {
+  if (!url) return -1;
+  @autoreleasepool {
+    NSString *s = [NSString stringWithUTF8String:url];
+    if (!s) return -1;
+    NSURL *u = [NSURL URLWithString:s];
+    if (!u) return -1;
+    BOOL ok = [[NSWorkspace sharedWorkspace] openURL:u];
+    return ok ? 0 : -1;
+  }
+}
+
+#define VUI_AQ_BUFS 8
+#define VUI_AQ_BUF_BYTES 16384
+
+static pthread_mutex_t g_aq_mu = PTHREAD_MUTEX_INITIALIZER;
+static AudioQueueRef g_aq = NULL;
+static AudioQueueBufferRef g_aq_all[VUI_AQ_BUFS];
+static AudioQueueBufferRef g_aq_free[VUI_AQ_BUFS];
+static int g_aq_free_cnt = 0;
+
+static void vui_audio_cb(void *user_data, AudioQueueRef aq, AudioQueueBufferRef buf) {
+  (void)user_data;
+  (void)aq;
+  pthread_mutex_lock(&g_aq_mu);
+  if (g_aq && g_aq_free_cnt < VUI_AQ_BUFS) {
+    g_aq_free[g_aq_free_cnt++] = buf;
+  }
+  pthread_mutex_unlock(&g_aq_mu);
+}
+
+void vui_audio_close(void) {
+  AudioQueueRef aq = NULL;
+  pthread_mutex_lock(&g_aq_mu);
+  aq = g_aq;
+  g_aq = NULL;
+  g_aq_free_cnt = 0;
+  memset(g_aq_all, 0, sizeof(g_aq_all));
+  memset(g_aq_free, 0, sizeof(g_aq_free));
+  pthread_mutex_unlock(&g_aq_mu);
+  if (aq) {
+    AudioQueueStop(aq, true);
+    AudioQueueDispose(aq, true);
+  }
+}
+
+int64_t vui_audio_open(int64_t sample_rate, int64_t channels) {
+  if (sample_rate < 8000 || sample_rate > 192000 || (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  vui_audio_close();
+
+  AudioStreamBasicDescription fmt;
+  memset(&fmt, 0, sizeof(fmt));
+  fmt.mSampleRate = (Float64)sample_rate;
+  fmt.mFormatID = kAudioFormatLinearPCM;
+  fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+  fmt.mBitsPerChannel = 16;
+  fmt.mChannelsPerFrame = (UInt32)channels;
+  fmt.mFramesPerPacket = 1;
+  fmt.mBytesPerFrame = (UInt32)(channels * 2);
+  fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+
+  AudioQueueRef aq = NULL;
+  OSStatus st = AudioQueueNewOutput(&fmt, vui_audio_cb, NULL, NULL, NULL, 0, &aq);
+  if (st != noErr || !aq) return -1;
+
+  pthread_mutex_lock(&g_aq_mu);
+  g_aq = aq;
+  g_aq_free_cnt = 0;
+  for (int i = 0; i < VUI_AQ_BUFS; i++) {
+    AudioQueueBufferRef buf = NULL;
+    if (AudioQueueAllocateBuffer(aq, VUI_AQ_BUF_BYTES, &buf) != noErr || !buf) {
+      pthread_mutex_unlock(&g_aq_mu);
+      vui_audio_close();
+      return -1;
+    }
+    g_aq_all[i] = buf;
+    g_aq_free[g_aq_free_cnt++] = buf;
+  }
+  pthread_mutex_unlock(&g_aq_mu);
+
+  if (AudioQueueStart(aq, NULL) != noErr) {
+    vui_audio_close();
+    return -1;
+  }
+  return 0;
+}
+
+int64_t vui_audio_write(const unsigned char *pcm, int64_t n) {
+  if (!pcm || n <= 0) return 0;
+  int64_t off = 0;
+  while (off < n) {
+    AudioQueueRef aq = NULL;
+    AudioQueueBufferRef buf = NULL;
+    pthread_mutex_lock(&g_aq_mu);
+    aq = g_aq;
+    if (aq && g_aq_free_cnt > 0) {
+      buf = g_aq_free[--g_aq_free_cnt];
+    }
+    pthread_mutex_unlock(&g_aq_mu);
+    if (!aq) return -1;
+    if (!buf) {
+      // Non-blocking drop when CoreAudio output queue is saturated so vCPU never stalls.
+      return 0;
+    }
+    int64_t take = n - off;
+    if (take > VUI_AQ_BUF_BYTES) take = VUI_AQ_BUF_BYTES;
+    memcpy(buf->mAudioData, pcm + off, (size_t)take);
+    buf->mAudioDataByteSize = (UInt32)take;
+    if (AudioQueueEnqueueBuffer(aq, buf, 0, NULL) != noErr) {
+      pthread_mutex_lock(&g_aq_mu);
+      if (g_aq == aq && g_aq_free_cnt < VUI_AQ_BUFS) {
+        g_aq_free[g_aq_free_cnt++] = buf;
+      }
+      pthread_mutex_unlock(&g_aq_mu);
+      return -1;
+    }
+    off += take;
+  }
+  return 0;
+}
+
 void vui_close(void) {
+  vui_audio_close();
   @autoreleasepool {
     if (g_window) {
       [g_window close];
@@ -209,5 +415,10 @@ void vui_close(void) {
     g_device = nil;
     g_tex_w = 0;
     g_tex_h = 0;
+    if (g_clip_buf) {
+      free(g_clip_buf);
+      g_clip_buf = NULL;
+      g_clip_cap = 0;
+    }
   }
 }

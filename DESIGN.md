@@ -105,14 +105,14 @@ Making macOS stay snappy while Windows is available on demand is a primary goal:
 - [x] `virtio-gpu` 2D + `ui/` Objective-C `NSWindow` + Metal `CAMetalLayer` dirty-rect scanout + PNG screenshot export.
 - [ ] **Exit criterion:** Boot an unmodified Windows 11 ARM64 ISO, pass TPM 2.0 & Secure Boot checks, load `viogpudo`, and verify a responsive HiDPI 2D desktop.
 
-### Stage 3: Daily-Driver Polish, Memory Efficiency & Shared Xo Guest Agent *(in progress)*
+### Stage 3: Daily-Driver Polish, Memory Efficiency & Shared Xo Guest Agent *(core VMM + host integration built; Windows ISO verification pending)*
 - [x] `virtio-net` + pure-Xo Sans-I/O user-space NAT (`net/nat.xo`, ARP/DHCP/ICMP/DNS/UDP/TCP, `--net-allow`/`--net-deny`, ADR 0006; `VirtioNetDxe` attach verified).
 - [x] `virtio-fs` capability-confined Mac shared folders (`--share`, EDK2 read verified).
-- [x] `virtio-balloon` (`madvise` 16 KiB reclamation) + `virtio-input` + `virtio-vsock` + dual-target `visor-agent.exe` scaffold.
-- [x] Zero-CPU idle auto-freeze (`--idle-freeze-ms`) and sparse RAM + vCPU + `hv_gic_state_*` snapshot engine (`storage/snapshot.xo`, live `snapshot-probe` verified).
-- [ ] Audio output/mic (USB Audio or WASAPI-over-`vsock`).
-- [ ] Host ↔ guest desktop UX over `virtio-vsock` + `visor-agent.exe`: clipboard sync, dynamic Retina DPI resize, URL open, drag-and-drop, and `visor exec`.
-- [ ] User-facing CLI `visor snapshot save|restore` + macOS memory-pressure listener + APFS `clonefile` disk snapshots.
+- [x] `virtio-balloon` (`madvise` 16 KiB reclamation) + macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` auto-ballooning (`vmm/balloon_policy.xo`) + `virtio-input` + `virtio-vsock`.
+- [x] Zero-CPU idle & hidden-window auto-freeze (`--idle-freeze-ms` + AppKit occlusion/miniaturize events), sparse RAM + vCPU + `hv_gic_state_*` snapshots (`--save-snapshot`/`--restore-snapshot`, `snapshot-probe`), and instant APFS `clonefile` CoW disk cloning (`visor clone-disk`).
+- [x] Modern `virtio-snd` audio output (PCI `00:0B.0`, `virtio/snd.xo`) + thin CoreAudio `AudioQueue` shim (ADR 0007, `--audio`/`--no-audio`).
+- [x] Host ↔ guest desktop integration over `virtio-vsock` (`guest/proto`, `vmm/agent_host.xo`, `guest/agent` `windows/arm64`): split-frame stream reassembly, bidirectional macOS `NSPasteboard` clipboard sync with echo suppression, HiDPI AppKit resize -> `VirtioGpu` `EVENT_DISPLAY` + `ResizeDisplay`, safe `http(s)` `OpenUrl`, and `ExecReq`/`ExecResp` (`os.proc.run`).
+- [ ] Windows-side native desktop hooks in `visor-agent.exe` (`OpenClipboard`/`SetDisplayConfig`/AF_VSOCK WinSock transport) + live Windows 11 ARM64 ISO end-to-end desktop test.
 - **Exit criterion:** Daily-driver Windows 11 desktop with snappy 60/120 Hz UI, automatic RAM reclamation, 0% idle CPU when hidden, and seamless Mac integration.
 
 ---

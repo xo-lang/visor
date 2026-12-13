@@ -1,13 +1,16 @@
 #include "visor_hv.h"
 
 #include <Hypervisor/Hypervisor.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <os/object.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/clonefile.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1155,4 +1158,48 @@ uint64_t vhv_vcpu_get_redist_base(int64_t handle) {
     return 0;
   }
   return val;
+}
+
+static _Atomic int64_t g_mem_pressure = 0;
+static dispatch_source_t g_mem_pressure_src = NULL;
+
+int64_t vhv_mem_pressure_init(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    unsigned long mask = DISPATCH_MEMORYPRESSURE_NORMAL |
+                         DISPATCH_MEMORYPRESSURE_WARN |
+                         DISPATCH_MEMORYPRESSURE_CRITICAL;
+    g_mem_pressure_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, mask, q);
+    if (g_mem_pressure_src) {
+      dispatch_source_set_event_handler(g_mem_pressure_src, ^{
+        unsigned long data = dispatch_source_get_data(g_mem_pressure_src);
+        int64_t lvl = 0;
+        if (data & DISPATCH_MEMORYPRESSURE_CRITICAL) {
+          lvl = 2;
+        } else if (data & DISPATCH_MEMORYPRESSURE_WARN) {
+          lvl = 1;
+        }
+        atomic_store_explicit(&g_mem_pressure, lvl, memory_order_relaxed);
+      });
+      dispatch_resume(g_mem_pressure_src);
+    }
+  });
+  return g_mem_pressure_src ? 0 : -1;
+}
+
+int64_t vhv_mem_pressure_level(void) {
+  return atomic_load_explicit(&g_mem_pressure, memory_order_relaxed);
+}
+
+int64_t vhv_apfs_clonefile(const char *src, const char *dst) {
+  if (!src || !dst) {
+    set_errno_err("clonefile", EINVAL);
+    return -1;
+  }
+  if (clonefile(src, dst, 0) != 0) {
+    set_errno_err("clonefile", errno);
+    return -1;
+  }
+  return 0;
 }

@@ -407,6 +407,15 @@ fn main(os: Os) ! {
       os.stdio.println("created sparse disk ${path} (${gb} GiB)")
       return Ok(())
     }
+    "clone-disk" => {
+      if args.len() < 3 {
+        os.stdio.eprintln("usage: visor clone-disk SRC DST")
+        os.proc.exit(2)
+      }
+      let method = storage.clone_disk_cow(os.fs, args[1], args[2])?
+      os.stdio.println("cloned ${args[1]} -> ${args[2]} (${method.label()})")
+      return Ok(())
+    }
     "fdt" => {
       let dtb = board.build_virt_fdt(board.default_board_config(512))
       os.stdio.write(dtb)?
@@ -436,6 +445,12 @@ fn main(os: Os) ! {
       var net_allow: List[Str] = []
       var net_deny: List[Str] = []
       var idle_freeze_ms = 0
+      var balloon_auto = true
+      var balloon_target_mb = 0
+      var enable_audio = false
+      var disable_audio = false
+      var save_snapshot = ""
+      var restore_snapshot = ""
       var i = 1
       while i < args.len() {
         let a = args[i]
@@ -510,6 +525,26 @@ fn main(os: Os) ! {
         } else if a == "--idle-freeze-ms" && i + 1 < args.len() {
           idle_freeze_ms = parse_int_or(args[i + 1], 0)
           i = i + 2
+        } else if a == "--no-balloon-auto" {
+          balloon_auto = false
+          i = i + 1
+        } else if a == "--balloon-target-mb" && i + 1 < args.len() {
+          balloon_target_mb = parse_int_or(args[i + 1], 0)
+          i = i + 2
+        } else if a == "--audio" {
+          enable_audio = true
+          disable_audio = false
+          i = i + 1
+        } else if a == "--no-audio" {
+          enable_audio = false
+          disable_audio = true
+          i = i + 1
+        } else if a == "--save-snapshot" && i + 1 < args.len() {
+          save_snapshot = args[i + 1]
+          i = i + 2
+        } else if a == "--restore-snapshot" && i + 1 < args.len() {
+          restore_snapshot = args[i + 1]
+          i = i + 2
         } else if a == "--trace-mmio" {
           trace_mmio = true
           i = i + 1
@@ -545,12 +580,17 @@ fn main(os: Os) ! {
         net_allow: net_allow,
         net_deny: net_deny,
         idle_freeze_ms: idle_freeze_ms,
+        balloon_auto: balloon_auto,
+        balloon_target_mb: balloon_target_mb,
+        enable_audio: enable_audio || (gui && !disable_audio),
+        save_snapshot_dir: save_snapshot,
+        restore_snapshot_dir: restore_snapshot,
       }
       vmm.boot_uefi(os, cfg)?
       return Ok(())
     }
     _ => {
-      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--gpu] [--gui] [--screenshot PATH]>")
+      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | clone-disk SRC DST | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--balloon-target-mb N] [--audio|--no-audio] [--save-snapshot DIR] [--restore-snapshot DIR] [--gpu] [--gui] [--screenshot PATH]>")
       return Ok(())
     }
   }

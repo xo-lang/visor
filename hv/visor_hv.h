@@ -134,4 +134,11 @@ int64_t vhv_vcpu_set_sys_reg(int64_t handle, uint32_t sys_reg, uint64_t val);
 int64_t vhv_vcpu_set_vtimer_mask(int64_t handle, int64_t masked);
 uint64_t vhv_vcpu_get_redist_base(int64_t handle);
 
+// macOS host memory-pressure listener (0 = normal, 1 = warn, 2 = critical).
+int64_t vhv_mem_pressure_init(void);
+int64_t vhv_mem_pressure_level(void);
+
+// Instant APFS copy-on-write file clone (returns 0 on success, -1 on error/non-APFS).
+int64_t vhv_apfs_clonefile(const char *src, const char *dst);
+
 #endif

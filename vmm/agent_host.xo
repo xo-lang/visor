@@ -1,0 +1,146 @@
+// Host-side desktop integration session over VirtIO-VSOCK (port 5500).
+// Bridges guest `visor-agent.exe` frames (guest/proto) with macOS AppKit clipboard,
+// dynamic Retina resize, NSWorkspace URL opening, and host-initiated exec/ping.
+use github.com/xo-lang/visor/guest/proto
+use github.com/xo-lang/visor/virtio
+
+pub enum HostAction {
+  SetHostClipboard(text: Str)
+  OpenHostUrl(url: Str)
+  GuestPong(seq: Int)
+  GuestExecResp(id: Int, exit_code: Int, stdout: Str, stderr: Str)
+}
+
+pub struct AgentHost {
+  pub connected: Bool
+  pub guest_port: UInt32
+  pub host_port: UInt32
+  pub last_clip_text: Str
+  pub last_clip_change_count: Int
+  pub frames_rx: Int
+  pub frames_tx: Int
+  stream: proto.FrameStream
+}
+
+pub fn agent_host_new() -> AgentHost {
+  AgentHost{
+    connected: false,
+    guest_port: 0,
+    host_port: UInt32(proto.AGENT_VSOCK_PORT),
+    last_clip_text: "",
+    last_clip_change_count: -1,
+    frames_rx: 0,
+    frames_tx: 0,
+    stream: proto.frame_stream_new(),
+  }
+}
+
+pub fn (var h: AgentHost) process_vsock_tx(pkts: List[virtio.VsockPacket]) -> List[HostAction] {
+  var actions: List[HostAction] = []
+  let agent_port = UInt32(proto.AGENT_VSOCK_PORT)
+  for pkt in pkts {
+    if pkt.op == virtio.VSOCK_OP_REQUEST && pkt.dst_port == agent_port {
+      h.connected = true
+      h.guest_port = pkt.src_port
+      h.host_port = pkt.dst_port
+      h.stream = proto.frame_stream_new()
+    } else if pkt.op == virtio.VSOCK_OP_RESPONSE && pkt.src_port == agent_port {
+      h.connected = true
+      h.guest_port = pkt.src_port
+      h.host_port = pkt.dst_port
+      h.stream = proto.frame_stream_new()
+    } else if pkt.op == virtio.VSOCK_OP_RST || pkt.op == virtio.VSOCK_OP_SHUTDOWN {
+      if pkt.src_port == h.guest_port {
+        h.connected = false
+      }
+    } else if pkt.op == virtio.VSOCK_OP_RW {
+      if !h.connected && (pkt.dst_port == agent_port || pkt.src_port == agent_port) {
+        h.connected = true
+        h.guest_port = pkt.src_port
+        h.host_port = pkt.dst_port
+      }
+      if h.connected && pkt.src_port == h.guest_port {
+        let msgs = h.stream.push(pkt.payload)
+        for m in msgs {
+          h.frames_rx = h.frames_rx + 1
+          match m {
+            proto.AgentMsg.SetClipboard(text) => {
+              if text != h.last_clip_text {
+                h.last_clip_text = text
+                actions.push(HostAction.SetHostClipboard(text: text))
+              }
+            }
+            proto.AgentMsg.OpenUrl(url) => {
+              if proto.is_safe_open_url(url) {
+                actions.push(HostAction.OpenHostUrl(url: url))
+              }
+            }
+            proto.AgentMsg.Pong(seq) => {
+              actions.push(HostAction.GuestPong(seq: seq))
+            }
+            proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr) => {
+              actions.push(HostAction.GuestExecResp(
+                id: id,
+                exit_code: exit_code,
+                stdout: stdout,
+                stderr: stderr,
+              ))
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+  }
+  actions
+}
+
+pub fn (var h: AgentHost) make_send_pkt(msg: proto.AgentMsg) -> virtio.VsockPacket? {
+  if !h.connected { return None }
+  h.frames_tx = h.frames_tx + 1
+  Some(virtio.VsockPacket{
+    src_cid: virtio.VSOCK_CID_HOST,
+    dst_cid: virtio.VSOCK_CID_GUEST,
+    src_port: h.host_port,
+    dst_port: h.guest_port,
+    op: virtio.VSOCK_OP_RW,
+    flags: 0,
+    payload: proto.encode_frame(msg),
+  })
+}
+
+pub fn (var h: AgentHost) make_resize_pkt(width: Int, height: Int, dpi: Int) -> virtio.VsockPacket? {
+  h.make_send_pkt(proto.AgentMsg.ResizeDisplay(width: width, height: height, dpi: dpi))
+}
+
+pub fn (var h: AgentHost) make_clipboard_pkt(change_count: Int, text: Str) -> virtio.VsockPacket? {
+  if change_count == h.last_clip_change_count { return None }
+  h.last_clip_change_count = change_count
+  if text == "" || text == h.last_clip_text { return None }
+  h.last_clip_text = text
+  h.make_send_pkt(proto.AgentMsg.SetClipboard(text: text))
+}
+
+pub fn (var h: AgentHost) send_msg(var vsock: virtio.VirtioVsock, msg: proto.AgentMsg) -> Bool {
+  match h.make_send_pkt(msg) {
+    Some(pkt) => {
+      vsock.enqueue_rx(pkt)
+      true
+    }
+    None => false
+  }
+}
+
+pub fn (var h: AgentHost) send_resize(var vsock: virtio.VirtioVsock, width: Int, height: Int, dpi: Int) -> Bool {
+  h.send_msg(vsock, proto.AgentMsg.ResizeDisplay(width: width, height: height, dpi: dpi))
+}
+
+pub fn (var h: AgentHost) push_host_clipboard(var vsock: virtio.VirtioVsock, change_count: Int, text: Str) -> Bool {
+  match h.make_clipboard_pkt(change_count, text) {
+    Some(pkt) => {
+      vsock.enqueue_rx(pkt)
+      true
+    }
+    None => false
+  }
+}

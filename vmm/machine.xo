@@ -5,6 +5,7 @@ use std/image
 use std/png
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/storage
 use github.com/xo-lang/visor/tpm
 use github.com/xo-lang/visor/ui
 use github.com/xo-lang/visor/virtio
@@ -114,6 +115,29 @@ pub struct UefiConfig {
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
   pub idle_freeze_ms: Int = 0
+  pub balloon_auto: Bool = true
+  pub balloon_target_mb: Int = 0
+  pub enable_audio: Bool = false
+  pub save_snapshot_dir: Str = ""
+  pub restore_snapshot_dir: Str = ""
+}
+
+struct HvAudioSink {
+  enabled: Bool
+}
+
+fn (s: HvAudioSink) open(sample_rate: Int, channels: Int) -> Bool uses ffi {
+  if !s.enabled { return true }
+  ui.audio_open(sample_rate, channels)
+}
+
+fn (s: HvAudioSink) write_pcm(pcm: Bytes) -> Bool uses ffi {
+  if !s.enabled { return true }
+  ui.audio_write(pcm)
+}
+
+fn (s: HvAudioSink) close() uses ffi {
+  if s.enabled { ui.audio_close() }
 }
 
 pub enum VmErr {
@@ -173,6 +197,8 @@ struct MachineBus {
   fs_irq_high: Bool
   net_dev: virtio.VirtioNet
   net_irq_high: Bool
+  snd_dev: virtio.VirtioSnd
+  snd_irq_high: Bool
   xhci: usb.XhciController
   xhci_irq_high: Bool
   online_mask: UInt64
@@ -201,6 +227,8 @@ struct MachineDeps {
   fs_backend: virtio.FsBackend
   has_net: Bool
   nat: vnet.HostNat
+  has_snd: Bool
+  audio_sink: HvAudioSink
 }
 
 struct StepOutcome {
@@ -282,6 +310,63 @@ fn wake_vcpus(
       os.stdio.eprintln("visor: woke from idle freeze (${reason})")
     }
   }
+}
+
+fn freeze_vcpus(
+  frozen: Atomic[Bool],
+  wake_chs: List[Chan[()]],
+  cpus: List[hv.Vcpu],
+  trace_mmio: Bool,
+  reason: Str,
+  os: Os,
+) -> Bool uses (ffi, sync, stdio) {
+  if frozen.get() { return false }
+  for wch in wake_chs {
+    var drained = false
+    while !drained {
+      match wch.try_recv() {
+        Some(_) => {}
+        None => { drained = true }
+      }
+    }
+  }
+  frozen.set(true)
+  for c in cpus { c.exit_now().ignore_err("freeze") }
+  if trace_mmio {
+    os.stdio.eprintln("visor: entered zero-cpu idle freeze (${reason})")
+  }
+  true
+}
+
+fn pump_vsock_host(
+  bus_mu: Mutex[MachineBus],
+  deps: MachineDeps,
+  out_pkts: List[virtio.VsockPacket],
+) -> List[virtio.VsockPacket] uses (ffi, sync) {
+  bus_mu.with(fn(var st) {
+    let tx = st.vsock.drain_tx()
+    if out_pkts.len() > 0 {
+      for pkt in out_pkts { st.vsock.enqueue_rx(pkt) }
+      let _ = st.vsock.flush_rx(deps.gmem)
+      let vlvl = st.vsock.transport.irq_level()
+      if vlvl != st.vsock_irq_high {
+        st.vsock_irq_high = vlvl
+        hv.gic_set_spi(board.pcie_slot_irq(st.vsock.pci_slot), vlvl).ignore_err("vsock irq")
+      }
+    }
+    tx
+  })
+}
+
+fn apply_balloon_target(bus_mu: Mutex[MachineBus], target_pages: UInt32) uses (ffi, sync) {
+  bus_mu.with(fn(var st) {
+    st.balloon.set_target_pages(target_pages)
+    let blvl = st.balloon.transport.irq_level()
+    if blvl != st.balloon_irq_high {
+      st.balloon_irq_high = blvl
+      hv.gic_set_spi(board.pcie_slot_irq(st.balloon.pci_slot), blvl).ignore_err("balloon irq")
+    }
+  })
 }
 
 fn read_guest_insn(pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt32? uses ffi {
@@ -445,6 +530,13 @@ fn process_mmio_write(
             st.net_irq_high = lvl
             hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), lvl).ignore_err("net irq")
           }
+        } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
+          let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
+          let lvl = st.snd_dev.transport.irq_level()
+          if lvl != st.snd_irq_high {
+            st.snd_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.snd_dev.pci_slot), lvl).ignore_err("snd irq")
+          }
         } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
           st.xhci.mmio_write(hit.offset, size, wval, deps.gmem)
           let lvl = st.xhci.irq_level()
@@ -586,6 +678,15 @@ fn process_mmio_read(
           if lvl != st.net_irq_high {
             st.net_irq_high = lvl
             hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), lvl).ignore_err("net irq")
+          }
+          return rval
+        }
+        if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
+          let rval = st.snd_dev.mmio_read(hit.offset, size)
+          let lvl = st.snd_dev.transport.irq_level()
+          if lvl != st.snd_irq_high {
+            st.snd_irq_high = lvl
+            hv.gic_set_spi(board.pcie_slot_irq(st.snd_dev.pci_slot), lvl).ignore_err("snd irq")
           }
           return rval
         }
@@ -937,6 +1038,15 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) at PCI 00:0A.0")
   }
 
+  let has_snd = ucfg.enable_audio
+  let snd_dev = virtio.virtio_snd_new(11)
+  let audio_sink = HvAudioSink{enabled: has_snd}
+  defer { if has_snd { ui.audio_close() } }
+  if has_snd {
+    pcie.add_virtio_pci(11, virtio.VIRTIO_ID_SND, 0x040100)
+    os.stdio.eprintln("visor: attached virtio-snd CoreAudio output at PCI 00:0B.0")
+  }
+
   var cpus: List[hv.Vcpu] = []
   defer { destroy_cpus(cpus) }
   var start_chs: List[Chan[(UInt64, UInt64)]] = []
@@ -950,6 +1060,18 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   cpus[0].set_reg(hv.REG_CPSR, hv.CPSR_EL1H).map_err(fn(e) { VmErr.Hv(err: e) })?
   cpus[0].set_reg(hv.REG_PC, bcfg.flash0_base).map_err(fn(e) { VmErr.Hv(err: e) })?
   cpus[0].set_reg(hv.REG_X0, bcfg.ram_base).map_err(fn(e) { VmErr.Hv(err: e) })?
+
+  var restored_online: List[Bool] = []
+  for _ in 0..ncpus { restored_online.push(false) }
+  if ucfg.restore_snapshot_dir != "" {
+    let rst = storage.restore_vm_snapshot(os.fs, ucfg.restore_snapshot_dir, ram, cpus).map_err(fn(e) { VmErr.Io(msg: "restore snapshot: ${e.display()}") })?
+    for idx in 1..ncpus {
+      if cpus[idx].get_reg(hv.REG_PC) != 0 {
+        restored_online[idx] = true
+      }
+    }
+    os.stdio.eprintln("visor: restored VM snapshot from ${ucfg.restore_snapshot_dir} (pages=${rst.saved_pages}/${rst.total_pages}, gic=${rst.gic_bytes} B)")
+  }
 
   if ucfg.gui {
     ui.init("Visor — ARM64", gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
@@ -974,6 +1096,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     vsock: vsock,
     fs: fs_dev,
     net_dev: net_dev,
+    snd_dev: snd_dev,
     xhci: xhci,
     uart_irq_high: false,
     blk_irq_high: false,
@@ -985,6 +1108,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     vsock_irq_high: false,
     fs_irq_high: false,
     net_irq_high: false,
+    snd_irq_high: false,
     xhci_irq_high: false,
     online_mask: 1,
     stop_reason: "",
@@ -1011,6 +1135,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     fs_backend: fs_backend,
     has_net: has_net,
     nat: nat_router,
+    has_snd: has_snd,
+    audio_sink: audio_sink,
   }
   let stopped = Atomic.new(false)
   let gpu_dirty = Atomic.new(false)
@@ -1027,8 +1153,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     let cpu_handle = cpus[id]
     let sch = start_chs[id]
     let wch = wake_chs[id]
+    let already_online = restored_online[id]
     let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync, net) {
-      if id > 0 {
+      if id > 0 && !already_online {
         match sch.recv() {
           Some((entry, ctx)) => {
             cpu_handle.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).ignore_err("cpsr")
@@ -1106,9 +1233,17 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     tasks.push(t)
   }
 
+  if ucfg.balloon_auto || ucfg.balloon_target_mb > 0 {
+    hv.mem_pressure_init()
+  }
+  var balloon_pol = balloon_policy_new(ucfg.ram_mb, ucfg.balloon_auto, ucfg.balloon_target_mb)
+  var balloon_poll_ctr = 0
   var freeze_count = 0
+  var agent_host = agent_host_new()
+  var clip_poll_ctr = 0
   let start_ms = os.clock.now().unix_millis()
   while !stopped.get() {
+    var vsock_out_pkts: List[virtio.VsockPacket] = []
     if ucfg.gui {
       if !ui.poll() {
         bus_mu.with(fn(var st) { st.stop_reason = "window closed by user" })
@@ -1116,10 +1251,34 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         break
       }
       var had_gui_ev = false
+      var hide_requested = false
       while true {
         let ev = ui.next_event()
         if ev.kind == ui.EV_NONE { break }
+        if ev.kind == ui.EV_VISIBILITY {
+          if ev.value != 0 {
+            had_gui_ev = true
+          } else {
+            hide_requested = true
+          }
+          continue
+        }
         had_gui_ev = true
+        if ev.kind == ui.EV_RESIZE {
+          bus_mu.with(fn(var st) {
+            st.gpu.resize_display(ev.x, ev.y)
+            let glvl = st.gpu.transport.irq_level()
+            if glvl != st.gpu_irq_high {
+              st.gpu_irq_high = glvl
+              hv.gic_set_spi(board.pcie_slot_irq(st.gpu.pci_slot), glvl).ignore_err("gpu irq")
+            }
+          })
+          match agent_host.make_resize_pkt(ev.x, ev.y, ev.code) {
+            Some(pkt) => vsock_out_pkts.push(pkt)
+            None => {}
+          }
+          continue
+        }
         bus_mu.with(fn(var st) {
           if ev.kind == ui.EV_KEY {
             st.kbd.push_event(virtio.EV_KEY, UInt16(ev.code & 0xffff), UInt32(ev.value))
@@ -1176,6 +1335,21 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
       if had_gui_ev {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui", os)
+      } else if hide_requested && ucfg.idle_freeze_ms > 0 {
+        if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "window hidden", os) {
+          freeze_count = freeze_count + 1
+        }
+      }
+      clip_poll_ctr = (clip_poll_ctr + 1) % 30
+      if clip_poll_ctr == 0 && agent_host.connected {
+        let cc = ui.clipboard_change_count()
+        if cc != agent_host.last_clip_change_count {
+          let txt = ui.get_clipboard()
+          match agent_host.make_clipboard_pkt(cc, txt) {
+            Some(pkt) => vsock_out_pkts.push(pkt)
+            None => {}
+          }
+        }
       }
       if gpu_dirty.swap(false) {
         bus_mu.with_read(fn(st) {
@@ -1188,6 +1362,46 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
           ()
         })
+      }
+    }
+
+    let vsock_tx = pump_vsock_host(bus_mu, deps, vsock_out_pkts)
+    if vsock_tx.len() > 0 {
+      let actions = agent_host.process_vsock_tx(vsock_tx)
+      for act in actions {
+        match act {
+          HostAction.SetHostClipboard(text) => {
+            if ucfg.gui {
+              let cc = ui.set_clipboard(text)
+              if cc >= 0 { agent_host.last_clip_change_count = cc }
+            }
+          }
+          HostAction.OpenHostUrl(url) => {
+            if ucfg.gui { let _ = ui.open_url(url) }
+          }
+          HostAction.GuestPong(seq) => {
+            if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent pong seq=${seq}") }
+          }
+          HostAction.GuestExecResp(id, exit_code, _, _) => {
+            if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent exec #${id} exit=${exit_code}") }
+          }
+        }
+      }
+    }
+
+    if ucfg.balloon_auto || ucfg.balloon_target_mb > 0 {
+      balloon_poll_ctr = (balloon_poll_ctr + 1) % 30
+      if balloon_poll_ctr == 1 {
+        let lvl = hv.mem_pressure_level()
+        match balloon_pol.update_pressure(lvl) {
+          Some(pages) => {
+            apply_balloon_target(bus_mu, pages)
+            if ucfg.trace_mmio {
+              os.stdio.eprintln("visor: balloon target=${pages} pages (pressure=${lvl})")
+            }
+          }
+          None => {}
+        }
       }
     }
 
@@ -1211,20 +1425,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     if ucfg.idle_freeze_ms > 0 && !frozen.get() {
       let now_ms = os.clock.now().unix_millis()
       if now_ms - last_active_ms.get() >= ucfg.idle_freeze_ms {
-        for wch in wake_chs {
-          var drained = false
-          while !drained {
-            match wch.try_recv() {
-              Some(_) => {}
-              None => { drained = true }
-            }
-          }
-        }
-        frozen.set(true)
-        freeze_count = freeze_count + 1
-        for c in cpus { c.exit_now().ignore_err("freeze") }
-        if ucfg.trace_mmio {
-          os.stdio.eprintln("visor: entered zero-cpu idle freeze (#${freeze_count})")
+        if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "idle timeout", os) {
+          freeze_count = freeze_count + 1
         }
       }
     }
@@ -1259,6 +1461,19 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
   for t in tasks { t.await }
+
+  if ucfg.save_snapshot_dir != "" {
+    let sv = storage.save_vm_snapshot(os.fs, ucfg.save_snapshot_dir, ram, cpus, hv.page_size()).map_err(fn(e) { VmErr.Io(msg: "save snapshot: ${e.display()}") })?
+    os.stdio.eprintln("visor: saved VM snapshot to ${ucfg.save_snapshot_dir} (pages=${sv.saved_pages}/${sv.total_pages}, gic=${sv.gic_bytes} B)")
+    if ucfg.disk_path != "" {
+      let snap_disk = "${ucfg.save_snapshot_dir}/disk.img"
+      let _ = os.fs.remove(snap_disk).ignore_err("overwrite snapshot disk")
+      match storage.clone_disk_cow(os.fs, ucfg.disk_path, snap_disk) {
+        Ok(method) => os.stdio.eprintln("visor: cloned disk snapshot ${snap_disk} (${method.label()})")
+        Err(e) => os.stdio.eprintln("visor: warning: disk clone skipped: ${e.display()}")
+      }
+    }
+  }
 
   let (exits, stop_reason, flush_cnt, scan_id, snap_rgba, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc) = bus_mu.with_read(fn(st) {
     (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.scanout_rgba(), st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads)

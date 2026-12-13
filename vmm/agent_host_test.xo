@@ -1,0 +1,72 @@
+use github.com/xo-lang/visor/guest/proto
+use github.com/xo-lang/visor/virtio
+
+test "agent host session connect, split frames, clipboard dedup, and URL filtering" {
+  var host = agent_host_new()
+  var vsock = virtio.virtio_vsock_new(8, virtio.VSOCK_CID_GUEST)
+
+  // Guest initiates connection to AGENT_VSOCK_PORT (5500) from ephemeral port 41000.
+  let req = virtio.VsockPacket{
+    src_cid: virtio.VSOCK_CID_GUEST,
+    dst_cid: virtio.VSOCK_CID_HOST,
+    src_port: 41000,
+    dst_port: UInt32(proto.AGENT_VSOCK_PORT),
+    op: virtio.VSOCK_OP_REQUEST,
+    flags: 0,
+    payload: "".bytes(),
+  }
+  let a0 = host.process_vsock_tx([req])
+  expect(a0.len() == 0)
+  expect(host.connected)
+  expect(host.guest_port == 41000)
+
+  // Host sends ResizeDisplay + clipboard update.
+  expect(host.send_resize(vsock, 2560, 1600, 192))
+  expect(host.push_host_clipboard(vsock, 10, "from mac"))
+  // Duplicate change_count does not re-send.
+  expect(!host.push_host_clipboard(vsock, 10, "from mac"))
+  // Same text with a new change_count does not echo.
+  expect(!host.push_host_clipboard(vsock, 11, "from mac"))
+  expect(host.frames_tx == 2)
+  expect(vsock.rx_pending.len() == 2)
+
+  // Guest sends SetClipboard + safe OpenUrl + unsafe OpenUrl across split RW chunks.
+  let f_clip = proto.encode_frame(proto.AgentMsg.SetClipboard(text: "from windows"))
+  let f_safe = proto.encode_frame(proto.AgentMsg.OpenUrl(url: "https://example.com/docs"))
+  let f_evil = proto.encode_frame(proto.AgentMsg.OpenUrl(url: "file:///etc/hosts"))
+  var raw = BytesBuilder.new()
+  raw.write(f_clip)
+  raw.write(f_safe)
+  raw.write(f_evil)
+  let blob = raw.freeze()
+
+  let rw1 = virtio.VsockPacket{
+    src_cid: virtio.VSOCK_CID_GUEST,
+    dst_cid: virtio.VSOCK_CID_HOST,
+    src_port: 41000,
+    dst_port: UInt32(proto.AGENT_VSOCK_PORT),
+    op: virtio.VSOCK_OP_RW,
+    flags: 0,
+    payload: blob[0..15].clone(),
+  }
+  let rw2 = virtio.VsockPacket{
+    src_cid: virtio.VSOCK_CID_GUEST,
+    dst_cid: virtio.VSOCK_CID_HOST,
+    src_port: 41000,
+    dst_port: UInt32(proto.AGENT_VSOCK_PORT),
+    op: virtio.VSOCK_OP_RW,
+    flags: 0,
+    payload: blob[15..blob.len()].clone(),
+  }
+  let actions = host.process_vsock_tx([rw1, rw2])
+  expect(host.frames_rx == 3)
+  expect(actions.len() == 2)
+  match actions[0] {
+    HostAction.SetHostClipboard(text) => expect(text == "from windows")
+    HostAction.OpenHostUrl(_) | HostAction.GuestPong(_) | HostAction.GuestExecResp(_, _, _, _) => expect(false)
+  }
+  match actions[1] {
+    HostAction.OpenHostUrl(url) => expect(url == "https://example.com/docs")
+    HostAction.SetHostClipboard(_) | HostAction.GuestPong(_) | HostAction.GuestExecResp(_, _, _, _) => expect(false)
+  }
+}

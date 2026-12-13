@@ -1,18 +1,44 @@
-test "agent protocol roundtrip frames" {
-  let msg = AgentMsg.ResizeDisplay(width: 2560, height: 1600, dpi: 192)
-  let frame = encode_frame(msg)
-  match decode_frame(frame) {
-    Some(AgentMsg.ResizeDisplay(width, height, dpi)) => {
+use github.com/xo-lang/visor/guest/proto
+
+test "agent protocol roundtrip frames and split stream reassembly" {
+  let m1 = proto.AgentMsg.ResizeDisplay(width: 2560, height: 1600, dpi: 192)
+  let m2 = proto.AgentMsg.SetClipboard(text: "hello from macOS")
+  let f1 = proto.encode_frame(m1)
+  let f2 = proto.encode_frame(m2)
+
+  var combined = BytesBuilder.with_capacity(f1.len() + f2.len())
+  combined.write(f1)
+  combined.write(f2)
+  let all = combined.freeze()
+
+  var stream = proto.frame_stream_new()
+  // Feed in awkward byte slices spanning across both frames.
+  let out1 = stream.push(all[0..7].clone())
+  expect(out1.len() == 0)
+  let out2 = stream.push(all[7..(f1.len() + 3)].clone())
+  expect(out2.len() == 1)
+  match out2[0] {
+    proto.AgentMsg.ResizeDisplay(width, height, dpi) => {
       expect(width == 2560)
       expect(height == 1600)
       expect(dpi == 192)
     }
     _ => expect(false)
   }
-
-  let clip = encode_frame(AgentMsg.SetClipboard(text: "hello from macOS"))
-  match decode_frame(clip) {
-    Some(AgentMsg.SetClipboard(text)) => expect(text == "hello from macOS")
+  let out3 = stream.push(all[(f1.len() + 3)..all.len()].clone())
+  expect(out3.len() == 1)
+  match out3[0] {
+    proto.AgentMsg.SetClipboard(text) => expect(text == "hello from macOS")
     _ => expect(false)
   }
+  expect(stream.dropped == 0)
+}
+
+test "agent safe URL validation" {
+  expect(proto.is_safe_open_url("https://github.com/xo-lang/visor"))
+  expect(proto.is_safe_open_url("http://localhost:8080/health"))
+  expect(!proto.is_safe_open_url("file:///etc/passwd"))
+  expect(!proto.is_safe_open_url("javascript:alert(1)"))
+  expect(!proto.is_safe_open_url("https://bad url/spaces"))
+  expect(!proto.is_safe_open_url("https://bad\nnewline"))
 }

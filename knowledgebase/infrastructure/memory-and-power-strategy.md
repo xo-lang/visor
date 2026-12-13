@@ -9,7 +9,7 @@ Because macOS is always the primary OS, Visor is engineered to minimize resident
 
 ## 2. Dynamic Memory Reclamation (`virtio-balloon` + `madvise`)
 
-- Listen to macOS host memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) and periodic guest memory stats from `virtio-balloon`.
+- Listen to macOS host memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` in `hv/visor_hv.c`) and drive `BalloonPolicy` (`vmm/balloon_policy.xo`: `Normal` -> `0%`, `Warn` -> `25%`, `Critical` -> `50%`, always preserving `>= 512 MiB` guest headroom; overrideable via `--balloon-target-mb` / `--no-balloon-auto`).
 - When Windows frees pages or macOS enters memory pressure, inflate the balloon to obtain guest physical page frames, then release backing host pages immediately with `madvise(addr, len, MADV_DONTNEED)` / `MADV_FREE`.
 - Keep page alignment at 16 KiB boundaries (Apple Silicon host page size vs. 4 KiB Windows guest page size — track 4-guest-page groups before issuing `madvise`).
 
@@ -23,5 +23,5 @@ Because macOS is always the primary OS, Visor is engineered to minimize resident
 
 ## 4. Fast Snapshots & Sparse Disks
 
-- **Disk:** Favor APFS sparse raw files + APFS `clonefile` instant CoW snapshots on macOS (or evaluate a compact portable CoW format in a dedicated ADR before Stage 2/3).
+- **Disk:** Implemented sparse raw creation (`visor create-disk`) + instant APFS `clonefile(2)` CoW cloning (`hv.apfs_clonefile` + `storage/disk.xo` `clone_disk_cow` with byte-copy fallback, exposed as `visor clone-disk SRC DST` and invoked automatically by `--save-snapshot`). Verified cloning a 64 GiB sparse image in `0.00s`.
 - **RAM Snapshots:** Save vCPU registers, `hv_gic_state_*`, device state, and only resident non-zero guest RAM pages (`vhv_mem_is_zero` + `VSNP` sparse page format in `storage/snapshot.xo`) so restoring a booted desktop stays compact and fast. Verified via `./bin/visor snapshot-probe`: live VM+GIC (`126341 B`) + sparse RAM (`2/64` pages, `32 KiB`) + vCPU regs (`572 B`) resumed cleanly across a fresh VM instance. (Optional `zstd`/`lz4` compression + APFS `clonefile` disk snapshots remain for Stage 3.)

@@ -19,11 +19,13 @@ rm -rf work/snap-test
 ./bin/visor snapshot-probe work/snap-test
 rm -rf work/snap-test
 
-echo "==> Sparse disk creation test (64 GiB)"
+echo "==> Sparse disk creation + APFS clonefile CoW clone test (64 GiB)"
 mkdir -p work
-rm -f work/sparse64.img
+rm -f work/sparse64.img work/sparse64-clone.img
 ./bin/visor create-disk work/sparse64.img 64
-rm -f work/sparse64.img
+./bin/visor clone-disk work/sparse64.img work/sparse64-clone.img
+test -f work/sparse64-clone.img
+rm -f work/sparse64.img work/sparse64-clone.img
 
 if command -v dtc >/dev/null 2>&1; then
   echo "==> Validate FDT with dtc"
@@ -53,7 +55,7 @@ if [ -n "$FW" ]; then
   mv work/test-fat.img.cdr work/test-fat.img
   hdiutil makehybrid -udf -iso -joliet -default-volume-name VISORCD -o work/test-cd.iso work/cd_src >/dev/null 2>&1
 
-  OUT=$(./bin/visor uefi --cpus 4 --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --share work/share_src:visor:ro --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 25000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rtype fs2:\\HOST.TXT\rreset -s\r')" 2>&1)
+  OUT=$(./bin/visor uefi --cpus 4 --audio --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --share work/share_src:visor:ro --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 25000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rtype fs2:\\HOST.TXT\rreset -s\r')" 2>&1)
   echo "$OUT" | grep -q "CPUs=4"
   echo "$OUT" | grep -q "UEFI Interactive Shell"
   echo "$OUT" | grep -qE "ACPI 2\.0 Table[[:space:]]+00000000[1-9A-Fa-f]"

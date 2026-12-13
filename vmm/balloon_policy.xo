@@ -1,0 +1,52 @@
+// Host macOS memory-pressure -> VirtIO-Balloon target policy (pure Xo).
+// Keeps macOS snappy under memory pressure while guaranteeing guest headroom.
+use github.com/xo-lang/visor/hv
+
+pub struct BalloonPolicy {
+  pub ram_mb: Int
+  pub min_guest_mb: Int
+  pub manual_target_mb: Int
+  pub auto_enabled: Bool
+  pub current_target_pages: UInt32
+  pub pressure_level: Int
+}
+
+pub fn balloon_policy_new(ram_mb: Int, auto_enabled: Bool, manual_target_mb: Int) -> BalloonPolicy {
+  // Preserve at least 512 MiB for normal VMs, or half of RAM for tiny test VMs.
+  let min_mb = if ram_mb >= 1024 { 512 } else { ram_mb / 2 }
+  BalloonPolicy{
+    ram_mb: ram_mb,
+    min_guest_mb: min_mb,
+    manual_target_mb: manual_target_mb,
+    auto_enabled: auto_enabled,
+    current_target_pages: 0,
+    pressure_level: hv.MEM_PRESSURE_NORMAL,
+  }
+}
+
+pub fn (var p: BalloonPolicy) update_pressure(level: Int) -> UInt32? {
+  p.pressure_level = level
+  let max_reclaim_mb = if p.ram_mb > p.min_guest_mb { p.ram_mb - p.min_guest_mb } else { 0 }
+  var target_mb = 0
+  if p.manual_target_mb > 0 {
+    target_mb = if p.manual_target_mb > max_reclaim_mb { max_reclaim_mb } else { p.manual_target_mb }
+  } else if p.auto_enabled {
+    if level == hv.MEM_PRESSURE_WARN {
+      target_mb = p.ram_mb / 4
+    } else if level == hv.MEM_PRESSURE_CRITICAL {
+      target_mb = p.ram_mb / 2
+    } else {
+      target_mb = 0
+    }
+    if target_mb > max_reclaim_mb {
+      target_mb = max_reclaim_mb
+    }
+  }
+  // VirtIO-Balloon config `num_pages` is measured in 4 KiB guest pages (256 per MiB).
+  let pages = UInt32(target_mb * 256)
+  if pages == p.current_target_pages {
+    return None
+  }
+  p.current_target_pages = pages
+  Some(pages)
+}

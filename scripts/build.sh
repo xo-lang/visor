@@ -9,7 +9,7 @@ clang -O2 -Wall -Wextra -fPIC -shared -framework Hypervisor \
   "$root/hv/visor_hv.c"
 
 clang -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \
-  -framework Cocoa -framework Metal -framework QuartzCore \
+  -framework Cocoa -framework Metal -framework QuartzCore -framework AudioToolbox \
   -install_name "$root/ui/libvisorui.dylib" \
   -o "$root/ui/libvisorui.dylib" \
   "$root/ui/visor_ui.m"

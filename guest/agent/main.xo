@@ -1,13 +1,44 @@
 // Visor Guest Agent binary (targets windows/arm64 inside the Windows 11 guest).
-// Speaks the shared AgentMsg protocol from proto.xo over virtio-vsock.
+// Speaks the shared AgentMsg protocol from guest/proto over virtio-vsock.
+use github.com/xo-lang/visor/guest/proto
+
+pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg) -> proto.AgentMsg? uses proc {
+  match msg {
+    proto.AgentMsg.Ping(seq) => Some(proto.AgentMsg.Pong(seq: seq))
+    proto.AgentMsg.ExecReq(id, cmd, args) => {
+      match os.proc.run(cmd, args) {
+        Ok(out) => Some(proto.AgentMsg.ExecResp(
+          id: id,
+          exit_code: out.code,
+          stdout: out.stdout.to_str_lossy(),
+          stderr: out.stderr.to_str_lossy(),
+        ))
+        Err(e) => Some(proto.AgentMsg.ExecResp(
+          id: id,
+          exit_code: -1,
+          stdout: "",
+          stderr: e.display(),
+        ))
+      }
+    }
+    _ => None
+  }
+}
 
 fn main(os: Os) ! {
   let args = os.env.args()
   if args.len() > 0 && args[0] == "--self-test" {
-    let f = encode_frame(AgentMsg.Ping(seq: 42))
-    match decode_frame(f) {
-      Some(AgentMsg.Ping(seq)) => {
-        os.stdio.println("visor-agent protocol OK (seq=${seq}, frame=${f.len()} B)")
+    let f = proto.encode_frame(proto.AgentMsg.Ping(seq: 42))
+    var stream = proto.frame_stream_new()
+    let msgs = stream.push(f[0..5].clone())
+    let msgs2 = stream.push(f[5..f.len()].clone())
+    if msgs.len() != 0 || msgs2.len() != 1 {
+      os.stdio.eprintln("visor-agent self-test stream split failed")
+      os.proc.exit(1)
+    }
+    match handle_agent_msg(os, msgs2[0]) {
+      Some(proto.AgentMsg.Pong(seq)) => {
+        os.stdio.println("visor-agent protocol OK (pong seq=${seq}, frame=${f.len()} B)")
         return Ok(())
       }
       _ => {
@@ -16,6 +47,6 @@ fn main(os: Os) ! {
       }
     }
   }
-  os.stdio.println("visor-agent ready (vsock port ${AGENT_VSOCK_PORT})")
+  os.stdio.println("visor-agent ready (vsock port ${proto.AGENT_VSOCK_PORT})")
   Ok(())
 }

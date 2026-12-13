@@ -87,9 +87,21 @@ pub fn virtio_gpu_new(pci_slot: Int, width: Int, height: Int) -> VirtioGpu {
   }
 }
 
+pub const GPU_EVENT_DISPLAY: Int = 1
+
 pub fn (g: VirtioGpu) scanout_resource() -> GpuResource? {
   if g.scanout_res_id == 0 { return None }
   g.resources.get(g.scanout_res_id)
+}
+
+pub fn (var g: VirtioGpu) resize_display(width: Int, height: Int) {
+  if width < 64 || height < 64 { return }
+  g.display_width = width
+  g.display_height = height
+  let cur = Int(g.config[0]) | (Int(g.config[1]) << 8) | (Int(g.config[2]) << 16) | (Int(g.config[3]) << 24)
+  g.config.put_le(0x00, cur | GPU_EVENT_DISPLAY, 4)
+  g.transport.config_gen = g.transport.config_gen + 1
+  g.transport.isr_status = g.transport.isr_status | 2 // Configuration change interrupt
 }
 
 pub fn (var g: VirtioGpu) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {

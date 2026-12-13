@@ -1,0 +1,35 @@
+use github.com/xo-lang/visor/hv
+
+test "balloon policy maps macOS memory pressure to 4K target pages with guest headroom" {
+  // 4096 MiB VM in auto mode.
+  var pol = balloon_policy_new(4096, true, 0)
+  // Normal -> unchanged (already 0).
+  expect(pol.update_pressure(hv.MEM_PRESSURE_NORMAL).is_none())
+
+  // Warn -> 25% of 4096 MiB = 1024 MiB = 262144 4K pages.
+  match pol.update_pressure(hv.MEM_PRESSURE_WARN) {
+    Some(pages) => expect(pages == 1024 * 256)
+    None => expect(false)
+  }
+  // Repeated Warn -> no duplicate config IRQ.
+  expect(pol.update_pressure(hv.MEM_PRESSURE_WARN).is_none())
+
+  // Critical -> 50% of 4096 MiB = 2048 MiB = 524288 4K pages.
+  match pol.update_pressure(hv.MEM_PRESSURE_CRITICAL) {
+    Some(pages) => expect(pages == 2048 * 256)
+    None => expect(false)
+  }
+
+  // Back to Normal -> release balloon back to 0.
+  match pol.update_pressure(hv.MEM_PRESSURE_NORMAL) {
+    Some(pages) => expect(pages == 0)
+    None => expect(false)
+  }
+
+  // Manual target clamps to leave min_guest_mb (512 MiB) headroom.
+  var man = balloon_policy_new(1024, true, 900)
+  match man.update_pressure(hv.MEM_PRESSURE_NORMAL) {
+    Some(pages) => expect(pages == 512 * 256)
+    None => expect(false)
+  }
+}

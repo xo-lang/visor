@@ -60,3 +60,8 @@ test "vCPU register state encodes and decodes GPRs and system registers round-tr
     Err(_) => expect(false)
   }
 }
+
+test "clone method labels" {
+  expect(CloneMethod.ApfsClonefile.label() == "APFS clonefile CoW")
+  expect(CloneMethod.CopyFallback.label() == "byte copy fallback")
+}
