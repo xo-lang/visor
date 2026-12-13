@@ -24,9 +24,10 @@ pub struct SandboxConfig {
   pub workspace_dir: Str = ""         // actual mounted host directory (live or CoW copy)
   pub workspace_ro: Bool = false
   pub workspace_copy: Bool = false
-  pub net_mode: Str = "none"          // "none" (default airgapped) | "nat"
+  pub net_mode: Str = "none"          // "none" (default airgapped) | "host-only" | "nat"
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
+  pub host_forwards: List[Str] = []   // ["GUEST_PORT:HOST_ADDR:HOST_PORT", ...]
 } derive Json
 
 pub struct SandboxInfo {
@@ -477,7 +478,9 @@ pub fn serve_sandbox_instance(
   defer { lk.unlock() }
 
   let overlay = build_sandbox_overlay(os)?
-  let use_net = cfg.net_mode != "none" || cfg.net_allow.len() > 0
+  let has_fwd = cfg.host_forwards.len() > 0
+  let host_only = cfg.net_mode == "host-only" || (cfg.net_mode == "none" && cfg.net_allow.len() == 0 && has_fwd)
+  let use_net = cfg.net_mode != "none" || cfg.net_allow.len() > 0 || has_fwd
   let net_flag = if use_net { " visor.net=1" } else { "" }
   let share_flag = if cfg.workspace_dir != "" { " visor.share=1" } else { "" }
   let share_ro_flag = if cfg.workspace_ro { " visor.share_ro=1" } else { "" }
@@ -502,6 +505,9 @@ pub fn serve_sandbox_instance(
     net_mode: if use_net { "nat" } else { "none" },
     net_allow: cfg.net_allow,
     net_deny: cfg.net_deny,
+    host_forwards: cfg.host_forwards,
+    net_host_forwards_only: host_only,
+    disable_host_agent: true,
     balloon_auto: true,
     control_addr: "127.0.0.1:0",
     sandbox_rpc_addr: "127.0.0.1:0",

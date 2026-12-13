@@ -8,11 +8,14 @@ pub const RPC_PREFIX: Str = "VSRPC:"
 
 pub struct SandboxReq {
   pub id: Int = 0
-  pub op: Str = ""             // "ping" | "exec" | "stdin" | "kill" | "shutdown"
+  pub op: Str = ""             // "ping" | "exec" | "stdin" | "resize" | "kill" | "shutdown"
   pub cmd: List[Str] = []      // argv: [prog, arg1, ...]
   pub cwd: Str = "/workspace"
   pub env: List[Str] = []      // "KEY=VALUE" pairs
   pub data_b64: Str = ""       // optional base64 stdin bytes
+  pub tty: Bool = false        // allocate real Linux PTY (/dev/pts/N)
+  pub cols: Int = 0            // terminal columns (initial or resize)
+  pub rows: Int = 0            // terminal rows (initial or resize)
 } derive Json
 
 pub struct SandboxEvent {

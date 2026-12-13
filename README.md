@@ -2,11 +2,11 @@
 
 A fast, memory-efficient **ARM64 virtual machine and airgapped AI-agent sandbox for macOS (Apple Silicon)** supporting **Windows 11 ARM64**, **Linux ARM64**, and **hardware-isolated Linux microVM sandboxes (`visor sandbox`)**, written primarily in [**Xo**](https://github.com/xo-lang/xo) with minimal C and Objective-C shims only where Apple's native ABI requires them.
 
-See [WHY_VISOR.md](WHY_VISOR.md) for how Visor compares to Docker and other microVM/hypervisor tools, and [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm` bundle format, and sandbox workflows.
+See [WHY_VISOR.md](WHY_VISOR.md) for how Visor compares to Docker and other microVM/hypervisor tools, [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) for running AI coding agents (Claude Code, local-model agents, interactive TUIs, and scoped host messaging bridges) in isolated sandboxes, and [MANUAL.md](MANUAL.md) for the complete user guide and CLI reference.
 
 ## Features
 
-- **Hardware-isolated Linux agent sandboxes (`visor sandbox`):** Run AI coding agents or untrusted builds inside airgapped-by-default (`--net none`) ARM64 Linux microVMs (`debian` glibc, `alpine` musl, or any custom image) so your Mac's `~/.ssh`, Keychain, and other files are never exposed. Supports scoped `/workspace` mounting (live VirtIO-FS, `--ro`, or disposable APFS CoW `--copy`), opt-in `--net-allow` domain egress filtering, sub-second cached ephemeral cold boot (`~0.5–0.7 s`), and `~15 ms` persistent `exec` via a statically linked pure-Xo `linux/arm64` guest daemon (`visor-sandboxd`).
+- **Hardware-isolated Linux agent sandboxes (`visor sandbox`):** Run AI coding agents or untrusted builds inside airgapped-by-default (`--net none`) ARM64 Linux microVMs (`debian` glibc, `alpine` musl, or any custom image) so your Mac's `~/.ssh`, Keychain, and other files are never exposed. Supports scoped `/workspace` mounting (live VirtIO-FS, `--ro`, or disposable APFS CoW `--copy`), opt-in `--net-allow` domain egress filtering, pinned `--host-forward` host-service bridges (including airgapped `host-only` mode), full raw PTY + `SIGWINCH` interactive TUIs (`--tty` / `sandbox shell`), sub-second cached ephemeral cold boot (`~0.5–0.7 s`), and `~15 ms` persistent `exec` via a statically linked pure-Xo `linux/arm64` guest daemon (`visor-sandboxd`).
 - **Native Apple Silicon virtualization:** Built directly on macOS `Hypervisor.framework` with hardware-backed in-kernel GICv3 (`hv_gic_create`), multi-core SMP (PSCI `CPU_ON` / `SYSTEM_OFF` / `SYSTEM_RESET`), ACPI 2.0, and Flattened Device Tree (FDT).
 - **Windows 11 ARM64 & Linux ARM64 guests:**
   - **Windows 11 Pro ARM64** with UEFI Secure Boot (`AAVMF_CODE.ms.fd` + CFI PFlash NVRAM), pure-Xo vTPM 2.0 CRB, and Microsoft-signed `virtio-win` drivers — zero hardware-check bypasses.
@@ -72,6 +72,7 @@ visor/
 ## Documentation
 
 - [WHY_VISOR.md](WHY_VISOR.md) — Why Visor vs. Docker, Firecracker/OrbStack/Lima, Parallels/Fusion, and UTM/QEMU.
+- [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) — Running AI coding agents (Claude Code, Codex, local-model agents) in `visor sandbox` with raw PTYs (`--tty`), `--net-allow`, and `--host-forward` messaging bridges.
 - [MANUAL.md](MANUAL.md) — Complete user manual: native UI, `.visorvm` bundles, CLI flags, GUI/headless mode, Windows 11 & Linux setup, and troubleshooting.
 - [DESIGN.md](DESIGN.md) — Architectural plan and device model.
 - [AGENTS.md](AGENTS.md) — Mandatory rules for agents working in this repository.

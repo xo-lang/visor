@@ -446,3 +446,25 @@ pub fn apfs_clonefile(src: Str, dst: Str) -> () ! HvErr uses ffi {
   }
   Ok(())
 }
+
+// Returns host terminal dimensions (cols, rows), or (0, 0) if not attached to a TTY.
+pub fn tty_size() -> (Int, Int) uses ffi {
+  let packed = raw.vhv_tty_size()
+  if packed <= 0 { return (0, 0) }
+  let cols = Int((packed >> 16) & 0xffff)
+  let rows = Int(packed & 0xffff)
+  (cols, rows)
+}
+
+pub fn tty_watch_winch() uses ffi {
+  raw.vhv_tty_watch_winch()
+}
+
+pub fn tty_poll_winch() -> Bool uses ffi {
+  raw.vhv_tty_poll_winch() != 0
+}
+
+// Polls stdin up to timeout_ms: 1 = ready to read, 0 = timeout, -1 = closed/error.
+pub fn tty_poll_stdin(timeout_ms: Int) -> Int uses ffi {
+  Int(raw.vhv_tty_poll_stdin(timeout_ms))
+}

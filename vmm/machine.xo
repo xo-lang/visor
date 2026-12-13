@@ -121,6 +121,9 @@ pub struct UefiConfig {
   pub net_mode: Str = "nat"
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
+  pub host_forwards: List[Str] = []
+  pub net_host_forwards_only: Bool = false
+  pub disable_host_agent: Bool = false
   pub idle_freeze_ms: Int = 0
   pub balloon_auto: Bool = true
   pub balloon_target_mb: Int = 0
@@ -1438,10 +1441,17 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     os.stdio.eprintln("visor: attached virtio-fs at PCI 00:08.0 (${ucfg.share_dir}, tag=${share_tag}, ${mode_lbl})")
   }
 
-  let has_net = ucfg.net_mode != "none"
+  let has_net = ucfg.net_mode != "none" || ucfg.host_forwards.len() > 0
   let net_dev = virtio.virtio_net_new(10, vnet.default_guest_mac(), has_net)
   var host_fwds: Map[Int, Int] = {}
-  let agent_bridge = if has_net {
+  var host_fwd_addrs: Map[Int, Str] = {}
+  for spec in ucfg.host_forwards {
+    match vnet.parse_host_forward_spec(spec) {
+      Some((gp, target)) => { host_fwd_addrs.put(gp, target) }
+      None => return Err(VmErr.Io(msg: "invalid --host-forward spec '${spec}' (expected GUEST_PORT:HOST_PORT or GUEST_PORT:HOST_ADDR:HOST_PORT)"))
+    }
+  }
+  let agent_bridge = if has_net && !ucfg.disable_host_agent {
     let ab = agent_tcp_bridge_start(os)?
     host_fwds.put(AGENT_TCP_GUEST_PORT, ab.host_port)
     ab
@@ -1449,7 +1459,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     agent_tcp_bridge_none()
   }
   defer { agent_bridge.close() }
-  let share_http = if has_net && has_fs {
+  let share_http = if has_net && has_fs && !ucfg.disable_host_agent {
     let sh = share_http_server_start(ucfg.share_dir, ucfg.share_ro, os)?
     host_fwds.put(SHARE_HTTP_GUEST_PORT, sh.host_port)
     sh
@@ -1462,15 +1472,22 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     allow_hosts: ucfg.net_allow,
     deny_hosts: ucfg.net_deny,
     host_forwards: host_fwds,
+    host_forward_addrs: host_fwd_addrs,
+    host_forwards_only: ucfg.net_host_forwards_only,
   }
   let nat_router = vnet.host_nat_new(nat_policy, os.net, os.tasks)
   defer { nat_router.close() }
   if has_net {
     pcie.add_virtio_pci(10, virtio.VIRTIO_ID_NET, 0x020000)
-    if has_fs {
-      os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port}) + Mac share (http://10.0.2.2:5501/ -> 127.0.0.1:${share_http.host_port})")
-    } else {
-      os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port})")
+    if !ucfg.quiet_serial {
+      if ucfg.disable_host_agent {
+        let mode_label = if ucfg.net_host_forwards_only { "host-forward-only" } else { "NAT" }
+        os.stdio.eprintln("visor: attached virtio-net ${mode_label} (10.0.2.15/24, forwards=${host_fwd_addrs.len()})")
+      } else if has_fs {
+        os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port}) + Mac share (http://10.0.2.2:5501/ -> 127.0.0.1:${share_http.host_port})")
+      } else {
+        os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port})")
+      }
     }
   }
 

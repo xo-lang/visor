@@ -523,12 +523,13 @@ fn print_sandbox_usage(os: Os) uses stdio {
   os.stdio.println("")
   os.stdio.println("Ephemeral modes:")
   os.stdio.println("  visor sandbox [flags] -- <cmd> [args...]   Run command in throwaway microVM, return exact exit code")
-  os.stdio.println("  visor sandbox [flags]                      Interactive /workspace shell in throwaway microVM")
+  os.stdio.println("  visor sandbox [flags] --tty -- <cmd>       Run interactive TUI/command in a raw PTY + SIGWINCH")
+  os.stdio.println("  visor sandbox [flags]                      Interactive PTY /workspace shell in throwaway microVM")
   os.stdio.println("")
   os.stdio.println("Persistent named sandboxes:")
   os.stdio.println("  visor sandbox start <NAME> [flags]         Create/start persistent sandbox in background")
-  os.stdio.println("  visor sandbox exec <NAME> [--cwd D] [--env K=V] -- <cmd> [args...]")
-  os.stdio.println("  visor sandbox shell <NAME>                 Interactive command session in running sandbox")
+  os.stdio.println("  visor sandbox exec <NAME> [--tty] [--cwd D] [--env K[=V]] -- <cmd> [args...]")
+  os.stdio.println("  visor sandbox shell <NAME> [--env K[=V]]   Interactive PTY shell in running sandbox")
   os.stdio.println("  visor sandbox list                         List persistent sandboxes and live status")
   os.stdio.println("  visor sandbox stop <NAME>                  Gracefully stop a running sandbox")
   os.stdio.println("  visor sandbox rm <NAME>                    Remove a stopped sandbox")
@@ -540,11 +541,15 @@ fn print_sandbox_usage(os: Os) uses stdio {
   os.stdio.println("  --dir PATH | --no-dir       Host workspace mounted at /workspace (default: current dir)")
   os.stdio.println("  --ro                        Mount /workspace read-only")
   os.stdio.println("  --copy                      APFS CoW-clone --dir into disposable copy (host untouched)")
-  os.stdio.println("  --net none|nat              Network mode (default: none = airgapped)")
+  os.stdio.println("  --net none|host-only|nat    Network mode (default: none = airgapped)")
   os.stdio.println("  --net-allow HOSTS           Comma-separated allowlist (enables filtered NAT)")
   os.stdio.println("  --net-deny HOSTS            Comma-separated denylist")
+  os.stdio.println("  --host-forward GPORT:HADDR  Forward guest 10.0.2.2:GPORT -> host HADDR (repeatable)")
+  os.stdio.println("                              Examples: 5700:127.0.0.1:5700 or 5700:8080")
+  os.stdio.println("  --tty, -t, -it              Allocate a guest Linux PTY with host raw mode + SIGWINCH")
   os.stdio.println("  --cpus N --ram-mb N         vCPUs (default: 4) and RAM MiB (default: 2048)")
-  os.stdio.println("  --cwd DIR --env K=V         Guest working dir (default: /workspace) and env vars")
+  os.stdio.println("  --cwd DIR                   Guest working dir (default: /workspace)")
+  os.stdio.println("  --env K=V | --env K         Set guest env var (or forward host $K without exposing value)")
 }
 
 struct ParsedSandboxFlags {
@@ -553,6 +558,7 @@ struct ParsedSandboxFlags {
   cwd: Str
   env_vars: List[Str]
   cmd: List[Str]
+  tty: Bool
   debug: Bool
   has_no_dir: Bool
 }
@@ -563,9 +569,11 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int) -> ParsedSandbox
   var cwd = "/workspace"
   var env_vars: List[Str] = []
   var cmd: List[Str] = []
+  var tty = false
   var debug = false
   var has_no_dir = false
   var explicit_dir = ""
+  var explicit_net = false
 
   var i = start_idx
   while i < args.len() {
@@ -590,13 +598,14 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int) -> ParsedSandbox
     } else if a == "--copy" {
       cfg.workspace_copy = true; i = i + 1
     } else if a == "--net" && i + 1 < args.len() {
-      cfg.net_mode = args[i + 1]; i = i + 2
+      cfg.net_mode = args[i + 1]; explicit_net = true; i = i + 2
     } else if a == "--net-allow" && i + 1 < args.len() {
       for p in args[i + 1].split(",") {
         let trimmed = p.trim()
         if trimmed != "" { cfg.net_allow.push(trimmed) }
       }
       cfg.net_mode = "nat"
+      explicit_net = true
       i = i + 2
     } else if a == "--net-deny" && i + 1 < args.len() {
       for p in args[i + 1].split(",") {
@@ -604,14 +613,31 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int) -> ParsedSandbox
         if trimmed != "" { cfg.net_deny.push(trimmed) }
       }
       i = i + 2
+    } else if a == "--host-forward" && i + 1 < args.len() {
+      for p in args[i + 1].split(",") {
+        let trimmed = p.trim()
+        if trimmed != "" { cfg.host_forwards.push(trimmed) }
+      }
+      i = i + 2
+    } else if a == "--tty" || a == "-t" || a == "-it" || a == "-ti" {
+      tty = true; i = i + 1
     } else if a == "--cpus" && i + 1 < args.len() {
       cfg.cpus = parse_int_or(args[i + 1], 4); i = i + 2
     } else if a == "--ram-mb" && i + 1 < args.len() {
       cfg.ram_mb = parse_int_or(args[i + 1], 2048); i = i + 2
     } else if a == "--cwd" && i + 1 < args.len() {
       cwd = args[i + 1]; i = i + 2
-    } else if a == "--env" && i + 1 < args.len() {
-      env_vars.push(args[i + 1]); i = i + 2
+    } else if (a == "--env" || a == "-e") && i + 1 < args.len() {
+      let raw_env = args[i + 1]
+      if raw_env.contains("=") {
+        env_vars.push(raw_env)
+      } else if raw_env != "" {
+        match os.env.get(raw_env) {
+          Some(val) => env_vars.push("${raw_env}=${val}")
+          None => {}
+        }
+      }
+      i = i + 2
     } else if a == "--root" && i + 1 < args.len() {
       root_override = args[i + 1]; i = i + 2
     } else if a == "--debug" {
@@ -619,6 +645,10 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int) -> ParsedSandbox
     } else {
       i = i + 1
     }
+  }
+
+  if !explicit_net && cfg.net_mode == "none" && cfg.host_forwards.len() > 0 {
+    cfg.net_mode = "host-only"
   }
 
   if !has_no_dir {
@@ -644,9 +674,24 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int) -> ParsedSandbox
     cwd: cwd,
     env_vars: env_vars,
     cmd: cmd,
+    tty: tty,
     debug: debug,
     has_no_dir: has_no_dir,
   }
+}
+
+fn validate_host_forwards(specs: List[Str]) -> () ! vmm.VmErr {
+  for s in specs {
+    match vnet.parse_host_forward_spec(s) {
+      Some(_) => {}
+      None => return Err(vmm.VmErr.Io(msg: "invalid --host-forward '${s}' (use GUEST_PORT:HOST_PORT or GUEST_PORT:HOST_IP:HOST_PORT)"))
+    }
+  }
+  Ok(())
+}
+
+fn default_interactive_shell_cmd() -> List[Str] {
+  ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi"]
 }
 
 fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
@@ -675,12 +720,22 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     } else {
       for s in items {
         let st = if s.running { "running (pid=${s.pid})" } else { "stopped" }
-        let net_desc = if s.config.net_mode == "none" {
+        let net_desc = if s.config.net_mode == "none" && s.config.host_forwards.len() == 0 {
           "airgapped"
+        } else if s.config.net_mode == "host-only" || (s.config.net_mode == "none" && s.config.host_forwards.len() > 0) {
+          "host-only(fwd:${s.config.host_forwards.len()})"
         } else if s.config.net_allow.len() > 0 {
-          "allow(${s.config.net_allow.len()})"
+          if s.config.host_forwards.len() > 0 {
+            "allow(${s.config.net_allow.len()})+fwd(${s.config.host_forwards.len()})"
+          } else {
+            "allow(${s.config.net_allow.len()})"
+          }
         } else {
-          "nat"
+          if s.config.host_forwards.len() > 0 {
+            "nat+fwd(${s.config.host_forwards.len()})"
+          } else {
+            "nat"
+          }
         }
         let ws_desc = if s.config.workspace_dir == "" {
           "none"
@@ -745,6 +800,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     }
     var cfg = parsed.cfg
     cfg.name = safe_name
+    validate_host_forwards(cfg.host_forwards)?
     // Reuse existing saved config if instance already exists and no explicit flags were passed.
     let final_cfg = if (os.fs.exists("${inst_dir}/config.json") ?? _ => false) && args.len() == 3 {
       vmm.load_sandbox_config(os.fs, inst_dir)?
@@ -753,20 +809,36 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     }
     let (child, rpc_addr) = vmm.spawn_sandbox_daemon(os, inst_dir, 45)?
     let cpid = child.pid()
-    let net_label = if final_cfg.net_mode == "none" { "airgapped" } else if final_cfg.net_allow.len() > 0 { "allowlist" } else { "nat" }
+    let net_label = if final_cfg.net_mode == "none" && final_cfg.host_forwards.len() == 0 {
+      "airgapped"
+    } else if final_cfg.net_mode == "host-only" || (final_cfg.net_mode == "none" && final_cfg.host_forwards.len() > 0) {
+      "host-only(fwd:${final_cfg.host_forwards.len()})"
+    } else if final_cfg.net_allow.len() > 0 {
+      if final_cfg.host_forwards.len() > 0 {
+        "allowlist+fwd(${final_cfg.host_forwards.len()})"
+      } else {
+        "allowlist"
+      }
+    } else {
+      if final_cfg.host_forwards.len() > 0 {
+        "nat+fwd(${final_cfg.host_forwards.len()})"
+      } else {
+        "nat"
+      }
+    }
     os.stdio.println("started sandbox '${final_cfg.name}' (pid=${cpid}, image=${final_cfg.image}, net=${net_label}, rpc=${rpc_addr})")
     return Ok(())
   }
 
   if args.len() >= 2 && args[1] == "exec" {
     if args.len() < 3 || args[2].starts_with("-") {
-      os.stdio.eprintln("usage: visor sandbox exec <NAME> [--cwd DIR] [--env K=V] -- <cmd> [args...]")
+      os.stdio.eprintln("usage: visor sandbox exec <NAME> [--tty] [--cwd DIR] [--env K[=V]] -- <cmd> [args...]")
       os.proc.exit(2)
     }
     let safe_name = vmm.sanitize_bundle_name(args[2])
     let parsed = parse_sandbox_flags(os, args, 3)
     if parsed.cmd.len() == 0 {
-      os.stdio.eprintln("usage: visor sandbox exec <NAME> [--cwd DIR] [--env K=V] -- <cmd> [args...]")
+      os.stdio.eprintln("usage: visor sandbox exec <NAME> [--tty] [--cwd DIR] [--env K[=V]] -- <cmd> [args...]")
       os.proc.exit(2)
     }
     let root = vmm.sandbox_root_dir(os, parsed.root_override)
@@ -775,7 +847,11 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     if !running || rpc_addr == "" {
       return Err(vmm.VmErr.Io(msg: "sandbox '${safe_name}' is not running (start it with: visor sandbox start ${safe_name})"))
     }
-    let code = vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
+    let code = if parsed.tty {
+      vmm.sandbox_rpc_exec_tty(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars)?
+    } else {
+      vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
+    }
     if code != 0 {
       os.proc.exit(code)
     }
@@ -784,7 +860,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
 
   if args.len() >= 2 && args[1] == "shell" {
     if args.len() < 3 || args[2].starts_with("-") {
-      os.stdio.eprintln("usage: visor sandbox shell <NAME> [--cwd DIR]")
+      os.stdio.eprintln("usage: visor sandbox shell <NAME> [--cwd DIR] [--env K[=V]]")
       os.proc.exit(2)
     }
     let safe_name = vmm.sanitize_bundle_name(args[2])
@@ -795,19 +871,10 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     if !running || rpc_addr == "" {
       return Err(vmm.VmErr.Io(msg: "sandbox '${safe_name}' is not running (start it with: visor sandbox start ${safe_name})"))
     }
-    os.stdio.eprintln("Connected to sandbox '${safe_name}' (type 'exit' or Ctrl-D to disconnect).")
-    var cur_cwd = parsed.cwd
-    while true {
-      os.stdio.print("sandbox:${safe_name}:${cur_cwd}# ")
-      match os.stdio.read_line() {
-        Ok(Some(raw)) => {
-          let line = raw.trim()
-          if line == "" { continue }
-          if line == "exit" || line == "quit" { break }
-          let _ = vmm.sandbox_rpc_exec(os, rpc_addr, ["/bin/sh", "-c", line], cur_cwd, parsed.env_vars, "".bytes())?
-        }
-        Ok(None) | Err(_) => break
-      }
+    let shell_cmd = if parsed.cmd.len() > 0 { parsed.cmd } else { default_interactive_shell_cmd() }
+    let code = vmm.sandbox_rpc_exec_tty(os, rpc_addr, shell_cmd, parsed.cwd, parsed.env_vars)?
+    if code != 0 {
+      os.proc.exit(code)
     }
     return Ok(())
   }
@@ -840,8 +907,9 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     return Ok(())
   }
 
-  // Ephemeral one-shot mode: `visor sandbox [flags] -- <cmd>` OR interactive shell `visor sandbox [flags]`
+  // Ephemeral one-shot mode: `visor sandbox [flags] -- <cmd>` OR interactive PTY `visor sandbox [flags]`
   let parsed = parse_sandbox_flags(os, args, 1)
+  validate_host_forwards(parsed.cfg.host_forwards)?
   let root = vmm.sandbox_root_dir(os, parsed.root_override)
   let eph_name = ".ephemeral-${os.proc.pid()}-${os.clock.now().unix_millis()}"
   let inst_dir = "${vmm.sandbox_instances_dir(root)}/${eph_name}"
@@ -852,15 +920,17 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     os.fs.remove_all(inst_dir).ignore_err("cleanup ephemeral sandbox")
   }
 
-  if parsed.cmd.len() == 0 {
-    // Interactive ephemeral shell directly on the serial console.
-    vmm.serve_sandbox_instance(os, inst_dir, true, false)?
-    return Ok(())
-  }
-
-  // Ephemeral one-shot command execution via background daemon + UART1 RPC.
   let (child, rpc_addr) = vmm.spawn_sandbox_daemon(os, inst_dir, 45)?
-  let exit_code = vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
+  let exit_code = if parsed.cmd.len() == 0 {
+    // Interactive ephemeral PTY shell (raw terminal + SIGWINCH + clean exit).
+    vmm.sandbox_rpc_exec_tty(os, rpc_addr, default_interactive_shell_cmd(), parsed.cwd, parsed.env_vars)?
+  } else if parsed.tty {
+    // Ephemeral one-shot interactive TUI command inside a guest Linux PTY.
+    vmm.sandbox_rpc_exec_tty(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars)?
+  } else {
+    // Ephemeral non-interactive one-shot command over UART1 RPC.
+    vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
+  }
   vmm.sandbox_rpc_shutdown(os, rpc_addr)
   vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop ephemeral sandbox")
   child.wait().ignore_err("reap ephemeral sandbox")
@@ -900,6 +970,7 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
   var net_mode = "nat"
   var net_allow: List[Str] = []
   var net_deny: List[Str] = []
+  var host_forwards: List[Str] = []
   var idle_freeze_ms = 0
   var balloon_auto = true
   var balloon_target_mb = 0
@@ -999,6 +1070,12 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
         if trimmed != "" { net_deny.push(trimmed) }
       }
       i = i + 2
+    } else if a == "--host-forward" && i + 1 < args.len() {
+      for p in args[i + 1].split(",") {
+        let trimmed = p.trim()
+        if trimmed != "" { host_forwards.push(trimmed) }
+      }
+      i = i + 2
     } else if a == "--idle-freeze-ms" && i + 1 < args.len() {
       idle_freeze_ms = parse_int_or(args[i + 1], 0)
       i = i + 2
@@ -1061,6 +1138,7 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
     net_mode: net_mode,
     net_allow: net_allow,
     net_deny: net_deny,
+    host_forwards: host_forwards,
     idle_freeze_ms: idle_freeze_ms,
     balloon_auto: balloon_auto,
     balloon_target_mb: balloon_target_mb,

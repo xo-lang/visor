@@ -5,12 +5,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/object.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/clonefile.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1252,4 +1255,51 @@ int64_t vhv_apfs_clonefile(const char *src, const char *dst) {
   }
   set_errno_err("clonefile", errno);
   return -1;
+}
+
+static _Atomic int64_t g_tty_winch = 0;
+
+static void tty_winch_handler(int sig) {
+  (void)sig;
+  atomic_store_explicit(&g_tty_winch, 1, memory_order_relaxed);
+}
+
+int64_t vhv_tty_size(void) {
+  struct winsize ws;
+  for (int fd = 0; fd <= 2; fd++) {
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+      return (((int64_t)ws.ws_col) << 16) | (int64_t)ws.ws_row;
+    }
+  }
+  return 0;
+}
+
+void vhv_tty_watch_winch(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = tty_winch_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGWINCH, &sa, NULL);
+}
+
+int64_t vhv_tty_poll_winch(void) {
+  return atomic_exchange_explicit(&g_tty_winch, 0, memory_order_relaxed);
+}
+
+int64_t vhv_tty_poll_stdin(int64_t timeout_ms) {
+  struct pollfd pfd;
+  pfd.fd = STDIN_FILENO;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int rc = poll(&pfd, 1, (int)timeout_ms);
+  if (rc < 0) {
+    if (errno == EINTR) return 0;
+    return -1;
+  }
+  if (rc == 0) return 0;
+  if (pfd.revents & POLLIN) return 1;
+  if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return -1;
+  return 0;
 }

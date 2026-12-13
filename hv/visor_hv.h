@@ -145,4 +145,12 @@ int64_t vhv_mem_pressure_level(void);
 // Instant APFS copy-on-write file clone (returns 0 on success, -1 on error/non-APFS).
 int64_t vhv_apfs_clonefile(const char *src, const char *dst);
 
+// Host terminal helpers for interactive sandbox PTY passthrough.
+// vhv_tty_size returns ((cols << 16) | rows), or 0 if not attached to a TTY.
+int64_t vhv_tty_size(void);
+void vhv_tty_watch_winch(void);
+int64_t vhv_tty_poll_winch(void);
+// Polls STDIN_FILENO for readability up to timeout_ms: 1 = ready, 0 = timeout, -1 = closed/error.
+int64_t vhv_tty_poll_stdin(int64_t timeout_ms);
+
 #endif

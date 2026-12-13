@@ -105,10 +105,52 @@ pub struct NatPolicy {
   pub allow_hosts: List[Str]
   pub deny_hosts: List[Str]
   pub host_forwards: Map[Int, Int] = {} // guest_port on 10.0.2.2 -> host_port on 127.0.0.1
+  pub host_forward_addrs: Map[Int, Str] = {} // guest_port on 10.0.2.2 -> host "IP:PORT"
+  pub host_forwards_only: Bool = false // block all DNS/external egress; allow only explicit host forwards
 }
 
 pub fn default_nat_policy(enabled: Bool = true) -> NatPolicy {
-  NatPolicy{enabled: enabled, allow_hosts: [], deny_hosts: [], host_forwards: {}}
+  NatPolicy{enabled: enabled, allow_hosts: [], deny_hosts: [], host_forwards: {}, host_forward_addrs: {}, host_forwards_only: false}
+}
+
+// Parses a CLI host-forward spec into (guest_port, "host:port"):
+//   "5700:127.0.0.1:5700" -> (5700, "127.0.0.1:5700")
+//   "5700:localhost:8080" -> (5700, "localhost:8080")
+//   "5700:8080"           -> (5700, "127.0.0.1:8080")
+//   "5700"                -> (5700, "127.0.0.1:5700")
+pub fn parse_host_forward_spec(spec: Str) -> (Int, Str)? {
+  let s = spec.trim()
+  if s == "" { return None }
+  let parts = s.split(":")
+  if parts.len() == 1 {
+    let p = Int.parse(parts[0].trim()) ?? return None
+    if p < 1 || p > 65535 { return None }
+    return Some((p, "127.0.0.1:${p}"))
+  }
+  if parts.len() == 2 {
+    let gp = Int.parse(parts[0].trim()) ?? return None
+    let hp = Int.parse(parts[1].trim()) ?? return None
+    if gp < 1 || gp > 65535 || hp < 1 || hp > 65535 { return None }
+    return Some((gp, "127.0.0.1:${hp}"))
+  }
+  if parts.len() == 3 {
+    let gp = Int.parse(parts[0].trim()) ?? return None
+    let host = parts[1].trim()
+    let hp = Int.parse(parts[2].trim()) ?? return None
+    if gp < 1 || gp > 65535 || hp < 1 || hp > 65535 || host == "" { return None }
+    return Some((gp, "${host}:${hp}"))
+  }
+  None
+}
+
+pub fn (p: NatPolicy) host_forward_target(guest_port: Int) -> Str? {
+  match p.host_forward_addrs.get(guest_port) {
+    Some(addr) => Some(addr)
+    None => match p.host_forwards.get(guest_port) {
+      Some(hp) => Some("127.0.0.1:${hp}")
+      None => None
+    }
+  }
 }
 
 fn u32_wrap_add(a: UInt32, b: Int) -> UInt32 {
@@ -158,7 +200,7 @@ fn host_matches(pattern: Str, target: Str) -> Bool {
 }
 
 pub fn (p: NatPolicy) permits_host(host: Str) -> Bool {
-  if !p.enabled { return false }
+  if !p.enabled || p.host_forwards_only { return false }
   for d in p.deny_hosts {
     if host_matches(d, host) { return false }
   }
@@ -260,6 +302,7 @@ pub fn (var n: NatSwitch) record_allowed_ip(ip: UInt32) {
 }
 
 pub fn (n: NatSwitch) permits_dst_ip(dst_ip: UInt32) -> Bool {
+  if n.policy.host_forwards_only { return false }
   if n.policy.is_ip_denied(dst_ip) { return false }
   if n.policy.permits_ip(dst_ip) { return true }
   n.resolved_allowed_ips.contains(dst_ip)
@@ -691,7 +734,7 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
       }
       None => {}
     }
-    let is_gw_fwd = dst_ip == GW_IP && n.policy.host_forwards.contains(dport)
+    let is_gw_fwd = dst_ip == GW_IP && n.policy.host_forward_target(dport).is_some()
     if !is_gw_fwd && ((dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) || !n.permits_dst_ip(dst_ip)) {
       let rst = build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, 1), 0x14, "".bytes())
       actions.push(NatAction.SendRx(frame: n.wrap_ipv4(n.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rst)))
@@ -1173,13 +1216,13 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
 }
 
 fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net, sync) {
-  let gw_fwd_port = if dst_ip == GW_IP {
-    h.sw.with_read(fn(sw) { sw.policy.host_forwards.get(dst_port) })
+  let gw_fwd_addr = if dst_ip == GW_IP {
+    h.sw.with_read(fn(sw) { sw.policy.host_forward_target(dst_port) })
   } else {
     None
   }
-  let addr = match gw_fwd_port {
-    Some(hp) => "127.0.0.1:${hp}"
+  let addr = match gw_fwd_addr {
+    Some(target) => target
     None => {
       let dial_host = h.rt.with_read(fn(rt) {
         match rt.dns_hosts.get(dst_ip) {

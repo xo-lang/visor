@@ -43,4 +43,32 @@ test "sandboxproto VSRPC request and event JSON framing" {
     }
     None => expect(false)
   }
+
+  let tty_req = SandboxReq{
+    id: 9,
+    op: "exec",
+    cmd: ["/bin/bash", "-i"],
+    cwd: "/workspace",
+    tty: true,
+    cols: 120,
+    rows: 40,
+  }
+  match decode_req_line(encode_req(tty_req)) {
+    Some(dec) => {
+      expect(dec.id == 9)
+      expect(dec.tty)
+      expect(dec.cols == 120)
+      expect(dec.rows == 40)
+    }
+    None => expect(false)
+  }
+
+  let resz = SandboxReq{id: 9, op: "resize", cols: 132, rows: 42}
+  match decode_req_line(encode_req(resz)) {
+    Some(dec) => {
+      expect(dec.op == "resize")
+      expect(dec.cols == 132 && dec.rows == 42)
+    }
+    None => expect(false)
+  }
 }

@@ -6,7 +6,13 @@
 // Communicates with the Visor host over `/dev/ttyAMA1` (works 100% airgapped even
 // with `--net none`) using newline-delimited `VSRPC:<json>\n` frames.
 use std/base64
+use std/pty
 use github.com/xo-lang/visor/guest/sandboxproto
+
+struct PtySession {
+  p: pty.Pty
+  child: Child
+}
 
 fn write_event(w_mu: Mutex[File], ev: sandboxproto.SandboxEvent) uses (fs.write, sync) {
   let line = sandboxproto.encode_event(ev).bytes()
@@ -143,6 +149,118 @@ fn run_exec_request(
   })
 }
 
+fn run_pty_exec_request(
+  os: Os,
+  w_mu: Mutex[File],
+  pty_mu: Mutex[Map[Int, PtySession]],
+  req: sandboxproto.SandboxReq,
+) uses (fs, proc, sync) {
+  if req.cmd.len() == 0 {
+    write_event(w_mu, sandboxproto.SandboxEvent{
+      id: req.id,
+      kind: "err",
+      msg: "empty command",
+    })
+    write_event(w_mu, sandboxproto.SandboxEvent{
+      id: req.id,
+      kind: "exit",
+      code: 127,
+    })
+    return
+  }
+
+  let prog = req.cmd[0]
+  var args: List[Str] = []
+  for i in 1..req.cmd.len() {
+    args.push(req.cmd[i])
+  }
+
+  var cmd = os.proc.cmd(prog, args)
+  if req.cwd != "" {
+    if os.fs.exists(req.cwd) ?? _ => false {
+      cmd = cmd.dir(req.cwd)
+    }
+  }
+  var has_term = false
+  for kv in req.env {
+    match split_env_kv(kv) {
+      Some((k, v)) => {
+        if k == "TERM" { has_term = true }
+        cmd = cmd.set_env(k, v)
+      }
+      None => {}
+    }
+  }
+  if !has_term {
+    cmd = cmd.set_env("TERM", "xterm-256color")
+  }
+
+  let rows = if req.rows > 0 { req.rows } else { 24 }
+  let cols = if req.cols > 0 { req.cols } else { 80 }
+  let (p, child) = match pty.start(os.proc, cmd, pty.Attach.All, Some(pty.Size{rows: rows, cols: cols})) {
+    Ok(pair) => pair
+    Err(e) => {
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "err",
+        msg: "pty spawn ${prog}: ${e.display()}",
+      })
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "exit",
+        code: 127,
+      })
+      return
+    }
+  }
+
+  let req_id = req.id
+  pty_mu.with(fn(var m) {
+    m.put(req_id, PtySession{p: p, child: child})
+  })
+
+  if req.data_b64 != "" {
+    match base64.decode(req.data_b64) {
+      Ok(raw_in) => {
+        if raw_in.len() > 0 {
+          p.write(raw_in).ignore_err("pty initial stdin")
+        }
+      }
+      Err(_) => {}
+    }
+  }
+
+  while true {
+    match p.read(4096) {
+      Ok(Some(chunk)) => {
+        if chunk.len() > 0 {
+          write_event(w_mu, sandboxproto.SandboxEvent{
+            id: req_id,
+            kind: "stdout",
+            data_b64: base64.encode(chunk),
+          })
+        }
+      }
+      Ok(None) | Err(_) => break
+    }
+  }
+
+  pty_mu.with(fn(var m) {
+    let _ = m.remove(req_id)
+  })
+  p.close()
+
+  let code = match child.wait() {
+    Ok(c) => c
+    Err(_) => 1
+  }
+  write_event(w_mu, sandboxproto.SandboxEvent{
+    id: req_id,
+    kind: "exit",
+    code: code,
+  })
+}
+
 fn main(os: Os) ! {
   let args = os.env.args()
   let dev = if args.len() >= 1 && args[0] != "" { args[0] } else { "/dev/ttyAMA1" }
@@ -154,6 +272,7 @@ fn main(os: Os) ! {
   defer { rf.close().ignore_err("close rf") }
   let wf = os.fs.open_rw(dev)?
   let w_mu = Mutex.new(wf)
+  let pty_mu: Mutex[Map[Int, PtySession]] = Mutex.new({})
 
   let host_seen = Atomic.new(false)
   let stopping = Atomic.new(false)
@@ -194,9 +313,51 @@ fn main(os: Os) ! {
               os.proc.cmd("poweroff", ["-f"]).run().ignore_err("poweroff")
               break
             } else if req.op == "exec" {
-              let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
-                run_exec_request(os, w_mu, req)
-              })
+              if req.tty {
+                let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
+                  run_pty_exec_request(os, w_mu, pty_mu, req)
+                })
+              } else {
+                let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
+                  run_exec_request(os, w_mu, req)
+                })
+              }
+            } else if req.op == "stdin" {
+              let sess_opt = pty_mu.with_read(fn(m) -> PtySession? { m.get(req.id) })
+              match sess_opt {
+                Some(sess) => {
+                  if req.data_b64 != "" {
+                    match base64.decode(req.data_b64) {
+                      Ok(raw_in) => {
+                        if raw_in.len() > 0 {
+                          sess.p.write(raw_in).ignore_err("pty stdin write")
+                        }
+                      }
+                      Err(_) => {}
+                    }
+                  }
+                }
+                None => {}
+              }
+            } else if req.op == "resize" {
+              let sess_opt = pty_mu.with_read(fn(m) -> PtySession? { m.get(req.id) })
+              match sess_opt {
+                Some(sess) => {
+                  if req.rows > 0 && req.cols > 0 {
+                    sess.p.set_size(pty.Size{rows: req.rows, cols: req.cols}).ignore_err("pty resize")
+                  }
+                }
+                None => {}
+              }
+            } else if req.op == "kill" {
+              let sess_opt = pty_mu.with(fn(var m) -> PtySession? { m.remove(req.id) })
+              match sess_opt {
+                Some(sess) => {
+                  sess.p.close()
+                  sess.child.kill_group().ignore_err("kill pty group")
+                }
+                None => {}
+              }
             } else {
               write_event(w_mu, sandboxproto.SandboxEvent{
                 id: req.id,

@@ -126,7 +126,8 @@ See [ADR 0010](knowledgebase/decisions/0010-linux-agent-sandbox-microvms.md):
 
 - **Isolation Model:** Hardware ARM64 Linux microVM (`Hypervisor.framework`) with **airgapped networking by default (`--net none`)**, opt-in `--net-allow <domains>` / `--net nat`, and scoped VirtIO-FS workspace mounting (`--dir` → `/workspace`, `--ro`, `--no-dir`, or APFS CoW disposable `--copy`).
 - **Universal Image Support (`~/Visor/sandboxes/images/`):** Auto-caches `debian` (Debian 12 glibc, default) and `alpine` (Alpine 3.25 musl), and accepts any custom ARM64 ext4 disk image or kernel/initrd.
-- **Airgap-Safe Guest RPC (`visor-sandboxd`):** Statically linked pure-Xo `linux/arm64` daemon injected at boot via pure-Xo CPIO initramfs overlay (`vmm/cpio.xo`), speaking `VSRPC:<json>\n` over dedicated PL011 UART1 (`/dev/ttyAMA1`). Supports both ephemeral one-shot/interactive runs (`~0.5–0.7 s` cached cold boot, exact exit code propagation) and persistent named sandboxes (`start`/`exec`/`shell`/`list`/`stop`/`rm`, ~15 ms `exec` latency).
+- **Airgap-Safe Guest RPC & Raw PTY (`visor-sandboxd`):** Statically linked pure-Xo `linux/arm64` daemon injected at boot via pure-Xo CPIO initramfs overlay (`vmm/cpio.xo`), speaking `VSRPC:<json>\n` over dedicated PL011 UART1 (`/dev/ttyAMA1`). Supports both non-interactive `exec` and full-duplex Linux PTY sessions (`std/pty`, macOS raw mode + `SIGWINCH` `TIOCSWINSZ` resize forwarding, disconnect process-group cleanup) across ephemeral (`~0.5–0.7 s` cached cold boot) and persistent named sandboxes (`start`/`exec`/`shell`/`list`/`stop`/`rm`, `~15 ms` `exec` latency).
+- **Scoped Host Forwards (`--host-forward`):** Exposes explicit `10.0.2.2:<guest_port> -> <host_addr>` loopback bridges in `net/nat.xo` (`host_forward_addrs` + `host_forwards_only` airgap mode), while disabling the desktop clipboard/WebDAV bridges (`5500`/`5501`) inside sandboxes. See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md).
 
 ---
 

@@ -4,6 +4,8 @@
 // Works 100% airgapped even when the sandbox has `--net none`.
 use std/base64
 use std/json
+use std/pty
+use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/guest/sandboxproto
 
 struct SandboxClientWaiter {
@@ -146,6 +148,36 @@ pub fn sandbox_bridge_start(
                     req.id = assigned_id
                     req_ch.send(sandboxproto.encode_req(req).bytes())
 
+                    let session_done = Atomic.new(false)
+                    if req_in.tty {
+                      // Full-duplex reader: forward stdin/resize/kill frames from this TCP client to UART1.
+                      let _ = os.tasks.spawn_background(fn() uses (net, sync) {
+                        while !session_done.get() {
+                          match read_server_line(conn) {
+                            Some(sub_line) => {
+                              let st = sub_line.trim()
+                              if st == "" { continue }
+                              match json.decode_str[sandboxproto.SandboxReq](st) {
+                                Ok(sub_in) => {
+                                  var sub = sub_in
+                                  sub.id = assigned_id
+                                  req_ch.send(sandboxproto.encode_req(sub).bytes())
+                                }
+                                Err(_) => {}
+                              }
+                            }
+                            None => {
+                              if !session_done.get() {
+                                let kreq = sandboxproto.SandboxReq{id: assigned_id, op: "kill"}
+                                req_ch.send(sandboxproto.encode_req(kreq).bytes())
+                              }
+                              break
+                            }
+                          }
+                        }
+                      })
+                    }
+
                     while true {
                       match ev_ch.recv() {
                         None => break
@@ -158,6 +190,7 @@ pub fn sandbox_bridge_start(
                         }
                       }
                     }
+                    session_done.set(true)
 
                     state_mu.with(fn(var s) {
                       // xo:allow XO0804 assigned_id is unique immutable key owned by this connection
@@ -325,6 +358,136 @@ pub fn sandbox_rpc_exec(
       Ok(None) | Err(_) => break
     }
   }
+  Ok(exit_code)
+}
+
+pub fn sandbox_rpc_exec_tty(
+  os: Os,
+  rpc_addr: Str,
+  cmd: List[Str],
+  cwd: Str,
+  env: List[Str],
+) -> Int ! VmErr uses (net, stdio, ffi, sync) {
+  let conn = os.net.dial_timeout(rpc_addr, 5s)
+    .map_err(fn(e) { VmErr.Io(msg: "connect sandbox rpc ${rpc_addr}: ${e.display()}") })?
+  defer { conn.close() }
+
+  let (c0, r0) = hv.tty_size()
+  let init_cols = if c0 > 0 { c0 } else { 80 }
+  let init_rows = if r0 > 0 { r0 } else { 24 }
+  hv.tty_watch_winch()
+
+  let raw_opt = if os.stdio.stdin_is_tty() {
+    match pty.make_raw(os.stdio) {
+      Ok(st) => Some(st)
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+  defer {
+    match raw_opt {
+      Some(st) => { st.restore().ignore_err("restore raw tty") }
+      None => {}
+    }
+  }
+
+  let req = sandboxproto.SandboxReq{
+    op: "exec",
+    cmd: cmd,
+    cwd: cwd,
+    env: env,
+    tty: true,
+    cols: init_cols,
+    rows: init_rows,
+  }
+  conn.write("${json.encode_str(req)}\n".bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "send tty exec request: ${e.display()}") })?
+
+  let done = Atomic.new(false)
+  let feeder = os.tasks.spawn(fn() uses (net, stdio, ffi, sync) {
+    while !done.get() {
+      if hv.tty_poll_winch() {
+        let (nc, nr) = hv.tty_size()
+        if nc > 0 && nr > 0 {
+          let rreq = sandboxproto.SandboxReq{op: "resize", cols: nc, rows: nr}
+          if conn.write("${json.encode_str(rreq)}\n".bytes()).is_err() {
+            break
+          }
+        }
+      }
+      let ready = hv.tty_poll_stdin(30)
+      if ready == 1 {
+        match os.stdio.read_bytes(512) {
+          Ok(Some(chunk)) => {
+            if chunk.len() > 0 {
+              let sreq = sandboxproto.SandboxReq{
+                op: "stdin",
+                data_b64: base64.encode(chunk),
+              }
+              if conn.write("${json.encode_str(sreq)}\n".bytes()).is_err() {
+                break
+              }
+            } else {
+              break
+            }
+          }
+          Ok(None) | Err(_) => break
+        }
+      } else if ready < 0 {
+        break
+      }
+    }
+  })
+
+  var exit_code = 1
+  var line_buf = BytesBuilder.new()
+  while !done.get() {
+    match conn.read(8192) {
+      Ok(Some(chunk)) => {
+        if chunk.len() == 0 { continue }
+        for i in 0..chunk.len() {
+          let ch = chunk[i]
+          if ch == 0x0a {
+            let line = line_buf.freeze().to_str_lossy().trim()
+            line_buf = BytesBuilder.new()
+            if line == "" { continue }
+            match json.decode_str[sandboxproto.SandboxEvent](line) {
+              Ok(ev) => {
+                if ev.kind == "stdout" {
+                  match base64.decode(ev.data_b64) {
+                    Ok(raw) => { os.stdio.write(raw).ignore_err("tty stdout") }
+                    Err(_) => {}
+                  }
+                } else if ev.kind == "stderr" {
+                  match base64.decode(ev.data_b64) {
+                    Ok(raw) => { os.stdio.eprint(raw.to_str_lossy()) }
+                    Err(_) => {}
+                  }
+                } else if ev.kind == "err" {
+                  os.stdio.eprintln("\r\nvisor sandbox error: ${ev.msg}")
+                } else if ev.kind == "exit" {
+                  exit_code = ev.code
+                  done.set(true)
+                  break
+                }
+              }
+              Err(_) => {}
+            }
+          } else if ch != 0x0d {
+            line_buf.write_byte(ch)
+          }
+        }
+      }
+      Ok(None) | Err(_) => {
+        done.set(true)
+        break
+      }
+    }
+  }
+
+  done.set(true)
+  feeder.await
   Ok(exit_code)
 }
 

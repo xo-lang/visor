@@ -409,3 +409,85 @@ test "nat tcp handles HOST_TSO4 super-frame with IPv4 tot_len == 0 and 4 KiB pay
   expect(wrote_len == 4096)
   expect(got_ack)
 }
+
+test "parse_host_forward_spec and host_forwards_only isolation policy" {
+  match parse_host_forward_spec("5700:127.0.0.1:8080") {
+    Some((gp, addr)) => {
+      expect(gp == 5700)
+      expect(addr == "127.0.0.1:8080")
+    }
+    None => expect(false)
+  }
+  match parse_host_forward_spec("5700:9000") {
+    Some((gp, addr)) => {
+      expect(gp == 5700)
+      expect(addr == "127.0.0.1:9000")
+    }
+    None => expect(false)
+  }
+  match parse_host_forward_spec("5700") {
+    Some((gp, addr)) => {
+      expect(gp == 5700)
+      expect(addr == "127.0.0.1:5700")
+    }
+    None => expect(false)
+  }
+  expect(parse_host_forward_spec("bad:spec").is_none())
+  expect(parse_host_forward_spec("0:80").is_none())
+  expect(parse_host_forward_spec("70000:80").is_none())
+
+  var fwd_addrs: Map[Int, Str] = {}
+  fwd_addrs.put(5700, "127.0.0.1:5700")
+  let pol = NatPolicy{
+    enabled: true,
+    allow_hosts: [],
+    deny_hosts: [],
+    host_forward_addrs: fwd_addrs,
+    host_forwards_only: true,
+  }
+  expect(!pol.permits_host("example.com"))
+  expect(!pol.permits_host("1.1.1.1"))
+  expect(pol.host_forward_target(5700) == Some("127.0.0.1:5700"))
+  expect(pol.host_forward_target(5500).is_none())
+
+  let gmac = default_guest_mac()
+  let gwmac = default_gateway_mac()
+  var sw = nat_switch_new(pol, gmac)
+  expect(!sw.permits_dst_ip(0x01010101))
+
+  // TCP SYN to 10.0.2.2:5700 -> TcpDial permitted
+  var syn_ok = BytesBuilder.with_capacity(20)
+  syn_ok.write_be(41000, 2)
+  syn_ok.write_be(5700, 2)
+  syn_ok.write_be(100, 4)
+  syn_ok.write_be(0, 4)
+  syn_ok.write_byte(0x50)
+  syn_ok.write_byte(0x02)
+  syn_ok.write_be(65535, 2)
+  syn_ok.write_be(0, 4)
+  let acts_ok = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, GW_IP, IP_PROTO_TCP, syn_ok.freeze()))
+  expect(acts_ok.len() == 1)
+  match acts_ok[0] {
+    TcpDial(_, dip, dport) => {
+      expect(dip == GW_IP)
+      expect(dport == 5700)
+    }
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
+  }
+
+  // TCP SYN to 10.0.2.2:5500 (unforwarded) -> RST
+  var syn_blk = BytesBuilder.with_capacity(20)
+  syn_blk.write_be(41001, 2)
+  syn_blk.write_be(5500, 2)
+  syn_blk.write_be(100, 4)
+  syn_blk.write_be(0, 4)
+  syn_blk.write_byte(0x50)
+  syn_blk.write_byte(0x02)
+  syn_blk.write_be(65535, 2)
+  syn_blk.write_be(0, 4)
+  let acts_blk = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, GW_IP, IP_PROTO_TCP, syn_blk.freeze()))
+  expect(acts_blk.len() == 1)
+  let rst_frame = expect_send_rx(acts_blk[0])
+  expect(rst_frame.len() >= 14 + 20 + 20)
+  expect((rst_frame[14 + 20 + 13] & 0x04) != 0) // RST flag set
+}
