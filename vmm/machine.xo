@@ -1218,7 +1218,48 @@ pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, std
 
 // Boots an EDK2 ARM64 UEFI image or direct ARM64 Linux kernel with 1..N pinned SMP vCPUs,
 // ACPI 2.0 / FDT, VirtIO-PCI devices, vTPM 2.0 CRB, and optional interactive Metal NSWindow UI.
+// Automatically reboots the VM cleanly in the same window when the guest invokes PSCI SYSTEM_RESET.
 pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
+  let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
+  let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
+  let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
+  if ucfg.gui {
+    ui.init(win_title, gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
+  }
+  defer {
+    if ucfg.gui { ui.close() }
+  }
+
+  var cur_cfg = ucfg
+  let overall_start_ms = os.clock.now().unix_millis()
+  while true {
+    let want_reboot = boot_uefi_once(os, cur_cfg)?
+    if !want_reboot {
+      break
+    }
+    if ucfg.gui && !ui.poll() {
+      break
+    }
+    if ucfg.timeout_ms > 0 {
+      let elapsed = os.clock.now().unix_millis() - overall_start_ms
+      let rem = ucfg.timeout_ms - elapsed
+      if rem <= 0 {
+        break
+      }
+      cur_cfg.timeout_ms = rem
+    }
+    os.stdio.eprintln("visor: guest requested reboot (PSCI SYSTEM_RESET); restarting VM...")
+    cur_cfg.restore_snapshot_dir = ""
+    cur_cfg.save_snapshot_dir = ""
+    // After a scripted first boot triggers reboot, avoid re-sending the exact same reboot script forever.
+    if cur_cfg.send_on_prompt != "" {
+      cur_cfg.send_on_prompt = ""
+    }
+  }
+  Ok(())
+}
+
+fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
   let ncpus = if ucfg.num_vcpus > 0 { ucfg.num_vcpus } else { 1 }
   let is_direct_linux = ucfg.kernel_path != ""
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
@@ -1540,13 +1581,6 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
     }
     os.stdio.eprintln("visor: restored VM snapshot from ${ucfg.restore_snapshot_dir} (pages=${rst.saved_pages}/${rst.total_pages}, gic=${rst.gic_bytes} B)")
-  }
-
-  if ucfg.gui {
-    ui.init(win_title, gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
-  }
-  defer {
-    if ucfg.gui { ui.close() }
   }
 
   let pcie_mu = Mutex.new(pcie)
@@ -2520,5 +2554,6 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
 
-  Ok(())
+  let want_reboot = stop_reason == "PSCI SYSTEM_RESET" && ucfg.sandbox_rpc_addr == ""
+  Ok(want_reboot)
 }
