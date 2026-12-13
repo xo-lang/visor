@@ -41,8 +41,10 @@ jobs:
           echo "$(dirname "$xo_bin")" >> "$GITHUB_PATH"
           "$xo_bin" version
 
-      - name: Run unit tests
-        run: xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
+      - name: Build C/Obj-C shims and run unit tests
+        run: |
+          ./scripts/build.sh
+          xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
 
       - name: Import Apple Developer ID certificate (if configured)
         id: signing

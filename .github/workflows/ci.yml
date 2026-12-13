@@ -36,13 +36,13 @@ jobs:
       - name: Install dtc
         run: brew install dtc
 
-      - name: Run Xo unit tests
-        run: xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
-
       - name: Build Visor (darwin/arm64 + windows/arm64 agent)
         run: |
           ./scripts/build.sh
           file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
+
+      - name: Run Xo unit tests
+        run: xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
 
       - name: Validate FDT, HostNat, sparse/CoW disk, and .visorvm CLI lifecycle
         run: |

@@ -5,12 +5,12 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-echo "==> Unit tests (board, vmm, virtio, tpm, usb, net, storage, guest/agent)"
-xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
-
 echo "==> Build visor (darwin/arm64) + visor-agent (windows/arm64)"
 ./scripts/build.sh
 file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
+
+echo "==> Unit tests (board, vmm, virtio, tpm, usb, net, storage, guest/agent)"
+xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
 
 echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON + live VM snapshot/restore + HostNat probes"
 ./bin/visor probe
