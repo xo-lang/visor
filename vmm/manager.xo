@@ -5,7 +5,7 @@
 use std/json
 
 struct ManagerReq {
-  action: Str = ""          // "list" | "save" | "start" | "stop" | "clone" | "delete" | "reveal" | "create_disk" | "quit"
+  action: Str = ""          // "list" | "save" | "start" | "stop" | "clone" | "delete" | "reveal" | "create_disk" | "pull_firmware" | "check_update" | "install_update" | "relaunch_app" | "quit"
   bundle_dir: Str = ""
   name: Str = ""
   disk_gb: Int = 0
@@ -18,6 +18,7 @@ struct ManagerResp {
   message: Str = ""
   defaults: HostDefaults
   vms: List[VmBundleInfo]
+  update: UpdateInfo? = None
 } derive Json
 
 fn resolve_sibling_binary(prog: Str, sibling: Str) -> Str {
@@ -75,6 +76,30 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
   // Background status refresher: re-pushes VM list every 1.5s while open so VMs started
   // or closed directly from their window immediately reflect in the sidebar.
   let ui_mu = Mutex.new(0)
+
+  // Non-blocking startup update check (silent on offline/error; surfaces badge only when newer).
+  let _ = os.tasks.spawn_background(fn() uses (env, fs, proc, sync) {
+    match check_for_update(os) {
+      Ok(info) => {
+        if info.has_update && !ui_done.get() {
+          let cur_defs = defs_mu.with_read(fn(d) { d })
+          let vms = list_vm_bundles(os.fs, lib_dir)
+          let resp = ManagerResp{
+            ok: true,
+            event: "update_available",
+            message: "",
+            defaults: cur_defs,
+            vms: vms,
+            update: Some(info),
+          }
+          ui_mu.with(fn(var _) {
+            ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write update avail")
+          })
+        }
+      }
+      Err(_) => {}
+    }
+  })
   let poller = os.tasks.spawn(fn() uses (fs, proc, clock, sync) {
     var prev_sig = ""
     while !ui_done.get() {
@@ -344,6 +369,99 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                   }
                 }
               })
+            } else if req.action == "check_update" {
+              let _ = os.tasks.spawn_background(fn() uses (env, fs, proc, sync) {
+                let cur_defs = defs_mu.with_read(fn(d) { d })
+                let vms = list_vm_bundles(os.fs, lib_dir)
+                match check_for_update(os) {
+                  Ok(info) => {
+                    let msg = if info.has_update {
+                      "Update available: Visor v${info.latest_version} (current v${info.current_version})"
+                    } else {
+                      "Visor v${info.current_version} is up to date"
+                    }
+                    let resp = ManagerResp{
+                      ok: true,
+                      event: "update_checked",
+                      message: msg,
+                      defaults: cur_defs,
+                      vms: vms,
+                      update: Some(info),
+                    }
+                    ui_mu.with(fn(var _) {
+                      ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write update checked")
+                    })
+                  }
+                  Err(e) => {
+                    let resp = ManagerResp{
+                      ok: false,
+                      event: "update_checked",
+                      message: "Update check failed: ${e.display()}",
+                      defaults: cur_defs,
+                      vms: vms,
+                    }
+                    ui_mu.with(fn(var _) {
+                      ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write update err")
+                    })
+                  }
+                }
+              })
+            } else if req.action == "install_update" {
+              let _ = os.tasks.spawn_background(fn() uses (env, fs, proc, clock, sync) {
+                let cur_defs = defs_mu.with_read(fn(d) { d })
+                let vms = list_vm_bundles(os.fs, lib_dir)
+                match check_for_update(os) {
+                  Err(e) => {
+                    let resp = ManagerResp{
+                      ok: false,
+                      event: "update_installed",
+                      message: "Update failed: ${e.display()}",
+                      defaults: cur_defs,
+                      vms: vms,
+                    }
+                    ui_mu.with(fn(var _) {
+                      ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write update install err")
+                    })
+                  }
+                  Ok(info) => {
+                    match install_update(os, info) {
+                      Ok(res) => {
+                        let resp = ManagerResp{
+                          ok: true,
+                          event: "update_installed",
+                          message: "Installed Visor v${res.installed_version} at ${res.target_path}",
+                          defaults: cur_defs,
+                          vms: vms,
+                          update: Some(info),
+                        }
+                        ui_mu.with(fn(var _) {
+                          ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write update installed")
+                        })
+                      }
+                      Err(e) => {
+                        let resp = ManagerResp{
+                          ok: false,
+                          event: "update_installed",
+                          message: "Update failed: ${e.display()}",
+                          defaults: cur_defs,
+                          vms: vms,
+                          update: Some(info),
+                        }
+                        ui_mu.with(fn(var _) {
+                          ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write update install err")
+                        })
+                      }
+                    }
+                  }
+                }
+              })
+            } else if req.action == "relaunch_app" {
+              let (kind, path) = detect_install_location(os)
+              let target = if req.bundle_dir != "" { req.bundle_dir } else { path }
+              if kind == "app" && target != "" {
+                relaunch_app_bundle(os, target)
+              }
+              break
             }
           }
         }

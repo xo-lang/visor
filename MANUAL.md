@@ -61,6 +61,8 @@ Launch the native AppKit VM Library & Creator window by running Visor with no ar
   3. **Sharing & Network:** Shared host folder (`VirtIO-FS`), mount tag, Read-Only toggle, network mode (`nat` / `none`), and comma-separated host allow/deny lists (shown when NAT is enabled).
   4. **Efficiency & Debug:** Idle auto-freeze timeout (ms), automatic VirtIO-Balloon reclamation, manual balloon target (MiB — shown when automatic balloon is unchecked), MMIO exit tracing, and read-only bundle path.
 
+- **Built-in Updater:** On launch, the Manager UI silently checks GitHub Releases and displays an **`Update vX.Y.Z`** button in the top bar whenever a newer release is available (you can also check manually via **Visor → Check for Updates…** or `visor update`). Every update is verified against `SHA256SUMS`, `codesign --verify --deep --strict`, and matching Developer ID Team ID before replacing `Visor.app` and relaunching.
+
 Keyboard shortcuts in the Manager UI: `⌘N` New Windows 11 VM, `⌘S` Save VM, `⌘R` Start/Stop VM, `⌘D` Clone VM, `⌘L` Refresh Library.
 
 ---
@@ -164,6 +166,8 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 | `visor vm delete <NAME\|BUNDLE> [--dir DIR]` | Delete a stopped `.visorvm` bundle. |
 | `visor firmware pull [--dir DIR]` | Download and extract the latest official ARM64 UEFI Secure Boot firmware (`AAVMF_CODE.ms.fd`, `AAVMF_VARS.ms.fd`, `AAVMF_CODE.fd`) into `~/Visor/` (or `--dir`). |
 | `visor firmware status [--dir DIR]` | Show detected UEFI firmware paths for Windows 11 Secure Boot and Linux UEFI. |
+| `visor update [--check]` | Check for the latest GitHub Release (`xo-lang/visor`), verify SHA-256 + Apple Developer ID code signature, and update `Visor.app` (or standalone CLI install) in place. |
+| `visor version` | Print the installed Visor version (`CFBundleShortVersionString` / `VERSION`). |
 | `visor linux --kernel PATH [flags]` | Direct ARM64 Linux kernel boot (no UEFI, no bundle required). |
 | `visor uefi --fw PATH [flags]` | Direct EDK2 UEFI boot (no bundle required). |
 | `visor create-disk <PATH> <SIZE_GB>` | Create a standalone APFS sparse raw disk image. |
@@ -292,9 +296,14 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
    - **VirtIO Driver ISO:** Click **Browse…** and select `virtio-win.iso`.
 4. Click **Create VM** (then verify the status bar confirms the VM and sparse disk were created), and click **Start VM**.
 5. When UEFI prompts *"Press any key to boot from CD or DVD…"*, click inside the VM window and press a key.
-6. During Windows Setup, when no disk appears on the drive selection screen, click **Load driver** → browse the VirtIO CD-ROM → select **`viostor\w11\ARM64`** so Windows Setup sees your `disk.img` virtual drive.
+6. During Windows Setup on the **"Select location to install Windows 11"** screen (the drive list will be blank initially):
+   - Click **Load Driver** → **Browse**.
+   - Expand the **`virtio-win`** CD-ROM drive (typically `E:`) and select **`E:\viostor\w11\ARM64`** → click **OK**.
+   - Select **Red Hat VirtIO SCSI controller** (`E:\viostor\w11\ARM64\viostor.inf`) and click **Install**.
+   - Your `64 GiB` unallocated drive (`Disk 0 Unallocated Space`) will appear — select it and click **Next**.
+   - *(Optional: to have networking ready during Windows OOBE, click **Load Driver** once more right here and load **`E:\NetKVM\w11\ARM64`** before clicking **Next**.)*
 7. After Windows finishes installing:
-   - Install the remaining signed ARM64 drivers from `virtio-win.iso` (`viogpudo`, `netkvm`, `balloon`, `viofs`, `viosock`) for Retina display, networking, and memory reclamation. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
+   - Install the remaining signed ARM64 drivers from `virtio-win.iso` (`viogpudo`, `NetKVM`, `Balloon`, `viofs`, `viosock`) for Retina display, networking, and memory reclamation. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
    - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
 
 ### Host ↔ Guest Integration (`visor-agent.exe`)

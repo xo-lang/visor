@@ -64,6 +64,7 @@ if [ -f "$app/Contents/Resources/visor-sandboxd" ]; then
   cp -p "$app/Contents/Resources/visor-sandboxd" "$cli_stage/bin/visor-sandboxd"
 fi
 cp -p "$root/LICENSE" "$root/README.md" "$root/MANUAL.md" "$root/WHY_VISOR.md" "$root/AGENT_WORKFLOWS.md" "$cli_stage/"
+printf '%s\n' "$version" > "$cli_stage/VERSION"
 
 cli_tar="$dist/visor-${tag}-darwin-arm64.tar.gz"
 tar -C "$dist" -czf "$cli_tar" "visor-${tag}-darwin-arm64"

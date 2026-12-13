@@ -1,0 +1,458 @@
+// Built-in cryptographically verified updater for Visor (`visor update` + Manager UI).
+// Queries GitHub Releases (`xo-lang/visor`), verifies SHA-256 against `SHA256SUMS`,
+// unpacks with stock macOS `ditto` / `tar`, verifies `codesign --verify --deep --strict`
+// and matching Developer ID TeamIdentifier, and atomically replaces `Visor.app` (or CLI dir).
+use std/crypto
+use std/json
+
+const GITHUB_LATEST_RELEASE_URL: Str = "https://api.github.com/repos/xo-lang/visor/releases/latest"
+
+struct GhAsset {
+  name: Str = ""
+  browser_download_url: Str = ""
+} derive Json
+
+struct GhRelease {
+  tag_name: Str = ""
+  html_url: Str = ""
+  body: Str = ""
+  assets: List[GhAsset] = []
+} derive Json
+
+pub struct UpdateInfo {
+  pub current_version: Str = ""
+  pub latest_version: Str = ""
+  pub has_update: Bool = false
+  pub release_url: Str = ""
+  pub release_notes: Str = ""
+  pub app_zip_url: Str = ""
+  pub app_zip_name: Str = ""
+  pub cli_tar_url: Str = ""
+  pub cli_tar_name: Str = ""
+  pub sha256sums_url: Str = ""
+  pub install_kind: Str = "dev"   // "app" | "cli" | "dev"
+  pub install_path: Str = ""
+} derive Json
+
+pub struct UpdateInstallResult {
+  pub installed_version: Str
+  pub install_kind: Str
+  pub target_path: Str
+}
+
+pub fn normalize_version(raw: Str) -> Str {
+  let s = raw.trim()
+  if s.starts_with("v") || s.starts_with("V") {
+    s[1..s.len()]
+  } else {
+    s
+  }
+}
+
+pub fn parse_semver(raw: Str) -> (Int, Int, Int) {
+  let s = normalize_version(raw)
+  var parts: List[Int] = []
+  var cur = 0
+  var in_num = false
+  for b in s.bytes() {
+    if b >= 48 && b <= 57 {
+      cur = cur * 10 + Int(b - 48)
+      in_num = true
+    } else if b == 46 {
+      // '.'
+      parts.push(if in_num { cur } else { 0 })
+      cur = 0
+      in_num = false
+      if parts.len() >= 3 { break }
+    } else {
+      // Stop at pre-release / build suffix (e.g. "-rc1")
+      break
+    }
+  }
+  if in_num && parts.len() < 3 {
+    parts.push(cur)
+  }
+  let maj = if parts.len() >= 1 { parts[0] } else { 0 }
+  let min = if parts.len() >= 2 { parts[1] } else { 0 }
+  let pat = if parts.len() >= 3 { parts[2] } else { 0 }
+  (maj, min, pat)
+}
+
+pub fn is_newer_version(current: Str, latest: Str) -> Bool {
+  let c = parse_semver(current)
+  let l = parse_semver(latest)
+  if l.0 != c.0 { return l.0 > c.0 }
+  if l.1 != c.1 { return l.1 > c.1 }
+  l.2 > c.2
+}
+
+pub fn parse_plist_short_version(xml: Str) -> Str? {
+  let key = "<key>CFBundleShortVersionString</key>"
+  let idx = find_substr(xml, key, 0)
+  if idx < 0 { return None }
+  let s_open = find_substr(xml, "<string>", idx + key.len())
+  if s_open < 0 { return None }
+  let val_start = s_open + 8
+  let s_close = find_substr(xml, "</string>", val_start)
+  if s_close < 0 || s_close <= val_start { return None }
+  let val = xml[val_start..s_close].trim()
+  if val == "" { None } else { Some(val) }
+}
+
+pub fn parse_sha256sums(text: Str, filename: Str) -> Str? {
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line == "" { continue }
+    // Format: "<64-hex>  <filename>" or "<64-hex> *<filename>"
+    var sp = -1
+    let lb = line.bytes()
+    for i in 0..lb.len() {
+      if lb[i] == 0x20 || lb[i] == 0x09 {
+        sp = i
+        break
+      }
+    }
+    if sp != 64 { continue }
+    let digest = line[0..64].to_lower()
+    var rest = line[64..line.len()].trim()
+    if rest.starts_with("*") {
+      rest = rest[1..rest.len()]
+    }
+    if rest == filename {
+      return Some(digest)
+    }
+  }
+  None
+}
+
+pub fn extract_codesign_team_id(output: Str) -> Str {
+  let prefix = "TeamIdentifier="
+  for raw_line in output.split("\n") {
+    let line = raw_line.trim()
+    if line.starts_with(prefix) {
+      let tid = line[prefix.len()..line.len()].trim()
+      if tid != "" && tid != "not set" {
+        return tid
+      }
+    }
+  }
+  ""
+}
+
+fn find_substr(hay: Str, needle: Str, start: Int) -> Int {
+  let hb = hay.bytes()
+  let nb = needle.bytes()
+  let hn = hb.len()
+  let nn = nb.len()
+  if nn == 0 || start < 0 || start + nn > hn { return -1 }
+  var i = start
+  while i + nn <= hn {
+    var ok = true
+    for j in 0..nn {
+      if hb[i + j] != nb[j] {
+        ok = false
+        break
+      }
+    }
+    if ok { return i }
+    i = i + 1
+  }
+  -1
+}
+
+fn sha256_hex(data: Bytes) -> Str {
+  let digest = crypto.sha256(data)
+  let hex = "0123456789abcdef".bytes()
+  var out = BytesBuilder.with_capacity(digest.len() * 2)
+  for i in 0..digest.len() {
+    let b = Int(digest[i])
+    out.write_byte(hex[(b >> 4) & 0x0f])
+    out.write_byte(hex[b & 0x0f])
+  }
+  out.freeze().to_str_lossy()
+}
+
+pub fn detect_install_location(os: Os) -> (Str, Str) uses (env, fs.read) {
+  let prog = os.env.program()
+  let app_suffix = ".app/Contents/MacOS/visor"
+  if prog.ends_with(app_suffix) {
+    let app_path = prog[0..(prog.len() - "/Contents/MacOS/visor".len())]
+    return ("app", app_path)
+  }
+  let bin_dir = dir_of_path(prog)
+  let parent = dir_of_path(bin_dir)
+  if (os.fs.exists("${parent}/scripts/build.sh") ?? _ => false) ||
+     (os.fs.exists("${parent}/.git") ?? _ => false) {
+    return ("dev", parent)
+  }
+  if prog.ends_with("/bin/visor") {
+    return ("cli", parent)
+  }
+  ("cli", bin_dir)
+}
+
+pub fn detect_current_version(os: Os) -> Str uses (env, fs.read) {
+  let (kind, path) = detect_install_location(os)
+  if kind == "app" {
+    match os.fs.read("${path}/Contents/Info.plist") {
+      Ok(raw) => {
+        match parse_plist_short_version(raw.to_str_lossy()) {
+          Some(v) => return normalize_version(v)
+          None => {}
+        }
+      }
+      Err(_) => {}
+    }
+  } else if kind == "cli" {
+    match os.fs.read("${path}/VERSION") {
+      Ok(raw) => {
+        let v = normalize_version(raw.to_str_lossy())
+        if v != "" { return v }
+      }
+      Err(_) => {}
+    }
+  }
+  normalize_version(VISOR_VERSION)
+}
+
+pub fn check_for_update(os: Os) -> UpdateInfo ! VmErr uses (env, fs.read, proc) {
+  let cur = detect_current_version(os)
+  let (kind, path) = detect_install_location(os)
+  let out = os.proc.cmd("/usr/bin/curl", [
+    "-fsSL",
+    "-H", "Accept: application/vnd.github+json",
+    "-H", "User-Agent: Visor/${cur}",
+    "--connect-timeout", "5",
+    "--max-time", "12",
+    GITHUB_LATEST_RELEASE_URL,
+  ]).output().map_err(fn(e) { VmErr.Io(msg: "check GitHub releases: ${e.display()}") })?
+  if out.code != 0 {
+    return Err(VmErr.Io(msg: "could not check for updates (curl exit ${out.code})"))
+  }
+
+  let rel = json.decode[GhRelease](out.stdout)
+    .map_err(fn(e) { VmErr.Io(msg: "parse GitHub release response: ${e.display()}") })?
+  let latest = normalize_version(rel.tag_name)
+  if latest == "" {
+    return Err(VmErr.Io(msg: "GitHub release response missing tag_name"))
+  }
+
+  var app_zip_url = ""
+  var app_zip_name = ""
+  var cli_tar_url = ""
+  var cli_tar_name = ""
+  var sha_url = ""
+  for a in rel.assets {
+    if a.name == "SHA256SUMS" {
+      sha_url = a.browser_download_url
+    } else if a.name.starts_with("Visor-") && a.name.ends_with("-darwin-arm64.zip") {
+      app_zip_name = a.name
+      app_zip_url = a.browser_download_url
+    } else if a.name.starts_with("visor-") && a.name.ends_with("-darwin-arm64.tar.gz") {
+      cli_tar_name = a.name
+      cli_tar_url = a.browser_download_url
+    }
+  }
+
+  Ok(UpdateInfo{
+    current_version: cur,
+    latest_version: latest,
+    has_update: is_newer_version(cur, latest),
+    release_url: rel.html_url,
+    release_notes: rel.body.trim(),
+    app_zip_url: app_zip_url,
+    app_zip_name: app_zip_name,
+    cli_tar_url: cli_tar_url,
+    cli_tar_name: cli_tar_name,
+    sha256sums_url: sha_url,
+    install_kind: kind,
+    install_path: path,
+  })
+}
+
+fn codesign_team_id_of(os: Os, target_path: Str) -> Str uses proc {
+  match os.proc.cmd("/usr/bin/codesign", ["-dvv", target_path]).output() {
+    Ok(res) => {
+      let combined = "${res.stdout.to_str_lossy()}\n${res.stderr.to_str_lossy()}"
+      extract_codesign_team_id(combined)
+    }
+    Err(_) => ""
+  }
+}
+
+fn copy_file_atomic(os: Os, src: Str, dst: Str) -> () ! VmErr uses (fs, proc) {
+  let tmp = "${dst}.visor-update-tmp"
+  let cp_out = os.proc.cmd("/bin/cp", ["-p", src, tmp]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "copy ${src}: ${e.display()}") })?
+  if cp_out.code != 0 {
+    os.fs.remove(tmp).ignore_err("cleanup tmp")
+    return Err(VmErr.Io(msg: "copy failed for ${src}"))
+  }
+  os.fs.rename(tmp, dst).map_err(fn(e) {
+    os.fs.remove(tmp).ignore_err("cleanup tmp")
+    VmErr.Io(msg: "install ${dst}: ${e.display()}")
+  })?
+  Ok(())
+}
+
+// Downloads, SHA-256 verifies, codesign-verifies, and atomically installs `info`.
+pub fn install_update(os: Os, info: UpdateInfo) -> UpdateInstallResult ! VmErr uses (env, fs, proc, clock) {
+  if !info.has_update {
+    return Err(VmErr.Io(msg: "Visor v${info.current_version} is already up to date"))
+  }
+  if info.install_kind == "dev" {
+    return Err(VmErr.Io(msg: "Running from a source checkout (${info.install_path}) — update with 'git pull && ./scripts/build.sh'"))
+  }
+  if info.sha256sums_url == "" {
+    return Err(VmErr.Io(msg: "Release v${info.latest_version} is missing SHA256SUMS"))
+  }
+
+  let is_app = info.install_kind == "app"
+  let asset_url = if is_app { info.app_zip_url } else { info.cli_tar_url }
+  let asset_name = if is_app { info.app_zip_name } else { info.cli_tar_name }
+  if asset_url == "" || asset_name == "" {
+    return Err(VmErr.Io(msg: "Release v${info.latest_version} is missing expected darwin-arm64 asset"))
+  }
+
+  // Stage inside the target's parent directory so final rename is atomic on the same volume,
+  // and immediately surface read-only volume / permission errors before downloading.
+  let parent_dir = if is_app { dir_of_path(info.install_path) } else { info.install_path }
+  let stage_dir = "${parent_dir}/.visor-update-${os.proc.pid()}-${os.clock.now().unix_millis()}"
+  os.fs.create_dir_all(stage_dir).map_err(fn(e) {
+    VmErr.Io(msg: "Cannot write to ${parent_dir} (${e.display()}). Move Visor.app to /Applications or download manually from ${info.release_url}")
+  })?
+  defer { os.fs.remove_all(stage_dir).ignore_err("cleanup update stage") }
+
+  let sums_path = "${stage_dir}/SHA256SUMS"
+  let sums_dl = os.proc.cmd("/usr/bin/curl", ["-fsSL", "-o", sums_path, info.sha256sums_url]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "download SHA256SUMS: ${e.display()}") })?
+  if sums_dl.code != 0 {
+    return Err(VmErr.Io(msg: "failed to download SHA256SUMS (exit ${sums_dl.code})"))
+  }
+  let sums_raw = os.fs.read(sums_path)
+    .map_err(fn(e) { VmErr.Io(msg: "read SHA256SUMS: ${e.display()}") })?
+  let expected_sha = match parse_sha256sums(sums_raw.to_str_lossy(), asset_name) {
+    Some(h) => h
+    None => return Err(VmErr.Io(msg: "SHA256SUMS does not contain an entry for ${asset_name}"))
+  }
+
+  let asset_path = "${stage_dir}/${asset_name}"
+  let asset_dl = os.proc.cmd("/usr/bin/curl", ["-fsSL", "-o", asset_path, asset_url]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "download ${asset_name}: ${e.display()}") })?
+  if asset_dl.code != 0 {
+    return Err(VmErr.Io(msg: "failed to download ${asset_name} (exit ${asset_dl.code})"))
+  }
+  let asset_bytes = os.fs.read(asset_path)
+    .map_err(fn(e) { VmErr.Io(msg: "read ${asset_name}: ${e.display()}") })?
+  let actual_sha = sha256_hex(asset_bytes)
+  if actual_sha != expected_sha {
+    return Err(VmErr.Io(msg: "SHA-256 mismatch for ${asset_name}: expected ${expected_sha}, got ${actual_sha}"))
+  }
+
+  if is_app {
+    let unpack_dir = "${stage_dir}/unpack"
+    os.fs.create_dir_all(unpack_dir)
+      .map_err(fn(e) { VmErr.Io(msg: "mkdir ${unpack_dir}: ${e.display()}") })?
+    // `ditto -xk` preserves macOS code signatures, symlinks, and stapled notarization tickets.
+    let ditto_out = os.proc.cmd("/usr/bin/ditto", ["-xk", asset_path, unpack_dir]).output()
+      .map_err(fn(e) { VmErr.Io(msg: "extract ${asset_name}: ${e.display()}") })?
+    if ditto_out.code != 0 {
+      return Err(VmErr.Io(msg: "failed to extract ${asset_name}: ${ditto_out.stderr.to_str_lossy().trim()}"))
+    }
+    let new_app = "${unpack_dir}/Visor.app"
+    if !(os.fs.exists("${new_app}/Contents/MacOS/visor") ?? _ => false) {
+      return Err(VmErr.Io(msg: "extracted archive does not contain Visor.app"))
+    }
+
+    let cs_verify = os.proc.cmd("/usr/bin/codesign", ["--verify", "--deep", "--strict", new_app]).output()
+      .map_err(fn(e) { VmErr.Io(msg: "verify signature: ${e.display()}") })?
+    if cs_verify.code != 0 {
+      return Err(VmErr.Io(msg: "signature verification failed for new Visor.app: ${cs_verify.stderr.to_str_lossy().trim()}"))
+    }
+
+    // If the running app is Developer ID signed, require the update to match the same Team ID.
+    let cur_team = codesign_team_id_of(os, info.install_path)
+    let new_team = codesign_team_id_of(os, new_app)
+    if cur_team != "" && new_team != cur_team {
+      return Err(VmErr.Io(msg: "signing Team ID mismatch (running=${cur_team}, update=${new_team}); refusing to install"))
+    }
+
+    let backup_app = "${info.install_path}.visor-update-backup"
+    os.fs.remove_all(backup_app).ignore_err("clear old backup")
+    os.fs.rename(info.install_path, backup_app).map_err(fn(e) {
+      VmErr.Io(msg: "could not replace ${info.install_path}: ${e.display()}")
+    })?
+    match os.fs.rename(new_app, info.install_path) {
+      Ok(_) => {
+        os.fs.remove_all(backup_app).ignore_err("cleanup backup")
+      }
+      Err(e) => {
+        os.fs.rename(backup_app, info.install_path).ignore_err("rollback update")
+        return Err(VmErr.Io(msg: "failed to install updated Visor.app: ${e.display()}"))
+      }
+    }
+
+    return Ok(UpdateInstallResult{
+      installed_version: info.latest_version,
+      install_kind: "app",
+      target_path: info.install_path,
+    })
+  }
+
+  // Standalone CLI tarball install.
+  let unpack_dir = "${stage_dir}/unpack"
+  os.fs.create_dir_all(unpack_dir)
+    .map_err(fn(e) { VmErr.Io(msg: "mkdir ${unpack_dir}: ${e.display()}") })?
+  let tar_out = os.proc.cmd("/usr/bin/tar", ["-xzf", asset_path, "-C", unpack_dir]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "extract ${asset_name}: ${e.display()}") })?
+  if tar_out.code != 0 {
+    return Err(VmErr.Io(msg: "failed to extract ${asset_name}: ${tar_out.stderr.to_str_lossy().trim()}"))
+  }
+
+  let extracted_root = "${unpack_dir}/visor-v${info.latest_version}-darwin-arm64"
+  let new_visor = "${extracted_root}/bin/visor"
+  if !(os.fs.exists(new_visor) ?? _ => false) {
+    return Err(VmErr.Io(msg: "extracted tarball missing bin/visor"))
+  }
+  let cs_verify = os.proc.cmd("/usr/bin/codesign", ["--verify", "--strict", new_visor]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "verify visor signature: ${e.display()}") })?
+  if cs_verify.code != 0 {
+    return Err(VmErr.Io(msg: "signature verification failed for updated visor binary"))
+  }
+  let cur_team = codesign_team_id_of(os, os.env.program())
+  let new_team = codesign_team_id_of(os, new_visor)
+  if cur_team != "" && new_team != cur_team {
+    return Err(VmErr.Io(msg: "signing Team ID mismatch (running=${cur_team}, update=${new_team}); refusing to install"))
+  }
+
+  os.fs.create_dir_all("${info.install_path}/bin").ignore_err("mkdir bin")
+  os.fs.create_dir_all("${info.install_path}/Frameworks").ignore_err("mkdir Frameworks")
+  let rel_files: List[Str] = [
+    "Frameworks/libvisorhv.dylib",
+    "Frameworks/libvisorui.dylib",
+    "bin/visor-ui",
+    "bin/visor",
+  ]
+  for rel in rel_files {
+    let src = "${extracted_root}/${rel}"
+    if os.fs.exists(src) ?? _ => false {
+      copy_file_atomic(os, src, "${info.install_path}/${rel}")?
+    }
+  }
+  for opt_rel in ["bin/visor-agent.exe", "bin/visor-sandboxd", "VERSION"] {
+    let src = "${extracted_root}/${opt_rel}"
+    if os.fs.exists(src) ?? _ => false {
+      copy_file_atomic(os, src, "${info.install_path}/${opt_rel}").ignore_err("copy optional")
+    }
+  }
+
+  Ok(UpdateInstallResult{
+    installed_version: info.latest_version,
+    install_kind: "cli",
+    target_path: info.install_path,
+  })
+}
+
+pub fn relaunch_app_bundle(os: Os, app_path: Str) uses proc {
+  os.proc.cmd("/bin/sh", ["-c", "sleep 0.4; /usr/bin/open -n \"$1\"", "--", app_path]).spawn().ignore_err("relaunch app")
+}

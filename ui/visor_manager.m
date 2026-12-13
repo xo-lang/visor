@@ -108,6 +108,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, assign) BOOL hasUnsavedChanges;
 @property (nonatomic, assign) BOOL pendingQuitAfterSave;
 @property (nonatomic, assign) BOOL pendingStartAfterSave;
+@property (nonatomic, assign) BOOL isInstallingUpdate;
+@property (nonatomic, strong) NSDictionary *availableUpdate;
 
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSTextField *libSubtitleLabel;
@@ -117,6 +119,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSTextField *unsavedBadge;
 
 // Header/Footer buttons
+@property (nonatomic, strong) NSButton *updateBtn;
 @property (nonatomic, strong) NSButton *startStopTopBtn;
 @property (nonatomic, strong) NSButton *startStopBottomBtn;
 @property (nonatomic, strong) NSButton *cloneBtn;
@@ -217,6 +220,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [menubar addItem:appItem];
   NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Visor"];
   [appMenu addItemWithTitle:@"About Visor" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+  [appMenu addItemWithTitle:@"Check for Updates…" action:@selector(checkForUpdates:) keyEquivalent:@""];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Visor" action:@selector(terminate:) keyEquivalent:@"q"];
   appItem.submenu = appMenu;
@@ -580,7 +584,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSTextField *titleLbl = make_label(@"Visor Library", NSMakeRect(16, 26, 220, 20), YES, nil);
   titleLbl.font = [NSFont boldSystemFontOfSize:15];
   [header addSubview:titleLbl];
-  self.libSubtitleLabel = make_label(self.libDir.length > 0 ? self.libDir : @"~/Visor", NSMakeRect(16, 7, 300, 16), NO, [NSColor secondaryLabelColor]);
+  self.libSubtitleLabel = make_label(self.libDir.length > 0 ? self.libDir : @"~/Visor", NSMakeRect(16, 7, 260, 16), NO, [NSColor secondaryLabelColor]);
   self.libSubtitleLabel.font = [NSFont systemFontOfSize:11];
   [header addSubview:self.libSubtitleLabel];
 
@@ -614,6 +618,13 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSButton *newBtn = make_button(@"+ New VM ▾", NSMakeRect(bx - 104, 14, 104, 28), self, @selector(showNewVmMenu:));
   newBtn.autoresizingMask = NSViewMinXMargin;
   [header addSubview:newBtn];
+  bx -= 114;
+
+  self.updateBtn = make_button(@"Update Available", NSMakeRect(bx - 134, 14, 134, 28), self, @selector(openAvailableUpdate:));
+  self.updateBtn.autoresizingMask = NSViewMinXMargin;
+  self.updateBtn.bezelColor = [NSColor controlAccentColor];
+  self.updateBtn.hidden = YES;
+  [header addSubview:self.updateBtn];
 
   // Top divider
   NSBox *topLine = [[NSBox alloc] initWithFrame:NSMakeRect(0, H - headerH, W, 1)];
@@ -1318,6 +1329,67 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [self sendRequest:@{@"action": @"list"}];
 }
 
+- (void)checkForUpdates:(id)sender {
+  (void)sender;
+  if (self.isInstallingUpdate) return;
+  [self setStatus:@"Checking for Visor updates…" isError:NO];
+  [self sendRequest:@{@"action": @"check_update"}];
+}
+
+- (void)openAvailableUpdate:(id)sender {
+  (void)sender;
+  if (self.isInstallingUpdate) return;
+  if (self.availableUpdate) {
+    [self showUpdateDialogForInfo:self.availableUpdate];
+  } else {
+    [self checkForUpdates:nil];
+  }
+}
+
+- (void)showUpdateDialogForInfo:(NSDictionary *)info {
+  NSString *cur = json_str(info, @"current_version", @"");
+  NSString *latest = json_str(info, @"latest_version", @"");
+  NSString *relUrl = json_str(info, @"release_url", @"");
+  NSString *notes = json_str(info, @"release_notes", @"");
+  NSString *kind = json_str(info, @"install_kind", @"dev");
+
+  if (notes.length > 600) {
+    notes = [[notes substringToIndex:600] stringByAppendingString:@"…"];
+  }
+  NSString *body = [NSString stringWithFormat:@"Visor v%@ is available (you have v%@).\n\nThe update is verified with SHA-256 and Apple Developer ID code signing before installation. Running VMs stay alive in their own processes.", latest, cur];
+  if (notes.length > 0) {
+    body = [NSString stringWithFormat:@"%@\n\n%@", body, notes];
+  }
+
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = [NSString stringWithFormat:@"Update Visor to v%@?", latest];
+  alert.informativeText = body;
+  BOOL canInstallInPlace = ![kind isEqualToString:@"dev"];
+  if (canInstallInPlace) {
+    [alert addButtonWithTitle:@"Download & Install"];
+    [alert addButtonWithTitle:@"View Release Page"];
+    [alert addButtonWithTitle:@"Later"];
+  } else {
+    [alert addButtonWithTitle:@"View Release Page"];
+    [alert addButtonWithTitle:@"Close"];
+  }
+
+  NSModalResponse r = [alert runModal];
+  if (canInstallInPlace) {
+    if (r == NSAlertFirstButtonReturn) {
+      self.isInstallingUpdate = YES;
+      self.updateBtn.enabled = NO;
+      self.updateBtn.title = @"Updating…";
+      [self setStatus:[NSString stringWithFormat:@"Downloading and verifying Visor v%@…", latest] isError:NO];
+      [self sendRequest:@{@"action": @"install_update"}];
+    } else if (r == NSAlertSecondButtonReturn && relUrl.length > 0) {
+      [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:relUrl]];
+    }
+  } else if (r == NSAlertFirstButtonReturn && relUrl.length > 0) {
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:relUrl]];
+  }
+}
+
 // --- Incoming State Handler ---
 
 - (void)handleBackendResponse:(NSDictionary *)resp {
@@ -1359,6 +1431,106 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       if (self.varsField.stringValue.length == 0) {
         self.varsField.stringValue = @"vars.fd";
         [self markDirty];
+      }
+    }
+    return;
+  }
+
+  if ([ev isEqualToString:@"update_available"]) {
+    if ([resp[@"update"] isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *u = resp[@"update"];
+      if (json_bool(u, @"has_update", NO)) {
+        self.availableUpdate = u;
+        NSString *latest = json_str(u, @"latest_version", @"");
+        self.updateBtn.title = [NSString stringWithFormat:@"Update v%@", latest];
+        self.updateBtn.hidden = NO;
+      }
+    }
+    return;
+  }
+
+  if ([ev isEqualToString:@"update_checked"]) {
+    if (ok && [resp[@"update"] isKindOfClass:[NSDictionary class]]) {
+      NSDictionary *u = resp[@"update"];
+      if (json_bool(u, @"has_update", NO)) {
+        self.availableUpdate = u;
+        NSString *latest = json_str(u, @"latest_version", @"");
+        self.updateBtn.title = [NSString stringWithFormat:@"Update v%@", latest];
+        self.updateBtn.hidden = NO;
+        [self showUpdateDialogForInfo:u];
+      } else {
+        self.availableUpdate = nil;
+        self.updateBtn.hidden = YES;
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Visor is Up to Date";
+        alert.informativeText = [NSString stringWithFormat:@"You are running the latest release (v%@).", json_str(u, @"current_version", @"")];
+        [alert addButtonWithTitle:@"OK"];
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
+      }
+    } else if (!ok) {
+      NSAlert *alert = [[NSAlert alloc] init];
+      alert.alertStyle = NSAlertStyleWarning;
+      alert.messageText = @"Update Check Failed";
+      alert.informativeText = msg.length > 0 ? msg : @"Could not reach GitHub Releases.";
+      [alert addButtonWithTitle:@"OK"];
+      [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    }
+    return;
+  }
+
+  if ([ev isEqualToString:@"update_installed"]) {
+    self.isInstallingUpdate = NO;
+    self.updateBtn.enabled = YES;
+    NSDictionary *u = [resp[@"update"] isKindOfClass:[NSDictionary class]] ? resp[@"update"] : self.availableUpdate;
+    if (ok) {
+      NSString *latest = json_str(u, @"latest_version", @"");
+      NSString *kind = json_str(u, @"install_kind", @"");
+      NSString *instPath = json_str(u, @"install_path", @"");
+      self.availableUpdate = nil;
+      self.updateBtn.hidden = YES;
+
+      NSAlert *alert = [[NSAlert alloc] init];
+      alert.messageText = [NSString stringWithFormat:@"Visor v%@ Installed", latest];
+      if ([kind isEqualToString:@"app"]) {
+        alert.informativeText = @"Visor has been verified and updated in place. Relaunch now to switch to the new version? (Any running VMs will stay open.)";
+        [alert addButtonWithTitle:@"Relaunch Now"];
+        [alert addButtonWithTitle:@"Later"];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+          if (self.hasUnsavedChanges) {
+            NSAlert *savePrompt = [[NSAlert alloc] init];
+            savePrompt.messageText = @"Unsaved VM Changes";
+            savePrompt.informativeText = @"Save your current VM changes before relaunching?";
+            [savePrompt addButtonWithTitle:@"Discard & Relaunch"];
+            [savePrompt addButtonWithTitle:@"Cancel"];
+            if ([savePrompt runModal] != NSAlertFirstButtonReturn) return;
+          }
+          self.hasUnsavedChanges = NO;
+          [self sendRequest:@{@"action": @"relaunch_app", @"bundle_dir": instPath ?: @""}];
+          [NSApp terminate:nil];
+        }
+      } else {
+        alert.informativeText = msg.length > 0 ? msg : @"Visor has been updated.";
+        [alert addButtonWithTitle:@"OK"];
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
+      }
+    } else {
+      if (u) {
+        self.updateBtn.title = [NSString stringWithFormat:@"Update v%@", json_str(u, @"latest_version", @"")];
+      }
+      NSString *relUrl = json_str(u, @"release_url", @"");
+      NSAlert *alert = [[NSAlert alloc] init];
+      alert.alertStyle = NSAlertStyleWarning;
+      alert.messageText = @"Update Failed";
+      alert.informativeText = msg.length > 0 ? msg : @"Could not install update.";
+      if (relUrl.length > 0) {
+        [alert addButtonWithTitle:@"Open Release Page"];
+        [alert addButtonWithTitle:@"OK"];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+          [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:relUrl]];
+        }
+      } else {
+        [alert addButtonWithTitle:@"OK"];
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
       }
     }
     return;

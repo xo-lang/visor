@@ -508,13 +508,15 @@ fn parse_share_spec(spec: Str) -> (Str, Str, Bool) {
 }
 
 fn print_usage(os: Os) uses stdio {
-  os.stdio.println("usage: visor [ui | manager | run <VM> | sandbox ... | mcp ... | firmware ... | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
+  os.stdio.println("usage: visor [ui | manager | run <VM> | sandbox ... | mcp ... | firmware ... | update [--check] | version | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
   os.stdio.println("  (no arguments)          Launch the Visor VM Library UI (stores VMs in ~/Visor/)")
   os.stdio.println("  ui [--dir DIR]          Launch the Visor VM Library UI")
   os.stdio.println("  run <NAME|BUNDLE>       Start a saved .visorvm bundle (multiple VMs may run at once)")
   os.stdio.println("  sandbox [flags] [-- cmd] Run an isolated, airgapped Linux ARM64 microVM sandbox")
   os.stdio.println("  mcp [flags]             Run Visor's policy-pinned stdio MCP server for AI agents")
   os.stdio.println("  firmware pull [--dir D] Download latest official ARM64 UEFI Secure Boot firmware (AAVMF)")
+  os.stdio.println("  update [--check]        Check for and install verified Visor updates from GitHub Releases")
+  os.stdio.println("  version                 Print installed Visor version")
   os.stdio.println("  linux --kernel PATH     Direct ARM64 Linux kernel boot (Image, Image.gz, or zboot)")
   os.stdio.println("  uefi --fw PATH          Boot ARM64 UEFI firmware (EDK2 / Windows 11 / Linux)")
   os.stdio.println("  vm list|create|clone|stop|delete   Manage saved .visorvm bundles in ~/Visor/")
@@ -1240,6 +1242,33 @@ fn main(os: Os) ! {
     }
     "help" | "-h" | "--help" => {
       print_usage(os)
+      return Ok(())
+    }
+    "version" | "-v" | "--version" => {
+      let ver = vmm.detect_current_version(os)
+      os.stdio.println("Visor v${ver}")
+      return Ok(())
+    }
+    "update" => {
+      var check_only = false
+      for j in 1..args.len() {
+        if args[j] == "--check" || args[j] == "-c" {
+          check_only = true
+        }
+      }
+      let info = vmm.check_for_update(os)?
+      if !info.has_update {
+        os.stdio.println("Visor v${info.current_version} is up to date (latest: v${info.latest_version}).")
+        return Ok(())
+      }
+      os.stdio.println("Update available: v${info.current_version} -> v${info.latest_version}")
+      os.stdio.println("Release: ${info.release_url}")
+      if check_only {
+        return Ok(())
+      }
+      os.stdio.eprintln("visor: downloading and verifying Visor v${info.latest_version}...")
+      let res = vmm.install_update(os, info)?
+      os.stdio.println("updated Visor to v${res.installed_version} at ${res.target_path}")
       return Ok(())
     }
     "probe" => {

@@ -1,0 +1,46 @@
+// Unit tests for Visor's built-in updater (`vmm/updater.xo`).
+
+test "parse_semver and is_newer_version handle v-prefixes and multi-digit versions" {
+  expect(is_newer_version("0.3.5", "0.3.6"))
+  expect(is_newer_version("v0.3.5", "v0.10.0"))
+  expect(is_newer_version("0.9.9", "1.0.0"))
+  expect(!is_newer_version("0.3.5", "0.3.5"))
+  expect(!is_newer_version("0.3.6", "0.3.5"))
+  expect(!is_newer_version("1.0.0", "0.99.99"))
+  expect(parse_semver("v1.2.3-rc1") == (1, 2, 3))
+}
+
+test "parse_plist_short_version extracts CFBundleShortVersionString" {
+  let xml = "<dict>\n  <key>CFBundleName</key>\n  <string>Visor</string>\n  <key>CFBundleShortVersionString</key>\n  <string>0.3.5</string>\n</dict>"
+  match parse_plist_short_version(xml) {
+    Some(v) => expect(v == "0.3.5")
+    None => expect(false)
+  }
+  match parse_plist_short_version("<dict></dict>") {
+    Some(_) => expect(false)
+    None => expect(true)
+  }
+}
+
+test "parse_sha256sums matches target asset checksum" {
+  let sums = "4d2bb66ba050008de4d55c44ba027adb4ed7643b07e848c2986a7356d2d24cb1  Visor-v0.3.5-darwin-arm64.zip\n4fbc25c11dfff5395f91c7a08fa2eb43e3bd3f086f6fd46547de3a758c8e3143 *visor-v0.3.5-darwin-arm64.tar.gz\n"
+  match parse_sha256sums(sums, "Visor-v0.3.5-darwin-arm64.zip") {
+    Some(h) => expect(h == "4d2bb66ba050008de4d55c44ba027adb4ed7643b07e848c2986a7356d2d24cb1")
+    None => expect(false)
+  }
+  match parse_sha256sums(sums, "visor-v0.3.5-darwin-arm64.tar.gz") {
+    Some(h) => expect(h == "4fbc25c11dfff5395f91c7a08fa2eb43e3bd3f086f6fd46547de3a758c8e3143")
+    None => expect(false)
+  }
+  match parse_sha256sums(sums, "other.zip") {
+    Some(_) => expect(false)
+    None => expect(true)
+  }
+}
+
+test "extract_codesign_team_id parses TeamIdentifier and ignores ad-hoc" {
+  let signed = "Executable=/Applications/Visor.app/Contents/MacOS/visor\nIdentifier=dev.xolang.visor\nTeamIdentifier=FCYLFD2LML\n"
+  expect(extract_codesign_team_id(signed) == "FCYLFD2LML")
+  let adhoc = "Signature=adhoc\nTeamIdentifier=not set\n"
+  expect(extract_codesign_team_id(adhoc) == "")
+}
