@@ -1,2 +1,2 @@
 // Build version fallback for Visor (app bundles read Info.plist; CLI tarballs read ../VERSION).
-pub const VISOR_VERSION: Str = "0.3.12"
+pub const VISOR_VERSION: Str = "0.3.13"
