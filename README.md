@@ -1,44 +1,71 @@
 # Visor (`xo-lang/visor`)
 
-A fast, memory-efficient **Windows 11 ARM64 desktop virtual machine for macOS (Apple Silicon)** written primarily in **Xo**, using minimal C and Objective-C shims only where Apple's native ABI requires them.
+A fast, memory-efficient **ARM64 virtual machine for macOS (Apple Silicon)** supporting **Windows 11 ARM64** and **Linux ARM64**, written primarily in **Xo** with minimal C and Objective-C shims only where Apple's native ABI requires them.
 
-> **Status:** Live **Windows 11 Pro ARM64 (`10.0.26300.9457`) Desktop** verified end-to-end inside a native macOS Metal window (`bin/visor-ui` main-thread AppKit helper with aspect-ratio-locked resizing and full native **Edit / VM / Devices / View** menu bar: Copy/Paste, Pause/Resume, Save/Restore Snapshot, Screenshot, Graceful Shut Down, live USB ISO CD-ROM mount/eject, and resolution presets) with **zero hardware check bypasses** alongside **Alpine Linux 3.25.0 `aarch64` (`7.3.7-1-virt`)**. Visor runs Windows 11 Pro ARM64 on 4-vCPU SMP + hardware GICv3 + ACPI 2.0 (clean UI `Shut down` → `PSCI SYSTEM_OFF`) + UEFI Secure Boot (`AAVMF_CODE.ms.fd` + CFI PFlash NVRAM persistence) + pure-Xo TPM 2.0 CRB + seamless `etc/ramfb` → Microsoft-signed `viogpudo.sys` (`virtio-gpu` 2D with VESA EDID 1.4 1:1 widescreen `1280x800` & hardware cursor compositing) + `viostor.sys` (64 GiB zero-copy VirtIO-BLK) + `netkvm.sys` (pure-Xo NAT `10.0.2.15/24` with TCP backpressure) + **inbox USB Audio Class 1.0 (`usbaudio.sys` real-time Isoch → macOS CoreAudio)** + `USBXHCI.SYS` absolute mouse, scroll wheel, keyboard & hot-pluggable BOT CD-ROMs + **Host ↔ Guest Integration** (`windows/arm64` `visor-agent.exe` bidirectional clipboard/OpenURL bridge on `10.0.2.2:5500` + WebDAV/HTTP Mac shared folder on `http://10.0.2.2:5501/`) + all 8 `virtio-win` ARM64 drivers, sparse snapshots, instant APFS `clonefile` cloning, idle auto-freeze, and `--control-addr` autonomous testing. See [DESIGN.md](DESIGN.md) and [knowledgebase/](knowledgebase/README.md).
+See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm` bundle format, and setup walkthroughs.
 
-## Goals
+## Features
 
-- **Native CPU speed on Apple Silicon** via macOS `Hypervisor.framework` (including hardware-backed in-kernel GICv3 via `hv_gic_create`).
-- **Full 2D Retina Windows 11 desktop** rendered into a Metal `CAMetalLayer` via Microsoft-signed `virtio-win` ARM64 drivers (`viogpudo`, `vioscsi`, `netkvm`, `balloon`, `viofs`, `viosock`).
-- **Best-in-class memory and battery efficiency** when macOS is your primary OS: sparse guest RAM, active `virtio-balloon` + `madvise` reclamation, zero-CPU auto-freeze when hidden/idle, and fast snapshot/restore.
-- **Xo wherever Xo beats C/C++/Objective-C** (~85–88% of the codebase): memory-safe, zero-GC VMM core, VirtIO device emulators, storage/snapshot engine, and a single shared Xo guest integration protocol compiled natively for both `darwin/arm64` and `windows/arm64`.
-- **Zero background bloat:** single native macOS app/CLI with no always-on daemons.
+- **Native Apple Silicon virtualization:** Built directly on macOS `Hypervisor.framework` with hardware-backed in-kernel GICv3 (`hv_gic_create`), multi-core SMP (PSCI `CPU_ON` / `SYSTEM_OFF` / `SYSTEM_RESET`), ACPI 2.0, and Flattened Device Tree (FDT).
+- **Windows 11 ARM64 & Linux ARM64 guests:**
+  - **Windows 11 Pro ARM64** with UEFI Secure Boot (`AAVMF_CODE.ms.fd` + CFI PFlash NVRAM), pure-Xo vTPM 2.0 CRB, and Microsoft-signed `virtio-win` drivers — zero hardware-check bypasses.
+  - **Linux ARM64** via standard EDK2 UEFI or **Direct Kernel Boot** (`visor linux`) supporting raw ARM64 `Image`, `Image.gz`, and Linux EFI `zboot` (`MZ..zimg`) with optional initrd and custom cmdline.
+- **Native macOS VM Library UI & `.visorvm` bundles:** Create, configure, save, clone, reveal, start, and stop portable `~/Visor/<Name>.visorvm` bundles with presets for *Windows 11 ARM64*, *Linux (UEFI)*, and *Linux (Direct Kernel)*.
+- **Concurrent multi-VM execution:** Run multiple Windows and Linux VMs simultaneously from the same `bin/visor` binary with isolated per-VM processes, `vm.lock` duplicate-run protection, and ephemeral control ports.
+- **GUI or headless operation:**
+  - **GUI mode:** Native AppKit + Metal `CAMetalLayer` display with zero-copy unified-memory scanout, hardware cursor compositing, aspect-ratio-locked resizing, and native **Edit / VM / Devices / View** menus.
+  - **Headless mode:** Zero-window serial console (`--headless`, optional `--no-gpu`) for Linux servers, scripting, and autonomous testing.
+- **Full VirtIO & USB device stack:** Async VirtIO-BLK, VirtIO-SCSI CD-ROM, VirtIO-GPU 2D (with EDID 1.4 widescreen support), pure-Xo userspace NAT VirtIO-Net (`CSUM`/`HOST_TSO4` + host allow/deny policy), VirtIO-FS host folder sharing, VirtIO-Balloon, VirtIO-SND + inbox USB Audio Class 1.0 → macOS CoreAudio, and xHCI USB HID keyboard/tablet + hot-pluggable ISO CD-ROMs.
+- **Host ↔ Guest desktop integration:** Single shared Xo codebase compiled for both `darwin/arm64` and `windows/arm64` (`visor-agent.exe`) providing bidirectional clipboard sync, host OpenURL, and a WebDAV/HTTP shared folder bridge.
+- **Efficiency & storage:** Sparse APFS disk images, instant APFS `clonefile` Copy-on-Write VM cloning, sparse VM memory snapshots/restore, automatic balloon memory reclamation, and zero-CPU idle auto-freeze.
+
+## Quick Start
+
+```sh
+# Build bin/visor, bin/visor-ui, and bin/visor-agent.exe
+./scripts/build.sh
+
+# Launch the native macOS VM Library & Creator UI (stores VMs in ~/Visor/)
+./bin/visor
+
+# Or create and run a VM from the CLI
+./bin/visor vm create "Ubuntu ARM64" --preset linux-uefi --cpus 4 --ram-mb 4096 --disk-gb 32 --cdrom ~/Downloads/ubuntu-arm64.iso
+./bin/visor run "Ubuntu ARM64"
+```
 
 ## Explicit Non-Goals
 
 - **3D DirectX gaming / CAD acceleration:** Writing a Microsoft-signed WDDM DirectX 11/12 → Metal kernel driver is out of scope. For 3D gaming, use VMware Fusion or Parallels.
-- **Software CPU emulation for x86_64 Windows:** Visor targets ARM64 guests on Apple Silicon (Windows 11 ARM64's built-in Prism handles x86/x64 Windows apps inside the guest).
+- **Software CPU emulation for x86_64 guests:** Visor targets ARM64 guests on Apple Silicon (Windows 11 ARM64's built-in Prism handles x86/x64 Windows apps inside the guest).
 
-## Planned Layout
+## Repository Layout
 
 ```text
 visor/
-├── AGENTS.md           # Agent workflow and knowledgebase maintenance rules
-├── DESIGN.md           # Full architecture, device model, and phased roadmap
+├── MANUAL.md           # Complete user manual, CLI & .visorvm reference
+├── DESIGN.md           # Full architecture, device model, and design details
+├── AGENTS.md           # Contributor/agent rules and knowledgebase workflow
 ├── entitlements.plist  # macOS com.apple.security.hypervisor entitlement
 ├── xo.mod              # Xo module definition
 ├── knowledgebase/      # Durable project notes (decisions, gotchas, infrastructure)
-├── cmd/visor/          # CLI + macOS app entry (`visor run`, `visor create`, `visor snapshot`)
-├── hv/                 # Thin C shim to Hypervisor.framework
-├── ui/                 # Thin Objective-C shim (AppKit NSWindow, CAMetalLayer, NSEvent, CoreAudio)
-├── vmm/                # Xo VMM core: vCPU supervisor, VM-exit dispatch, memory & ballooning
-├── board/              # ARM64 board: EDK2 UEFI loader, ACPI tables, PCIe ECAM, PL011
-├── tpm/                # vTPM 2.0 device (Xo CRB state machine + thin libtpms C shim)
-├── virtio/             # VirtIO-PCI transport + blk/scsi, gpu-2d, net, fs, vsock, balloon, input
-├── storage/            # Sparse / CoW disk images and VM memory snapshots
-└── guest/agent/        # Shared Xo protocol + windows/arm64 guest agent over virtio-vsock
+├── cmd/visor/          # CLI + macOS app entry (visor, ui, run, vm, linux, uefi, probes)
+├── hv/                 # Thin C shim + Xo bindings to Hypervisor.framework
+├── ui/                 # Thin Objective-C AppKit/Metal display & Manager UI + CoreAudio
+├── vmm/                # Xo VMM core: vCPU loop, direct Linux loader, .visorvm bundles, manager
+├── board/              # ARM64 board: EDK2 UEFI flash, FDT (UEFI + Linux), ACPI, PCIe ECAM, PL011/PL031
+├── tpm/                # Pure-Xo vTPM 2.0 CRB state machine + SHA-256 / NV state
+├── virtio/             # Modern VirtIO-PCI transport + blk, scsi, gpu-2d, net, fs, snd, vsock, balloon, input
+├── net/                # Pure-Xo userspace NAT router (ARP, DHCP, DNS, UDP, TCP) + egress policy
+├── usb/                # xHCI USB controller + HID keyboard/tablet, BOT CD-ROM, USB Audio 1.0
+├── storage/            # Sparse / APFS CoW disk helpers and VM memory snapshot engine
+├── guest/proto/        # Shared Xo host/guest integration protocol
+├── guest/agent/        # Windows ARM64 guest agent (visor-agent.exe)
+└── scripts/            # Build and end-to-end test scripts
 ```
 
 ## Documentation
 
-- [DESIGN.md](DESIGN.md) — Complete architectural plan and milestone roadmap.
-- [AGENTS.md](AGENTS.md) — Mandatory rules for agents working in this repo (including keeping `knowledgebase/` up to date).
-- [knowledgebase/README.md](knowledgebase/README.md) — Index of decisions, gotchas, and infrastructure notes.
+- [MANUAL.md](MANUAL.md) — Complete user manual: native UI, `.visorvm` bundles, CLI flags, GUI/headless mode, Windows 11 & Linux setup, and troubleshooting.
+- [DESIGN.md](DESIGN.md) — Architectural plan and device model.
+- [AGENTS.md](AGENTS.md) — Mandatory rules for agents working in this repository.
+- [knowledgebase/README.md](knowledgebase/README.md) — Architecture Decision Records (ADRs), gotchas, and infrastructure notes.

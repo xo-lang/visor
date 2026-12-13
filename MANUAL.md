@@ -1,0 +1,330 @@
+# Visor Manual
+
+Complete guide to building, configuring, and running Windows 11 ARM64 and Linux ARM64 virtual machines with **Visor** on Apple Silicon Macs.
+
+## Table of Contents
+
+1. [Requirements & Building](#1-requirements--building)
+2. [Native macOS VM Library UI](#2-native-macos-vm-library-ui)
+3. [The `.visorvm` Bundle Format](#3-the-visorvm-bundle-format)
+4. [Running Multiple VMs Concurrently](#4-running-multiple-vms-concurrently)
+5. [GUI vs. Headless Mode](#5-gui-vs-headless-mode)
+6. [CLI Reference](#6-cli-reference)
+7. [Linux ARM64 Guide (Direct Kernel & UEFI)](#7-linux-arm64-guide-direct-kernel--uefi)
+8. [Windows 11 ARM64 & Host ↔ Guest Integration](#8-windows-11-arm64--host--guest-integration)
+9. [VM Window Controls, Snapshots & Networking Policy](#9-vm-window-controls-snapshots--networking-policy)
+10. [Autonomous Control API (`--control-addr`)](#10-autonomous-control-api---control-addr)
+11. [Testing & Verification](#11-testing--verification)
+
+---
+
+## 1. Requirements & Building
+
+- **Host:** Apple Silicon Mac (`arm64` macOS) with Xcode Command Line Tools (`clang`) and the **Xo** toolchain (`xo`).
+- **UEFI Firmware (for UEFI-booted Linux or Windows):**
+  - Standard ARM64 UEFI (Linux): Homebrew QEMU installs `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` and `/opt/homebrew/share/qemu/edk2-arm-vars.fd` (auto-detected by Visor).
+  - Secure Boot UEFI (Windows 11): Debian `qemu-efi-aarch64` `AAVMF_CODE.ms.fd` (auto-detected if placed in `~/Visor/AAVMF_CODE.ms.fd` or `work/aavmf/usr/share/AAVMF/AAVMF_CODE.ms.fd`).
+  - Direct ARM64 Linux kernel boot requires **no UEFI firmware at all**.
+
+Build all binaries (`bin/visor` signed with `com.apple.security.hypervisor`, `bin/visor-ui`, and `bin/visor-agent.exe`):
+
+```sh
+./scripts/build.sh
+```
+
+---
+
+## 2. Native macOS VM Library UI
+
+Launch the native AppKit VM Library & Creator window by running Visor with no arguments (or `visor ui` / `visor manager`):
+
+```sh
+./bin/visor
+# Or point at a custom VM library folder:
+./bin/visor ui --dir /path/to/my-vms
+```
+
+### Library Window Overview
+
+- **Left Sidebar:** Lists all `*.visorvm` bundles in `~/Visor/` sorted alphabetically with a live status indicator (`●` green when running + PID, `○` gray when stopped), boot mode, vCPUs, and RAM. Double-clicking a stopped VM starts it.
+- **Top Bar Actions:**
+  - **`+ New VM ▾`:** Choose a preset (*Windows 11 ARM64 (UEFI)*, *Linux (UEFI)*, or *Linux (Direct Kernel)*) to pre-populate sensible defaults.
+  - **`Start` / `Stop`:** Launches the selected VM in an isolated child process or sends a clean shutdown request to a running VM.
+  - **`Clone…`:** Clones the selected stopped VM using APFS Copy-on-Write (`clonefile`) — near-instant with zero extra disk usage until blocks diverge.
+  - **`Finder`:** Reveals the `.visorvm` bundle folder in macOS Finder.
+  - **`Delete`:** Permanently deletes a stopped `.visorvm` bundle (blocked while the VM is running).
+  - **`Refresh`:** Rescans `~/Visor/`.
+- **Tabbed Configuration Editor** (1:1 parity with every CLI flag):
+  1. **General:** VM name, OS preset, Boot Mode (`uefi` / `linux`), vCPUs, RAM (MiB + quick GiB presets), display width × height (+ quick resolution presets), and checkboxes for GUI window, VirtIO-GPU, and Audio.
+  2. **Boot & Storage:** UEFI firmware & NVRAM vars, Direct Linux kernel (`Image`, `Image.gz`, EFI `zboot`), initrd, kernel cmdline, primary disk + **`Create Sparse…`** inline APFS sparse disk creator + Read-Only toggle, CD-ROM ISO, and VirtIO Driver ISO.
+  3. **Sharing & Network:** Shared host folder (`VirtIO-FS`), mount tag, Read-Only toggle, network mode (`nat` / `none`), and comma-separated host allow/deny lists.
+  4. **Efficiency & Debug:** Idle auto-freeze timeout (ms), automatic VirtIO-Balloon reclamation, manual balloon target (MiB), MMIO exit tracing, and read-only bundle path.
+
+Keyboard shortcuts in the Manager UI: `⌘N` New Windows 11 VM, `⌘S` Save VM, `⌘R` Start/Stop VM, `⌘D` Clone VM, `⌘L` Refresh Library.
+
+---
+
+## 3. The `.visorvm` Bundle Format
+
+Saved VMs live in **`~/Visor/<Name>.visorvm/`** by default (overridable with `--dir`). Each bundle is a portable directory:
+
+```text
+~/Visor/Ubuntu ARM64.visorvm/
+├── config.json     # Full VM configuration (VmConfig JSON)
+├── disk.img        # Optional bundle-local APFS sparse disk image
+├── vars.fd         # Optional bundle-local UEFI NVRAM variables (UEFI VMs)
+├── vm.lock         # Runtime advisory file lock while running
+└── vm.run.json     # Runtime PID and loopback control address while running
+```
+
+### Path Resolution Rules
+
+Any path field in `config.json` (`fw_path`, `vars_path`, `kernel_path`, `initrd_path`, `disk_path`, `cdrom_path`, `virtio_iso_path`, `share_dir`) resolves as:
+- **Relative path** (e.g. `disk.img`, `vars.fd`): resolved inside the `.visorvm` bundle directory. Moving or cloning the bundle keeps it self-contained.
+- **`~/...` path**: expands to the current user's home directory.
+- **Absolute path** (e.g. `/opt/homebrew/share/qemu/edk2-aarch64-code.fd`): used directly.
+
+### `config.json` Field Reference
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `version` | `int` | `1` | Schema version. |
+| `name` | `string` | `"New VM"` | Display name (used in sidebar and window title). |
+| `os_preset` | `string` | `"linux-uefi"` | `"windows11"`, `"linux-uefi"`, or `"linux-direct"`. |
+| `boot_mode` | `string` | `"uefi"` | `"uefi"` (EDK2 firmware) or `"linux"` (direct ARM64 kernel boot). |
+| `cpus` | `int` | `4` | Virtual CPU count (`1..16`). |
+| `ram_mb` | `int` | `4096` | Guest RAM in MiB (`>= 128`). |
+| `gui` | `bool` | `true` | Open a native macOS Metal display window. |
+| `enable_gpu` | `bool` | `true` | Attach VirtIO-GPU 2D display device. |
+| `width` / `height` | `int` | `1280` / `800` | Initial guest display resolution. |
+| `audio` | `bool` | `true` | Enable audio output (USB Audio / VirtIO-SND → CoreAudio). |
+| `fw_path` | `string` | `""` | UEFI flash code image (used when `boot_mode == "uefi"`). |
+| `vars_path` | `string` | `""` | UEFI NVRAM variables file (copied from template on create). |
+| `kernel_path` | `string` | `""` | ARM64 Linux kernel (`Image`, `Image.gz`, or EFI `zboot`). |
+| `initrd_path` | `string` | `""` | Optional Linux initrd/initramfs image. |
+| `cmdline` | `string` | `""` | Linux kernel command line written to FDT `/chosen/bootargs`. |
+| `disk_path` | `string` | `""` | Primary VirtIO-BLK raw disk image. |
+| `disk_ro` | `bool` | `false` | Mount primary disk read-only. |
+| `cdrom_path` | `string` | `""` | Optional ISO attached via VirtIO-SCSI + USB CD-ROM. |
+| `virtio_iso_path` | `string` | `""` | Optional second CD-ROM (e.g. `virtio-win.iso` for Windows). |
+| `share_dir` | `string` | `""` | Host macOS folder shared via VirtIO-FS and host HTTP/WebDAV. |
+| `share_tag` | `string` | `"visor"` | VirtIO-FS mount tag. |
+| `share_ro` | `bool` | `false` | Mount shared folder read-only. |
+| `net_mode` | `string` | `"nat"` | `"nat"` (userspace NAT `10.0.2.15/24`) or `"none"` (airgapped). |
+| `net_allow` | `string[]` | `[]` | Optional host allowlist (exact domains or `*.example.com`). |
+| `net_deny` | `string[]` | `[]` | Optional host denylist. |
+| `idle_freeze_ms` | `int` | `0` | Auto-pause guest when window is hidden/idle for N ms (`0` = off). |
+| `balloon_auto` | `bool` | `true` | Enable automatic VirtIO-Balloon memory reclamation. |
+| `balloon_target_mb` | `int` | `0` | Manual VirtIO-Balloon reclaim target in MiB (`0` = automatic). |
+| `trace_mmio` | `bool` | `false` | Print guest MMIO exits to stdout for debugging. |
+
+---
+
+## 4. Running Multiple VMs Concurrently
+
+Apple's `Hypervisor.framework` allows one active VM per process. Visor runs each VM in its own isolated `bin/visor` child process so you can run **multiple Windows and Linux VMs simultaneously** from the same binary:
+
+- **From the Manager UI:** Select a VM and click **Start**, then select another VM and click **Start**. Each GUI VM gets its own titled window (`Visor — <VM Name>`) backed by PID-scoped shared memory.
+- **From the CLI:** Run `./bin/visor run "VM A"` and `./bin/visor run "VM B"` in separate terminals (or backgrounded).
+- **Safety:** Each bundle holds an exclusive file lock (`vm.lock`) while running; attempting to start the same `.visorvm` bundle twice is cleanly rejected to prevent disk corruption.
+- **Status & Stop:** Run `./bin/visor vm list` to see every VM's running state and PID, and `./bin/visor vm stop "<Name>"` to gracefully shut down a specific VM via its ephemeral loopback control port.
+
+---
+
+## 5. GUI vs. Headless Mode
+
+Every VM can run either with a native macOS GUI window or headless in the terminal:
+
+- **GUI mode (`gui: true`, `enable_gpu: true`):** Opens the Metal desktop window.
+- **Headless with virtual GPU (`gui: false`, `enable_gpu: true`):** Runs without a macOS window while still supporting `--screenshot` or remote display inside the guest.
+- **Pure headless / serial-only (`gui: false`, `enable_gpu: false`):** No macOS window and no VirtIO-GPU; guest serial output (`ttyAMA0`) streams directly to stdout/stdin.
+
+You can override a saved VM's mode at launch without editing its `config.json`:
+
+```sh
+./bin/visor run "My VM" --headless   # force headless for this run
+./bin/visor run "My VM" --gui        # force GUI window for this run
+```
+
+---
+
+## 6. CLI Reference
+
+### Top-Level Commands
+
+| Command | Description |
+| --- | --- |
+| `visor` (no args) / `visor ui [--dir DIR]` | Launch the native macOS VM Library & Creator UI. |
+| `visor run <NAME\|BUNDLE> [flags]` | Run a saved `.visorvm` bundle (by name in `~/Visor/` or by path). |
+| `visor vm list [--dir DIR]` | List all `.visorvm` bundles with live running/stopped status and PID. |
+| `visor vm create <NAME> [flags]` | Create a new `.visorvm` bundle (`--preset`, `--disk-gb`, and any VM flag). |
+| `visor vm clone <SRC> <NEW_NAME> [--dir DIR]` | APFS CoW clone a stopped `.visorvm` bundle. |
+| `visor vm stop <NAME\|BUNDLE> [--dir DIR]` | Gracefully shut down a running VM bundle. |
+| `visor vm delete <NAME\|BUNDLE> [--dir DIR]` | Delete a stopped `.visorvm` bundle. |
+| `visor linux --kernel PATH [flags]` | Direct ARM64 Linux kernel boot (no UEFI, no bundle required). |
+| `visor uefi --fw PATH [flags]` | Direct EDK2 UEFI boot (no bundle required). |
+| `visor create-disk <PATH> <SIZE_GB>` | Create a standalone APFS sparse raw disk image. |
+| `visor clone-disk <SRC> <DST>` | APFS `clonefile` Copy-on-Write clone a disk image. |
+| `visor fdt` | Emit the generated ARM64 Flattened Device Tree (DTB) to stdout. |
+| `visor probe` / `smp-probe` / `snapshot-probe` / `net-probe` | Built-in Hypervisor.framework, 2-vCPU SMP, snapshot, and NAT self-tests. |
+
+### `visor run` Override Flags
+
+- `--dir DIR`: Library directory (default `~/Visor`).
+- `--gui` / `--headless`: Override saved GUI mode for this run.
+- `--cdrom PATH`: Override or attach an ISO for this run.
+- `--timeout-ms N`: Stop automatically after `N` ms (useful for CI/scripts).
+- `--control-addr HOST:PORT`: Bind the JSON control server to an explicit address (defaults to ephemeral `127.0.0.1:0`).
+- `--prompt TEXT` / `--send TEXT`: Auto-type `TEXT` to the serial console once `TEXT` in `--prompt` appears.
+
+### Shared VM Flags (`visor linux`, `visor uefi`, and `visor vm create`)
+
+| Flag | Description |
+| --- | --- |
+| `--name NAME` | VM name (or first positional argument in `visor vm create`). |
+| `--preset PRESET` | (`vm create`) `windows11`, `linux-uefi`, or `linux-direct`. |
+| `--disk-gb N` | (`vm create`) Create an `N` GiB sparse `disk.img` inside the bundle. |
+| `--dir DIR` | (`vm *`) Override VM library directory (default `~/Visor`). |
+| `--cpus N` | Number of vCPUs (default `1` on raw CLI, `4` on presets). |
+| `--ram-mb N` | Guest RAM in MiB. |
+| `--fw PATH` / `--vars PATH` | UEFI code flash and writable NVRAM vars file. |
+| `--kernel PATH` | Direct ARM64 Linux kernel (`Image`, `Image.gz`, or EFI `zboot`). |
+| `--initrd PATH` | Optional Linux initrd/initramfs. |
+| `--cmdline STR` | Linux kernel boot arguments. |
+| `--disk PATH` / `--disk-ro` | Primary VirtIO-BLK disk image (and read-only mode). |
+| `--cdrom PATH` | Installer or live ISO (VirtIO-SCSI + USB CD-ROM). |
+| `--virtio-iso PATH` | Secondary ISO (e.g. `virtio-win.iso`). |
+| `--gui` / `--headless` | Enable or disable the native macOS window. |
+| `--gpu` / `--no-gpu` | Enable or disable VirtIO-GPU 2D. |
+| `--width W` / `--height H` | Initial display dimensions. |
+| `--audio` / `--no-audio` | Enable or disable CoreAudio output. |
+| `--screenshot PATH` | Save a PNG screenshot on exit (headless or GUI). |
+| `--share HOST_DIR[:TAG[:ro]]` | Share a macOS directory via VirtIO-FS and host HTTP/WebDAV. |
+| `--net nat\|none` | Userspace NAT (`10.0.2.15/24`) or airgapped (`none`). |
+| `--net-allow HOSTS` | Comma-separated egress allowlist (e.g. `github.com,*.ubuntu.com`). |
+| `--net-deny HOSTS` | Comma-separated egress denylist. |
+| `--idle-freeze-ms N` | Auto-pause hidden/idle VM after `N` ms. |
+| `--no-balloon-auto` / `--balloon-target-mb N` | Tune VirtIO-Balloon memory reclamation. |
+| `--save-snapshot DIR` / `--restore-snapshot DIR` | Save or restore a sparse VM memory + device snapshot. |
+| `--control-addr HOST:PORT` | Enable JSON TCP control server. |
+| `--prompt TEXT` / `--send TEXT` | Wait for serial text, then inject input. |
+| `--timeout-ms N` | Automatic exit timeout in milliseconds. |
+| `--trace-mmio` | Log MMIO accesses to stdout. |
+
+---
+
+## 7. Linux ARM64 Guide (Direct Kernel & UEFI)
+
+### Fast Direct Kernel Boot (No UEFI)
+
+Visor natively unpacks raw ARM64 `Image`, `Image.gz`, and Linux EFI `zboot` (`vmlinuz` / `vmlinuz-virt` shipped by Alpine, Ubuntu, Debian, and Fedora):
+
+```sh
+# Headless direct boot (~2 seconds to login prompt)
+./bin/visor linux \
+  --cpus 4 --ram-mb 1024 --no-gpu \
+  --kernel path/to/vmlinuz-virt \
+  --initrd path/to/initramfs-virt \
+  --cdrom path/to/alpine-virt-aarch64.iso \
+  --cmdline "console=ttyAMA0 earlycon=pl011,0x09000000"
+```
+
+For a graphical Linux desktop via direct kernel boot, omit `--no-gpu`, pass `--gui`, and include both consoles in `--cmdline` (`"console=ttyAMA0 console=tty0"`).
+
+### UEFI ISO Installation (Ubuntu, Debian, Fedora, Alpine)
+
+```sh
+./bin/visor vm create "Ubuntu ARM64" \
+  --preset linux-uefi \
+  --cpus 4 --ram-mb 4096 --disk-gb 32 \
+  --cdrom ~/Downloads/ubuntu-server-arm64.iso
+
+./bin/visor run "Ubuntu ARM64"
+```
+
+After installation completes, clear `cdrom_path` in the Manager UI (or in `~/Visor/Ubuntu ARM64.visorvm/config.json`) so subsequent boots launch directly from `disk.img`.
+
+### Mounting a Shared Host Folder in Linux
+
+When `--share ~/Projects:visor` is configured, mount it inside Linux with:
+
+```sh
+sudo mkdir -p /mnt/host
+sudo mount -t virtiofs visor /mnt/host
+```
+
+---
+
+## 8. Windows 11 ARM64 & Host ↔ Guest Integration
+
+### Creating a Windows 11 ARM64 VM
+
+1. Download the official **Windows 11 ARM64 ISO** and the signed **`virtio-win.iso`** ARM64 driver ISO.
+2. Place `AAVMF_CODE.ms.fd` (Secure Boot UEFI) in `~/Visor/AAVMF_CODE.ms.fd` (or pick it via **Browse…** in the UI).
+3. In `./bin/visor`, click **`+ New VM ▾` → `Windows 11 ARM64 (UEFI)`**:
+   - Set vCPUs (`4`+) and RAM (`4096` or `8192` MiB).
+   - Under **Boot & Storage**, click **`Create Sparse…`** (e.g. `64` GiB), browse to your Windows 11 ISO under **CD-ROM ISO**, and browse to `virtio-win.iso` under **VirtIO Driver ISO**.
+   - Click **Create VM**, then **Start VM**.
+4. During Windows Setup, load `viostor` (storage) from the VirtIO CD-ROM; after install, install the remaining signed drivers (`viogpudo`, `netkvm`, `balloon`, `viofs`, `viosock`) for full Retina display, networking, and ballooning. Audio works out of the box via Windows's inbox USB Audio Class 1.0 driver (`usbaudio.sys`).
+
+### Host ↔ Guest Integration (`visor-agent.exe`)
+
+`./scripts/build.sh` cross-compiles `bin/visor-agent.exe` (`windows/arm64`) from the shared Xo codebase:
+- **Clipboard & OpenURL bridge:** Connects automatically to the host bridge at `10.0.2.2:5500` for bidirectional Mac ↔ Windows clipboard sync and opening URLs on macOS.
+- **Mac Shared Folder:** When a shared folder is configured, Visor exposes it via both VirtIO-FS and an instant local WebDAV/HTTP bridge at `http://10.0.2.2:5501/` (accessible from Windows Explorer or mapped as a network drive).
+
+---
+
+## 9. VM Window Controls, Snapshots & Networking Policy
+
+### Native VM Display Window Menu Bar
+
+When a VM runs in GUI mode (`bin/visor-ui`), its native macOS menu bar provides:
+- **Edit:** Copy, Paste (host ↔ guest).
+- **VM:** Pause / Resume, Save Snapshot, Restore Snapshot, Take Screenshot, Open Shared Folder in Finder, Graceful Shut Down.
+- **Devices:** Hot-mount or eject an ISO image as a USB CD-ROM while the VM is running.
+- **View:** Resolution presets (`1280×800`, `1440×900`, `1920×1080`) with aspect-ratio-locked window resizing.
+
+### Networking & Egress Filtering
+
+Visor's pure-Xo userspace NAT router assigns the guest `10.0.2.15/24` with gateway/DNS at `10.0.2.2` and requires no special macOS networking entitlements:
+- **Airgapped VM:** Set `net_mode: "none"` (or `--net none`).
+- **Restricted egress:** Use `--net-allow github.com,*.alpinelinux.org` or `--net-deny example.com` (also editable under **Sharing & Network** in the Manager UI).
+
+### Memory & Battery Efficiency
+
+- **APFS Sparse Disks & CoW Clones:** Virtual disks allocate host blocks only as written; cloning a 64 GiB VM takes milliseconds and uses zero extra disk space.
+- **VirtIO-Balloon:** Enabled by default (`balloon_auto: true`), reclaiming unused guest pages back to macOS via `madvise`.
+- **Idle Auto-Freeze:** Set `idle_freeze_ms` (e.g. `10000`) to automatically pause vCPUs when the VM window is hidden/occluded, dropping host CPU usage to ~0%.
+
+---
+
+## 10. Autonomous Control API (`--control-addr`)
+
+Passing `--control-addr 127.0.0.1:PORT` (enabled automatically on an ephemeral port for `visor run` bundles) exposes a newline-delimited JSON TCP API on loopback for scripting and autonomous testing:
+
+```json
+{"cmd":"Status"}
+{"cmd":"Screenshot","path":"work/screen.png"}
+{"cmd":"TypeText","text":"hello\n"}
+{"cmd":"KeyEvent","keycode":36,"down":true}
+{"cmd":"MouseMove","x":16384,"y":16384}
+{"cmd":"MouseClick","button":0,"x":16384,"y":16384}
+{"cmd":"Pause"}
+{"cmd":"Resume"}
+{"cmd":"SaveSnapshot","dir":"work/snap1"}
+{"cmd":"RestoreSnapshot","dir":"work/snap1"}
+{"cmd":"Shutdown"}
+```
+
+Mouse coordinates use normalized absolute tablet units `0..32767`.
+
+---
+
+## 11. Testing & Verification
+
+Run the complete test suite (unit tests across all packages, `darwin/arm64` + `windows/arm64` builds, EL1/SMP/snapshot/NAT probes, 64 GiB sparse + APFS CoW disk test, `.visorvm` CLI lifecycle, `dtc` FDT validation, and 4-vCPU EDK2 UEFI end-to-end boot):
+
+```sh
+./scripts/test.sh
+```
