@@ -7,8 +7,8 @@ Visor is a native macOS (Apple Silicon) ARM64 virtual machine monitor built to r
 1. **Near-native CPU performance** using Apple's `Hypervisor.framework` and hardware-backed in-kernel GICv3 (`hv_gic_create`).
 2. **Crisp 2D Retina desktop UX** (zero-copy unified-memory Metal scanout, hardware cursor compositing, aspect-ratio-locked window resize, bidirectional clipboard sync, shared folders, CoreAudio sound, and a native macOS VM Library UI) without 3D gaming driver bloat.
 3. **Aggressive memory and power efficiency** tailored for users whose primary OS is macOS: sparse guest RAM, active `virtio-balloon` page reclamation, zero-CPU auto-freeze when hidden/idle, sparse VM snapshots, and instant APFS `clonefile` CoW cloning.
-4. **Security-first agent sandboxing:** Hardware-isolated, airgapped-by-default (`--net none`) Linux ARM64 microVMs with scoped VirtIO-FS workspace mounting (live, `--ro`, or disposable APFS CoW `--copy`), pure-Xo domain allow/deny egress filtering, ~1 s ephemeral cold boot, and ~15 ms persistent `exec`.
-5. **Pragmatic language boundaries:** Write everything in **Xo** (~86% of the codebase, compiled across `darwin/arm64`, `windows/arm64`, and `linux/arm64`) where Xo is safer, cleaner, and zero-GC, and keep thin C/Objective-C shims strictly at Apple framework boundaries.
+4. **Security-first agent sandboxing:** Hardware-isolated, airgapped-by-default (`--net none`) Linux ARM64 microVMs with scoped VirtIO-FS workspace mounting (live, `--ro`, or disposable APFS CoW `--copy`), pure-Xo domain allow/deny egress filtering, sub-second cached ephemeral cold boot (`~0.5–0.7 s`), and ~15 ms persistent `exec`.
+5. **Pragmatic language boundaries:** Write everything in **Xo** (~83% of the codebase — 83.6% by lines, compiled across `darwin/arm64`, `windows/arm64`, and `linux/arm64`) where Xo is safer, cleaner, and zero-GC, and keep thin C/Objective-C shims strictly at Apple framework boundaries.
 
 ---
 
@@ -126,7 +126,7 @@ See [ADR 0010](knowledgebase/decisions/0010-linux-agent-sandbox-microvms.md):
 
 - **Isolation Model:** Hardware ARM64 Linux microVM (`Hypervisor.framework`) with **airgapped networking by default (`--net none`)**, opt-in `--net-allow <domains>` / `--net nat`, and scoped VirtIO-FS workspace mounting (`--dir` → `/workspace`, `--ro`, `--no-dir`, or APFS CoW disposable `--copy`).
 - **Universal Image Support (`~/Visor/sandboxes/images/`):** Auto-caches `debian` (Debian 12 glibc, default) and `alpine` (Alpine 3.25 musl), and accepts any custom ARM64 ext4 disk image or kernel/initrd.
-- **Airgap-Safe Guest RPC (`visor-sandboxd`):** Statically linked pure-Xo `linux/arm64` daemon injected at boot via pure-Xo CPIO initramfs overlay (`vmm/cpio.xo`), speaking `VSRPC:<json>\n` over dedicated PL011 UART1 (`/dev/ttyAMA1`). Supports both ephemeral one-shot/interactive runs (~1 s cold boot, exact exit code propagation) and persistent named sandboxes (`start`/`exec`/`shell`/`list`/`stop`/`rm`, ~15 ms `exec` latency).
+- **Airgap-Safe Guest RPC (`visor-sandboxd`):** Statically linked pure-Xo `linux/arm64` daemon injected at boot via pure-Xo CPIO initramfs overlay (`vmm/cpio.xo`), speaking `VSRPC:<json>\n` over dedicated PL011 UART1 (`/dev/ttyAMA1`). Supports both ephemeral one-shot/interactive runs (`~0.5–0.7 s` cached cold boot, exact exit code propagation) and persistent named sandboxes (`start`/`exec`/`shell`/`list`/`stop`/`rm`, ~15 ms `exec` latency).
 
 ---
 
