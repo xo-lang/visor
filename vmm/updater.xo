@@ -316,10 +316,16 @@ pub fn install_update(os: Os, info: UpdateInfo) -> UpdateInstallResult ! VmErr u
 
   // Stage inside the target's parent directory so final rename is atomic on the same volume,
   // and immediately surface read-only volume / permission errors before downloading.
-  let parent_dir = if is_app { dir_of_path(info.install_path) } else { info.install_path }
+  let is_translocated = is_app && info.install_path.contains("/AppTranslocation/")
+  let target_install_path = if is_translocated { "/Applications/Visor.app" } else { info.install_path }
+  let parent_dir = if is_app { dir_of_path(target_install_path) } else { target_install_path }
   let stage_dir = "${parent_dir}/.visor-update-${os.proc.pid()}-${os.clock.now().unix_millis()}"
   os.fs.create_dir_all(stage_dir).map_err(fn(e) {
-    VmErr.Io(msg: "Cannot write to ${parent_dir} (${e.display()}). Move Visor.app to /Applications or download manually from ${info.release_url}")
+    if is_translocated {
+      VmErr.Io(msg: "Visor is running from Downloads (macOS App Translocation). Drag Visor.app to /Applications once to enable one-click updates, or download from ${info.release_url}")
+    } else {
+      VmErr.Io(msg: "Cannot write to ${parent_dir} (${e.display()}). Move Visor.app to /Applications or download manually from ${info.release_url}")
+    }
   })?
   defer { os.fs.remove_all(stage_dir).ignore_err("cleanup update stage") }
 
@@ -377,17 +383,24 @@ pub fn install_update(os: Os, info: UpdateInfo) -> UpdateInstallResult ! VmErr u
       return Err(VmErr.Io(msg: "signing Team ID mismatch (running=${cur_team}, update=${new_team}); refusing to install"))
     }
 
-    let backup_app = "${info.install_path}.visor-update-backup"
+    let backup_app = "${target_install_path}.visor-update-backup"
     os.fs.remove_all(backup_app).ignore_err("clear old backup")
-    os.fs.rename(info.install_path, backup_app).map_err(fn(e) {
-      VmErr.Io(msg: "could not replace ${info.install_path}: ${e.display()}")
-    })?
-    match os.fs.rename(new_app, info.install_path) {
+    let had_target = os.fs.exists(target_install_path) ?? _ => false
+    if had_target {
+      os.fs.rename(target_install_path, backup_app).map_err(fn(e) {
+        VmErr.Io(msg: "could not replace ${target_install_path}: ${e.display()}")
+      })?
+    }
+    match os.fs.rename(new_app, target_install_path) {
       Ok(_) => {
-        os.fs.remove_all(backup_app).ignore_err("cleanup backup")
+        if had_target {
+          os.fs.remove_all(backup_app).ignore_err("cleanup backup")
+        }
       }
       Err(e) => {
-        os.fs.rename(backup_app, info.install_path).ignore_err("rollback update")
+        if had_target {
+          os.fs.rename(backup_app, target_install_path).ignore_err("rollback update")
+        }
         return Err(VmErr.Io(msg: "failed to install updated Visor.app: ${e.display()}"))
       }
     }
@@ -395,7 +408,7 @@ pub fn install_update(os: Os, info: UpdateInfo) -> UpdateInstallResult ! VmErr u
     return Ok(UpdateInstallResult{
       installed_version: info.latest_version,
       install_kind: "app",
-      target_path: info.install_path,
+      target_path: target_install_path,
     })
   }
 

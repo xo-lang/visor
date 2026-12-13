@@ -1759,6 +1759,120 @@ static void manager_apply_app_icon(void) {
   }
 }
 
+- (void)promptMoveToApplicationsIfNeeded {
+  NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+  if (!bundlePath || ![bundlePath hasSuffix:@".app"]) return;
+
+  NSString *userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+  if ([bundlePath hasPrefix:@"/Applications/"] || [bundlePath hasPrefix:[userApps stringByAppendingString:@"/"]]) {
+    return;
+  }
+  // Skip developer build outputs (e.g. ./build/Visor.app or ./build/release-v*/Visor.app).
+  if ([bundlePath containsString:@"/build/"]) {
+    return;
+  }
+
+  NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+  if ([defaults boolForKey:@"VisorSkipMoveToApplications"]) {
+    return;
+  }
+
+  BOOL isTranslocated = [bundlePath containsString:@"/AppTranslocation/"];
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *destDir = [fm isWritableFileAtPath:@"/Applications"] ? @"/Applications" : userApps;
+  NSString *destPath = [destDir stringByAppendingPathComponent:@"Visor.app"];
+  BOOL destExists = [fm fileExistsAtPath:destPath];
+
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Move to Applications folder?";
+  if (destExists) {
+    alert.informativeText = [NSString stringWithFormat:@"Visor is currently running outside your Applications folder%@. Moving it to %@ will replace the existing copy and enable automatic one-click updates.",
+      isTranslocated ? @" (from Downloads / App Translocation)" : @"", destDir];
+  } else {
+    alert.informativeText = [NSString stringWithFormat:@"Visor is currently running outside your Applications folder%@. Moving it to %@ keeps your Downloads folder tidy and enables automatic one-click updates.",
+      isTranslocated ? @" (from Downloads / App Translocation)" : @"", destDir];
+  }
+  [alert addButtonWithTitle:@"Move to Applications Folder"];
+  [alert addButtonWithTitle:@"Do Not Move"];
+  alert.showsSuppressionButton = YES;
+  alert.suppressionButton.title = @"Do not ask again";
+
+  NSModalResponse r = [alert runModal];
+  if (alert.suppressionButton.state == NSControlStateValueOn) {
+    [defaults setBool:YES forKey:@"VisorSkipMoveToApplications"];
+    [defaults synchronize];
+  }
+  if (r != NSAlertFirstButtonReturn) {
+    return;
+  }
+
+  NSError *err = nil;
+  if (![fm fileExistsAtPath:destDir]) {
+    [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:&err];
+  }
+
+  NSString *tmpPath = [destDir stringByAppendingPathComponent:[NSString stringWithFormat:@".Visor-move-%d.app", getpid()]];
+  [fm removeItemAtPath:tmpPath error:nil];
+
+  NSTask *ditto = [[NSTask alloc] init];
+  ditto.executableURL = [NSURL fileURLWithPath:@"/usr/bin/ditto"];
+  ditto.arguments = @[bundlePath, tmpPath];
+  if (![ditto launchAndReturnError:&err]) {
+    [self setStatus:@"Could not copy Visor.app to Applications." isError:YES];
+    return;
+  }
+  [ditto waitUntilExit];
+  if (ditto.terminationStatus != 0) {
+    [fm removeItemAtPath:tmpPath error:nil];
+    [self setStatus:@"Could not copy Visor.app to Applications (permission denied)." isError:YES];
+    return;
+  }
+
+  // Verify the copied bundle's signature before swapping it into Applications.
+  NSTask *verify = [[NSTask alloc] init];
+  verify.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
+  verify.arguments = @[@"--verify", @"--deep", @"--strict", tmpPath];
+  if (![verify launchAndReturnError:&err]) {
+    [fm removeItemAtPath:tmpPath error:nil];
+    return;
+  }
+  [verify waitUntilExit];
+  if (verify.terminationStatus != 0) {
+    [fm removeItemAtPath:tmpPath error:nil];
+    [self setStatus:@"Signature verification failed while moving Visor.app." isError:YES];
+    return;
+  }
+
+  NSString *backupPath = [destDir stringByAppendingPathComponent:@".Visor-prev-backup.app"];
+  [fm removeItemAtPath:backupPath error:nil];
+  BOOL hadExisting = [fm fileExistsAtPath:destPath];
+  if (hadExisting && ![fm moveItemAtPath:destPath toPath:backupPath error:&err]) {
+    [fm removeItemAtPath:tmpPath error:nil];
+    [self setStatus:[NSString stringWithFormat:@"Could not replace %@: %@", destPath, err.localizedDescription] isError:YES];
+    return;
+  }
+  if (![fm moveItemAtPath:tmpPath toPath:destPath error:&err]) {
+    if (hadExisting) {
+      [fm moveItemAtPath:backupPath toPath:destPath error:nil];
+    }
+    [fm removeItemAtPath:tmpPath error:nil];
+    [self setStatus:[NSString stringWithFormat:@"Could not move Visor.app to %@: %@", destDir, err.localizedDescription] isError:YES];
+    return;
+  }
+  if (hadExisting) {
+    [fm removeItemAtPath:backupPath error:nil];
+  }
+
+  if (!isTranslocated) {
+    [fm trashItemAtURL:[NSURL fileURLWithPath:bundlePath] resultingItemURL:nil error:nil];
+  }
+
+  // Relaunch from /Applications/Visor.app and quit this instance.
+  self.hasUnsavedChanges = NO;
+  [self sendRequest:@{@"action": @"relaunch_app", @"bundle_dir": destPath}];
+  [NSApp terminate:nil];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -1768,6 +1882,9 @@ static void manager_apply_app_icon(void) {
   [self.window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
   [self startStdinReader];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [self promptMoveToApplicationsIfNeeded];
+  });
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {

@@ -445,13 +445,15 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                   Ok(info) => {
                     match install_update(os, info) {
                       Ok(res) => {
+                        var updated_info = info
+                        updated_info.install_path = res.target_path
                         let resp = ManagerResp{
                           ok: true,
                           event: "update_installed",
                           message: "Installed Visor v${res.installed_version} at ${res.target_path}",
                           defaults: cur_defs,
                           vms: vms,
-                          update: Some(info),
+                          update: Some(updated_info),
                         }
                         ui_mu.with(fn(var _) {
                           ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("write update installed")
