@@ -521,14 +521,14 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (
   }
 }
 
-fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses sync {
+fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses (ffi, sync) {
   let (exits, flushes, scan_id, cur_res, cur_x, cur_y, cur_upd, rfb, tab_rdy, kbd_rdy, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
     (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.cursor_res_id, st.gpu.cursor_x, st.gpu.cursor_y, st.gpu.cursor_updates, st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
   })
-  let (usb_aud_f, usb_aud_b, aud_peak, aud_muted, aud_alt, aud_vol, aud_sc, aud_idt) = bus_mu.with_read(fn(st) {
-    (st.xhci.audio_tx_frames, st.xhci.audio_tx_bytes, st.xhci.audio_peak_sample, st.xhci.audio_muted, st.xhci.audio_alt_setting, st.xhci.audio_vol_l, st.xhci.audio_set_cur_count, st.xhci.audio_idt_count)
+  let (usb_aud_f, usb_aud_b, aud_peak, aud_muted, aud_alt, aud_vol, aud_sc, aud_idt, aud_dbg) = bus_mu.with_read(fn(st) {
+    (st.xhci.audio_tx_frames, st.xhci.audio_tx_bytes, st.xhci.audio_peak_sample, st.xhci.audio_muted, st.xhci.audio_alt_setting, st.xhci.audio_vol_l, st.xhci.audio_set_cur_count, st.xhci.audio_idt_count, st.xhci.audio_debug_summary(HvGuestMem{}))
   })
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -686,6 +686,7 @@ fn process_mmio_write(
         } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
           let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
         } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
+          st.xhci.tick_mfindex_ns(os.clock.now().unix_nanos())
           let sbm = HvScsiBackends{cdrom: st.cdrom_disk, virtio_iso: deps.virtio_iso}
           st.xhci.trace_enabled = deps.ucfg.trace_mmio
           st.xhci.mmio_write_scsi(hit.offset, size, wval, deps.gmem, sbm)
@@ -771,6 +772,7 @@ fn process_mmio_read(
         } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
           rval = st.snd_dev.mmio_read(hit.offset, size)
         } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
+          st.xhci.tick_mfindex_ns(os.clock.now().unix_nanos())
           rval = st.xhci.mmio_read(hit.offset, size)
         } else {
           return 0
@@ -1442,9 +1444,44 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   })
 
+  // Dedicated USB Audio Isochronous pump fiber: ticks every 2 ms while streaming with
+  // live 125 us MFINDEX resolution so startup chimes and video audio never stutter or stall.
+  let audio_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+    if !has_snd { return }
+    var opened = usb_audio_opened
+    while !stopped.get() {
+      let now_ns_aud = os.clock.now().unix_nanos()
+      let (audio_chunks, active_alt) = bus_mu.with(fn(var st) {
+        let wrapped = st.xhci.tick_mfindex_wrap(now_ns_aud, deps.gmem)
+        let pumped = st.xhci.pump_audio_isoch(deps.gmem, 64)
+        if wrapped || pumped {
+          sync_pcie_irqs(st)
+        }
+        (st.xhci.drain_audio_pcm(), st.xhci.audio_alt_setting != 0)
+      })
+      if audio_chunks.len() > 0 {
+        var merged = BytesBuilder.with_capacity(audio_chunks.len() * 192)
+        for chunk in audio_chunks { merged.write(chunk) }
+        let pcm = merged.freeze()
+        if pcm.len() > 0 {
+          if !opened {
+            opened = audio_sink.open(48000, 2)
+          }
+          if opened {
+            let _ = audio_sink.write_pcm(pcm)
+          }
+        }
+      }
+      if active_alt {
+        os.clock.sleep(2ms)
+      } else {
+        os.clock.sleep(16ms)
+      }
+    }
+  })
+
   var manual_paused = false
   let start_ms = os.clock.now().unix_millis()
-  var last_audio_ms = start_ms
   var last_rto_ms = start_ms
   while !stopped.get() {
     var vsock_out_pkts: List[virtio.VsockPacket] = []
@@ -1778,40 +1815,6 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
     }
 
-    if has_snd {
-      let now_ms_aud = os.clock.now().unix_millis()
-      let raw_dt = now_ms_aud - last_audio_ms
-      if raw_dt > 0 {
-        last_audio_ms = now_ms_aud
-        let step_ms = if raw_dt > 32 { 32 } else { raw_dt }
-        let audio_chunks = bus_mu.with(fn(var st) {
-          st.xhci.tick_mfindex(now_ms_aud)
-          if st.xhci.pump_audio_isoch(deps.gmem, step_ms) {
-            sync_pcie_irqs(st)
-          }
-          st.xhci.drain_audio_pcm()
-        })
-        if audio_chunks.len() > 0 {
-          var merged = BytesBuilder.with_capacity(audio_chunks.len() * 192)
-          for chunk in audio_chunks { merged.write(chunk) }
-          let pcm = merged.freeze()
-          if pcm.len() > 0 {
-            if !usb_audio_opened {
-              let ok = audio_sink.open(48000, 2)
-              os.stdio.eprintln("visor: audio_sink.open(48000, 2) -> ${ok}")
-              usb_audio_opened = ok
-            }
-            if usb_audio_opened {
-              let wok = audio_sink.write_pcm(pcm)
-              if !wok {
-                os.stdio.eprintln("visor: audio_sink.write_pcm(${pcm.len()}) failed")
-              }
-            }
-          }
-        }
-      }
-    }
-
     // Drain guest messages from TCP agent bridge (10.0.2.2:5500).
     while true {
       match agent_bridge.rx_ch.try_recv() {
@@ -1907,8 +1910,6 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
 
     if frozen.get() && !ucfg.gui {
       os.clock.sleep(25ms)
-    } else if has_snd && bus_mu.with_read(fn(st) { st.xhci.audio_alt_setting != 0 }) {
-      os.clock.sleep(4ms)
     } else {
       os.clock.sleep(8ms)
     }
@@ -1916,6 +1917,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
 
   nat_router.close()
   net_rx_task.await
+  audio_task.await
   for sch in start_chs { sch.close() }
   for wch in wake_chs { wch.close() }
   for c in cpus { c.exit_now().ignore_err("shutdown") }

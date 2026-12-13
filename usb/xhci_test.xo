@@ -481,12 +481,37 @@ test "xhci UAC1 volume scaling, IDT SET_CUR, and FrameID-gated Isoch OUT" {
   let _ = mem.write_bytes(pcm_buf, raw_pcm)
   write_trb(mem, ep1_out, pcm_buf, 4, UInt32((2 << 20) | (5 << 10) | (1 << 5) | 1))
   x.tick_mfindex(2046)
-  expect(!x.pump_audio_isoch(mem, 8))
+  // Ring doorbell for EP1 OUT to start schedule (TD is 4 ms in future -> waits, no underrun).
+  x.mmio_write(0x2004, 4, 2, mem)
   expect(x.audio_tx_frames == 0)
 
-  // Advance MFINDEX across wrap to Frame 2 -> TD must execute now!
+  // Advance MFINDEX across wrap to Frame 2 -> TD executes, then empty ring posts CC_RING_UNDERRUN (14)!
   x.tick_mfindex(2050) // 2050 & 0x7ff = 2
   expect(x.pump_audio_isoch(mem, 8))
   expect(x.audio_tx_frames == 1)
   expect(x.audio_peak_sample == 10000)
+
+  // Verify xHCI ERDP/EHB race recovery (xHCI §5.5.2.3.3):
+  // Clear IMAN.IP (as Windows ISR does), then write ERDP pointing behind enqueue ptr with EHB=1 ->
+  // xHC must immediately re-assert IMAN.IP so remaining events are never stranded.
+  x.mmio_write(0x1020, 4, 3, mem) // RW1C clear IP, keep IE=1
+  expect(!x.irq_level())
+  x.mmio_write(0x1038, 8, ev_ring | 8, mem) // ERDP still at ev_ring (behind ev_idx > 0), EHB=1
+  expect(x.irq_level())
+
+  // Advancing ERDP to match enqueue ptr with EHB=1 must NOT re-assert IP.
+  x.mmio_write(0x1020, 4, 3, mem)
+  let enq = ev_ring + UInt64(x.ev_idx) * 16
+  x.mmio_write(0x1038, 8, enq | 8, mem)
+  expect(!x.irq_level())
+
+  // Enable USBCMD.EWE (bit 10) and roll MFINDEX across 2048 ms -> must post TRB_MFINDEX_WRAP (Type 39)!
+  x.mmio_write(0x20, 4, UInt64((1 << 10) | 5), mem)
+  let idx_before = x.ev_idx
+  expect(!x.tick_mfindex_wrap(2047 * 1000000, mem))
+  expect(x.tick_mfindex_wrap(2049 * 1000000, mem))
+  expect(x.mfindex_wraps == 1)
+  expect(x.irq_level())
+  let wrap_ctrl = mem.read_u32(ev_ring + UInt64(idx_before) * 16 + 12)
+  expect(((wrap_ctrl >> 10) & 0x3f) == 39)
 }

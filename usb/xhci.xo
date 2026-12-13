@@ -18,6 +18,7 @@ const XHCI_DB_BASE: UInt64 = 0x2000
 const USBCMD_RS: UInt32 = 1 << 0
 const USBCMD_HCRST: UInt32 = 1 << 1
 const USBCMD_INTE: UInt32 = 1 << 2
+const USBCMD_EWE: UInt32 = 1 << 10
 const USBSTS_HCH: UInt32 = 1 << 0
 const USBSTS_EINT: UInt32 = 1 << 3
 const USBSTS_PCD: UInt32 = 1 << 4
@@ -56,9 +57,11 @@ const TRB_NOOP_CMD: UInt32 = 23
 const TRB_TRANSFER_EVENT: UInt32 = 32
 const TRB_CMD_COMPLETE: UInt32 = 33
 const TRB_PORT_STATUS_CHANGE: UInt32 = 34
+const TRB_MFINDEX_WRAP: UInt32 = 39
 
 const CC_SUCCESS: UInt32 = 1
 const CC_SHORT_PACKET: UInt32 = 13
+const CC_RING_UNDERRUN: UInt32 = 14
 
 const MAX_SLOTS: Int = 8
 const MAX_PORTS: Int = 5
@@ -82,6 +85,7 @@ struct XhciSlotState {
   ep0: EpRingState
   ep1_out: EpRingState // DCI 2 (Bulk OUT for MSC / Isoch OUT for UAC1)
   ep1_out_stopped: Bool
+  ep1_out_underrun: Bool
   ep1_in: EpRingState  // DCI 3 (Interrupt IN for HID / Bulk IN for MSC)
   bot: BotState
   uac1: Uac1State
@@ -131,6 +135,7 @@ pub struct XhciController {
   ev_ring_size: Int
   ev_idx: Int
   ev_cycle: UInt32
+  ev_ehb: Bool = false
   slots: List[XhciSlotState] // 1-based slot IDs 1..8 (index 0..7)
   kbd_pending: List[Bytes]
   kbd_head: Int
@@ -151,6 +156,8 @@ pub struct XhciController {
   audio_enabled: Bool = false
   audio_pcm_queue: List[Bytes] = []
   mfindex_val: UInt32 = 0
+  mfindex_inited: Bool = false
+  pub mfindex_wraps: Int = 0
   pub audio_tx_frames: Int = 0
   pub audio_tx_bytes: Int = 0
   pub audio_peak_sample: Int = 0
@@ -184,12 +191,51 @@ pub fn (var x: XhciController) attach_audio() {
 
 pub fn (var x: XhciController) tick_mfindex(now_ms: Int) {
   x.mfindex_val = UInt32((now_ms * 8) & 0x3fff)
+  x.mfindex_inited = true
+}
+
+// Live 125-microsecond MFINDEX update (matching QEMU xhci_mfindex_get).
+pub fn (var x: XhciController) tick_mfindex_ns(now_ns: Int) {
+  x.mfindex_val = UInt32((now_ns / 125000) & 0x3fff)
+  x.mfindex_inited = true
+}
+
+// Advances the 14-bit MFINDEX counter (125 us resolution) and posts TRB_MFINDEX_WRAP (Type 39)
+// on every 2048 ms rollover whenever USBCMD.RS and USBCMD.EWE are set.
+pub fn (var x: XhciController) tick_mfindex_wrap(now_ns: Int, mem: virtio.GuestMem) -> Bool uses ffi {
+  let next_mf = UInt32((now_ns / 125000) & 0x3fff)
+  var wrapped = false
+  if x.mfindex_inited && next_mf < x.mfindex_val {
+    if (x.usbcmd & (USBCMD_RS | USBCMD_EWE)) == (USBCMD_RS | USBCMD_EWE) {
+      x.mfindex_wraps = x.mfindex_wraps + 1
+      x.post_event(mem, 0, CC_SUCCESS << 24, TRB_MFINDEX_WRAP << 10)
+      wrapped = true
+    }
+  }
+  x.mfindex_val = next_mf
+  x.mfindex_inited = true
+  wrapped
 }
 
 pub fn (var x: XhciController) drain_audio_pcm() -> List[Bytes] {
   let out = x.audio_pcm_queue
   x.audio_pcm_queue = []
   out
+}
+
+pub fn (x: XhciController) audio_debug_summary(mem: virtio.GuestMem) -> Str uses ffi {
+  let enq = x.ev_idx
+  let deq = if x.ev_ring_base != 0 && x.erdp >= x.ev_ring_base { Int((x.erdp - x.ev_ring_base) / 16) } else { -1 }
+  let cf = (x.mfindex_val >> 3) & 0x7ff
+  for si in 0..MAX_SLOTS {
+    let sl = x.slots[si]
+    if sl.enabled && sl.port_num == PORT_KIND_AUDIO {
+      let ptr = sl.ep1_out.dequeue_ptr
+      let next_ctrl: UInt32 = if ptr != 0 { mem.read_u32(ptr + 12) } else { 0 }
+      return "ev=${enq}/${deq}/${x.ev_ring_size} iman=${x.iman} ehb=${x.ev_ehb} cmd=${x.usbcmd} wraps=${x.mfindex_wraps} cf=${cf} ptr=${ptr} cyc=${sl.ep1_out.cycle} stop=${sl.ep1_out_stopped} nctrl=${next_ctrl}"
+    }
+  }
+  "no-audio-slot ev=${enq}/${deq}/${x.ev_ring_size} iman=${x.iman}"
 }
 
 pub fn (var x: XhciController) attach_cdrom(target_id: Int, size_bytes: UInt64) {
@@ -249,6 +295,7 @@ fn empty_slot() -> XhciSlotState {
     ep0: EpRingState{dequeue_ptr: 0, cycle: 1},
     ep1_out: EpRingState{dequeue_ptr: 0, cycle: 1},
     ep1_out_stopped: false,
+    ep1_out_underrun: false,
     ep1_in: EpRingState{dequeue_ptr: 0, cycle: 1},
     bot: bot_state_new(),
     uac1: uac1_state_new(),
@@ -508,7 +555,7 @@ fn write_u64_mem(mem: virtio.GuestMem, addr: UInt64, val: UInt64) uses ffi {
   let _ = mem.write_u32(addr + 4, UInt32((val >> 32) & 0xffffffff))
 }
 
-fn (var x: XhciController) post_event(mem: virtio.GuestMem, param: UInt64, status: UInt32, ctrl: UInt32) uses ffi {
+fn (var x: XhciController) post_event_ex(mem: virtio.GuestMem, param: UInt64, status: UInt32, ctrl: UInt32, block_irq: Bool) uses ffi {
   x.ensure_event_ring(mem)
   if x.ev_ring_base == 0 || x.ev_ring_size <= 0 { return }
 
@@ -522,8 +569,15 @@ fn (var x: XhciController) post_event(mem: virtio.GuestMem, param: UInt64, statu
     x.ev_idx = 0
     x.ev_cycle = x.ev_cycle ^ 1
   }
-  x.usbsts = x.usbsts | USBSTS_EINT
-  x.iman = x.iman | 1 // IP = 1
+  if !block_irq {
+    x.usbsts = x.usbsts | USBSTS_EINT
+    x.iman = x.iman | 1 // IP = 1
+    x.ev_ehb = true
+  }
+}
+
+fn (var x: XhciController) post_event(mem: virtio.GuestMem, param: UInt64, status: UInt32, ctrl: UInt32) uses ffi {
+  x.post_event_ex(mem, param, status, ctrl, false)
 }
 
 // Flushes queued HID keyboard and tablet reports into active EP1 IN transfer rings.
@@ -682,7 +736,7 @@ fn (x: XhciController) read_u32_reg(off: UInt64) -> UInt32 {
       0x28 => x.erstsz
       0x30 => UInt32(x.erstba & 0xffffffff)
       0x34 => UInt32((x.erstba >> 32) & 0xffffffff)
-      0x38 => UInt32(x.erdp & 0xffffffff)
+      0x38 => UInt32(x.erdp & 0xfffffff7) | (if x.ev_ehb { UInt32(8) } else { UInt32(0) })
       0x3c => UInt32((x.erdp >> 32) & 0xffffffff)
       _ => 0
     }
@@ -725,6 +779,7 @@ fn (var x: XhciController) reset_controller() {
   x.ev_ring_size = 0
   x.ev_idx = 0
   x.ev_cycle = 1
+  x.ev_ehb = false
   x.portsc = [x.port_init_sc(0), x.port_init_sc(1), x.port_init_sc(2), x.port_init_sc(3), x.port_init_sc(4)]
   for i in 0..MAX_SLOTS {
     x.slots[i] = empty_slot()
@@ -829,8 +884,14 @@ fn (var x: XhciController) write_u32_reg(off: UInt64, w: UInt32, mem: virtio.Gue
     } else if roff == 0x38 {
       // bit 3 = EHB (RW1C)
       x.erdp = (x.erdp & 0xffffffff00000000) | UInt64(w & 0xfffffff7)
+      if (w & 8) != 0 {
+        x.ev_ehb = false
+      }
     } else if roff == 0x3c {
       x.erdp = (x.erdp & 0xffffffff) | (UInt64(w) << 32)
+      if !x.ev_ehb {
+        x.recheck_pending_events()
+      }
     }
     return
   }
@@ -845,7 +906,28 @@ fn (var x: XhciController) write_u32_reg(off: UInt64, w: UInt32, mem: virtio.Gue
   }
 }
 
+fn (var x: XhciController) recheck_pending_events() {
+  if x.ev_ring_base == 0 || x.ev_ring_size <= 0 { return }
+  let enq_ptr = x.ev_ring_base + UInt64(x.ev_idx) * 16
+  let deq_ptr = x.erdp & 0xfffffffffffffff0
+  if deq_ptr != enq_ptr {
+    x.usbsts = x.usbsts | USBSTS_EINT
+    x.iman = x.iman | 1
+    x.ev_ehb = true
+  }
+}
+
 pub fn (var x: XhciController) mmio_write_scsi(bar_off: UInt64, size: Int, val: UInt64, mem: virtio.GuestMem, backend: virtio.ScsiBackendMap) uses ffi {
+  if size == 8 && bar_off == XHCI_RTS_BASE + 0x38 {
+    // Atomic 64-bit ERDP write (xHCI §5.5.2.3.3): clear EHB and immediately re-assert IRQ
+    // if unconsumed events remain between ERDP and the Event Ring enqueue pointer.
+    x.erdp = val & 0xfffffffffffffff7
+    if (val & 8) != 0 {
+      x.ev_ehb = false
+      x.recheck_pending_events()
+    }
+    return
+  }
   if size == 8 && (bar_off & 7) == 0 {
     x.write_u32_reg(bar_off, UInt32(val & 0xffffffff), mem, backend)
     x.write_u32_reg(bar_off + 4, UInt32((val >> 32) & 0xffffffff), mem, backend)
@@ -1009,9 +1091,11 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
             let ep_tr = mem.read_u64(param + 32 + 2 * 32 + 8)
             sl.ep1_out = EpRingState{dequeue_ptr: ep_tr & 0xfffffffffffffff0, cycle: UInt32(ep_tr & 1)}
             sl.ep1_out_stopped = false
+            sl.ep1_out_underrun = true // wait for first doorbell before declaring underrun
           } else if (drop_flags & (1 << 2)) != 0 {
             sl.ep1_out = EpRingState{dequeue_ptr: 0, cycle: 1}
             sl.ep1_out_stopped = true
+            sl.ep1_out_underrun = true
           }
           if (add_flags & (1 << 3)) != 0 {
             let ep_tr = mem.read_u64(param + 32 + 3 * 32 + 8)
@@ -1469,7 +1553,8 @@ fn (var x: XhciController) process_msc_bulk_out(si: Int, slot_id: Int, mem: virt
       if trb_type == TRB_EVENT_DATA {
         let ev_status = (CC_SUCCESS << 24) | UInt32(td_xfer & 0xffffff)
         let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (1 << 2) | (2 << 16) | (UInt32(slot_id) << 24)
-        x.post_event(mem, param, ev_status, ev_ctrl)
+        let bei = (ctrl & (1 << 9)) != 0
+        x.post_event_ex(mem, param, ev_status, ev_ctrl, bei)
         posted_ed = true
         break
       }
@@ -1516,11 +1601,13 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
   var cyc = sl.ep1_out.cycle
   var td_guard = 0
   var any_done = false
+  var ring_empty = false
 
   while td_guard < max_tds && ptr != 0 {
     td_guard = td_guard + 1
     var peek_guard = 0
     var have_trb = false
+    var waiting_future = false
     while peek_guard < 16 && ptr != 0 {
       peek_guard = peek_guard + 1
       let p_ctrl = mem.read_u32(ptr + 12)
@@ -1539,13 +1626,19 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
         let diff = (cur_frame + 0x800 - frame_id) & 0x7ff
         // If frame_id is still in the future (diff >= 1024 in 11-bit modular arithmetic), wait.
         if diff >= 1024 {
+          waiting_future = true
           break
         }
       }
       have_trb = true
       break
     }
-    if !have_trb { break }
+    if !have_trb {
+      if !waiting_future {
+        ring_empty = true
+      }
+      break
+    }
 
     var pcm_b = BytesBuilder.new()
     var td_xfer = 0
@@ -1590,6 +1683,7 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
     }
 
     any_done = true
+    sl.ep1_out_underrun = false
     x.transfer_count = x.transfer_count + 1
     let raw_pcm = pcm_b.freeze()
     let pcm = if raw_pcm.len() > 0 { uac1_apply_volume(raw_pcm, sl.uac1.vol_l, sl.uac1.vol_r) } else { raw_pcm }
@@ -1616,6 +1710,20 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
     }
   }
 
+  // Update Output Endpoint Context TR Dequeue Pointer (matching QEMU xhci_set_ep_state).
+  if any_done && sl.out_ctx_ptr != 0 {
+    write_u64_mem(mem, sl.out_ctx_ptr + 2 * 32 + 8, (ptr & 0xfffffffffffffff0) | UInt64(cyc & 1))
+  }
+
+  // xHCI §4.10.3.1 (matching QEMU hcd-xhci.c:1991): post CC_RING_UNDERRUN once when an active
+  // Isochronous OUT ring runs dry so Windows USBXHCI.SYS reschedules and re-rings the doorbell.
+  if ring_empty && !sl.ep1_out_underrun && ptr != 0 {
+    sl.ep1_out_underrun = true
+    let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (2 << 16) | (UInt32(slot_id) << 24)
+    x.post_event(mem, ptr, CC_RING_UNDERRUN << 24, ev_ctrl)
+    any_done = true
+  }
+
   sl.ep1_out = EpRingState{dequeue_ptr: ptr, cycle: cyc}
   x.slots[si] = sl
   any_done
@@ -1627,7 +1735,7 @@ pub fn (var x: XhciController) pump_audio_isoch(mem: virtio.GuestMem, max_tds: I
   var any_done = false
   for si in 0..MAX_SLOTS {
     let sl = x.slots[si]
-    if sl.enabled && sl.port_num == PORT_KIND_AUDIO && !sl.ep1_out_stopped && sl.ep1_out.dequeue_ptr != 0 {
+    if sl.enabled && sl.port_num == PORT_KIND_AUDIO && !sl.ep1_out_stopped && !sl.ep1_out_underrun && sl.ep1_out.dequeue_ptr != 0 {
       if x.process_audio_isoch_out(si, si + 1, mem, max_tds) {
         any_done = true
       }
@@ -1648,9 +1756,10 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
   if dci == 2 && port == PORT_KIND_AUDIO {
     var asl = x.slots[si]
     asl.ep1_out_stopped = false
+    asl.ep1_out_underrun = false
     x.slots[si] = asl
-    // Pace Isoch OUT via FrameID against MFINDEX; periodic loop drains frames as their FrameID arrives.
-    let _ = x.process_audio_isoch_out(si, slot_id, mem, 1)
+    // Pace Isoch OUT via FrameID against MFINDEX; periodic audio fiber drains frames as their FrameID arrives.
+    let _ = x.process_audio_isoch_out(si, slot_id, mem, 16)
     return
   }
   if dci == 3 {

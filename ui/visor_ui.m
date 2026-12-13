@@ -431,7 +431,7 @@ int64_t vui_open_url(const char *url) {
 
 #define VUI_AUDIO_RING_BYTES 131072u /* 128 KiB (~682 ms at 48 kHz S16LE stereo) */
 #define VUI_AUDIO_RING_MASK (VUI_AUDIO_RING_BYTES - 1u)
-#define VUI_AUDIO_PREROLL_BYTES 4608u /* 24 ms jitter absorption pre-roll */
+#define VUI_AUDIO_PREROLL_BYTES 6144u /* 32 ms jitter absorption pre-roll */
 
 static pthread_mutex_t g_au_mu = PTHREAD_MUTEX_INITIALIZER;
 static AudioUnit g_au = NULL;
@@ -441,6 +441,7 @@ static uint32_t g_au_w = 0;
 static uint32_t g_au_count = 0;
 static uint32_t g_au_frame_bytes = 4;
 static int g_au_primed = 0;
+static int g_au_wait_ticks = 0;
 
 static OSStatus vui_au_render_cb(void *inRefCon,
                                  AudioUnitRenderActionFlags *ioActionFlags,
@@ -460,8 +461,13 @@ static OSStatus vui_au_render_cb(void *inRefCon,
   if (!dst || need == 0) return noErr;
 
   pthread_mutex_lock(&g_au_mu);
-  if (!g_au_primed && g_au_count >= VUI_AUDIO_PREROLL_BYTES) {
-    g_au_primed = 1;
+  if (!g_au_primed && g_au_count > 0) {
+    if (g_au_count >= VUI_AUDIO_PREROLL_BYTES || ++g_au_wait_ticks >= 2) {
+      g_au_primed = 1;
+      g_au_wait_ticks = 0;
+    }
+  } else if (g_au_count == 0) {
+    g_au_wait_ticks = 0;
   }
   uint32_t take = 0;
   if (g_au_primed && g_au_count > 0) {
@@ -479,6 +485,7 @@ static OSStatus vui_au_render_cb(void *inRefCon,
     g_au_count -= take;
     if (g_au_count == 0) {
       g_au_primed = 0;
+      g_au_wait_ticks = 0;
     }
   }
   pthread_mutex_unlock(&g_au_mu);
@@ -502,6 +509,7 @@ void vui_audio_close(void) {
   g_au_w = 0;
   g_au_count = 0;
   g_au_primed = 0;
+  g_au_wait_ticks = 0;
   pthread_mutex_unlock(&g_au_mu);
   if (au) {
     AudioOutputUnitStop(au);
