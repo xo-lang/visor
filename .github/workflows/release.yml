@@ -45,6 +45,7 @@ jobs:
         run: |
           ./scripts/build.sh
           xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/sandboxproto
+          xo test ./mcp
 
       - name: Import Apple Developer ID certificate (if configured)
         id: signing
@@ -104,7 +105,7 @@ jobs:
           elif [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
             flags+=(--sign)
           fi
-          ./scripts/release.sh "${{ steps.meta.outputs.tag }}" "${flags[@]}"
+          ./scripts/release.sh "${{ steps.meta.outputs.tag }}" ${flags[@]+"${flags[@]}"}
 
       - name: Clean up temporary signing material
         if: always()
