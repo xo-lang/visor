@@ -1223,9 +1223,25 @@ uint64_t vhv_vcpu_get_redist_base(int64_t handle) {
 static _Atomic int64_t g_mem_pressure = 0;
 static dispatch_source_t g_mem_pressure_src = NULL;
 
+static int64_t query_sysctl_mem_pressure(void) {
+  int val = 1;
+  size_t sz = sizeof(val);
+  if (sysctlbyname("kern.memorystatus_vm_pressure_level", &val, &sz, NULL, 0) != 0) {
+    return -1;
+  }
+  // macOS kern.memorystatus_vm_pressure_level: 1=Normal, 2=Warn (Yellow), 4=Critical (Red).
+  if (val >= 4) return 2;
+  if (val >= 2) return 1;
+  return 0;
+}
+
 int64_t vhv_mem_pressure_init(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{
+    int64_t initial = query_sysctl_mem_pressure();
+    if (initial >= 0) {
+      atomic_store_explicit(&g_mem_pressure, initial, memory_order_relaxed);
+    }
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
     unsigned long mask = DISPATCH_MEMORYPRESSURE_NORMAL |
                          DISPATCH_MEMORYPRESSURE_WARN |
@@ -1249,6 +1265,11 @@ int64_t vhv_mem_pressure_init(void) {
 }
 
 int64_t vhv_mem_pressure_level(void) {
+  int64_t live = query_sysctl_mem_pressure();
+  if (live >= 0) {
+    atomic_store_explicit(&g_mem_pressure, live, memory_order_relaxed);
+    return live;
+  }
   return atomic_load_explicit(&g_mem_pressure, memory_order_relaxed);
 }
 
