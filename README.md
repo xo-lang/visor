@@ -1,23 +1,23 @@
 # Visor (`xo-lang/visor`)
 
-A fast, memory-efficient **ARM64 virtual machine for macOS (Apple Silicon)** supporting **Windows 11 ARM64** and **Linux ARM64**, written primarily in [**Xo**](https://github.com/xo-lang/xo) with minimal C and Objective-C shims only where Apple's native ABI requires them.
+A fast, memory-efficient **ARM64 virtual machine and airgapped AI-agent sandbox for macOS (Apple Silicon)** supporting **Windows 11 ARM64**, **Linux ARM64**, and **hardware-isolated Linux microVM sandboxes (`visor sandbox`)**, written primarily in [**Xo**](https://github.com/xo-lang/xo) with minimal C and Objective-C shims only where Apple's native ABI requires them.
 
-See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm` bundle format, and setup walkthroughs.
+See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm` bundle format, sandbox workflows, and setup walkthroughs.
 
 ## Features
 
+- **Hardware-isolated Linux agent sandboxes (`visor sandbox`):** Run AI coding agents or untrusted builds inside airgapped-by-default (`--net none`) ARM64 Linux microVMs (`debian` glibc, `alpine` musl, or any custom image) so your Mac's `~/.ssh`, Keychain, and other files are never exposed. Supports scoped `/workspace` mounting (live VirtIO-FS, `--ro`, or disposable APFS CoW `--copy`), opt-in `--net-allow` domain egress filtering, ~1 s ephemeral one-shot execution, and ~15 ms persistent `exec` via a statically linked pure-Xo `linux/arm64` guest daemon (`visor-sandboxd`).
 - **Native Apple Silicon virtualization:** Built directly on macOS `Hypervisor.framework` with hardware-backed in-kernel GICv3 (`hv_gic_create`), multi-core SMP (PSCI `CPU_ON` / `SYSTEM_OFF` / `SYSTEM_RESET`), ACPI 2.0, and Flattened Device Tree (FDT).
 - **Windows 11 ARM64 & Linux ARM64 guests:**
   - **Windows 11 Pro ARM64** with UEFI Secure Boot (`AAVMF_CODE.ms.fd` + CFI PFlash NVRAM), pure-Xo vTPM 2.0 CRB, and Microsoft-signed `virtio-win` drivers — zero hardware-check bypasses.
   - **Linux ARM64** via standard EDK2 UEFI or **Direct Kernel Boot** (`visor linux`) supporting raw ARM64 `Image`, `Image.gz`, and Linux EFI `zboot` (`MZ..zimg`) with optional initrd and custom cmdline.
 - **Native macOS VM Library UI & `.visorvm` bundles:** Create, configure, save, clone, reveal, start, and stop portable `~/Visor/<Name>.visorvm` bundles with presets for *Windows 11 ARM64*, *Linux (UEFI)*, and *Linux (Direct Kernel)*.
-- **Concurrent multi-VM execution:** Run multiple Windows and Linux VMs simultaneously from the same `bin/visor` binary with isolated per-VM processes, `vm.lock` duplicate-run protection, and ephemeral control ports.
+- **Concurrent multi-VM execution:** Run multiple Windows and Linux VMs (and sandboxes) simultaneously from the same `bin/visor` binary with isolated per-VM processes, `vm.lock` duplicate-run protection, and ephemeral control ports.
 - **GUI or headless operation:**
   - **GUI mode:** Native AppKit + Metal `CAMetalLayer` display with zero-copy unified-memory scanout, hardware cursor compositing, aspect-ratio-locked resizing, and native **Edit / VM / Devices / View** menus.
   - **Headless mode:** Zero-window serial console (`--headless`, optional `--no-gpu`) for Linux servers, scripting, and autonomous testing.
 - **Full VirtIO & USB device stack:** Async VirtIO-BLK, VirtIO-SCSI CD-ROM, VirtIO-GPU 2D (with EDID 1.4 widescreen support), pure-Xo userspace NAT VirtIO-Net (`CSUM`/`HOST_TSO4` + host allow/deny policy), VirtIO-FS host folder sharing, VirtIO-Balloon, VirtIO-SND + inbox USB Audio Class 1.0 → macOS CoreAudio, and xHCI USB HID keyboard/tablet + hot-pluggable ISO CD-ROMs.
 - **Host ↔ Guest desktop integration:** Single shared Xo codebase compiled for both `darwin/arm64` and `windows/arm64` (`visor-agent.exe`) providing bidirectional clipboard sync, host OpenURL, and a WebDAV/HTTP shared folder bridge.
-- **Hardware-isolated Linux agent sandboxes (`visor sandbox`):** Run AI agents or untrusted code in airgapped-by-default ARM64 Linux microVMs (`debian` glibc, `alpine` musl, or any custom image) with scoped `/workspace` sharing (live VirtIO-FS, `--ro`, or disposable APFS CoW `--copy`), opt-in `--net-allow` egress firewall, ~1 s ephemeral one-shot execution, and ~15 ms persistent `exec` over a statically linked pure-Xo `linux/arm64` guest daemon (`visor-sandboxd`).
 - **Efficiency & storage:** Sparse APFS disk images, instant APFS `clonefile` Copy-on-Write VM cloning, sparse VM memory snapshots/restore, automatic balloon memory reclamation, and zero-CPU idle auto-freeze.
 
 ## Quick Start
@@ -25,18 +25,18 @@ See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm
 Requires an Apple Silicon Mac (`arm64` macOS), Xcode Command Line Tools (`clang`), and [**Xo**](https://github.com/xo-lang/xo) (`>= 0.60.0`).
 
 ```sh
-# Build bin/visor, bin/visor-ui, and bin/visor-agent.exe
+# Build bin/visor, bin/visor-ui, bin/visor-agent.exe, and bin/visor-sandboxd
 ./scripts/build.sh
+
+# Run a command inside an airgapped Linux ARM64 microVM sandbox (mounts current dir at /workspace)
+./bin/visor sandbox --dir . -- /bin/bash -c "uname -a && ls /workspace"
 
 # Launch the native macOS VM Library & Creator UI (stores VMs in ~/Visor/)
 ./bin/visor
 
-# Or create and run a VM from the CLI
+# Or create and run a full VM from the CLI
 ./bin/visor vm create "Ubuntu ARM64" --preset linux-uefi --cpus 4 --ram-mb 4096 --disk-gb 32 --cdrom ~/Downloads/ubuntu-arm64.iso
 ./bin/visor run "Ubuntu ARM64"
-
-# Or run a command inside an airgapped Linux ARM64 microVM sandbox
-./bin/visor sandbox --dir . -- /bin/sh -c "uname -a && ls /workspace"
 ```
 
 ## Explicit Non-Goals
