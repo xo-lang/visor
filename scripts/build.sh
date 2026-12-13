@@ -16,7 +16,7 @@ clang -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \
 
 mkdir -p "$root/bin"
 clang -O2 -Wall -Wextra -fobjc-arc \
-  -framework Cocoa -framework Metal -framework QuartzCore \
+  -framework Cocoa -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers \
   -o "$root/bin/visor-ui" \
   "$root/ui/visor_ui_app.m"
 

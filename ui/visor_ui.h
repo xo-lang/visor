@@ -1,12 +1,13 @@
 // Thin Objective-C/Metal display shell for Visor's macOS desktop window.
-// All VirtIO-GPU 2D logic lives in Xo; this shim only manages NSWindow + CAMetalLayer.
+// All VirtIO-GPU 2D logic lives in Xo; this shim manages NSWindow + CAMetalLayer
+// (via the main-thread `bin/visor-ui` helper) and CoreAudio playback.
 #ifndef VISOR_UI_H
 #define VISOR_UI_H
 
 #include <stdint.h>
 
-// Initializes AppKit NSApplication + a Metal-backed NSWindow on the calling thread
-// (must be macOS main thread when using --gui). Returns 0 on success.
+// Initializes AppKit NSApplication + a Metal-backed NSWindow via bin/visor-ui.
+// Returns 0 on success.
 int64_t vui_init(const char *title, int64_t width, int64_t height);
 
 // Uploads a tightly packed BGRA8 (is_bgra=1) or RGBA8 (is_bgra=0) framebuffer
@@ -14,12 +15,17 @@ int64_t vui_init(const char *title, int64_t width, int64_t height);
 int64_t vui_present(const unsigned char *pixels, int64_t n,
                     int64_t width, int64_t height, int64_t is_bgra);
 
-// Input and window events captured from AppKit.
+// Updates the macOS window title live (e.g. "Visor — ARM64 [Paused]").
+int64_t vui_set_title(const char *title);
+
+// Input, window, and menu events captured from AppKit.
 // kind: 0 = none, 1 = key (code=macOS keycode, value=1 down / 0 up),
 //       2 = pointer move (x, y in 0..32767 normalized window coords),
 //       3 = mouse button (code=0 left / 1 right, value=1 down / 0 up),
-//       4 = window resize (x=backing px width, y=backing px height, code=dpi),
-//       5 = visibility change (value=1 visible / 0 hidden or miniaturized).
+//       4 = window resize (x=width, y=height, code=dpi),
+//       5 = visibility change (value=1 visible / 0 hidden or miniaturized),
+//       6 = scroll wheel (value=signed scroll delta),
+//       7 = menu action (code=VUI_MENU_*, x/y=optional preset size; optional path via vui_last_event_path).
 typedef struct vui_event {
   int32_t kind;
   int32_t code;
@@ -37,8 +43,11 @@ typedef struct vui_bytes {
 // 0 if the user closed the window.
 int64_t vui_poll(void);
 
-// Pops the next captured keyboard/mouse/window event (kind == 0 when queue is empty).
+// Pops the next captured keyboard/mouse/window/menu event (kind == 0 when queue is empty).
 vui_event vui_next_event(void);
+
+// Returns the UTF-8 file/directory path attached to the most recently popped vui_event (if any).
+vui_bytes vui_last_event_path(void);
 
 // macOS pasteboard (clipboard) & workspace helpers.
 int64_t vui_clipboard_change_count(void);
@@ -46,12 +55,12 @@ vui_bytes vui_get_clipboard(void);
 int64_t vui_set_clipboard(const unsigned char *s, int64_t n);
 int64_t vui_open_url(const char *url);
 
-// CoreAudio (AudioQueue) S16LE PCM playback output for virtio-snd.
+// CoreAudio (AudioQueue) S16LE PCM playback output.
 int64_t vui_audio_open(int64_t sample_rate, int64_t channels);
 int64_t vui_audio_write(const unsigned char *pcm, int64_t n);
 void vui_audio_close(void);
 
-// Closes the window and releases Metal resources.
+// Closes the window and releases resources.
 void vui_close(void);
 
 #endif

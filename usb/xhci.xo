@@ -195,6 +195,32 @@ pub fn (var x: XhciController) attach_cdrom(target_id: Int, size_bytes: UInt64) 
   }
 }
 
+// Live USB hot-plug / eject for a CD-ROM port (target_id 1 = Port 3, 2 = Port 4).
+// Pass size_bytes = 0 to eject. Raises PORTSC_CSC + TRB_PORT_STATUS_CHANGE so
+// Windows USBXHCI.SYS immediately mounts or ejects the CD-ROM without rebooting.
+pub fn (var x: XhciController) hotplug_cdrom(target_id: Int, size_bytes: UInt64, mem: virtio.GuestMem) uses ffi {
+  let pidx = if target_id == 1 { 2 } else if target_id == 2 { 3 } else { return }
+  let port_num = pidx + 1
+  if target_id == 1 {
+    x.cdrom1_size = size_bytes
+  } else {
+    x.cdrom2_size = size_bytes
+  }
+  // Reset any existing slot bound to this port so a fresh enumeration starts cleanly.
+  for si in 0..MAX_SLOTS {
+    if x.slots[si].enabled && x.slots[si].port_num == port_num {
+      x.slots[si].bot.reset()
+    }
+  }
+  if size_bytes > 0 {
+    x.portsc[pidx] = PORTSC_CCS | PORTSC_PP | PORTSC_SPEED_HS | PORTSC_CSC | (7 << 5)
+  } else {
+    x.portsc[pidx] = PORTSC_PP | PORTSC_CSC | (5 << 5)
+  }
+  x.usbsts = x.usbsts | USBSTS_PCD
+  x.post_event(mem, UInt64(port_num) << 24, CC_SUCCESS << 24, TRB_PORT_STATUS_CHANGE << 10)
+}
+
 fn (var x: XhciController) tlog(msg: Str) {
   if x.trace_enabled {
     x.trace_lines.push(msg)
@@ -1463,13 +1489,14 @@ fn (var x: XhciController) process_msc_bulk_out(si: Int, slot_id: Int, mem: virt
   }
 }
 
-fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: virtio.GuestMem) uses ffi {
+fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: virtio.GuestMem, max_tds: Int) -> Bool uses ffi {
   var sl = x.slots[si]
   var ptr = sl.ep1_out.dequeue_ptr
   var cyc = sl.ep1_out.cycle
   var td_guard = 0
+  var any_done = false
 
-  while td_guard < 128 && ptr != 0 {
+  while td_guard < max_tds && ptr != 0 {
     td_guard = td_guard + 1
     var peek_guard = 0
     var have_trb = false
@@ -1531,6 +1558,7 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
       }
     }
 
+    any_done = true
     x.transfer_count = x.transfer_count + 1
     let pcm = pcm_b.freeze()
     if pcm.len() > 0 {
@@ -1538,7 +1566,7 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
       sl.uac1.tx_bytes = sl.uac1.tx_bytes + pcm.len()
       x.audio_tx_frames = x.audio_tx_frames + 1
       x.audio_tx_bytes = x.audio_tx_bytes + pcm.len()
-      if x.audio_pcm_queue.len() < 128 {
+      if x.audio_pcm_queue.len() < 256 {
         x.audio_pcm_queue.push(pcm)
       }
     }
@@ -1550,6 +1578,22 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
 
   sl.ep1_out = EpRingState{dequeue_ptr: ptr, cycle: cyc}
   x.slots[si] = sl
+  any_done
+}
+
+// Periodically polls the running UAC1 Isochronous OUT ring at real-time 1 TD/ms pace.
+pub fn (var x: XhciController) pump_audio_isoch(mem: virtio.GuestMem, max_tds: Int) -> Bool uses ffi {
+  if !x.audio_enabled || max_tds <= 0 { return false }
+  var any_done = false
+  for si in 0..MAX_SLOTS {
+    let sl = x.slots[si]
+    if sl.enabled && sl.port_num == PORT_KIND_AUDIO && sl.ep1_out.dequeue_ptr != 0 {
+      if x.process_audio_isoch_out(si, si + 1, mem, max_tds) {
+        any_done = true
+      }
+    }
+  }
+  any_done
 }
 
 fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: virtio.GuestMem, backend: virtio.ScsiBackendMap) uses ffi {
@@ -1562,7 +1606,8 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
     return
   }
   if dci == 2 && port == PORT_KIND_AUDIO {
-    x.process_audio_isoch_out(si, slot_id, mem)
+    // Pace Isoch OUT at real-time (1 ms on doorbell; periodic 8ms loop drains the rest).
+    let _ = x.process_audio_isoch_out(si, slot_id, mem, 1)
     return
   }
   if dci == 3 {

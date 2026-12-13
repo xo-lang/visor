@@ -1,15 +1,19 @@
 // Standalone macOS AppKit + Metal display window helper for Visor (`bin/visor-ui`).
-// Runs NSApplication/NSWindow on the OS main thread (Thread 0) so Xo's M:N fiber
-// scheduler in `bin/visor` never touches AppKit from worker threads.
+// Runs NSApplication/NSWindow + macOS Menu Bar on the OS main thread (Thread 0)
+// so Xo's M:N fiber scheduler in `bin/visor` never touches AppKit from worker threads.
 //
 // IPC protocol (inherited Unix socketpair + POSIX shared memory double buffer):
-//   Parent -> visor-ui: 24-byte VuiFrameMsg { magic, width, height, is_bgra, slot, bytes }
-//   visor-ui -> Parent: 20-byte vui_event   { kind, code, value, x, y }
-//                       (kind=99 signals window closed; EOF on socket exits visor-ui).
+//   Parent -> visor-ui: 24-byte VuiFrameMsg
+//     - magic == 'VUIF': framebuffer present (reads pixels from shm slot)
+//     - magic == 'VUIT': set window title (followed by `bytes` UTF-8 title bytes)
+//   visor-ui -> Parent: 20-byte vui_event { kind, code, value, x, y }
+//     - kind == 7 (EV_MENU) with value > 0 is immediately followed by `value` UTF-8 path bytes.
+//     - kind == 99 signals window closed; EOF on socket exits visor-ui.
 
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -23,9 +27,28 @@
 #import "visor_ui.h"
 
 #define VUI_FRAME_MAGIC 0x56554946u /* 'VUIF' */
+#define VUI_TITLE_MAGIC 0x56554954u /* 'VUIT' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
 #define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
+#define VUI_EV_MENU 7
 #define VUI_EV_CLOSED 99
+
+#define VUI_MENU_COPY 1
+#define VUI_MENU_PASTE 2
+#define VUI_MENU_SELECT_ALL 3
+#define VUI_MENU_START_KEY 4
+#define VUI_MENU_CTRL_ALT_DEL 5
+#define VUI_MENU_PAUSE_TOGGLE 6
+#define VUI_MENU_SHUTDOWN 7
+#define VUI_MENU_FORCE_OFF 8
+#define VUI_MENU_SAVE_SNAP 9
+#define VUI_MENU_RESTORE_SNAP 10
+#define VUI_MENU_SCREENSHOT 11
+#define VUI_MENU_MOUNT_ISO 12
+#define VUI_MENU_EJECT_ISO 13
+#define VUI_MENU_OPEN_SHARE 14
+#define VUI_MENU_RESET_SIZE 15
+#define VUI_MENU_RES_PRESET 16
 
 typedef struct {
   uint32_t magic;
@@ -47,11 +70,13 @@ static uint32_t g_tex_w = 0;
 static uint32_t g_tex_h = 0;
 static uint32_t g_tex_bgra = 1;
 static BOOL g_closed = NO;
+static BOOL g_paused = NO;
+static NSMenuItem *g_pause_item = nil;
 
-static void send_ev(vui_event e) {
-  if (g_sock_fd < 0) return;
-  const unsigned char *p = (const unsigned char *)&e;
-  size_t left = sizeof(e);
+static void write_all(const void *buf, size_t len) {
+  if (g_sock_fd < 0 || !buf || len == 0) return;
+  const unsigned char *p = (const unsigned char *)buf;
+  size_t left = len;
   while (left > 0) {
     ssize_t n = write(g_sock_fd, p, left);
     if (n > 0) {
@@ -65,6 +90,43 @@ static void send_ev(vui_event e) {
   }
 }
 
+static void send_ev(vui_event e) {
+  write_all(&e, sizeof(e));
+}
+
+static void send_menu(int32_t code, int32_t x, int32_t y, NSString *path) {
+  const char *utf8 = path ? [path UTF8String] : NULL;
+  int32_t plen = 0;
+  if (utf8) {
+    size_t n = strlen(utf8);
+    if (n > 1020) n = 1020;
+    plen = (int32_t)n;
+  }
+  vui_event e = {VUI_EV_MENU, code, plen, x, y};
+  write_all(&e, sizeof(e));
+  if (plen > 0) {
+    write_all(utf8, (size_t)plen);
+  }
+}
+
+static void apply_aspect_ratio(uint32_t w, uint32_t h, BOOL resize_to_exact) {
+  if (!g_window || w < 64 || h < 64) return;
+  g_window.contentAspectRatio = NSMakeSize((CGFloat)w, (CGFloat)h);
+  NSRect vis = g_window.screen ? g_window.screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+  NSSize cur = g_window.contentView.bounds.size;
+  CGFloat target_w = resize_to_exact ? (CGFloat)w : cur.width;
+  if (target_w < 640.0) target_w = (CGFloat)w;
+  CGFloat max_w = vis.size.width - 40.0;
+  CGFloat max_h = vis.size.height - 60.0;
+  if (target_w > max_w) target_w = max_w;
+  CGFloat target_h = target_w * ((CGFloat)h / (CGFloat)w);
+  if (target_h > max_h) {
+    target_h = max_h;
+    target_w = target_h * ((CGFloat)w / (CGFloat)h);
+  }
+  [g_window setContentSize:NSMakeSize(floor(target_w), floor(target_h))];
+}
+
 static void present_frame(VuiFrameMsg msg) {
   if (!g_layer || !g_device || !g_queue || !g_shm || g_closed) return;
   if (msg.magic != VUI_FRAME_MAGIC || msg.slot > 1) return;
@@ -75,7 +137,8 @@ static void present_frame(VuiFrameMsg msg) {
   @autoreleasepool {
     const unsigned char *pixels = g_shm + ((size_t)msg.slot * VUI_SHM_SLOT_BYTES);
     MTLPixelFormat fmt = msg.is_bgra ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
-    if (!g_staging || g_tex_w != msg.width || g_tex_h != msg.height || g_tex_bgra != msg.is_bgra) {
+    BOOL size_changed = (g_tex_w != msg.width || g_tex_h != msg.height);
+    if (!g_staging || size_changed || g_tex_bgra != msg.is_bgra) {
       MTLTextureDescriptor *desc =
           [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
                                                              width:(NSUInteger)msg.width
@@ -90,6 +153,9 @@ static void present_frame(VuiFrameMsg msg) {
       g_layer.pixelFormat = fmt;
       g_layer.contentsScale = 1.0;
       g_layer.drawableSize = CGSizeMake((CGFloat)msg.width, (CGFloat)msg.height);
+      if (size_changed) {
+        apply_aspect_ratio(msg.width, msg.height, NO);
+      }
     }
 
     MTLRegion region = MTLRegionMake2D(0, 0, (NSUInteger)msg.width, (NSUInteger)msg.height);
@@ -135,17 +201,30 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   return YES;
 }
 
+static BOOL is_menu_shortcut(NSEvent *ev) {
+  if ((ev.modifierFlags & NSEventModifierFlagCommand) == 0) return NO;
+  uint16_t kc = ev.keyCode;
+  // Q(12), C(8), V(9), A(0), P(35), S(1), R(15), O(31), 0(29), F(3)
+  return kc == 12 || kc == 8 || kc == 9 || kc == 0 || kc == 35 ||
+         kc == 1 || kc == 15 || kc == 31 || kc == 29 || kc == 3;
+}
+
 @interface VisorApplication : NSApplication
 @end
 
 @implementation VisorApplication
 - (void)sendEvent:(NSEvent *)ev {
+  // Let modal NSOpenPanel / NSSavePanel handle its own keyboard/mouse events normally.
+  if (self.modalWindow != nil) {
+    [super sendEvent:ev];
+    return;
+  }
   NSEventType t = ev.type;
   if (t == NSEventTypeKeyDown || t == NSEventTypeKeyUp) {
-    // Allow Cmd+Q to quit the Visor window cleanly.
-    if (t == NSEventTypeKeyDown && (ev.modifierFlags & NSEventModifierFlagCommand) != 0 &&
-        ev.keyCode == 12 /* Q */) {
-      [super sendEvent:ev];
+    if (is_menu_shortcut(ev)) {
+      if (t == NSEventTypeKeyDown) {
+        [super sendEvent:ev];
+      }
       return;
     }
     vui_event e = {1, (int32_t)ev.keyCode, t == NSEventTypeKeyDown ? 1 : 0, 0, 0};
@@ -206,21 +285,185 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
 @end
 
 @implementation VisorAppDelegate
+
+- (void)onMenuCopy:(id)sender { (void)sender; send_menu(VUI_MENU_COPY, 0, 0, nil); }
+- (void)onMenuPaste:(id)sender { (void)sender; send_menu(VUI_MENU_PASTE, 0, 0, nil); }
+- (void)onMenuSelectAll:(id)sender { (void)sender; send_menu(VUI_MENU_SELECT_ALL, 0, 0, nil); }
+- (void)onMenuStartKey:(id)sender { (void)sender; send_menu(VUI_MENU_START_KEY, 0, 0, nil); }
+- (void)onMenuCtrlAltDel:(id)sender { (void)sender; send_menu(VUI_MENU_CTRL_ALT_DEL, 0, 0, nil); }
+- (void)onMenuShutdown:(id)sender { (void)sender; send_menu(VUI_MENU_SHUTDOWN, 0, 0, nil); }
+- (void)onMenuForceOff:(id)sender { (void)sender; send_menu(VUI_MENU_FORCE_OFF, 0, 0, nil); }
+- (void)onMenuEjectIso:(id)sender { (void)sender; send_menu(VUI_MENU_EJECT_ISO, 0, 0, nil); }
+- (void)onMenuOpenShare:(id)sender { (void)sender; send_menu(VUI_MENU_OPEN_SHARE, 0, 0, nil); }
+
+- (void)onMenuPauseToggle:(id)sender {
+  (void)sender;
+  g_paused = !g_paused;
+  if (g_pause_item) {
+    g_pause_item.title = g_paused ? @"Resume VM" : @"Pause VM";
+  }
+  send_menu(VUI_MENU_PAUSE_TOGGLE, 0, 0, nil);
+}
+
+- (void)onMenuSaveSnap:(id)sender {
+  (void)sender;
+  NSSavePanel *panel = [NSSavePanel savePanel];
+  panel.title = @"Save Visor VM Snapshot";
+  panel.prompt = @"Save Snapshot";
+  panel.nameFieldStringValue = @"visor-snapshot";
+  panel.canCreateDirectories = YES;
+  if ([panel runModal] == NSModalResponseOK && panel.URL) {
+    send_menu(VUI_MENU_SAVE_SNAP, 0, 0, panel.URL.path);
+  }
+}
+
+- (void)onMenuRestoreSnap:(id)sender {
+  (void)sender;
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.title = @"Restore Visor VM Snapshot";
+  panel.prompt = @"Restore";
+  panel.canChooseFiles = NO;
+  panel.canChooseDirectories = YES;
+  panel.allowsMultipleSelection = NO;
+  if ([panel runModal] == NSModalResponseOK && panel.URL) {
+    send_menu(VUI_MENU_RESTORE_SNAP, 0, 0, panel.URL.path);
+  }
+}
+
+- (void)onMenuScreenshot:(id)sender {
+  (void)sender;
+  NSSavePanel *panel = [NSSavePanel savePanel];
+  panel.title = @"Save VM Screenshot";
+  panel.prompt = @"Save PNG";
+  panel.nameFieldStringValue = @"visor-screenshot.png";
+  if (@available(macOS 11.0, *)) {
+    panel.allowedContentTypes = @[UTTypePNG];
+  }
+  if ([panel runModal] == NSModalResponseOK && panel.URL) {
+    send_menu(VUI_MENU_SCREENSHOT, 0, 0, panel.URL.path);
+  }
+}
+
+- (void)onMenuMountIso:(id)sender {
+  (void)sender;
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.title = @"Mount ISO Image as CD-ROM";
+  panel.prompt = @"Mount ISO";
+  panel.canChooseFiles = YES;
+  panel.canChooseDirectories = NO;
+  panel.allowsMultipleSelection = NO;
+  if (@available(macOS 11.0, *)) {
+    UTType *isoType = [UTType typeWithFilenameExtension:@"iso"];
+    if (isoType) panel.allowedContentTypes = @[isoType];
+  }
+  if ([panel runModal] == NSModalResponseOK && panel.URL) {
+    send_menu(VUI_MENU_MOUNT_ISO, 0, 0, panel.URL.path);
+  }
+}
+
+- (void)onMenuResetSize:(id)sender {
+  (void)sender;
+  uint32_t w = g_tex_w >= 64 ? g_tex_w : (uint32_t)self.winWidth;
+  uint32_t h = g_tex_h >= 64 ? g_tex_h : (uint32_t)self.winHeight;
+  apply_aspect_ratio(w, h, YES);
+  [g_window center];
+}
+
+- (void)onMenuResPreset:(NSMenuItem *)sender {
+  NSInteger tag = sender.tag;
+  int32_t w = (int32_t)(tag >> 16);
+  int32_t h = (int32_t)(tag & 0xffff);
+  if (w >= 640 && h >= 480) {
+    send_menu(VUI_MENU_RES_PRESET, w, h, nil);
+  }
+}
+
+- (void)buildMenuBar {
+  NSMenu *menubar = [[NSMenu alloc] init];
+
+  // 1. Visor App Menu
+  NSMenuItem *appItem = [[NSMenuItem alloc] init];
+  [menubar addItem:appItem];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Visor"];
+  [appMenu addItemWithTitle:@"Quit Visor" action:@selector(terminate:) keyEquivalent:@"q"];
+  [appItem setSubmenu:appMenu];
+
+  // 2. Edit Menu (Mac Cmd+C/V/A -> Windows Ctrl+C/V/A)
+  NSMenuItem *editItem = [[NSMenuItem alloc] init];
+  [menubar addItem:editItem];
+  NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+  NSMenuItem *miCopy = [editMenu addItemWithTitle:@"Copy (Ctrl+C)" action:@selector(onMenuCopy:) keyEquivalent:@"c"];
+  miCopy.target = self;
+  NSMenuItem *miPaste = [editMenu addItemWithTitle:@"Paste (Ctrl+V)" action:@selector(onMenuPaste:) keyEquivalent:@"v"];
+  miPaste.target = self;
+  NSMenuItem *miAll = [editMenu addItemWithTitle:@"Select All (Ctrl+A)" action:@selector(onMenuSelectAll:) keyEquivalent:@"a"];
+  miAll.target = self;
+  [editItem setSubmenu:editMenu];
+
+  // 3. VM Menu
+  NSMenuItem *vmItem = [[NSMenuItem alloc] init];
+  [menubar addItem:vmItem];
+  NSMenu *vmMenu = [[NSMenu alloc] initWithTitle:@"VM"];
+  g_pause_item = [vmMenu addItemWithTitle:@"Pause VM" action:@selector(onMenuPauseToggle:) keyEquivalent:@"p"];
+  g_pause_item.target = self;
+  [vmMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *miSave = [vmMenu addItemWithTitle:@"Save Snapshot…" action:@selector(onMenuSaveSnap:) keyEquivalent:@"s"];
+  miSave.target = self;
+  NSMenuItem *miRest = [vmMenu addItemWithTitle:@"Restore Snapshot…" action:@selector(onMenuRestoreSnap:) keyEquivalent:@"r"];
+  miRest.target = self;
+  NSMenuItem *miShot = [vmMenu addItemWithTitle:@"Save Screenshot…" action:@selector(onMenuScreenshot:) keyEquivalent:@"S"];
+  miShot.target = self;
+  [vmMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *miStart = [vmMenu addItemWithTitle:@"Send Start Key (Win)" action:@selector(onMenuStartKey:) keyEquivalent:@""];
+  miStart.target = self;
+  NSMenuItem *miCad = [vmMenu addItemWithTitle:@"Send Ctrl+Alt+Del" action:@selector(onMenuCtrlAltDel:) keyEquivalent:@""];
+  miCad.target = self;
+  [vmMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *miSd = [vmMenu addItemWithTitle:@"Shut Down Guest" action:@selector(onMenuShutdown:) keyEquivalent:@""];
+  miSd.target = self;
+  NSMenuItem *miOff = [vmMenu addItemWithTitle:@"Force Power Off" action:@selector(onMenuForceOff:) keyEquivalent:@""];
+  miOff.target = self;
+  [vmItem setSubmenu:vmMenu];
+
+  // 4. Devices Menu (ISO CD-ROM hot-plug + Mac Share)
+  NSMenuItem *devItem = [[NSMenuItem alloc] init];
+  [menubar addItem:devItem];
+  NSMenu *devMenu = [[NSMenu alloc] initWithTitle:@"Devices"];
+  NSMenuItem *miIso = [devMenu addItemWithTitle:@"Mount ISO as CD-ROM…" action:@selector(onMenuMountIso:) keyEquivalent:@"o"];
+  miIso.target = self;
+  NSMenuItem *miEject = [devMenu addItemWithTitle:@"Eject CD-ROM" action:@selector(onMenuEjectIso:) keyEquivalent:@""];
+  miEject.target = self;
+  [devMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *miShare = [devMenu addItemWithTitle:@"Open Shared Folder in Finder" action:@selector(onMenuOpenShare:) keyEquivalent:@""];
+  miShare.target = self;
+  [devItem setSubmenu:devMenu];
+
+  // 5. View Menu (Aspect-locked scaling + resolution presets + Full Screen)
+  NSMenuItem *viewItem = [[NSMenuItem alloc] init];
+  [menubar addItem:viewItem];
+  NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+  NSMenuItem *mi11 = [viewMenu addItemWithTitle:@"Actual Size (1:1)" action:@selector(onMenuResetSize:) keyEquivalent:@"0"];
+  mi11.target = self;
+  [viewMenu addItem:[NSMenuItem separatorItem]];
+  const int presets[4][2] = {{1280, 800}, {1440, 900}, {1920, 1080}, {1920, 1200}};
+  for (int i = 0; i < 4; i++) {
+    NSString *lbl = [NSString stringWithFormat:@"Request %d × %d", presets[i][0], presets[i][1]];
+    NSMenuItem *pi = [viewMenu addItemWithTitle:lbl action:@selector(onMenuResPreset:) keyEquivalent:@""];
+    pi.target = self;
+    pi.tag = ((NSInteger)presets[i][0] << 16) | (NSInteger)presets[i][1];
+  }
+  [viewMenu addItem:[NSMenuItem separatorItem]];
+  NSMenuItem *miFs = [viewMenu addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+  miFs.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+  [viewItem setSubmenu:viewMenu];
+
+  [NSApp setMainMenu:menubar];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-
-  // Minimal app menu so Cmd+Q works natively.
-  NSMenu *menubar = [[NSMenu alloc] init];
-  NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
-  [menubar addItem:appMenuItem];
-  [NSApp setMainMenu:menubar];
-  NSMenu *appMenu = [[NSMenu alloc] init];
-  NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Visor"
-                                                    action:@selector(terminate:)
-                                             keyEquivalent:@"q"];
-  [appMenu addItem:quitItem];
-  [appMenuItem setSubmenu:appMenu];
+  [self buildMenuBar];
 
   g_device = MTLCreateSystemDefaultDevice();
   if (!g_device) {
@@ -245,6 +488,8 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   g_window.delegate = self;
   g_window.title = self.winTitle ?: @"Visor — ARM64";
   g_window.acceptsMouseMovedEvents = YES;
+  g_window.contentAspectRatio = NSMakeSize((CGFloat)self.winWidth, (CGFloat)self.winHeight);
+  g_window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
   [g_window center];
 
   g_layer = [CAMetalLayer layer];
@@ -252,6 +497,7 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   g_layer.framebufferOnly = NO;
   g_layer.contentsScale = 1.0;
+  g_layer.contentsGravity = kCAGravityResizeAspect;
   g_layer.drawableSize = CGSizeMake((CGFloat)self.winWidth, (CGFloat)self.winHeight);
 
   NSView *view = g_window.contentView;
@@ -262,7 +508,7 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   [NSApp activateIgnoringOtherApps:YES];
 
   // Background reader thread drains incoming VuiFrameMsg packets and dispatches
-  // Metal presentation onto the main thread.
+  // Metal presentation or window title updates onto the main thread.
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
     VuiFrameMsg msg;
     while (1) {
@@ -282,10 +528,28 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
           return;
         }
       }
-      VuiFrameMsg copy = msg;
-      dispatch_async(dispatch_get_main_queue(), ^{
-        present_frame(copy);
-      });
+      if (msg.magic == VUI_TITLE_MAGIC && msg.bytes > 0 && msg.bytes < 1024) {
+        char *tbuf = (char *)malloc(msg.bytes + 1);
+        if (!tbuf) return;
+        size_t tgot = 0;
+        while (tgot < msg.bytes) {
+          ssize_t n = read(g_sock_fd, tbuf + tgot, msg.bytes - tgot);
+          if (n > 0) { tgot += (size_t)n; }
+          else if (n < 0 && errno == EINTR) { continue; }
+          else { free(tbuf); return; }
+        }
+        tbuf[msg.bytes] = '\0';
+        NSString *nsTitle = [NSString stringWithUTF8String:tbuf];
+        free(tbuf);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (g_window && nsTitle) g_window.title = nsTitle;
+        });
+      } else {
+        VuiFrameMsg copy = msg;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          present_frame(copy);
+        });
+      }
     }
   });
 }
@@ -305,20 +569,6 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   if (!g_closed) {
     g_closed = YES;
     vui_event e = {VUI_EV_CLOSED, 0, 0, 0, 0};
-    send_ev(e);
-  }
-}
-
-- (void)windowDidResize:(NSNotification *)notification {
-  NSWindow *win = notification.object;
-  if (!win || !win.contentView) return;
-  NSSize sz = win.contentView.bounds.size;
-  int32_t w = ((int32_t)sz.width) & ~7;
-  int32_t h = ((int32_t)sz.height) & ~1;
-  CGFloat scale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 1.0;
-  int32_t dpi = (int32_t)(scale * 96.0);
-  if (w >= 640 && h >= 480) {
-    vui_event e = {4, dpi, 0, w, h};
     send_ev(e);
   }
 }

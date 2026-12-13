@@ -392,3 +392,19 @@ test "xhci UAC1 USB audio descriptors, control requests, and Port 5" {
   let gm = uac1_handle_get(st, 0xa1, 0x81, 0x0100, 0x0200)
   expect(gm.len() == 1 && gm[0] == 1)
 }
+
+test "xhci live CD-ROM hot-plug and eject update PORTSC and post event" {
+  let mem = usb_test_mem_new(0x10000)
+  var x = xhci_new(9)
+  // Port 3 initially disconnected.
+  expect((x.mmio_read(0x440, 4) & 1) == 0)
+  x.hotplug_cdrom(1, 2048 * 100, mem)
+  let p3_on = x.mmio_read(0x440, 4)
+  expect((p3_on & 1) == 1)           // CCS = 1
+  expect((p3_on & (1 << 17)) != 0)   // CSC = 1
+  expect(((p3_on >> 10) & 0xf) == 3) // High Speed
+  x.hotplug_cdrom(1, 0, mem)
+  let p3_off = x.mmio_read(0x440, 4)
+  expect((p3_off & 1) == 0)          // CCS = 0 (ejected)
+  expect((p3_off & (1 << 17)) != 0)  // CSC = 1
+}

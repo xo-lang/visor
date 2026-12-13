@@ -21,8 +21,10 @@
 extern char **environ;
 
 #define VUI_FRAME_MAGIC 0x56554946u /* 'VUIF' */
+#define VUI_TITLE_MAGIC 0x56554954u /* 'VUIT' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
 #define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
+#define VUI_EV_MENU 7
 #define VUI_EV_CLOSED 99
 
 typedef struct {
@@ -43,25 +45,56 @@ static uint32_t g_shm_seq = 0;
 static int g_window_open = 0;
 
 #define VUI_EV_CAP 256
+#define VUI_PATH_MAX 1024
 static vui_event g_evs[VUI_EV_CAP];
+static char g_ev_paths[VUI_EV_CAP][VUI_PATH_MAX];
+static int32_t g_ev_path_lens[VUI_EV_CAP];
 static int g_ev_head = 0;
 static int g_ev_tail = 0;
+static char g_last_path[VUI_PATH_MAX];
+static int32_t g_last_path_len = 0;
+
 static unsigned char g_ev_buf[sizeof(vui_event)];
 static size_t g_ev_buf_len = 0;
+static int g_reading_path = 0;
+static vui_event g_pending_ev;
+static char g_pending_path[VUI_PATH_MAX];
+static size_t g_pending_path_need = 0;
+static size_t g_pending_path_got = 0;
 
-static void push_ev(vui_event e) {
+static void push_ev_with_path(vui_event e, const char *path, int32_t plen) {
   int next = (g_ev_tail + 1) % VUI_EV_CAP;
   if (next == g_ev_head) return; // drop on overflow
   g_evs[g_ev_tail] = e;
+  if (path && plen > 0) {
+    if (plen >= VUI_PATH_MAX) plen = VUI_PATH_MAX - 1;
+    memcpy(g_ev_paths[g_ev_tail], path, (size_t)plen);
+    g_ev_paths[g_ev_tail][plen] = '\0';
+    g_ev_path_lens[g_ev_tail] = plen;
+  } else {
+    g_ev_paths[g_ev_tail][0] = '\0';
+    g_ev_path_lens[g_ev_tail] = 0;
+  }
   g_ev_tail = next;
 }
 
 vui_event vui_next_event(void) {
   vui_event empty = {0, 0, 0, 0, 0};
+  g_last_path_len = 0;
+  g_last_path[0] = '\0';
   if (g_ev_head == g_ev_tail) return empty;
   vui_event e = g_evs[g_ev_head];
+  g_last_path_len = g_ev_path_lens[g_ev_head];
+  if (g_last_path_len > 0) {
+    memcpy(g_last_path, g_ev_paths[g_ev_head], (size_t)g_last_path_len + 1);
+  }
   g_ev_head = (g_ev_head + 1) % VUI_EV_CAP;
   return e;
+}
+
+vui_bytes vui_last_event_path(void) {
+  vui_bytes out = {g_last_path_len > 0 ? g_last_path : NULL, (int64_t)g_last_path_len};
+  return out;
 }
 
 static int find_helper_path(char *out, size_t out_cap) {
@@ -185,7 +218,39 @@ int64_t vui_init(const char *title, int64_t width, int64_t height) {
   g_ev_head = 0;
   g_ev_tail = 0;
   g_ev_buf_len = 0;
+  g_reading_path = 0;
+  g_pending_path_need = 0;
+  g_pending_path_got = 0;
   g_window_open = 1;
+  return 0;
+}
+
+int64_t vui_set_title(const char *title) {
+  if (!g_window_open || g_sock_fd < 0 || !title) return -1;
+  size_t tlen = strlen(title);
+  if (tlen == 0 || tlen >= 1024) return -1;
+  VuiFrameMsg msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.magic = VUI_TITLE_MAGIC;
+  msg.bytes = (uint32_t)tlen;
+  const unsigned char *p = (const unsigned char *)&msg;
+  size_t left = sizeof(msg);
+  while (left > 0) {
+    ssize_t w = write(g_sock_fd, p, left);
+    if (w > 0) { p += w; left -= (size_t)w; }
+    else if (w < 0 && errno == EINTR) { continue; }
+    else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { usleep(500); }
+    else { return -1; }
+  }
+  p = (const unsigned char *)title;
+  left = tlen;
+  while (left > 0) {
+    ssize_t w = write(g_sock_fd, p, left);
+    if (w > 0) { p += w; left -= (size_t)w; }
+    else if (w < 0 && errno == EINTR) { continue; }
+    else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { usleep(500); }
+    else { return -1; }
+  }
   return 0;
 }
 
@@ -233,6 +298,31 @@ int64_t vui_poll(void) {
   if (!g_window_open || g_sock_fd < 0) return 0;
 
   while (1) {
+    if (g_reading_path) {
+      ssize_t r = read(g_sock_fd, g_pending_path + g_pending_path_got,
+                       g_pending_path_need - g_pending_path_got);
+      if (r > 0) {
+        g_pending_path_got += (size_t)r;
+        if (g_pending_path_got == g_pending_path_need) {
+          push_ev_with_path(g_pending_ev, g_pending_path, (int32_t)g_pending_path_need);
+          g_reading_path = 0;
+          g_pending_path_need = 0;
+          g_pending_path_got = 0;
+        }
+      } else if (r == 0) {
+        g_window_open = 0;
+        return 0;
+      } else if (errno == EINTR) {
+        continue;
+      } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        break;
+      } else {
+        g_window_open = 0;
+        return 0;
+      }
+      continue;
+    }
+
     ssize_t r = read(g_sock_fd, g_ev_buf + g_ev_buf_len, sizeof(vui_event) - g_ev_buf_len);
     if (r > 0) {
       g_ev_buf_len += (size_t)r;
@@ -244,7 +334,14 @@ int64_t vui_poll(void) {
           g_window_open = 0;
           return 0;
         }
-        push_ev(ev);
+        if (ev.kind == VUI_EV_MENU && ev.value > 0 && ev.value < VUI_PATH_MAX) {
+          g_pending_ev = ev;
+          g_pending_path_need = (size_t)ev.value;
+          g_pending_path_got = 0;
+          g_reading_path = 1;
+        } else {
+          push_ev_with_path(ev, NULL, 0);
+        }
       }
     } else if (r == 0) {
       g_window_open = 0;
@@ -309,14 +406,14 @@ int64_t vui_open_url(const char *url) {
   @autoreleasepool {
     NSString *s = [NSString stringWithUTF8String:url];
     if (!s) return -1;
-    NSURL *u = [NSURL URLWithString:s];
+    NSURL *u = (url[0] == '/') ? [NSURL fileURLWithPath:s] : [NSURL URLWithString:s];
     if (!u) return -1;
     BOOL ok = [[NSWorkspace sharedWorkspace] openURL:u];
     return ok ? 0 : -1;
   }
 }
 
-#define VUI_AQ_BUFS 8
+#define VUI_AQ_BUFS 24
 #define VUI_AQ_BUF_BYTES 16384
 
 static pthread_mutex_t g_aq_mu = PTHREAD_MUTEX_INITIALIZER;

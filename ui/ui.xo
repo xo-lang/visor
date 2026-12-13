@@ -26,6 +26,10 @@ pub fn present(pixels: Bytes, width: Int, height: Int, is_bgra: Bool) -> () ! Ui
   Ok(())
 }
 
+pub fn set_title(title: Str) uses ffi {
+  let _ = raw.vui_set_title(title)
+}
+
 pub const EV_NONE: Int = 0
 pub const EV_KEY: Int = 1
 pub const EV_POINTER_MOVE: Int = 2
@@ -33,6 +37,24 @@ pub const EV_MOUSE_BTN: Int = 3
 pub const EV_RESIZE: Int = 4
 pub const EV_VISIBILITY: Int = 5
 pub const EV_SCROLL: Int = 6
+pub const EV_MENU: Int = 7
+
+pub const MENU_COPY: Int = 1
+pub const MENU_PASTE: Int = 2
+pub const MENU_SELECT_ALL: Int = 3
+pub const MENU_START_KEY: Int = 4
+pub const MENU_CTRL_ALT_DEL: Int = 5
+pub const MENU_PAUSE_TOGGLE: Int = 6
+pub const MENU_SHUTDOWN: Int = 7
+pub const MENU_FORCE_OFF: Int = 8
+pub const MENU_SAVE_SNAP: Int = 9
+pub const MENU_RESTORE_SNAP: Int = 10
+pub const MENU_SCREENSHOT: Int = 11
+pub const MENU_MOUNT_ISO: Int = 12
+pub const MENU_EJECT_ISO: Int = 13
+pub const MENU_OPEN_SHARE: Int = 14
+pub const MENU_RESET_SIZE: Int = 15
+pub const MENU_RES_PRESET: Int = 16
 
 pub struct UiEvent {
   pub kind: Int
@@ -40,6 +62,7 @@ pub struct UiEvent {
   pub value: Int
   pub x: Int
   pub y: Int
+  pub path: Str
 }
 
 pub fn poll() -> Bool uses ffi {
@@ -48,7 +71,12 @@ pub fn poll() -> Bool uses ffi {
 
 pub fn next_event() -> UiEvent uses ffi {
   let e = raw.vui_next_event()
-  UiEvent{kind: Int(e.kind), code: Int(e.code), value: Int(e.value), x: Int(e.x), y: Int(e.y)}
+  let p = if Int(e.kind) == EV_MENU && Int(e.value) > 0 {
+    raw.vui_last_event_path().to_str_lossy()
+  } else {
+    ""
+  }
+  UiEvent{kind: Int(e.kind), code: Int(e.code), value: Int(e.value), x: Int(e.x), y: Int(e.y), path: p}
 }
 
 pub fn clipboard_change_count() -> Int uses ffi {
