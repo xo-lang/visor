@@ -17,6 +17,7 @@ const PAGE_SIZE: Int = 4096
 
 pub struct PFlash {
   pub size: Int
+  pub dirty: Bool = false
   pages: Map[Int, Bytes]
   mode: Int
   status: UInt8
@@ -170,6 +171,20 @@ fn (var p: PFlash) write_and_range(off: Int, width: Int, val: UInt64) {
     }
     p.pages[pg_idx] = pg
   }
+  p.dirty = true
+}
+
+pub fn (p: PFlash) export_bytes() -> Bytes {
+  let num_pages = p.size / PAGE_SIZE
+  let ff_page = make_ff_page()
+  var out = BytesBuilder.with_capacity(p.size)
+  for pg_idx in 0..num_pages {
+    match p.pages.get(pg_idx) {
+      Some(pg) => out.write(pg)
+      None => out.write(ff_page)
+    }
+  }
+  out.freeze()
 }
 
 pub fn (var p: PFlash) write(offset: UInt64, width: Int, val: UInt64) {
@@ -191,6 +206,7 @@ pub fn (var p: PFlash) write(offset: UInt64, width: Int, val: UInt64) {
       for i in 0..pages_per_sector {
         p.pages.remove(base_pg + i)
       }
+      p.dirty = true
     }
     p.status = 0x80
     p.mode = MODE_READ_STATUS

@@ -31,7 +31,18 @@
   2. Unlike EDK2 and Linux, `USBXHCI.SYS` chains a `TRB_EVENT_DATA` (`type=7`, `IOC=1`) after `TRB_DATA`/`TRB_STATUS` (EP0) and `TRB_NORMAL` (EP1 IN) rather than setting `IOC=1` directly on those TRBs, and expects Transfer Events with `ED=1` (bit 2) and Event Data Transfer Length Accumulator (EDTLA) = bytes transferred.
 - **Fix:** Updated `usb/xhci.xo` to populate output contexts for `BSR=1` (`SlotState=Default`, `DevAddr=0`, `EP0=Running`), handle `TRB_EVENT_DATA` on both EP0 and EP1 IN with `ED=1` and EDTLA, handle `TRB_RESET_DEV`/`TRB_STOP_EP`/`TRB_RESET_EP`/`TRB_CONFIG_EP (DC=1)`, return `CC_SHORT_PACKET` on short Interrupt IN transfers, and report `bcdUSB=0x0110` for Full-Speed HID devices.
 
-## 5. Next Bottleneck for Full Install to Disk
+## 5. Inbox Windows PE Media Mounting (xHCI USB Mass Storage BOT)
 
-- **Observed:** Windows 11 Setup reaches **"Install driver to show hardware"** (`A media driver your computer needs is missing`) because Windows PE (`boot.wim`) lacks inbox `vioscsi.sys`/`viostor.sys` drivers, so once `ntoskrnl.exe` takes over from UEFI it cannot read the VirtIO-SCSI `win11-arm64.iso` or `virtio-win.iso` CD-ROMs.
-- **Next Step:** Expose CD-ROMs via xHCI USB Mass Storage (Bulk-Only Transport on Ports 3–4, using inbox `usbstor.sys`) and/or add an NVMe disk controller (`stornvme.sys`) so Windows PE mounts both ISOs and installs directly to disk.
+- **Symptom:** Windows 11 Setup stopped at **"Install driver to show hardware"** (`A media driver your computer needs is missing`) because Windows PE (`boot.wim`) lacks inbox `vioscsi.sys`/`viostor.sys` drivers to read VirtIO-SCSI CD-ROMs once `ntoskrnl.exe` takes over.
+- **Fix:** Implemented pure-Xo USB Mass Storage Bulk-Only Transport (`usb/msc.xo`) on xHCI High-Speed Ports 3–4 (`--cdrom` and `--virtio-iso`) supporting full SCSI MMC CD-ROM commands (`INQUIRY` + VPD 0x00/0x80, `READ CAPACITY(10/16)`, `READ(10/12/16)`, `READ TOC`, `GET CONFIGURATION`, `GET EVENT STATUS NOTIFICATION`, `READ DISC/TRACK INFORMATION`, `MODE SENSE(6/10)`) over multi-TRB chained `TRB_EVENT_DATA` Bulk OUT/IN transfers. Windows PE's inbox `usbstor.sys` + `cdrom.sys` immediately mount both ISOs (`D:\` and `E:\`) and Setup jumps straight to **Select language settings**, where Microsoft-signed `viostor.inf` and `netkvm.inf` load cleanly from `E:\`.
+
+## 6. Windows 11 Hardware Requirements (TPM 2.0 CRB `INTF_ID` + Secure Boot Firmware)
+
+- **Symptom:** After selecting Windows 11 Home/Pro, Setup reported *"This PC doesn't currently meet Windows 11 system requirements: TPM 2.0 & Secure Boot"*.
+- **Root Cause:**
+  1. `tpm/crb.xo` advertised `TPM_INTERFACE_ID_0 = 0x000202b1` (invalid `InterfaceVersion = 0xb`, `CapCRB = 0`) instead of `0x00025a11` (`InterfaceVersion = 1`, `CapCRB = 1`, `CapDataXferSizeSupport = 3`), and `tpm/soft_tpm2.xo` ignored `GetCapability` `propertyCount`/`moreData` and lacked full fixed/variable `TPM_PT_*` tables.
+  2. Homebrew's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` is built without `SECURE_BOOT_ENABLE`.
+- **Fix:**
+  1. Fixed `TPM_INTERFACE_ID_0 = 0x00025a11` and added full `TPM_CAP_TPM_PROPERTIES`/`TPM_CAP_ALGS`/`TPM_CAP_COMMANDS` + `propertyCount`/`moreData` handling in `tpm/soft_tpm2.xo` (`tpm_cmds = 20`, passing Windows 11's TPM 2.0 check cleanly).
+  2. Tested with Debian 13's open-source `qemu-efi-aarch64` Secure Boot firmware (`AAVMF_CODE.ms.fd` + `AAVMF_VARS.ms.fd` with Microsoft UEFI CA keys) and added CFI PFlash NVRAM write-back persistence (`board/pflash.xo` + `vmm/machine.xo`).
+  3. **Result:** Windows 11 ARM64 Setup passed **all** hardware checks with zero bypasses, showed `Disk 0 Unallocated Space (64.0 GB)`, formatted GPT/ESP/NTFS, and reached **`Installing Windows 11 — 17% complete`** (`2.5 GiB` written to `work/win11-disk.img` over `104,699` xHCI transfers in 32 seconds).

@@ -2,7 +2,8 @@ test "tpm crb locality startup capability and pcr extend" {
   var crb = tpm_crb_new()
   let backend = soft_tpm2_new()
 
-  // Request locality 0
+  // Request locality 0 and check CRB Interface ID (InterfaceVersion=1, CapCRB=1)
+  expect(crb.read(0x30, 4) == 0x00025a11)
   crb.write(0x08, 4, 1, backend)
   expect((crb.read(0x00, 4) & 0x02) != 0) // locAssigned
   expect(crb.read(0x0c, 4) == 1)          // granted
@@ -42,4 +43,7 @@ test "tpm crb locality startup capability and pcr extend" {
   expect(crb.data_buf[23] == 0x32)
   expect(crb.data_buf[24] == 0x2e)
   expect(crb.data_buf[25] == 0x30)
+  // Asking for 10 fixed properties out of 44 must set moreData=1 at offset 10
+  expect(crb.data_buf[10] == 1)
+  expect(crb.cmd_count == 2)
 }

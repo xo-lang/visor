@@ -497,10 +497,10 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (
 }
 
 fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses sync {
-  let (exits, flushes, scan_id, rfb, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.fwcfg.ramfb, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count)
+  let (exits, flushes, scan_id, rfb, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.fwcfg.ramfb, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
   })
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -655,7 +655,7 @@ fn process_mmio_write(
           let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
         } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
           st.xhci.trace_enabled = deps.ucfg.trace_mmio
-          st.xhci.mmio_write(hit.offset, size, wval, deps.gmem)
+          st.xhci.mmio_write_scsi(hit.offset, size, wval, deps.gmem, deps.scsi_backends)
           for tl in st.xhci.drain_trace() {
             os.stdio.eprintln("visor: ${tl}")
           }
@@ -1074,7 +1074,15 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   let kbd = virtio.virtio_input_new(5, "Visor Keyboard", false)
   let tablet = virtio.virtio_input_new(6, "Visor Tablet", true)
   let vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
-  let xhci = usb.xhci_new(9)
+  var xhci = usb.xhci_new(9)
+  match cdrom_opt {
+    Some(fd) => xhci.attach_cdrom(1, fd.size_bytes())
+    None => {}
+  }
+  match viso_opt {
+    Some(fd) => xhci.attach_cdrom(2, fd.size_bytes())
+    None => {}
+  }
 
   var has_fs = false
   let share_tag = if ucfg.share_tag != "" { ucfg.share_tag } else { "visor" }
@@ -1591,6 +1599,14 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
   for t in tasks { t.await }
+
+  if ucfg.vars_path != "" {
+    let vars_dirty = bus_mu.with_read(fn(st) { st.flash1.dirty })
+    if vars_dirty {
+      let vars_out = bus_mu.with_read(fn(st) { st.flash1.export_bytes() })
+      os.fs.write(ucfg.vars_path, vars_out).ignore_err("save vars")
+    }
+  }
 
   if ucfg.save_snapshot_dir != "" {
     let sv = storage.save_vm_snapshot(os.fs, ucfg.save_snapshot_dir, ram, cpus, hv.page_size()).map_err(fn(e) { VmErr.Io(msg: "save snapshot: ${e.display()}") })?

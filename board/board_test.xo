@@ -190,3 +190,21 @@ test "fw_cfg ramfb DMA_WRITE configuration" {
   expect(fc.ramfb.height == 600)
   expect(fc.ramfb.stride == 3200)
 }
+
+test "pflash dirty tracking and export_bytes round-trip" {
+  var pf = pflash_new(8192)
+  expect(!pf.dirty)
+  // Enter single-write mode (0x40), write 0x12345678 at offset 16, return to read array (0xff).
+  pf.write(0, 4, 0x40)
+  pf.write(16, 4, 0x12345678)
+  pf.write(0, 4, 0xff)
+  expect(pf.dirty)
+  expect(pf.read(16, 4) == 0x12345678)
+  let exported = pf.export_bytes()
+  expect(exported.len() == 8192)
+  expect(exported[16] == 0x78)
+  expect(exported[17] == 0x56)
+  expect(exported[18] == 0x34)
+  expect(exported[19] == 0x12)
+  expect(exported[4096] == 0xff)
+}

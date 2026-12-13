@@ -43,6 +43,8 @@ pub struct TpmCrb {
   pub rsp_size: UInt32
   pub rsp_addr: UInt64
   pub data_buf: Bytes
+  pub cmd_count: Int = 0
+  pub last_cc: UInt32 = 0
 }
 
 fn crb_zero_buf(n: Int) -> Bytes {
@@ -89,9 +91,10 @@ pub fn (t: TpmCrb) read(offset: UInt64, width: Int) -> UInt64 {
     UInt64(0x81) // tpmEstablished | tpmRegValidSts
   }
   let loc_sts: UInt64 = if t.active_locality == loc { 1 } else { 0 }
-  // INTF_ID: InterfaceType=1 (CRB), InterfaceVersion=1, CapLocality=1, CapCRBIdleBypass=1,
-  // CapDataXferSizeSupport=3 (64B), CapCRB=1, InterfaceSelector=1 (CRB), VID=0x1014 (IBM/SWTPM)
-  let intf_id_lo: UInt64 = 0x000202b1
+  // INTF_ID (TCG PTP Table 22): InterfaceType=1 (CRB), InterfaceVersion=1 (CRB 1.0),
+  // CapCRBIdleBypass=1 (bit 9), CapDataXferSizeSupport=3 (64B, bits 12:11),
+  // CapCRB=1 (bit 14), InterfaceSelector=1 (CRB, bits 18:17), VID=0x1014 (IBM/SWTPM).
+  let intf_id_lo: UInt64 = 0x00025a11
   let intf_id_hi: UInt64 = 0x00001014
 
   let val32: UInt64 = match reg {
@@ -159,6 +162,8 @@ pub fn (var t: TpmCrb) write(offset: UInt64, width: Int, val: UInt64, backend: T
         let cmd_len = (Int(t.data_buf[2]) << 24) | (Int(t.data_buf[3]) << 16) | (Int(t.data_buf[4]) << 8) | Int(t.data_buf[5])
         if cmd_len >= 10 && cmd_len <= TPM_CRB_DATA_SIZE {
           let cmd = t.data_buf[0..cmd_len].clone()
+          t.cmd_count = t.cmd_count + 1
+          t.last_cc = (UInt32(cmd[6]) << 24) | (UInt32(cmd[7]) << 16) | (UInt32(cmd[8]) << 8) | UInt32(cmd[9])
           let rsp = backend.execute(cmd)
           let copy_n = if rsp.len() <= TPM_CRB_DATA_SIZE { rsp.len() } else { TPM_CRB_DATA_SIZE }
           if copy_n > 0 {

@@ -16,6 +16,8 @@ const TPM_CC_PCR_EXTEND: UInt32 = 0x00000182
 const TPM_RC_SUCCESS: Int = 0x00000000
 const TPM_RC_COMMAND_CODE: Int = 0x00000143
 
+const TPM_CAP_ALGS: UInt32 = 0x00000000
+const TPM_CAP_COMMANDS: UInt32 = 0x00000002
 const TPM_CAP_PCRS: UInt32 = 0x00000005
 const TPM_CAP_TPM_PROPERTIES: UInt32 = 0x00000006
 const TPM_ALG_SHA256: Int = 0x000b
@@ -113,6 +115,8 @@ pub fn (t: SoftTpm2) execute(cmd: Bytes) -> Bytes {
   if cc == TPM_CC_GET_CAPABILITY {
     let cap = be_u32(cmd, 10)
     let prop = be_u32(cmd, 14)
+    let prop_cnt = Int(be_u32(cmd, 18))
+    let max_cnt = if prop_cnt <= 0 { 1 } else if prop_cnt > 128 { 128 } else { prop_cnt }
     if cap == TPM_CAP_PCRS {
       // One SHA-256 PCR bank with all 24 PCRs selected (0xff, 0xff, 0xff).
       var body = BytesBuilder.new()
@@ -126,23 +130,152 @@ pub fn (t: SoftTpm2) execute(cmd: Bytes) -> Bytes {
       body.write_byte(0xff)
       return wrap_rsp(body.freeze())
     }
-    if cap == TPM_CAP_TPM_PROPERTIES {
+    if cap == TPM_CAP_ALGS {
+      let algs: List[(UInt32, UInt32)] = [
+        (0x0001, 0x00000001), // RSA (asymmetric)
+        (0x0004, 0x00000004), // SHA1 (hash)
+        (0x0006, 0x00000002), // AES (symmetric)
+        (0x000b, 0x00000004), // SHA256 (hash)
+        (0x0023, 0x00000001), // ECC (asymmetric)
+      ]
+      var matched: List[(UInt32, UInt32)] = []
+      var more: UInt8 = 0
+      for (a, p) in algs {
+        if a >= prop {
+          if matched.len() < max_cnt {
+            matched.push((a, p))
+          } else {
+            more = 1
+            break
+          }
+        }
+      }
       var body = BytesBuilder.new()
-      body.write_byte(0) // moreData = NO
-      body.write_be(Int(TPM_CAP_TPM_PROPERTIES), 4)
-      // Return key TPM 2.0 family/spec properties starting at `prop`.
-      let props: List[(UInt32, UInt32)] = [
+      body.write_byte(more)
+      body.write_be(Int(TPM_CAP_ALGS), 4)
+      body.write_be(matched.len(), 4)
+      for (a, p) in matched {
+        body.write_be(Int(a), 2)
+        body.write_be(Int(p), 4)
+      }
+      return wrap_rsp(body.freeze())
+    }
+    if cap == TPM_CAP_COMMANDS {
+      let cmds: List[UInt32] = [
+        TPM_CC_SELF_TEST,
+        TPM_CC_STARTUP,
+        TPM_CC_SHUTDOWN,
+        TPM_CC_GET_CAPABILITY,
+        TPM_CC_GET_RANDOM,
+        TPM_CC_PCR_READ,
+        TPM_CC_PCR_EXTEND,
+      ]
+      var matched: List[UInt32] = []
+      var more: UInt8 = 0
+      for c in cmds {
+        if c >= prop {
+          if matched.len() < max_cnt {
+            matched.push(c)
+          } else {
+            more = 1
+            break
+          }
+        }
+      }
+      var body = BytesBuilder.new()
+      body.write_byte(more)
+      body.write_be(Int(TPM_CAP_COMMANDS), 4)
+      body.write_be(matched.len(), 4)
+      for c in matched {
+        body.write_be(Int(c), 4)
+      }
+      return wrap_rsp(body.freeze())
+    }
+    if cap == TPM_CAP_TPM_PROPERTIES {
+      let fixed_props: List[(UInt32, UInt32)] = [
         (0x00000100, 0x322e3000), // PT_FAMILY_INDICATOR = "2.0\0"
         (0x00000101, 0),          // PT_LEVEL = 0
         (0x00000102, 159),        // PT_REVISION = 1.59
+        (0x00000103, 1),          // PT_DAY_OF_YEAR
+        (0x00000104, 2024),       // PT_YEAR
         (0x00000105, 0x56535200), // PT_MANUFACTURER = "VSR\0"
+        (0x00000106, 0x5649534f), // PT_VENDOR_STRING_1 = "VISO"
+        (0x00000107, 0x5254504d), // PT_VENDOR_STRING_2 = "RTPM"
+        (0x0000010a, 1),          // PT_VENDOR_TPM_TYPE
+        (0x0000010b, 0x00010000), // PT_FIRMWARE_VERSION_1
+        (0x0000010c, 0x00000001), // PT_FIRMWARE_VERSION_2
+        (0x0000010d, 0x00000f80), // PT_INPUT_BUFFER
+        (0x0000010e, 3),          // PT_HR_TRANSIENT_MIN
+        (0x0000010f, 7),          // PT_HR_PERSISTENT_MIN
+        (0x00000110, 3),          // PT_HR_LOADED_MIN
+        (0x00000111, 64),         // PT_ACTIVE_SESSIONS_MAX
         (0x00000112, 24),         // PT_PCR_COUNT = 24
         (0x00000113, 3),          // PT_PCR_SELECT_MIN = 3
+        (0x00000114, 0xffff),     // PT_CONTEXT_GAP_MAX
+        (0x00000116, 0),          // PT_NV_COUNTERS_MAX
+        (0x00000117, 2048),       // PT_NV_INDEX_MAX
+        (0x00000118, 0x06),       // PT_MEMORY
+        (0x00000119, 0x00400000), // PT_CLOCK_UPDATE
+        (0x0000011a, 0x000b),     // PT_CONTEXT_HASH (SHA-256)
+        (0x0000011b, 0x0006),     // PT_CONTEXT_SYM (AES)
+        (0x0000011c, 128),        // PT_CONTEXT_SYM_SIZE
+        (0x0000011d, 0xff),       // PT_ORDERLY_COUNT
+        (0x0000011e, 0x0f80),     // PT_MAX_COMMAND_SIZE
+        (0x0000011f, 0x0f80),     // PT_MAX_RESPONSE_SIZE
+        (0x00000120, 32),         // PT_MAX_DIGEST
+        (0x00000121, 1024),       // PT_MAX_OBJECT_CONTEXT
+        (0x00000122, 1024),       // PT_MAX_SESSION_CONTEXT
+        (0x00000123, 1),          // PT_PS_FAMILY_INDICATOR (PC Client)
+        (0x00000124, 0),          // PT_PS_LEVEL
+        (0x00000125, 0x0104),     // PT_PS_REVISION
+        (0x00000126, 1),          // PT_PS_DAY_OF_YEAR
+        (0x00000127, 2024),       // PT_PS_YEAR
+        (0x00000128, 128),        // PT_SPLIT_MAX
+        (0x00000129, 7),          // PT_TOTAL_COMMANDS
+        (0x0000012a, 7),          // PT_LIBRARY_COMMANDS
+        (0x0000012b, 0),          // PT_VENDOR_COMMANDS
+        (0x0000012c, 2048),       // PT_NV_BUFFER_MAX
+        (0x0000012d, 0),          // PT_MODES
+        (0x0000012e, 1024),       // PT_MAX_CAP_BUFFER
       ]
+      let var_props: List[(UInt32, UInt32)] = [
+        (0x00000200, 0),          // PT_PERMANENT
+        (0x00000201, 0x00000007), // PT_STARTUP_CLEAR (phEnable | shEnable | ehEnable)
+        (0x00000202, 0),          // PT_HR_NV_INDEX
+        (0x00000203, 0),          // PT_HR_LOADED
+        (0x00000204, 3),          // PT_HR_LOADED_AVAIL
+        (0x00000205, 0),          // PT_HR_ACTIVE
+        (0x00000206, 64),         // PT_HR_ACTIVE_AVAIL
+        (0x00000207, 3),          // PT_HR_TRANSIENT_AVAIL
+        (0x00000208, 0),          // PT_HR_PERSISTENT
+        (0x00000209, 7),          // PT_HR_PERSISTENT_AVAIL
+        (0x0000020a, 0),          // PT_NV_COUNTERS
+        (0x0000020b, 8),          // PT_NV_COUNTERS_AVAIL
+        (0x0000020c, 0),          // PT_ALGORITHM_SET
+        (0x0000020d, 3),          // PT_LOADED_CURVES
+        (0x0000020e, 0),          // PT_LOCKOUT_COUNTER
+        (0x0000020f, 32),         // PT_MAX_AUTH_FAIL
+        (0x00000210, 1000),       // PT_LOCKOUT_INTERVAL
+        (0x00000211, 1000),       // PT_LOCKOUT_RECOVERY
+        (0x00000212, 0),          // PT_AUDIT_COUNTER_0
+        (0x00000213, 0),          // PT_AUDIT_COUNTER_1
+      ]
+      let group = if prop >= 0x00000200 { var_props } else { fixed_props }
       var matched: List[(UInt32, UInt32)] = []
-      for (k, v) in props {
-        if k >= prop { matched.push((k, v)) }
+      var more: UInt8 = 0
+      for (k, v) in group {
+        if k >= prop {
+          if matched.len() < max_cnt {
+            matched.push((k, v))
+          } else {
+            more = 1
+            break
+          }
+        }
       }
+      var body = BytesBuilder.new()
+      body.write_byte(more)
+      body.write_be(Int(TPM_CAP_TPM_PROPERTIES), 4)
       body.write_be(matched.len(), 4)
       for (k, v) in matched {
         body.write_be(Int(k), 4)
