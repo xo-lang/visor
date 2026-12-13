@@ -1,0 +1,46 @@
+test "sandboxproto VSRPC request and event JSON framing" {
+  let req = SandboxReq{
+    id: 7,
+    op: "exec",
+    cmd: ["/bin/sh", "-c", "echo hi"],
+    cwd: "/workspace",
+    env: ["FOO=bar"],
+    data_b64: "aGkK",
+  }
+  let line = encode_req(req)
+  expect(line.starts_with(RPC_PREFIX))
+  match decode_req_line(line) {
+    Some(dec) => {
+      expect(dec.id == 7)
+      expect(dec.op == "exec")
+      expect(dec.cmd.len() == 3)
+      expect(dec.cmd[2] == "echo hi")
+      expect(dec.cwd == "/workspace")
+      expect(dec.env.len() == 1 && dec.env[0] == "FOO=bar")
+      expect(dec.data_b64 == "aGkK")
+    }
+    None => expect(false)
+  }
+
+  // Non-VSRPC kernel log lines are cleanly ignored.
+  match decode_req_line("[    0.123456] random kernel printk") {
+    Some(_) => expect(false)
+    None => expect(true)
+  }
+
+  let ev = SandboxEvent{
+    id: 7,
+    kind: "exit",
+    code: 42,
+    msg: "done",
+  }
+  match decode_event_line(encode_event(ev)) {
+    Some(dec) => {
+      expect(dec.id == 7)
+      expect(dec.kind == "exit")
+      expect(dec.code == 42)
+      expect(dec.msg == "done")
+    }
+    None => expect(false)
+  }
+}

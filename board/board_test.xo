@@ -256,4 +256,11 @@ test "fdt linux direct boot populates chosen bootargs and initrd bounds" {
   expect(text.contains("linux,initrd-start"))
   expect(text.contains("linux,initrd-end"))
   expect(text.contains("console=ttyAMA0 earlycon=pl011,0x09000000 root=/dev/vda1"))
+  expect(!text.contains("pl011@9040000"))
+
+  let sb_dtb = build_virt_fdt_linux(cfg, LinuxBootFdt{
+    bootargs: "console=ttyAMA0",
+    enable_uart1: true,
+  })
+  expect(sb_dtb.to_str_lossy().contains("pl011@9040000"))
 }

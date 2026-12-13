@@ -1,0 +1,52 @@
+// Shared typed RPC protocol between the macOS Visor host (`vmm/sandbox_host.xo`)
+// and the statically linked Linux ARM64 guest daemon (`guest/sandboxd/main.xo`).
+// Framed as ASCII `VSRPC:<json>\n` lines with base64-encoded stdout/stderr/stdin
+// payloads over the dedicated sandbox UART (`/dev/ttyAMA1`, PL011 @ 0x09040000).
+use std/json
+
+pub const RPC_PREFIX: Str = "VSRPC:"
+
+pub struct SandboxReq {
+  pub id: Int = 0
+  pub op: Str = ""             // "ping" | "exec" | "stdin" | "kill" | "shutdown"
+  pub cmd: List[Str] = []      // argv: [prog, arg1, ...]
+  pub cwd: Str = "/workspace"
+  pub env: List[Str] = []      // "KEY=VALUE" pairs
+  pub data_b64: Str = ""       // optional base64 stdin bytes
+} derive Json
+
+pub struct SandboxEvent {
+  pub id: Int = 0
+  pub kind: Str = ""           // "ready" | "pong" | "stdout" | "stderr" | "exit" | "err"
+  pub data_b64: Str = ""       // base64-encoded output chunk
+  pub code: Int = 0            // exit code (for kind == "exit")
+  pub msg: Str = ""            // status or error text
+} derive Json
+
+pub fn encode_req(req: SandboxReq) -> Str {
+  "${RPC_PREFIX}${json.encode_str(req)}\n"
+}
+
+pub fn encode_event(ev: SandboxEvent) -> Str {
+  "${RPC_PREFIX}${json.encode_str(ev)}\n"
+}
+
+pub fn decode_req_line(raw: Str) -> SandboxReq? {
+  let line = raw.trim()
+  if !line.starts_with(RPC_PREFIX) { return None }
+  let body = line[RPC_PREFIX.len()..line.len()]
+  match json.decode_str[SandboxReq](body) {
+    Ok(r) => Some(r)
+    Err(_) => None
+  }
+}
+
+pub fn decode_event_line(raw: Str) -> SandboxEvent? {
+  let line = raw.trim()
+  if !line.starts_with(RPC_PREFIX) { return None }
+  let body = line[RPC_PREFIX.len()..line.len()]
+  match json.decode_str[SandboxEvent](body) {
+    Ok(ev) => Some(ev)
+    Err(_) => None
+  }
+}

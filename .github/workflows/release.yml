@@ -44,7 +44,7 @@ jobs:
       - name: Build C/Obj-C shims and run unit tests
         run: |
           ./scripts/build.sh
-          xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
+          xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/sandboxproto
 
       - name: Import Apple Developer ID certificate (if configured)
         id: signing

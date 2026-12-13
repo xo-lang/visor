@@ -1,0 +1,109 @@
+// Pure-Xo SVR4 `070701` (newc) CPIO archive writer for Linux initramfs overlays.
+// Linux's kernel unpacker natively supports concatenated gzipped CPIO archives,
+// allowing Visor to inject `/usr/local/bin/visor-sandboxd` and `/visor-sandbox-init`
+// into any ARM64 Linux kernel + initramfs in memory with zero external tools.
+use std/compress
+
+pub struct CpioEntry {
+  pub path: Str      // relative path without leading '/', e.g. "usr/local/bin/visor-sandboxd"
+  pub mode: UInt32   // e.g. 0o100755 (regular executable) or 0o040755 (directory)
+  pub data: Bytes    // empty for directories
+}
+
+fn cpio_hex8(val: UInt32) -> Str {
+  let digits = "0123456789abcdef".bytes()
+  var b = BytesBuilder.with_capacity(8)
+  for shift in 0..8 {
+    let nib = Int((val >> UInt32((7 - shift) * 4)) & 0xf)
+    b.write_byte(digits[nib])
+  }
+  b.freeze().to_str_lossy()
+}
+
+fn cpio_pad4(var b: BytesBuilder) {
+  while (b.len() & 3) != 0 {
+    b.write_byte(0)
+  }
+}
+
+fn cpio_write_record(var b: BytesBuilder, ino: UInt32, path: Str, mode: UInt32, nlink: UInt32, data: Bytes) {
+  let name_bytes = path.bytes()
+  let namesize = UInt32(name_bytes.len() + 1) // includes NUL terminator
+  let filesize = UInt32(data.len())
+
+  b.write_str("070701")
+  b.write_str(cpio_hex8(ino))      // c_ino
+  b.write_str(cpio_hex8(mode))     // c_mode
+  b.write_str(cpio_hex8(0))        // c_uid
+  b.write_str(cpio_hex8(0))        // c_gid
+  b.write_str(cpio_hex8(nlink))    // c_nlink
+  b.write_str(cpio_hex8(0))        // c_mtime
+  b.write_str(cpio_hex8(filesize)) // c_filesize
+  b.write_str(cpio_hex8(0))        // c_devmajor
+  b.write_str(cpio_hex8(0))        // c_devminor
+  b.write_str(cpio_hex8(0))        // c_rdevmajor
+  b.write_str(cpio_hex8(0))        // c_rdevminor
+  b.write_str(cpio_hex8(namesize)) // c_namesize
+  b.write_str(cpio_hex8(0))        // c_check
+
+  b.write(name_bytes)
+  b.write_byte(0)
+  cpio_pad4(b)
+
+  if data.len() > 0 {
+    b.write(data)
+    cpio_pad4(b)
+  }
+}
+
+// Emits an uncompressed SVR4 newc CPIO archive with parent directories auto-created.
+pub fn build_cpio_newc(entries: List[CpioEntry]) -> Bytes {
+  var b = BytesBuilder.new()
+  var seen_dirs: Set[Str] = #{}
+  var ino: UInt32 = 1
+
+  for e in entries {
+    var clean = e.path.trim()
+    while clean.starts_with("/") {
+      clean = clean[1..clean.len()]
+    }
+    if clean == "" { continue }
+
+    // Ensure every parent directory exists in the archive so Linux unpacks cleanly.
+    let raw_b = clean.bytes()
+    for i in 0..raw_b.len() {
+      if raw_b[i] == 0x2f { // '/'
+        let dir = clean[0..i]
+        if dir != "" && !seen_dirs.contains(dir) {
+          seen_dirs.add(dir)
+          cpio_write_record(b, ino, dir, 0x41ed, 2, "".bytes()) // 0o040755
+          ino = ino + 1
+        }
+      }
+    }
+
+    let is_dir = (e.mode & 0xf000) == 0x4000
+    if is_dir {
+      if !seen_dirs.contains(clean) {
+        seen_dirs.add(clean)
+        cpio_write_record(b, ino, clean, e.mode, 2, "".bytes())
+        ino = ino + 1
+      }
+    } else {
+      cpio_write_record(b, ino, clean, e.mode, 1, e.data)
+      ino = ino + 1
+    }
+  }
+
+  cpio_write_record(b, 0, "TRAILER!!!", 0, 1, "".bytes())
+  // Pad total archive length to 512 bytes for clean initramfs concatenation.
+  while (b.len() & 511) != 0 {
+    b.write_byte(0)
+  }
+  b.freeze()
+}
+
+// Builds a gzipped initramfs overlay that can be appended directly to any Linux initrd.
+pub fn build_initramfs_overlay(entries: List[CpioEntry]) -> Bytes {
+  compress.gzip(build_cpio_newc(entries))
+}

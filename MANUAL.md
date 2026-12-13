@@ -14,7 +14,8 @@ Complete guide to building, configuring, and running Windows 11 ARM64 and Linux 
 8. [Windows 11 ARM64 & Host ↔ Guest Integration](#8-windows-11-arm64--host--guest-integration)
 9. [VM Window Controls, Snapshots & Networking Policy](#9-vm-window-controls-snapshots--networking-policy)
 10. [Autonomous Control API (`--control-addr`)](#10-autonomous-control-api---control-addr)
-11. [Testing & Verification](#11-testing--verification)
+11. [Linux ARM64 Agent Sandboxes (`visor sandbox`)](#11-linux-arm64-agent-sandboxes-visor-sandbox)
+12. [Testing, Packaging & Signed Releases](#12-testing-packaging--signed-releases)
 
 ---
 
@@ -321,7 +322,57 @@ Mouse coordinates use normalized absolute tablet units `0..32767`.
 
 ---
 
-## 11. Testing, Packaging & Signed Releases
+## 11. Linux ARM64 Agent Sandboxes (`visor sandbox`)
+
+`visor sandbox` runs AI coding agents, untrusted builds, or throwaway scripts inside hardware-isolated ARM64 Linux microVMs (`Hypervisor.framework`) so your macOS home directory, `~/.ssh`, Keychain, and other projects are never visible to the guest.
+
+### Security Defaults
+
+- **Airgapped by default (`--net none`):** No network interface is attached unless you pass `--net-allow <domains>` (enables filtered NAT strictly for the listed hosts/wildcards) or `--net nat`.
+- **Scoped workspace (`/workspace`):** Mounts only `--dir` (default: current directory) via VirtIO-FS. Use `--ro` for read-only access, `--copy` for an instant APFS CoW disposable copy that never touches your host folder, or `--no-dir` to mount nothing.
+- **Images (`~/Visor/sandboxes/images/`):** Supports `debian` (default — Debian 12 glibc ARM64 for full compatibility with Node, Python wheels, Go, Rust, and CLI agents), `alpine` (Alpine 3.25 musl, ~1 s cold boot), or any custom ARM64 Linux ext4 disk image (`--image /path/to/rootfs.raw`) and/or `--kernel`/`--initrd`.
+
+### Ephemeral One-Shot & Interactive Modes
+
+```sh
+# Run a command in a throwaway airgapped Debian sandbox (propagates exact exit code)
+./bin/visor sandbox --dir ./my-repo -- /bin/bash -c "ls -la /workspace"
+
+# Run on a disposable APFS CoW copy of ./my-repo (host repo stays untouched)
+./bin/visor sandbox --dir ./my-repo --copy -- /bin/bash -c "rm -rf /workspace/*"
+
+# Allow only specific domains through Visor's pure-Xo egress firewall
+./bin/visor sandbox --image alpine --dir ./my-repo --net-allow github.com,dl-cdn.alpinelinux.org -- /bin/sh -c "apk add git && git status"
+
+# Open an interactive shell in a throwaway sandbox (cleans up on exit)
+./bin/visor sandbox --dir ./my-repo
+```
+
+### Persistent Named Sandboxes (~15 ms `exec`)
+
+```sh
+# Start a persistent sandbox in the background
+./bin/visor sandbox start dev --image debian --dir ./my-repo --net-allow github.com
+
+# Run fast commands repeatedly (~15 ms round-trip over dedicated UART1 RPC)
+./bin/visor sandbox exec dev -- /bin/bash -c "uname -a && ls /workspace"
+./bin/visor sandbox exec dev --cwd /workspace --env CI=1 -- make test
+
+# Open an interactive command session, list, stop, and remove
+./bin/visor sandbox shell dev
+./bin/visor sandbox list
+./bin/visor sandbox stop dev
+./bin/visor sandbox rm dev
+
+# Inspect or pre-download cached base images
+./bin/visor sandbox images
+./bin/visor sandbox pull debian
+./bin/visor sandbox pull alpine
+```
+
+---
+
+## 12. Testing, Packaging & Signed Releases
 
 Run the complete test suite (unit tests across all packages, `darwin/arm64` + `windows/arm64` builds, EL1/SMP/snapshot/NAT probes, 64 GiB sparse + APFS CoW disk test, `.visorvm` CLI lifecycle, `dtc` FDT validation, and 4-vCPU EDK2 UEFI end-to-end boot):
 

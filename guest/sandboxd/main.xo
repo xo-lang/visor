@@ -1,0 +1,222 @@
+// Visor Linux ARM64 Sandbox Guest Daemon (`visor-sandboxd`) in pure Xo.
+// Cross-compiled as a statically linked `linux/arm64` ELF binary so it runs on
+// Debian (glibc), Alpine (musl), Ubuntu, Fedora, BusyBox, or any custom ARM64 Linux
+// rootfs with zero runtime dependencies.
+//
+// Communicates with the Visor host over `/dev/ttyAMA1` (works 100% airgapped even
+// with `--net none`) using newline-delimited `VSRPC:<json>\n` frames.
+use std/base64
+use github.com/xo-lang/visor/guest/sandboxproto
+
+fn write_event(w_mu: Mutex[File], ev: sandboxproto.SandboxEvent) uses (fs.write, sync) {
+  let line = sandboxproto.encode_event(ev).bytes()
+  w_mu.with(fn(var wf) {
+    wf.write(line).ignore_err("write sandbox event")
+  })
+}
+
+fn split_env_kv(pair: Str) -> (Str, Str)? {
+  let b = pair.bytes()
+  for i in 0..b.len() {
+    if b[i] == 0x3d { // '='
+      let k = pair[0..i]
+      let v = pair[(i + 1)..pair.len()]
+      if k != "" { return Some((k, v)) }
+      return None
+    }
+  }
+  None
+}
+
+fn run_exec_request(
+  os: Os,
+  w_mu: Mutex[File],
+  req: sandboxproto.SandboxReq,
+) uses (fs, proc, sync) {
+  if req.cmd.len() == 0 {
+    write_event(w_mu, sandboxproto.SandboxEvent{
+      id: req.id,
+      kind: "err",
+      msg: "empty command",
+    })
+    write_event(w_mu, sandboxproto.SandboxEvent{
+      id: req.id,
+      kind: "exit",
+      code: 127,
+    })
+    return
+  }
+
+  let prog = req.cmd[0]
+  var args: List[Str] = []
+  for i in 1..req.cmd.len() {
+    args.push(req.cmd[i])
+  }
+
+  var cmd = os.proc.cmd(prog, args)
+  if req.cwd != "" {
+    if os.fs.exists(req.cwd) ?? _ => false {
+      cmd = cmd.dir(req.cwd)
+    }
+  }
+  for kv in req.env {
+    match split_env_kv(kv) {
+      Some((k, v)) => { cmd = cmd.set_env(k, v) }
+      None => {}
+    }
+  }
+  if req.data_b64 != "" {
+    match base64.decode(req.data_b64) {
+      Ok(raw_in) => { cmd = cmd.stdin(raw_in) }
+      Err(_) => {}
+    }
+  }
+
+  let child = match cmd.spawn() {
+    Ok(c) => c
+    Err(e) => {
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "err",
+        msg: "spawn ${prog}: ${e.display()}",
+      })
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: req.id,
+        kind: "exit",
+        code: 127,
+      })
+      return
+    }
+  }
+
+  let req_id = req.id
+  let out_task = os.tasks.spawn(fn() uses (fs.write, proc, sync) {
+    while true {
+      match child.read(4096) {
+        Ok(Some(chunk)) => {
+          if chunk.len() > 0 {
+            write_event(w_mu, sandboxproto.SandboxEvent{
+              id: req_id,
+              kind: "stdout",
+              data_b64: base64.encode(chunk),
+            })
+          }
+        }
+        Ok(None) | Err(_) => break
+      }
+    }
+  })
+
+  let err_task = os.tasks.spawn(fn() uses (fs.write, proc, sync) {
+    while true {
+      match child.read_err(4096) {
+        Ok(Some(chunk)) => {
+          if chunk.len() > 0 {
+            write_event(w_mu, sandboxproto.SandboxEvent{
+              id: req_id,
+              kind: "stderr",
+              data_b64: base64.encode(chunk),
+            })
+          }
+        }
+        Ok(None) | Err(_) => break
+      }
+    }
+  })
+
+  // Close stdin if caller didn't pre-supply stdin bytes so non-interactive commands don't hang.
+  if req.data_b64 == "" {
+    child.close_stdin()
+  }
+
+  out_task.await
+  err_task.await
+
+  let code = match child.wait() {
+    Ok(c) => c
+    Err(_) => 1
+  }
+  write_event(w_mu, sandboxproto.SandboxEvent{
+    id: req_id,
+    kind: "exit",
+    code: code,
+  })
+}
+
+fn main(os: Os) ! {
+  let args = os.env.args()
+  let dev = if args.len() >= 1 && args[0] != "" { args[0] } else { "/dev/ttyAMA1" }
+
+  // Best-effort raw mode so Linux's tty discipline never echoes requests back onto ttyAMA1.
+  os.proc.cmd("stty", ["-F", dev, "raw", "-echo", "-onlcr"]).run().ignore_err("stty raw")
+
+  let rf = os.fs.open(dev)?
+  defer { rf.close().ignore_err("close rf") }
+  let wf = os.fs.open_rw(dev)?
+  let w_mu = Mutex.new(wf)
+
+  let host_seen = Atomic.new(false)
+  let stopping = Atomic.new(false)
+
+  // Periodically announce ready until host sends its first ping/exec so there is zero boot race.
+  let beacon = os.tasks.spawn(fn() uses (fs.write, clock, sync) {
+    while !host_seen.get() && !stopping.get() {
+      write_event(w_mu, sandboxproto.SandboxEvent{
+        id: 0,
+        kind: "ready",
+        msg: "visor-sandboxd ready",
+      })
+      os.clock.sleep(250ms)
+    }
+  })
+
+  while !stopping.get() {
+    match rf.read_line() {
+      Ok(Some(line)) => {
+        match sandboxproto.decode_req_line(line) {
+          None => continue
+          Some(req) => {
+            host_seen.set(true)
+            if req.op == "ping" {
+              write_event(w_mu, sandboxproto.SandboxEvent{
+                id: req.id,
+                kind: "pong",
+              })
+            } else if req.op == "shutdown" {
+              stopping.set(true)
+              write_event(w_mu, sandboxproto.SandboxEvent{
+                id: req.id,
+                kind: "exit",
+                code: 0,
+                msg: "shutting down",
+              })
+              os.proc.cmd("sync", []).run().ignore_err("sync")
+              os.proc.cmd("poweroff", ["-f"]).run().ignore_err("poweroff")
+              break
+            } else if req.op == "exec" {
+              let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
+                run_exec_request(os, w_mu, req)
+              })
+            } else {
+              write_event(w_mu, sandboxproto.SandboxEvent{
+                id: req.id,
+                kind: "err",
+                msg: "unknown op: ${req.op}",
+              })
+            }
+          }
+        }
+      }
+      Ok(None) => {
+        os.clock.sleep(20ms)
+      }
+      Err(_) => {
+        os.clock.sleep(50ms)
+      }
+    }
+  }
+
+  stopping.set(true)
+  beacon.await
+  Ok(())
+}

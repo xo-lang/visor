@@ -178,6 +178,7 @@ pub struct LinuxBootFdt {
   pub bootargs: Str = ""
   pub initrd_start: UInt64 = 0
   pub initrd_end: UInt64 = 0
+  pub enable_uart1: Bool = false
 }
 
 // Builds the ARM64 virt FDT expected by EDK2 ArmVirtQemu and direct Linux kernel boot.
@@ -274,6 +275,17 @@ pub fn build_virt_fdt_linux(cfg: BoardConfig, boot: LinuxBootFdt) -> Bytes {
   f.prop_u32_list("clocks", [phandle_clk, phandle_clk])
   f.prop_str_list("clock-names", ["uartclk", "apb_pclk"])
   f.end_node()
+
+  // /pl011@9040000 (UART1, SPI 18 = INTID 50 — dedicated sandbox RPC channel)
+  if boot.enable_uart1 {
+    f.begin_node("pl011@9040000")
+    f.prop_str_list("compatible", ["arm,pl011", "arm,primecell"])
+    f.prop_u64_list("reg", [PL011_1_BASE, 0x1000])
+    f.prop_u32_list("interrupts", [0, 18, 4])
+    f.prop_u32_list("clocks", [phandle_clk, phandle_clk])
+    f.prop_str_list("clock-names", ["uartclk", "apb_pclk"])
+    f.end_node()
+  }
 
   // /pl031@9010000 (RTC, SPI 2 = INTID 34)
   f.begin_node("pl031@9010000")

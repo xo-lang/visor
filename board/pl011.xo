@@ -3,6 +3,8 @@
 
 pub const PL011_SIZE: UInt64 = 0x1000
 pub const PL011_SPI_INTID: UInt32 = 33 // SPI 1
+pub const PL011_1_BASE: UInt64 = 0x09040000
+pub const PL011_1_SPI_INTID: UInt32 = 50 // SPI 18 (dedicated sandbox agent UART)
 
 const UARTDR: UInt64 = 0x000
 const UARTRSR: UInt64 = 0x004

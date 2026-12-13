@@ -507,13 +507,368 @@ fn parse_share_spec(spec: Str) -> (Str, Str, Bool) {
 }
 
 fn print_usage(os: Os) uses stdio {
-  os.stdio.println("usage: visor [ui | manager | run <VM> | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
+  os.stdio.println("usage: visor [ui | manager | run <VM> | sandbox ... | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
   os.stdio.println("  (no arguments)          Launch the Visor VM Library UI (stores VMs in ~/Visor/)")
   os.stdio.println("  ui [--dir DIR]          Launch the Visor VM Library UI")
   os.stdio.println("  run <NAME|BUNDLE>       Start a saved .visorvm bundle (multiple VMs may run at once)")
+  os.stdio.println("  sandbox [flags] [-- cmd] Run an isolated, airgapped Linux ARM64 microVM sandbox")
   os.stdio.println("  linux --kernel PATH     Direct ARM64 Linux kernel boot (Image, Image.gz, or zboot)")
   os.stdio.println("  uefi --fw PATH          Boot ARM64 UEFI firmware (EDK2 / Windows 11 / Linux)")
   os.stdio.println("  vm list|create|clone|stop|delete   Manage saved .visorvm bundles in ~/Visor/")
+}
+
+fn print_sandbox_usage(os: Os) uses stdio {
+  os.stdio.println("usage: visor sandbox [flags] [-- <cmd> [args...]]")
+  os.stdio.println("       visor sandbox <start|exec|shell|list|stop|rm|images|pull> ...")
+  os.stdio.println("")
+  os.stdio.println("Ephemeral modes:")
+  os.stdio.println("  visor sandbox [flags] -- <cmd> [args...]   Run command in throwaway microVM, return exact exit code")
+  os.stdio.println("  visor sandbox [flags]                      Interactive /workspace shell in throwaway microVM")
+  os.stdio.println("")
+  os.stdio.println("Persistent named sandboxes:")
+  os.stdio.println("  visor sandbox start <NAME> [flags]         Create/start persistent sandbox in background")
+  os.stdio.println("  visor sandbox exec <NAME> [--cwd D] [--env K=V] -- <cmd> [args...]")
+  os.stdio.println("  visor sandbox shell <NAME>                 Interactive command session in running sandbox")
+  os.stdio.println("  visor sandbox list                         List persistent sandboxes and live status")
+  os.stdio.println("  visor sandbox stop <NAME>                  Gracefully stop a running sandbox")
+  os.stdio.println("  visor sandbox rm <NAME>                    Remove a stopped sandbox")
+  os.stdio.println("  visor sandbox images | pull <debian|alpine> Manage cached Linux ARM64 base images")
+  os.stdio.println("")
+  os.stdio.println("Flags:")
+  os.stdio.println("  --image debian|alpine|PATH  Base Linux image (default: debian)")
+  os.stdio.println("  --kernel PATH --initrd PATH Optional custom ARM64 Linux kernel / initrd")
+  os.stdio.println("  --dir PATH | --no-dir       Host workspace mounted at /workspace (default: current dir)")
+  os.stdio.println("  --ro                        Mount /workspace read-only")
+  os.stdio.println("  --copy                      APFS CoW-clone --dir into disposable copy (host untouched)")
+  os.stdio.println("  --net none|nat              Network mode (default: none = airgapped)")
+  os.stdio.println("  --net-allow HOSTS           Comma-separated allowlist (enables filtered NAT)")
+  os.stdio.println("  --net-deny HOSTS            Comma-separated denylist")
+  os.stdio.println("  --cpus N --ram-mb N         vCPUs (default: 4) and RAM MiB (default: 2048)")
+  os.stdio.println("  --cwd DIR --env K=V         Guest working dir (default: /workspace) and env vars")
+}
+
+struct ParsedSandboxFlags {
+  cfg: vmm.SandboxConfig
+  root_override: Str
+  cwd: Str
+  env_vars: List[Str]
+  cmd: List[Str]
+  debug: Bool
+  has_no_dir: Bool
+}
+
+fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int) -> ParsedSandboxFlags uses (env, fs) {
+  var cfg = vmm.SandboxConfig{}
+  var root_override = ""
+  var cwd = "/workspace"
+  var env_vars: List[Str] = []
+  var cmd: List[Str] = []
+  var debug = false
+  var has_no_dir = false
+  var explicit_dir = ""
+
+  var i = start_idx
+  while i < args.len() {
+    let a = args[i]
+    if a == "--" {
+      for k in (i + 1)..args.len() {
+        cmd.push(args[k])
+      }
+      break
+    } else if a == "--image" && i + 1 < args.len() {
+      cfg.image = args[i + 1]; i = i + 2
+    } else if a == "--kernel" && i + 1 < args.len() {
+      cfg.kernel_path = args[i + 1]; i = i + 2
+    } else if a == "--initrd" && i + 1 < args.len() {
+      cfg.initrd_path = args[i + 1]; i = i + 2
+    } else if a == "--dir" && i + 1 < args.len() {
+      explicit_dir = args[i + 1]; i = i + 2
+    } else if a == "--no-dir" {
+      has_no_dir = true; i = i + 1
+    } else if a == "--ro" {
+      cfg.workspace_ro = true; i = i + 1
+    } else if a == "--copy" {
+      cfg.workspace_copy = true; i = i + 1
+    } else if a == "--net" && i + 1 < args.len() {
+      cfg.net_mode = args[i + 1]; i = i + 2
+    } else if a == "--net-allow" && i + 1 < args.len() {
+      for p in args[i + 1].split(",") {
+        let trimmed = p.trim()
+        if trimmed != "" { cfg.net_allow.push(trimmed) }
+      }
+      cfg.net_mode = "nat"
+      i = i + 2
+    } else if a == "--net-deny" && i + 1 < args.len() {
+      for p in args[i + 1].split(",") {
+        let trimmed = p.trim()
+        if trimmed != "" { cfg.net_deny.push(trimmed) }
+      }
+      i = i + 2
+    } else if a == "--cpus" && i + 1 < args.len() {
+      cfg.cpus = parse_int_or(args[i + 1], 4); i = i + 2
+    } else if a == "--ram-mb" && i + 1 < args.len() {
+      cfg.ram_mb = parse_int_or(args[i + 1], 2048); i = i + 2
+    } else if a == "--cwd" && i + 1 < args.len() {
+      cwd = args[i + 1]; i = i + 2
+    } else if a == "--env" && i + 1 < args.len() {
+      env_vars.push(args[i + 1]); i = i + 2
+    } else if a == "--root" && i + 1 < args.len() {
+      root_override = args[i + 1]; i = i + 2
+    } else if a == "--debug" {
+      debug = true; i = i + 1
+    } else {
+      i = i + 1
+    }
+  }
+
+  if !has_no_dir {
+    if explicit_dir != "" {
+      let home = vmm.home_dir_or_empty(os)
+      let res = vmm.resolve_bundle_path("", home, explicit_dir)
+      if res == "." {
+        cfg.workspace_src = os.fs.cwd_path() ?? _ => "."
+      } else if !res.starts_with("/") {
+        let cur = os.fs.cwd_path() ?? _ => ""
+        cfg.workspace_src = if cur != "" { "${cur}/${res}" } else { res }
+      } else {
+        cfg.workspace_src = res
+      }
+    } else {
+      cfg.workspace_src = os.fs.cwd_path() ?? _ => ""
+    }
+  }
+
+  ParsedSandboxFlags{
+    cfg: cfg,
+    root_override: root_override,
+    cwd: cwd,
+    env_vars: env_vars,
+    cmd: cmd,
+    debug: debug,
+    has_no_dir: has_no_dir,
+  }
+}
+
+fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+  if args.len() >= 2 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
+    print_sandbox_usage(os)
+    return Ok(())
+  }
+
+  // Internal daemon runner spawned by `sandbox` / `sandbox start`.
+  if args.len() >= 3 && args[1] == "_serve" {
+    let inst_dir = args[2]
+    var quiet = false
+    for j in 3..args.len() {
+      if args[j] == "--quiet" { quiet = true }
+    }
+    vmm.serve_sandbox_instance(os, inst_dir, false, quiet)?
+    return Ok(())
+  }
+
+  if args.len() >= 2 && args[1] == "list" {
+    let parsed = parse_sandbox_flags(os, args, 2)
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    let items = vmm.list_sandboxes(os.fs, root)
+    if items.len() == 0 {
+      os.stdio.println("no sandboxes found in ${vmm.sandbox_instances_dir(root)}")
+    } else {
+      for s in items {
+        let st = if s.running { "running (pid=${s.pid})" } else { "stopped" }
+        let net_desc = if s.config.net_mode == "none" {
+          "airgapped"
+        } else if s.config.net_allow.len() > 0 {
+          "allow(${s.config.net_allow.len()})"
+        } else {
+          "nat"
+        }
+        let ws_desc = if s.config.workspace_dir == "" {
+          "none"
+        } else if s.config.workspace_copy {
+          "copy:${s.config.workspace_src}"
+        } else if s.config.workspace_ro {
+          "ro:${s.config.workspace_src}"
+        } else {
+          "live:${s.config.workspace_src}"
+        }
+        os.stdio.println("${s.config.name}\t${st}\t${s.config.image}\t${net_desc}\t${ws_desc}")
+      }
+    }
+    return Ok(())
+  }
+
+  if args.len() >= 2 && args[1] == "images" {
+    let parsed = parse_sandbox_flags(os, args, 2)
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    let idir = vmm.sandbox_images_dir(root)
+    let has_alpine = (os.fs.exists("${idir}/alpine/vmlinuz-virt") ?? _ => false) && (os.fs.exists("${idir}/alpine/alpine-virt-aarch64.iso") ?? _ => false)
+    let has_debian = os.fs.exists("${idir}/debian/rootfs.raw") ?? _ => false
+    os.stdio.println("Sandbox image cache: ${idir}")
+    os.stdio.println("  debian\t" + (if has_debian { "cached (${idir}/debian/rootfs.raw)" } else { "not cached (auto-downloads on first use)" }))
+    os.stdio.println("  alpine\t" + (if has_alpine { "cached (${idir}/alpine/)" } else { "not cached (auto-downloads on first use)" }))
+    return Ok(())
+  }
+
+  if args.len() >= 2 && args[1] == "pull" {
+    if args.len() < 3 {
+      os.stdio.eprintln("usage: visor sandbox pull <debian|alpine> [--root DIR]")
+      os.proc.exit(2)
+    }
+    let parsed = parse_sandbox_flags(os, args, 3)
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    if args[2] == "alpine" {
+      let (k, _, iso) = vmm.ensure_alpine_image(os, root)?
+      os.stdio.println("cached Alpine ARM64 image (kernel=${k}, iso=${iso})")
+    } else if args[2] == "debian" {
+      let (k, _, rfs) = vmm.ensure_debian_image(os, root)?
+      os.stdio.println("cached Debian 12 ARM64 image (kernel=${k}, rootfs=${rfs})")
+    } else {
+      return Err(vmm.VmErr.Io(msg: "unknown built-in image '${args[2]}' (use 'debian' or 'alpine', or pass any disk image path to --image)"))
+    }
+    return Ok(())
+  }
+
+  if args.len() >= 2 && args[1] == "start" {
+    if args.len() < 3 || args[2].starts_with("-") {
+      os.stdio.eprintln("usage: visor sandbox start <NAME> [flags]")
+      os.proc.exit(2)
+    }
+    let raw_name = args[2]
+    let safe_name = vmm.sanitize_bundle_name(raw_name)
+    let parsed = parse_sandbox_flags(os, args, 3)
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${safe_name}"
+    let (already, pid, _, _) = vmm.probe_sandbox_running(os.fs, inst_dir)
+    if already {
+      os.stdio.println("sandbox '${safe_name}' is already running (pid=${pid})")
+      return Ok(())
+    }
+    var cfg = parsed.cfg
+    cfg.name = safe_name
+    // Reuse existing saved config if instance already exists and no explicit flags were passed.
+    let final_cfg = if (os.fs.exists("${inst_dir}/config.json") ?? _ => false) && args.len() == 3 {
+      vmm.load_sandbox_config(os.fs, inst_dir)?
+    } else {
+      vmm.prepare_sandbox_instance(os, root, inst_dir, cfg)?
+    }
+    let (child, rpc_addr) = vmm.spawn_sandbox_daemon(os, inst_dir, 45)?
+    let cpid = child.pid()
+    let net_label = if final_cfg.net_mode == "none" { "airgapped" } else if final_cfg.net_allow.len() > 0 { "allowlist" } else { "nat" }
+    os.stdio.println("started sandbox '${final_cfg.name}' (pid=${cpid}, image=${final_cfg.image}, net=${net_label}, rpc=${rpc_addr})")
+    return Ok(())
+  }
+
+  if args.len() >= 2 && args[1] == "exec" {
+    if args.len() < 3 || args[2].starts_with("-") {
+      os.stdio.eprintln("usage: visor sandbox exec <NAME> [--cwd DIR] [--env K=V] -- <cmd> [args...]")
+      os.proc.exit(2)
+    }
+    let safe_name = vmm.sanitize_bundle_name(args[2])
+    let parsed = parse_sandbox_flags(os, args, 3)
+    if parsed.cmd.len() == 0 {
+      os.stdio.eprintln("usage: visor sandbox exec <NAME> [--cwd DIR] [--env K=V] -- <cmd> [args...]")
+      os.proc.exit(2)
+    }
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${safe_name}"
+    let (running, _, _, rpc_addr) = vmm.probe_sandbox_running(os.fs, inst_dir)
+    if !running || rpc_addr == "" {
+      return Err(vmm.VmErr.Io(msg: "sandbox '${safe_name}' is not running (start it with: visor sandbox start ${safe_name})"))
+    }
+    let code = vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
+    if code != 0 {
+      os.proc.exit(code)
+    }
+    return Ok(())
+  }
+
+  if args.len() >= 2 && args[1] == "shell" {
+    if args.len() < 3 || args[2].starts_with("-") {
+      os.stdio.eprintln("usage: visor sandbox shell <NAME> [--cwd DIR]")
+      os.proc.exit(2)
+    }
+    let safe_name = vmm.sanitize_bundle_name(args[2])
+    let parsed = parse_sandbox_flags(os, args, 3)
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${safe_name}"
+    let (running, _, _, rpc_addr) = vmm.probe_sandbox_running(os.fs, inst_dir)
+    if !running || rpc_addr == "" {
+      return Err(vmm.VmErr.Io(msg: "sandbox '${safe_name}' is not running (start it with: visor sandbox start ${safe_name})"))
+    }
+    os.stdio.eprintln("Connected to sandbox '${safe_name}' (type 'exit' or Ctrl-D to disconnect).")
+    var cur_cwd = parsed.cwd
+    while true {
+      os.stdio.print("sandbox:${safe_name}:${cur_cwd}# ")
+      match os.stdio.read_line() {
+        Ok(Some(raw)) => {
+          let line = raw.trim()
+          if line == "" { continue }
+          if line == "exit" || line == "quit" { break }
+          let _ = vmm.sandbox_rpc_exec(os, rpc_addr, ["/bin/sh", "-c", line], cur_cwd, parsed.env_vars, "".bytes())?
+        }
+        Ok(None) | Err(_) => break
+      }
+    }
+    return Ok(())
+  }
+
+  if args.len() >= 2 && args[1] == "stop" {
+    if args.len() < 3 || args[2].starts_with("-") {
+      os.stdio.eprintln("usage: visor sandbox stop <NAME>")
+      os.proc.exit(2)
+    }
+    let safe_name = vmm.sanitize_bundle_name(args[2])
+    let parsed = parse_sandbox_flags(os, args, 3)
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${safe_name}"
+    vmm.stop_sandbox_instance(os, inst_dir)?
+    os.stdio.println("stopped sandbox '${safe_name}'")
+    return Ok(())
+  }
+
+  if args.len() >= 2 && (args[1] == "rm" || args[1] == "delete") {
+    if args.len() < 3 || args[2].starts_with("-") {
+      os.stdio.eprintln("usage: visor sandbox rm <NAME>")
+      os.proc.exit(2)
+    }
+    let safe_name = vmm.sanitize_bundle_name(args[2])
+    let parsed = parse_sandbox_flags(os, args, 3)
+    let root = vmm.sandbox_root_dir(os, parsed.root_override)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${safe_name}"
+    vmm.remove_sandbox_instance(os, inst_dir)?
+    os.stdio.println("removed sandbox '${safe_name}'")
+    return Ok(())
+  }
+
+  // Ephemeral one-shot mode: `visor sandbox [flags] -- <cmd>` OR interactive shell `visor sandbox [flags]`
+  let parsed = parse_sandbox_flags(os, args, 1)
+  let root = vmm.sandbox_root_dir(os, parsed.root_override)
+  let eph_name = ".ephemeral-${os.proc.pid()}-${os.clock.now().unix_millis()}"
+  let inst_dir = "${vmm.sandbox_instances_dir(root)}/${eph_name}"
+  var cfg = parsed.cfg
+  cfg.name = eph_name
+  let _ = vmm.prepare_sandbox_instance(os, root, inst_dir, cfg)?
+  defer {
+    os.fs.remove_all(inst_dir).ignore_err("cleanup ephemeral sandbox")
+  }
+
+  if parsed.cmd.len() == 0 {
+    // Interactive ephemeral shell directly on the serial console.
+    vmm.serve_sandbox_instance(os, inst_dir, true, false)?
+    return Ok(())
+  }
+
+  // Ephemeral one-shot command execution via background daemon + UART1 RPC.
+  let (child, rpc_addr) = vmm.spawn_sandbox_daemon(os, inst_dir, 45)?
+  let exit_code = vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
+  vmm.sandbox_rpc_shutdown(os, rpc_addr)
+  vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop ephemeral sandbox")
+  child.wait().ignore_err("reap ephemeral sandbox")
+  os.fs.remove_all(inst_dir).ignore_err("cleanup ephemeral sandbox")
+  if exit_code != 0 {
+    os.proc.exit(exit_code)
+  }
+  Ok(())
 }
 
 fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiConfig {
@@ -969,6 +1324,10 @@ fn main(os: Os) ! {
           os.proc.exit(2)
         }
       }
+    }
+    "sandbox" => {
+      handle_sandbox_cmd(os, args)?
+      return Ok(())
     }
     "linux" => {
       let cfg = parse_vm_flags(args, 1, true)

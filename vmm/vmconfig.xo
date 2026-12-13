@@ -40,6 +40,7 @@ pub struct VmConfig {
 pub struct VmRunState {
   pub pid: Int = 0
   pub control_addr: Str = ""
+  pub sandbox_rpc_addr: Str = ""
 } derive Json
 
 pub struct VmBundleInfo {

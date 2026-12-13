@@ -60,6 +60,9 @@ cp -p "$app/Contents/Frameworks/libvisorui.dylib" "$cli_stage/Frameworks/libviso
 if [ -f "$app/Contents/Resources/visor-agent.exe" ]; then
   cp -p "$app/Contents/Resources/visor-agent.exe" "$cli_stage/bin/visor-agent.exe"
 fi
+if [ -f "$app/Contents/Resources/visor-sandboxd" ]; then
+  cp -p "$app/Contents/Resources/visor-sandboxd" "$cli_stage/bin/visor-sandboxd"
+fi
 cp -p "$root/LICENSE" "$root/README.md" "$root/MANUAL.md" "$cli_stage/"
 
 cli_tar="$dist/visor-${tag}-darwin-arm64.tar.gz"

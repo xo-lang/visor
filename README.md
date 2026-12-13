@@ -17,6 +17,7 @@ See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm
   - **Headless mode:** Zero-window serial console (`--headless`, optional `--no-gpu`) for Linux servers, scripting, and autonomous testing.
 - **Full VirtIO & USB device stack:** Async VirtIO-BLK, VirtIO-SCSI CD-ROM, VirtIO-GPU 2D (with EDID 1.4 widescreen support), pure-Xo userspace NAT VirtIO-Net (`CSUM`/`HOST_TSO4` + host allow/deny policy), VirtIO-FS host folder sharing, VirtIO-Balloon, VirtIO-SND + inbox USB Audio Class 1.0 → macOS CoreAudio, and xHCI USB HID keyboard/tablet + hot-pluggable ISO CD-ROMs.
 - **Host ↔ Guest desktop integration:** Single shared Xo codebase compiled for both `darwin/arm64` and `windows/arm64` (`visor-agent.exe`) providing bidirectional clipboard sync, host OpenURL, and a WebDAV/HTTP shared folder bridge.
+- **Hardware-isolated Linux agent sandboxes (`visor sandbox`):** Run AI agents or untrusted code in airgapped-by-default ARM64 Linux microVMs (`debian` glibc, `alpine` musl, or any custom image) with scoped `/workspace` sharing (live VirtIO-FS, `--ro`, or disposable APFS CoW `--copy`), opt-in `--net-allow` egress firewall, ~1 s ephemeral one-shot execution, and ~15 ms persistent `exec` over a statically linked pure-Xo `linux/arm64` guest daemon (`visor-sandboxd`).
 - **Efficiency & storage:** Sparse APFS disk images, instant APFS `clonefile` Copy-on-Write VM cloning, sparse VM memory snapshots/restore, automatic balloon memory reclamation, and zero-CPU idle auto-freeze.
 
 ## Quick Start
@@ -33,6 +34,9 @@ Requires an Apple Silicon Mac (`arm64` macOS), Xcode Command Line Tools (`clang`
 # Or create and run a VM from the CLI
 ./bin/visor vm create "Ubuntu ARM64" --preset linux-uefi --cpus 4 --ram-mb 4096 --disk-gb 32 --cdrom ~/Downloads/ubuntu-arm64.iso
 ./bin/visor run "Ubuntu ARM64"
+
+# Or run a command inside an airgapped Linux ARM64 microVM sandbox
+./bin/visor sandbox --dir . -- /bin/sh -c "uname -a && ls /workspace"
 ```
 
 ## Explicit Non-Goals

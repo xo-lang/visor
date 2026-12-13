@@ -80,6 +80,21 @@ test "nat policy allow/deny supports wildcard domains and CIDR ranges" {
   expect(p.permits_host("172.20.1.5"))
   expect(!p.permits_host("192.168.1.1"))
   expect(!p.permits_host("169.254.169.254"))
+
+  // Domain-based allow_hosts permits IPs resolved from allowed domains, while still enforcing deny_hosts.
+  let dp = NatPolicy{
+    enabled: true,
+    allow_hosts: ["example.com"],
+    deny_hosts: ["169.254.0.0/16"],
+  }
+  var dsw = nat_switch_new(dp, default_guest_mac())
+  let ex_ip: UInt32 = 0x17c0e450 // 23.192.228.80
+  let meta_ip: UInt32 = 0xa9fea9fe // 169.254.169.254
+  expect(!dsw.permits_dst_ip(ex_ip)) // unknown IP blocked before DNS resolution
+  dsw.record_allowed_ip(ex_ip)
+  expect(dsw.permits_dst_ip(ex_ip))  // permitted once resolved from allowed domain
+  dsw.record_allowed_ip(meta_ip)
+  expect(!dsw.permits_dst_ip(meta_ip)) // deny_hosts still wins over recorded IP
 }
 
 fn expect_send_rx(act: NatAction) -> Bytes {

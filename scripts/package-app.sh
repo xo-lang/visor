@@ -33,6 +33,9 @@ cp -p "$root/ui/libvisorui.dylib" "$app/Contents/Frameworks/libvisorui.dylib"
 if [ -f "$root/bin/visor-agent.exe" ]; then
   cp -p "$root/bin/visor-agent.exe" "$app/Contents/Resources/visor-agent.exe"
 fi
+if [ -f "$root/bin/visor-sandboxd" ]; then
+  cp -p "$root/bin/visor-sandboxd" "$app/Contents/Resources/visor-sandboxd"
+fi
 
 # Rewrite absolute build-tree dylib install names to relocatable @executable_path paths.
 hv_old=$(otool -L "$app/Contents/MacOS/visor" | awk '/libvisorhv\.dylib/ {print $1; exit}')

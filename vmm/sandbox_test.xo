@@ -1,0 +1,50 @@
+use std/compress
+use std/json
+
+test "build_cpio_newc and build_initramfs_overlay emit valid SVR4 newc archive" {
+  let entries = [
+    CpioEntry{path: "usr/local/bin/visor-sandboxd", mode: 0x81ed, data: "ELFDATA".bytes()},
+    CpioEntry{path: "visor-sandbox-init", mode: 0x81ed, data: "#!/bin/sh\n".bytes()},
+  ]
+  let raw = build_cpio_newc(entries)
+  expect((raw.len() & 511) == 0)
+  let s = raw.to_str_lossy()
+  expect(s.starts_with("070701"))
+  expect(s.contains("usr/local/bin"))
+  expect(s.contains("usr/local/bin/visor-sandboxd"))
+  expect(s.contains("ELFDATA"))
+  expect(s.contains("visor-sandbox-init"))
+  expect(s.contains("TRAILER!!!"))
+
+  let gz = build_initramfs_overlay(entries)
+  expect(gz.len() > 2 && gz[0] == 0x1f && gz[1] == 0x8b)
+  match compress.gunzip(gz) {
+    Ok(unpacked) => expect(unpacked.len() == raw.len())
+    Err(_) => expect(false)
+  }
+}
+
+test "SandboxConfig JSON defaults and init script invariants" {
+  var cfg = SandboxConfig{name: "agent-1"}
+  expect(cfg.image == "debian")
+  expect(cfg.net_mode == "none")
+  cfg.net_allow = ["github.com", "registry.npmjs.org"]
+  cfg.workspace_copy = true
+  let enc = json.encode_str(cfg)
+  match json.decode_str[SandboxConfig](enc) {
+    Ok(dec) => {
+      expect(dec.name == "agent-1")
+      expect(dec.image == "debian")
+      expect(dec.net_mode == "none")
+      expect(dec.net_allow.len() == 2)
+      expect(dec.workspace_copy)
+    }
+    Err(_) => expect(false)
+  }
+
+  let init = build_sandbox_init_script()
+  expect(init.contains("visor.root=disk"))
+  expect(init.contains("visor.root=alpine"))
+  expect(init.contains("mount -t virtiofs"))
+  expect(init.contains("/run/visor-sandboxd /dev/ttyAMA1"))
+}

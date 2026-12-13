@@ -130,6 +130,10 @@ pub struct UefiConfig {
   pub control_addr: Str = ""
   pub run_state_path: Str = ""
   pub host_pid: Int = 0
+  pub initrd_overlay: Bytes = "".bytes()
+  pub sandbox_rpc_addr: Str = ""
+  pub quiet_serial: Bool = false
+  pub interactive_serial: Bool = false
 }
 
 struct HvAudioSink {
@@ -272,6 +276,9 @@ struct MachineDeps {
   ramfb_active: Atomic[Bool]
   os_display_active: Atomic[Bool]
   total_exits: Atomic[Int]
+  uart1_mu: Mutex[board.Pl011]
+  uart1_irq_high: Atomic[Bool]
+  sandbox_bridge: SandboxHostBridge
 }
 
 struct StepOutcome {
@@ -801,6 +808,22 @@ fn dispatch_mmio_write(
     }
     return (false, "".bytes())
   }
+  if pa >= board.PL011_1_BASE && pa < board.PL011_1_BASE + board.PL011_SIZE {
+    let tx = deps.uart1_mu.with(fn(var u) -> Bytes {
+      u.write(pa - board.PL011_1_BASE, UInt32(wval & 0xffffffff))
+      let out = u.drain_tx()
+      let lvl = u.irq_level()
+      if lvl != deps.uart1_irq_high.get() {
+        deps.uart1_irq_high.set(lvl)
+        hv.gic_set_spi(board.PL011_1_SPI_INTID, lvl).ignore_err("uart1 irq")
+      }
+      out
+    })
+    if tx.len() > 0 {
+      deps.sandbox_bridge.on_guest_uart1_tx(tx)
+    }
+    return (false, "".bytes())
+  }
   bus_mu.with(fn(var st) {
     let bcfg = deps.bcfg
     if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
@@ -960,6 +983,17 @@ fn dispatch_mmio_read(
   }
   if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
     return deps.pcie_mu.with_read(fn(p) { p.ecam_read(pa - board.PCIE_ECAM_BASE, size) })
+  }
+  if pa >= board.PL011_1_BASE && pa < board.PL011_1_BASE + board.PL011_SIZE {
+    return deps.uart1_mu.with(fn(var u) -> UInt64 {
+      let rval = UInt64(u.read(pa - board.PL011_1_BASE))
+      let lvl = u.irq_level()
+      if lvl != deps.uart1_irq_high.get() {
+        deps.uart1_irq_high.set(lvl)
+        hv.gic_set_spi(board.PL011_1_SPI_INTID, lvl).ignore_err("uart1 irq")
+      }
+      rval
+    })
   }
   bus_mu.with(fn(var st) {
     let bcfg = deps.bcfg
@@ -1233,6 +1267,17 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       initrd_bytes = os.fs.read(ucfg.initrd_path)
         .map_err(fn(e) { VmErr.Io(msg: "read initrd ${ucfg.initrd_path}: ${e.display()}") })?
     }
+    if ucfg.initrd_overlay.len() > 0 {
+      var merged = BytesBuilder.with_capacity(initrd_bytes.len() + ucfg.initrd_overlay.len() + 4)
+      if initrd_bytes.len() > 0 {
+        merged.write(initrd_bytes)
+        while (merged.len() & 3) != 0 {
+          merged.write_byte(0)
+        }
+      }
+      merged.write(ucfg.initrd_overlay)
+      initrd_bytes = merged.freeze()
+    }
     let layout = compute_linux_layout(
       bcfg.ram_base,
       bcfg.ram_size,
@@ -1242,12 +1287,16 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       UInt64(initrd_bytes.len()),
     )?
     ram.write_bytes(layout.kernel_ipa - bcfg.ram_base, kinfo.image).map_err(fn(e) { VmErr.Hv(err: e) })?
-    os.stdio.eprintln("visor: loaded Linux kernel ${ucfg.kernel_path} (${kinfo.format}, ${kinfo.image.len()} B) at 0x${hex64(layout.kernel_ipa)}")
+    if !ucfg.quiet_serial {
+      os.stdio.eprintln("visor: loaded Linux kernel ${ucfg.kernel_path} (${kinfo.format}, ${kinfo.image.len()} B) at 0x${hex64(layout.kernel_ipa)}")
+    }
     var initrd_end: UInt64 = 0
     if initrd_bytes.len() > 0 {
       ram.write_bytes(layout.initrd_ipa - bcfg.ram_base, initrd_bytes).map_err(fn(e) { VmErr.Hv(err: e) })?
       initrd_end = layout.initrd_ipa + UInt64(initrd_bytes.len())
-      os.stdio.eprintln("visor: loaded initrd ${ucfg.initrd_path} (${initrd_bytes.len()} B) at 0x${hex64(layout.initrd_ipa)}")
+      if !ucfg.quiet_serial {
+        os.stdio.eprintln("visor: loaded initrd (${initrd_bytes.len()} B) at 0x${hex64(layout.initrd_ipa)}")
+      }
     }
     let cmdline = if ucfg.cmdline != "" {
       ucfg.cmdline
@@ -1260,9 +1309,12 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       bootargs: cmdline,
       initrd_start: layout.initrd_ipa,
       initrd_end: initrd_end,
+      enable_uart1: ucfg.sandbox_rpc_addr != "",
     })
     ram.write_bytes(layout.fdt_ipa - bcfg.ram_base, dtb).map_err(fn(e) { VmErr.Hv(err: e) })?
-    os.stdio.eprintln("visor: installed Linux FDT (${dtb.len()} B) at 0x${hex64(layout.fdt_ipa)}, cmdline=\"${cmdline}\", CPUs=${ncpus}, RAM=${ucfg.ram_mb} MiB")
+    if !ucfg.quiet_serial {
+      os.stdio.eprintln("visor: installed Linux FDT (${dtb.len()} B) at 0x${hex64(layout.fdt_ipa)}, cmdline=\"${cmdline}\", CPUs=${ncpus}, RAM=${ucfg.ram_mb} MiB")
+    }
     boot_pc = layout.kernel_ipa
     boot_x0 = layout.fdt_ipa
   } else {
@@ -1496,6 +1548,28 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   let ramfb_active = Atomic.new(false)
   let os_display_active = Atomic.new(false)
   let total_exits = Atomic.new(0)
+  let uart1_mu = Mutex.new(board.pl011_new())
+  let uart1_irq_high = Atomic.new(false)
+  let sandbox_bridge = if ucfg.sandbox_rpc_addr != "" {
+    let sb = sandbox_bridge_start(os, ucfg.sandbox_rpc_addr, fn(raw: Bytes) uses (ffi, sync) {
+      uart1_mu.with(fn(var u) {
+        for i in 0..raw.len() {
+          u.push_rx(raw[i])
+        }
+        let lvl = u.irq_level()
+        if lvl != uart1_irq_high.get() {
+          uart1_irq_high.set(lvl)
+          hv.gic_set_spi(board.PL011_1_SPI_INTID, lvl).ignore_err("uart1 rx irq")
+        }
+      })
+    })?
+    if !ucfg.quiet_serial {
+      os.stdio.eprintln("visor: sandbox RPC listening on ${sb.addr}")
+    }
+    sb
+  } else {
+    sandbox_bridge_inactive()
+  }
 
   let bus_mu = Mutex.new(MachineBus{
     uart: uart,
@@ -1561,6 +1635,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     ramfb_active: ramfb_active,
     os_display_active: os_display_active,
     total_exits: total_exits,
+    uart1_mu: uart1_mu,
+    uart1_irq_high: uart1_irq_high,
+    sandbox_bridge: sandbox_bridge,
   }
   let stopped = Atomic.new(false)
   let gpu_kick_ch: Chan[Int] = Chan.new(1)
@@ -1628,7 +1705,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
             if out.active {
               last_active_ms.set(os.clock.now().unix_millis())
             }
-            if out.tx_bytes.len() > 0 {
+            if out.tx_bytes.len() > 0 && !ucfg.quiet_serial {
               os.stdio.write(out.tx_bytes).ignore_err("stdout")
             }
             if out.dirty_gpu && ucfg.gui {
@@ -1667,8 +1744,30 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   defer { ctl_srv.close() }
   if ucfg.run_state_path != "" {
-    let state_json = "{\"pid\":${ucfg.host_pid},\"control_addr\":\"${ctl_srv.addr}\"}\n"
+    let state_json = "{\"pid\":${ucfg.host_pid},\"control_addr\":\"${ctl_srv.addr}\",\"sandbox_rpc_addr\":\"${sandbox_bridge.addr}\"}\n"
     os.fs.write(ucfg.run_state_path, state_json.bytes()).ignore_err("write run state")
+  }
+  if ucfg.interactive_serial {
+    let _ = os.tasks.spawn_background(fn() uses (ffi, stdio, sync) {
+      while !stopped.get() {
+        match os.stdio.read_bytes(256) {
+          Ok(Some(chunk)) => {
+            if chunk.len() == 0 { continue }
+            bus_mu.with(fn(var st) {
+              for i in 0..chunk.len() {
+                st.uart.push_rx(chunk[i])
+              }
+              let lvl = st.uart.irq_level()
+              if lvl != st.uart_irq_high {
+                st.uart_irq_high = lvl
+                hv.gic_set_spi(board.PL011_SPI_INTID, lvl).ignore_err("uart stdin irq")
+              }
+            })
+          }
+          Ok(None) | Err(_) => break
+        }
+      }
+    })
   }
   defer {
     if ucfg.run_state_path != "" {

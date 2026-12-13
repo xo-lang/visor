@@ -9,7 +9,7 @@ Before cutting a `vX.Y.Z` release:
 1. Ensure `main` is clean and up to date (`git status`, `git pull`).
 2. Verify zero leaked host paths or secrets:
    ```sh
-   ! git grep -nE '/Users/|~/xo-lead'
+   ! git grep -nE '/[U]sers/|~[/]xo-lead'
    ```
 3. Run the full local test suite on bare-metal Apple Silicon (covers unit tests, builds, EL1/SMP/snapshot/NAT probes, sparse/CoW disks, `.visorvm` CRUD, `dtc` FDT check, and 4-vCPU UEFI boot):
    ```sh

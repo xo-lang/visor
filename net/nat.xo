@@ -171,6 +171,15 @@ pub fn (p: NatPolicy) permits_host(host: Str) -> Bool {
   true
 }
 
+pub fn (p: NatPolicy) is_ip_denied(ip: UInt32) -> Bool {
+  if !p.enabled { return true }
+  let ip_str = ipv4_str(ip)
+  for d in p.deny_hosts {
+    if host_matches(d, ip_str) { return true }
+  }
+  false
+}
+
 pub fn (p: NatPolicy) permits_ip(ip: UInt32) -> Bool {
   p.permits_host(ipv4_str(ip))
 }
@@ -227,6 +236,7 @@ pub struct NatSwitch {
   next_flow_id: Int
   tcp_flows: Map[Int, TcpFlow]
   tcp_by_key: Map[Str, Int]
+  resolved_allowed_ips: Set[UInt32]
 }
 
 pub fn nat_switch_new(policy: NatPolicy, guest_mac: Bytes = default_guest_mac()) -> NatSwitch {
@@ -238,7 +248,21 @@ pub fn nat_switch_new(policy: NatPolicy, guest_mac: Bytes = default_guest_mac())
     next_flow_id: 1,
     tcp_flows: {},
     tcp_by_key: {},
+    resolved_allowed_ips: #{},
   }
+}
+
+pub fn (var n: NatSwitch) record_allowed_ip(ip: UInt32) {
+  if n.resolved_allowed_ips.len() >= 1024 {
+    n.resolved_allowed_ips = #{}
+  }
+  n.resolved_allowed_ips.add(ip)
+}
+
+pub fn (n: NatSwitch) permits_dst_ip(dst_ip: UInt32) -> Bool {
+  if n.policy.is_ip_denied(dst_ip) { return false }
+  if n.policy.permits_ip(dst_ip) { return true }
+  n.resolved_allowed_ips.contains(dst_ip)
 }
 
 fn wrap_eth(dst_mac: Bytes, src_mac: Bytes, eth_type: Int, payload: Bytes) -> Bytes {
@@ -630,7 +654,7 @@ fn (var n: NatSwitch) handle_udp(src_mac: Bytes, src_ip: UInt32, dst_ip: UInt32,
   if dst_ip == 0xffffffff || (dst_ip & 0xf0000000) == 0xe0000000 || (dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) {
     return actions
   }
-  if n.policy.permits_ip(dst_ip) {
+  if n.permits_dst_ip(dst_ip) {
     actions.push(NatAction.UdpSend(guest_port: sport, dst_ip: dst_ip, dst_port: dport, payload: payload))
   }
   actions
@@ -668,7 +692,7 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
       None => {}
     }
     let is_gw_fwd = dst_ip == GW_IP && n.policy.host_forwards.contains(dport)
-    if !is_gw_fwd && ((dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) || !n.policy.permits_ip(dst_ip)) {
+    if !is_gw_fwd && ((dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) || !n.permits_dst_ip(dst_ip)) {
       let rst = build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, 1), 0x14, "".bytes())
       actions.push(NatAction.SendRx(frame: n.wrap_ipv4(n.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rst)))
       return actions
@@ -1121,10 +1145,13 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
     }
     let (picked, reply) = sw_mu.with(fn(var sw) {
       var found: UInt32? = None
-      for ip in candidates {
-        if sw.policy.permits_ip(ip) {
-          found = Some(ip)
-          break
+      if sw.policy.permits_host(qname) {
+        for ip in candidates {
+          if !sw.policy.is_ip_denied(ip) {
+            sw.record_allowed_ip(ip)
+            found = Some(ip)
+            break
+          }
         }
       }
       (found, sw.build_dns_a_reply(query_pkt, src_ip, src_port, dst_ip, found))

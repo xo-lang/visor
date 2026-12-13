@@ -36,13 +36,14 @@ jobs:
       - name: Install dtc
         run: brew install dtc
 
-      - name: Build Visor (darwin/arm64 + windows/arm64 agent)
+      - name: Build Visor (darwin/arm64 + windows/arm64 + linux/arm64)
         run: |
           ./scripts/build.sh
           file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
+          file ./bin/visor-sandboxd | grep -q "ELF 64-bit.*ARM aarch64"
 
       - name: Run Xo unit tests
-        run: xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent
+        run: xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/sandboxproto
 
       - name: Validate FDT, HostNat, sparse/CoW disk, and .visorvm CLI lifecycle
         run: |
