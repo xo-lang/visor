@@ -121,7 +121,7 @@ static void present_frame(VuiFrameMsg msg) {
 }
 
 static BOOL send_pointer_from_event(NSEvent *ev) {
-  if (!g_window || !g_window.contentView) return NO;
+  if (!g_window || !g_window.contentView || ev.window != g_window) return NO;
   NSPoint p = [g_window.contentView convertPoint:ev.locationInWindow fromView:nil];
   NSSize sz = g_window.contentView.bounds.size;
   if (sz.width <= 0 || sz.height <= 0) return NO;
@@ -243,8 +243,8 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   g_layer.drawableSize = CGSizeMake((CGFloat)self.winWidth, (CGFloat)self.winHeight);
 
   NSView *view = g_window.contentView;
-  view.wantsLayer = YES;
   view.layer = g_layer;
+  view.wantsLayer = YES;
 
   [g_window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];

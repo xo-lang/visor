@@ -343,3 +343,19 @@ test "xhci USB Mass Storage BOT CD-ROM INQUIRY, READ(10), and CSW" {
   expect(mem.read_u32(csw_buf + 8) == 0)
   expect(mem.read_bytes(csw_buf + 12, 1)[0] == 0)
 }
+
+test "xhci tablet coalesces consecutive moves but preserves button transitions" {
+  var x = xhci_new(9)
+  expect(!x.tablet_ready())
+  x.push_pointer_move(100, 200)
+  x.push_pointer_move(300, 400)
+  x.push_pointer_move(500, 600)
+  expect(x.tablet_pending.len() == 1)
+  // Left button press and release are never coalesced with moves or each other.
+  x.push_mouse_btn(false, true)
+  x.push_mouse_btn(false, false)
+  expect(x.tablet_pending.len() == 3)
+  expect(x.tablet_pending[0][0] == 0)
+  expect(x.tablet_pending[1][0] == 1)
+  expect(x.tablet_pending[2][0] == 0)
+}

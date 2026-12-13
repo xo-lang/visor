@@ -403,7 +403,10 @@ fn inject_pointer_move(bus_mu: Mutex[MachineBus], deps: MachineDeps, x: Int, y: 
   let cx = if x < 0 { 0 } else if x > 32767 { 32767 } else { x }
   let cy = if y < 0 { 0 } else if y > 32767 { 32767 } else { y }
   bus_mu.with(fn(var st) {
-    if st.tablet.transport.queues[0].ready {
+    if st.xhci.tablet_ready() {
+      st.xhci.push_pointer_move(cx, cy)
+      let _ = st.xhci.flush_hid(deps.gmem)
+    } else if st.tablet.transport.queues[0].ready {
       st.tablet.push_event(virtio.EV_ABS, virtio.ABS_X, UInt32(cx))
       st.tablet.push_event(virtio.EV_ABS, virtio.ABS_Y, UInt32(cy))
       st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
@@ -420,7 +423,10 @@ fn inject_mouse_btn(bus_mu: Mutex[MachineBus], deps: MachineDeps, button: Int, d
   let btn = if button == 1 { virtio.BTN_RIGHT } else { virtio.BTN_LEFT }
   let val: UInt32 = if down { 1 } else { 0 }
   bus_mu.with(fn(var st) {
-    if st.tablet.transport.queues[0].ready {
+    if st.xhci.tablet_ready() {
+      st.xhci.push_mouse_btn(button == 1, down)
+      let _ = st.xhci.flush_hid(deps.gmem)
+    } else if st.tablet.transport.queues[0].ready {
       st.tablet.push_event(virtio.EV_KEY, btn, val)
       st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
       let _ = st.tablet.flush_events(deps.gmem)
@@ -505,10 +511,10 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (
 }
 
 fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses sync {
-  let (exits, flushes, scan_id, rfb, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.fwcfg.ramfb, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
+  let (exits, flushes, scan_id, cur_res, cur_x, cur_y, cur_upd, rfb, tab_rdy, kbd_rdy, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.cursor_res_id, st.gpu.cursor_x, st.gpu.cursor_y, st.gpu.cursor_updates, st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
   })
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -1490,10 +1496,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           if st.fwcfg.ramfb.active && st.gpu.reset_count < 2 {
             return false
           }
-          match st.gpu.scanout_resource() {
-            Some(res) => {
-              let is_bgra = res.format == virtio.GPU_FMT_B8G8R8A8 || res.format == virtio.GPU_FMT_B8G8R8X8
-              ui.present(res.pixels, res.width, res.height, is_bgra).ignore_err("present")
+          match st.gpu.scanout_pixels_with_cursor() {
+            Some((w, h, is_bgra, pix)) => {
+              ui.present(pix, w, h, is_bgra).ignore_err("present")
               true
             }
             None => false

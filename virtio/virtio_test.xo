@@ -757,3 +757,40 @@ test "virtio-gpu reset clears scanout and config_gen wraps at 255" {
   expect(gpu.reset_count == 1)
   expect(gpu.scanout_res_id == 0)
 }
+
+test "virtio-gpu hardware cursor composites onto scanout" {
+  let mem = fake_mem_new(0x20000)
+  var gpu = virtio_gpu_new(2, 4, 4)
+  // Create 4x4 scanout resource (id=1, black) and 2x2 red cursor resource (id=2).
+  let s_res = GpuResource{
+    id: 1, format: GPU_FMT_B8G8R8X8, width: 4, height: 4, backing: [], pixels: gpu_zero_bytes(4 * 4 * 4),
+  }
+  var c_pix = BytesBuilder.with_capacity(2 * 2 * 4)
+  for _ in 0..4 {
+    c_pix.write_byte(0)   // B
+    c_pix.write_byte(0)   // G
+    c_pix.write_byte(255) // R
+    c_pix.write_byte(255) // A
+  }
+  let c_res = GpuResource{
+    id: 2, format: GPU_FMT_B8G8R8A8, width: 2, height: 2, backing: [], pixels: c_pix.freeze(),
+  }
+  gpu.resources.put(1, s_res)
+  gpu.resources.put(2, c_res)
+  gpu.scanout_res_id = 1
+  gpu.cursor_res_id = 2
+  gpu.cursor_x = 1
+  gpu.cursor_y = 1
+
+  match gpu.scanout_rgba() {
+    Some((w, h, rgba)) => {
+      expect(w == 4 && h == 4)
+      // Pixel (0,0) remains black; pixel (1,1) is red (255,0,0,255).
+      expect(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 0)
+      let o = (1 * 4 + 1) * 4
+      expect(rgba[o] == 255 && rgba[o + 1] == 0 && rgba[o + 2] == 0 && rgba[o + 3] == 255)
+    }
+    None => expect(false)
+  }
+  let _ = mem
+}

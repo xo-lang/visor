@@ -394,10 +394,28 @@ pub fn (var x: XhciController) push_usb_key(usage: UInt8, down: Bool) {
   x.kbd_pending.push(build_kbd_report(x.kbd_mod, x.kbd_keys))
 }
 
+pub fn (x: XhciController) tablet_ready() -> Bool {
+  for si in 0..MAX_SLOTS {
+    let sl = x.slots[si]
+    if sl.enabled && sl.config_val != 0 && sl.ep1_in.dequeue_ptr != 0 && sl.port_num == PORT_KIND_TABLET {
+      return true
+    }
+  }
+  false
+}
+
 pub fn (var x: XhciController) push_pointer_move(nx: Int, ny: Int) {
   x.tablet_x = nx
   x.tablet_y = ny
-  x.tablet_pending.push(build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y))
+  let rep = build_tablet_report(x.tablet_btns, x.tablet_x, x.tablet_y)
+  // Coalesce consecutive move reports with identical button state so rapid mouse
+  // motion never builds a backlog ahead of button press/release transitions.
+  let n = x.tablet_pending.len()
+  if n > x.tablet_head && x.tablet_pending[n - 1][0] == x.tablet_btns {
+    x.tablet_pending[n - 1] = rep
+  } else {
+    x.tablet_pending.push(rep)
+  }
 }
 
 pub fn (var x: XhciController) push_mouse_btn(right_btn: Bool, down: Bool) {
