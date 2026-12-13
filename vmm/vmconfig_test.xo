@@ -1,0 +1,174 @@
+use std/compress
+use std/json
+
+fn make_synthetic_arm64_image(text_offset: UInt64, image_size: UInt64) -> Bytes {
+  var b = BytesBuilder.with_capacity(128)
+  // code0, code1 (8 bytes)
+  b.write_le(0x14000000, 4)
+  b.write_le(0, 4)
+  // text_offset (8 bytes at 0x08)
+  b.write_le(Int(text_offset), 8)
+  // image_size (8 bytes at 0x10)
+  b.write_le(Int(image_size), 8)
+  // flags + res2..res4 (32 bytes at 0x18..0x37)
+  b.write_le(0, 8)
+  b.write_le(0, 8)
+  b.write_le(0, 8)
+  b.write_le(0, 8)
+  // magic = "ARM\x64" (0x644d5241) at 0x38
+  b.write_le(0x644d5241, 4)
+  // res5 at 0x3c
+  b.write_le(0, 4)
+  // pad out to 128 bytes
+  for _ in 0..64 {
+    b.write_byte(0)
+  }
+  b.freeze()
+}
+
+test "parse_and_unpack_arm64_kernel supports raw Image, Image.gz, and EFI zboot" {
+  let raw_img = make_synthetic_arm64_image(0x80000, 0x200000)
+
+  // 1. Raw ARM64 Image
+  match parse_and_unpack_arm64_kernel(raw_img) {
+    Ok(k) => {
+      expect(k.format == "arm64-Image")
+      expect(k.text_offset == 0x80000)
+      expect(k.image_size == 0x200000)
+      expect(k.image.len() == raw_img.len())
+    }
+    Err(_) => expect(false)
+  }
+
+  // 2. Gzipped Image.gz
+  let gz = compress.gzip(raw_img)
+  match parse_and_unpack_arm64_kernel(gz) {
+    Ok(k) => {
+      expect(k.format == "arm64-Image.gz")
+      expect(k.text_offset == 0x80000)
+      expect(k.image_size == 0x200000)
+      expect(k.image.len() == raw_img.len())
+    }
+    Err(_) => expect(false)
+  }
+
+  // 3. Synthetic Linux EFI zboot ("MZ..zimg" + LE32 offset/size + "gzip" + payload)
+  var zb = BytesBuilder.with_capacity(64 + gz.len())
+  zb.write_byte(0x4d) // 'M'
+  zb.write_byte(0x5a) // 'Z'
+  zb.write_le(0, 2)
+  zb.write_str("zimg")
+  zb.write_le(64, 4)        // payload offset
+  zb.write_le(gz.len(), 4)  // payload size
+  zb.write_le(0, 8)         // reserved
+  zb.write_str("gzip")      // compression type at 0x18
+  for _ in 0..36 {
+    zb.write_byte(0)
+  }
+  zb.write(gz)
+  match parse_and_unpack_arm64_kernel(zb.freeze()) {
+    Ok(k) => {
+      expect(k.format == "arm64-zboot-gzip")
+      expect(k.text_offset == 0x80000)
+      expect(k.image_size == 0x200000)
+      expect(k.image.len() == raw_img.len())
+    }
+    Err(_) => expect(false)
+  }
+
+  // 4. Rejects non-ARM64 payload cleanly
+  var junk = BytesBuilder.with_capacity(128)
+  for _ in 0..128 { junk.write_byte(0x41) }
+  match parse_and_unpack_arm64_kernel(junk.freeze()) {
+    Ok(_) => expect(false)
+    Err(_) => expect(true)
+  }
+}
+
+test "compute_linux_layout aligns FDT, kernel, and initrd inside guest RAM" {
+  let raw_img = make_synthetic_arm64_image(0x200000, 0x1000000)
+  let k = match parse_and_unpack_arm64_kernel(raw_img) {
+    Ok(x) => x
+    Err(_) => {
+      expect(false)
+      return
+    }
+  }
+  let ram_base: UInt64 = 0x40000000
+  let ram_size: UInt64 = UInt64(512) * 1024 * 1024
+  let initrd_len: UInt64 = UInt64(8) * 1024 * 1024
+  match compute_linux_layout(ram_base, ram_size, k.text_offset, k.image_size, UInt64(k.image.len()), initrd_len) {
+    Ok(l) => {
+      expect(l.fdt_ipa == ram_base)
+      expect(l.kernel_ipa == ram_base + 0x200000)
+      expect((l.initrd_ipa & 0x1fffff) == 0)
+      expect(l.initrd_ipa >= l.kernel_ipa + 0x1000000)
+      expect(l.initrd_ipa + initrd_len <= ram_base + ram_size)
+    }
+    Err(_) => expect(false)
+  }
+
+  // Rejects when RAM is too small to fit kernel + initrd
+  let small_ram: UInt64 = UInt64(16) * 1024 * 1024
+  match compute_linux_layout(ram_base, small_ram, k.text_offset, k.image_size, UInt64(k.image.len()), small_ram) {
+    Ok(_) => expect(false)
+    Err(_) => expect(true)
+  }
+}
+
+test "VmConfig JSON round-trip, bundle sanitization, and path resolution" {
+  let defs = HostDefaults{
+    lib_dir: "/tmp/Visor",
+    uefi_fw: "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
+    uefi_vars: "/opt/homebrew/share/qemu/edk2-arm-vars.fd",
+    win11_fw: "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
+  }
+  var cfg = vm_preset_config("linux-direct", "Alpine Dev", defs)
+  cfg.cpus = 6
+  cfg.ram_mb = 3072
+  cfg.kernel_path = "vmlinuz-virt"
+  cfg.initrd_path = "initramfs-virt"
+  cfg.disk_path = "disk.img"
+  cfg.net_allow = ["dl-cdn.alpinelinux.org", "github.com"]
+  cfg.net_deny = ["tracker.example"]
+  cfg.idle_freeze_ms = 5000
+
+  let enc = json.encode_str(cfg)
+  let dec = match json.decode_str[VmConfig](enc) {
+    Ok(x) => x
+    Err(_) => {
+      expect(false)
+      return
+    }
+  }
+  expect(dec.name == "Alpine Dev")
+  expect(dec.boot_mode == "linux")
+  expect(dec.cpus == 6)
+  expect(dec.ram_mb == 3072)
+  expect(dec.net_allow.len() == 2)
+  expect(dec.net_allow[0] == "dl-cdn.alpinelinux.org")
+  expect(dec.net_deny.len() == 1)
+  expect(dec.idle_freeze_ms == 5000)
+
+  // Bundle name sanitization
+  expect(sanitize_bundle_name("  Win 11 / Test  ") == "Win 11 - Test")
+  expect(sanitize_bundle_name("..secret.visorvm") == "secret")
+  expect(sanitize_bundle_name("   ") == "Untitled VM")
+
+  // Path resolution (relative to bundle, ~/, absolute)
+  expect(resolve_bundle_path("/home/u/Visor/A.visorvm", "/home/u", "disk.img") == "/home/u/Visor/A.visorvm/disk.img")
+  expect(resolve_bundle_path("/home/u/Visor/A.visorvm", "/home/u", "~/Downloads/a.iso") == "/home/u/Downloads/a.iso")
+  expect(resolve_bundle_path("/home/u/Visor/A.visorvm", "/home/u", "/abs/kernel") == "/abs/kernel")
+  expect(resolve_bundle_path("/home/u/Visor/A.visorvm", "/home/u", "") == "")
+
+  // Conversion to UefiConfig preserves Direct Linux boot fields and suppresses fw_path
+  let u = bundle_to_uefi_config("/home/u/Visor/Alpine.visorvm", "/home/u", dec)
+  expect(u.vm_name == "Alpine Dev")
+  expect(u.fw_path == "")
+  expect(u.kernel_path == "/home/u/Visor/Alpine.visorvm/vmlinuz-virt")
+  expect(u.initrd_path == "/home/u/Visor/Alpine.visorvm/initramfs-virt")
+  expect(u.disk_path == "/home/u/Visor/Alpine.visorvm/disk.img")
+  expect(u.num_vcpus == 6)
+  expect(u.ram_mb == 3072)
+  expect(u.idle_freeze_ms == 5000)
+}

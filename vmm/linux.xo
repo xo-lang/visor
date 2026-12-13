@@ -1,0 +1,128 @@
+// Direct ARM64 Linux kernel loader in pure Xo.
+// Supports raw ARM64 `Image`, gzip-compressed `Image.gz`, and Linux EFI `zboot`
+// (`MZ..zimg` with gzip payload, as shipped by Alpine, Ubuntu, Debian, and Fedora).
+// Spec: Linux Documentation/arch/arm64/booting.rst.
+use std/compress
+
+const ARM64_IMAGE_MAGIC: UInt32 = 0x644d5241 // "ARM\x64" little-endian at offset 0x38
+const MAX_KERNEL_DECOMPRESSED: Int = 256 * 1024 * 1024
+
+pub struct LinuxImageInfo {
+  pub image: Bytes
+  pub text_offset: UInt64
+  pub image_size: UInt64
+  pub format: Str
+}
+
+pub struct LinuxMemoryLayout {
+  pub fdt_ipa: UInt64
+  pub kernel_ipa: UInt64
+  pub initrd_ipa: UInt64
+}
+
+fn le32_at(b: Bytes, off: Int) -> UInt32 {
+  if off < 0 || off + 4 > b.len() { return 0 }
+  UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+}
+
+fn le64_at(b: Bytes, off: Int) -> UInt64 {
+  UInt64(le32_at(b, off)) | (UInt64(le32_at(b, off + 4)) << 32)
+}
+
+fn align_up_u64(val: UInt64, align: UInt64) -> UInt64 {
+  if align <= 1 { return val }
+  let rem = val % align
+  if rem == 0 { val } else { val + (align - rem) }
+}
+
+// Detects raw ARM64 Image, Image.gz, or Linux zboot (MZ..zimg), decompressing if needed.
+pub fn parse_and_unpack_arm64_kernel(raw: Bytes) -> LinuxImageInfo ! VmErr {
+  if raw.len() < 10 {
+    return Err(VmErr.Guest(msg: "linux kernel too small (${raw.len()} B)"))
+  }
+
+  var img = raw
+  var fmt = "arm64-Image"
+
+  // 1. Check Linux EFI zboot header: "MZ" at 0..2 and "zimg" at 4..8.
+  if raw.len() >= 32 && raw[0] == 0x4d && raw[1] == 0x5a && raw[4] == 0x7a && raw[5] == 0x69 && raw[6] == 0x6d && raw[7] == 0x67 {
+    let payload_off = Int(le32_at(raw, 8))
+    let payload_len = Int(le32_at(raw, 12))
+    let comp = raw[24..28].to_str_lossy()
+    if payload_off <= 0 || payload_len <= 0 || payload_off + payload_len > raw.len() {
+      return Err(VmErr.Guest(msg: "linux zboot header out of bounds (off=${payload_off}, len=${payload_len})"))
+    }
+    let payload = raw[payload_off..(payload_off + payload_len)].clone()
+    if comp == "gzip" {
+      img = compress.gunzip(payload, max_size: MAX_KERNEL_DECOMPRESSED)
+        .map_err(fn(e) { VmErr.Guest(msg: "gunzip zboot kernel failed: ${e.display()}") })?
+      fmt = "arm64-zboot-gzip"
+    } else {
+      return Err(VmErr.Guest(msg: "unsupported linux zboot compression '${comp}' (only gzip is supported)"))
+    }
+  } else if raw[0] == 0x1f && raw[1] == 0x8b {
+    // 2. Standard gzip-compressed Image.gz.
+    img = compress.gunzip(raw, max_size: MAX_KERNEL_DECOMPRESSED)
+      .map_err(fn(e) { VmErr.Guest(msg: "gunzip kernel Image.gz failed: ${e.display()}") })?
+    fmt = "arm64-Image.gz"
+  }
+
+  if img.len() < 64 {
+    return Err(VmErr.Guest(msg: "unpacked ARM64 kernel too small (${img.len()} B)"))
+  }
+  let magic = le32_at(img, 0x38)
+  if magic != ARM64_IMAGE_MAGIC {
+    return Err(VmErr.Guest(msg: "not a valid ARM64 Linux Image (offset 0x38 magic=0x${hex64(UInt64(magic))}, want 0x644d5241)"))
+  }
+
+  let text_offset = le64_at(img, 0x08)
+  let raw_image_size = le64_at(img, 0x10)
+  let image_size = if raw_image_size > UInt64(img.len()) { raw_image_size } else { UInt64(img.len()) }
+  Ok(LinuxImageInfo{
+    image: img,
+    text_offset: text_offset,
+    image_size: image_size,
+    format: fmt,
+  })
+}
+
+// Computes safe guest physical addresses for FDT, ARM64 Linux Image, and optional initrd
+// per Linux Documentation/arch/arm64/booting.rst (2 MiB kernel alignment, DTB within first 512 MiB).
+pub fn compute_linux_layout(
+  ram_base: UInt64,
+  ram_size: UInt64,
+  text_offset: UInt64,
+  image_size: UInt64,
+  raw_len: UInt64,
+  initrd_len: UInt64,
+) -> LinuxMemoryLayout ! VmErr {
+  let fdt_ipa = ram_base
+  let two_mb: UInt64 = 0x200000
+  // Reserve at least 512 KiB at ram_base for FDT; use 2 MiB offset when text_offset is 0 or tiny.
+  let kernel_off: UInt64 = if text_offset >= 0x80000 && (text_offset & 0xfff) == 0 && text_offset < 0x10000000 {
+    text_offset
+  } else {
+    two_mb
+  }
+  let kernel_ipa = ram_base + kernel_off
+  let kernel_span = if image_size > raw_len { image_size } else { raw_len }
+  if kernel_off + kernel_span > ram_size {
+    return Err(VmErr.Guest(msg: "ARM64 kernel (${kernel_span} B) exceeds guest RAM (${ram_size} B)"))
+  }
+
+  var initrd_ipa: UInt64 = 0
+  if initrd_len > 0 {
+    // Leave 8 MiB headroom past kernel image_size for early BSS/page tables, aligned to 2 MiB.
+    let initrd_off = align_up_u64(kernel_off + kernel_span + 0x800000, two_mb)
+    if initrd_off + initrd_len > ram_size {
+      return Err(VmErr.Guest(msg: "initrd (${initrd_len} B) does not fit in guest RAM (${ram_size} B)"))
+    }
+    initrd_ipa = ram_base + initrd_off
+  }
+
+  Ok(LinuxMemoryLayout{
+    fdt_ipa: fdt_ipa,
+    kernel_ipa: kernel_ipa,
+    initrd_ipa: initrd_ipa,
+  })
+}

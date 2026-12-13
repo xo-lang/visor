@@ -1,0 +1,284 @@
+// Visor VM Library Manager backend in pure Xo.
+// Drives the native macOS AppKit Library/Creator window (`bin/visor-ui --manager`) over
+// newline-delimited JSON pipes and spawns isolated `./bin/visor run <bundle>` child processes
+// so multiple VMs can run concurrently from the same Visor binary.
+use std/json
+
+struct ManagerReq {
+  action: Str = ""          // "list" | "save" | "start" | "stop" | "clone" | "delete" | "reveal" | "create_disk" | "quit"
+  bundle_dir: Str = ""
+  name: Str = ""
+  disk_gb: Int = 0
+  config: VmConfig? = None
+} derive Json
+
+struct ManagerResp {
+  ok: Bool
+  event: Str = "state"
+  message: Str = ""
+  defaults: HostDefaults
+  vms: List[VmBundleInfo]
+} derive Json
+
+fn resolve_sibling_binary(prog: Str, sibling: Str) -> Str {
+  let b = prog.bytes()
+  var last_slash = -1
+  for i in 0..b.len() {
+    if b[i] == 0x2f { last_slash = i }
+  }
+  if last_slash >= 0 {
+    return "${prog[0..last_slash]}/${sibling}"
+  }
+  "./bin/${sibling}"
+}
+
+fn push_manager_state(ui_child: Child, os: Os, lib_dir: Str, defs: HostDefaults, ok: Bool, msg: Str) uses (fs, proc) {
+  let vms = list_vm_bundles(os.fs, lib_dir)
+  let resp = ManagerResp{
+    ok: ok,
+    event: "state",
+    message: msg,
+    defaults: defs,
+    vms: vms,
+  }
+  let line = "${json.encode_str(resp)}\n"
+  ui_child.write(line.bytes()).ignore_err("write manager ui")
+}
+
+// Launches the native macOS Visor VM Library window (`bin/visor-ui --manager`) and
+// services create/edit/clone/delete/start/stop requests for `~/Visor/*.visorvm`.
+pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env, proc, net, sync, clock, stdio) {
+  let lib_dir = if lib_dir_arg != "" { lib_dir_arg } else { default_library_dir(os) }
+  os.fs.create_dir_all(lib_dir)
+    .map_err(fn(e) { VmErr.Io(msg: "create library dir ${lib_dir}: ${e.display()}") })?
+
+  let prog = os.env.program()
+  let visor_bin = if prog != "" { prog } else { "./bin/visor" }
+  let ui_bin = resolve_sibling_binary(visor_bin, "visor-ui")
+  if !(os.fs.exists(ui_bin) ?? _ => false) {
+    return Err(VmErr.Io(msg: "visor-ui helper not found at ${ui_bin}; run ./scripts/build.sh"))
+  }
+
+  let defs = detect_host_defaults(os, lib_dir)
+  let ui_child = os.proc.cmd(ui_bin, ["--manager", lib_dir]).spawn()
+    .map_err(fn(e) { VmErr.Io(msg: "spawn ${ui_bin} --manager: ${e.display()}") })?
+
+  // Track spawned child VM processes so the library updates immediately on exit
+  // (VMs also keep running independently if you open multiple simultaneously).
+  let running_children: Mutex[Map[Str, Child]] = Mutex.new({})
+  let ui_done = Atomic.new(false)
+
+  // Send initial VM list + host defaults.
+  push_manager_state(ui_child, os, lib_dir, defs, true, "Ready (${lib_dir})")
+
+  // Background status refresher: re-pushes VM list every 1.5s while open so VMs started
+  // or closed directly from their window immediately reflect in the sidebar.
+  let ui_mu = Mutex.new(0)
+  let poller = os.tasks.spawn(fn() uses (fs, proc, clock, sync) {
+    var prev_sig = ""
+    while !ui_done.get() {
+      os.clock.sleep(1500ms)
+      if ui_done.get() { break }
+      let vms = list_vm_bundles(os.fs, lib_dir)
+      var sb = BytesBuilder.new()
+      for v in vms {
+        sb.write_str("${v.bundle_dir}:${v.running}:${v.pid}|")
+      }
+      let sig = sb.freeze().to_str_lossy()
+      if sig != prev_sig {
+        prev_sig = sig
+        ui_mu.with(fn(var _) {
+          let resp = ManagerResp{
+            ok: true,
+            event: "state",
+            message: "",
+            defaults: defs,
+            vms: vms,
+          }
+          ui_child.write("${json.encode_str(resp)}\n".bytes()).ignore_err("poll ui")
+        })
+      }
+    }
+  })
+
+  while true {
+    match ui_child.read_line() {
+      Ok(Some(raw_line)) => {
+        let line = raw_line.trim()
+        if line == "" { continue }
+        match json.decode_str[ManagerReq](line) {
+          Err(e) => {
+            ui_mu.with(fn(var _) {
+              push_manager_state(ui_child, os, lib_dir, defs, false, "Invalid request: ${e.display()}")
+            })
+          }
+          Ok(req) => {
+            if req.action == "quit" {
+              break
+            } else if req.action == "list" {
+              ui_mu.with(fn(var _) {
+                push_manager_state(ui_child, os, lib_dir, defs, true, "")
+              })
+            } else if req.action == "save" {
+              match req.config {
+                None => {
+                  ui_mu.with(fn(var _) {
+                    push_manager_state(ui_child, os, lib_dir, defs, false, "Missing VM config")
+                  })
+                }
+                Some(cfg) => {
+                  let target_dir = if req.bundle_dir != "" {
+                    req.bundle_dir
+                  } else {
+                    bundle_dir_for_name(lib_dir, cfg.name)
+                  }
+                  match save_vm_bundle(os.fs, target_dir, cfg) {
+                    Ok(_) => {
+                      if cfg.boot_mode != "linux" {
+                        ensure_bundle_vars_template(os.fs, target_dir, cfg.vars_path, defs.uefi_vars)
+                      }
+                      var msg = "Saved '${cfg.name}'"
+                      if req.disk_gb > 0 {
+                        let dname = if cfg.disk_path != "" { cfg.disk_path } else { "disk.img" }
+                        match create_bundle_sparse_disk(target_dir, dname, req.disk_gb) {
+                          Ok(_) => { msg = "Saved '${cfg.name}' + created ${req.disk_gb} GiB sparse disk" }
+                          Err(de) => { msg = "Saved '${cfg.name}', disk error: ${de.display()}" }
+                        }
+                      }
+                      ui_mu.with(fn(var _) {
+                        push_manager_state(ui_child, os, lib_dir, defs, true, msg)
+                      })
+                    }
+                    Err(e) => {
+                      ui_mu.with(fn(var _) {
+                        push_manager_state(ui_child, os, lib_dir, defs, false, "Save failed: ${e.display()}")
+                      })
+                    }
+                  }
+                }
+              }
+            } else if req.action == "create_disk" {
+              let target_dir = if req.bundle_dir != "" {
+                req.bundle_dir
+              } else if req.name != "" {
+                bundle_dir_for_name(lib_dir, req.name)
+              } else {
+                ""
+              }
+              if target_dir == "" || req.disk_gb <= 0 {
+                ui_mu.with(fn(var _) {
+                  push_manager_state(ui_child, os, lib_dir, defs, false, "Select or save a VM and enter disk size in GiB")
+                })
+              } else {
+                os.fs.create_dir_all(target_dir).ignore_err("mkdir disk")
+                match create_bundle_sparse_disk(target_dir, "disk.img", req.disk_gb) {
+                  Ok(full) => {
+                    ui_mu.with(fn(var _) {
+                      push_manager_state(ui_child, os, lib_dir, defs, true, "Created ${req.disk_gb} GiB sparse disk at ${full}")
+                    })
+                  }
+                  Err(e) => {
+                    ui_mu.with(fn(var _) {
+                      push_manager_state(ui_child, os, lib_dir, defs, false, "Create disk failed: ${e.display()}")
+                    })
+                  }
+                }
+              }
+            } else if req.action == "start" {
+              let bdir = req.bundle_dir
+              let (already, _, _) = probe_bundle_running(os.fs, bdir)
+              if already {
+                ui_mu.with(fn(var _) {
+                  push_manager_state(ui_child, os, lib_dir, defs, false, "VM is already running")
+                })
+              } else {
+                match os.proc.cmd(visor_bin, ["run", bdir]).inherit().spawn() {
+                  Ok(vm_child) => {
+                    let cpid = vm_child.pid()
+                    running_children.with(fn(var m) { m.put(bdir, vm_child) })
+                    let _ = os.tasks.spawn_background(fn() uses (proc, sync) {
+                      vm_child.wait().ignore_err("reap vm child")
+                      running_children.with(fn(var m) {
+                        let _ = m.remove(bdir)
+                      })
+                    })
+                    os.clock.sleep(150ms)
+                    ui_mu.with(fn(var _) {
+                      push_manager_state(ui_child, os, lib_dir, defs, true, "Started VM (pid ${cpid})")
+                    })
+                  }
+                  Err(e) => {
+                    ui_mu.with(fn(var _) {
+                      push_manager_state(ui_child, os, lib_dir, defs, false, "Failed to start VM: ${e.display()}")
+                    })
+                  }
+                }
+              }
+            } else if req.action == "stop" {
+              let bdir = req.bundle_dir
+              let (is_run, pid, ctl) = probe_bundle_running(os.fs, bdir)
+              if !is_run {
+                ui_mu.with(fn(var _) {
+                  push_manager_state(ui_child, os, lib_dir, defs, false, "VM is not running")
+                })
+              } else {
+                var msg = ""
+                if ctl != "" {
+                  match send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}") {
+                    Ok(_) => { msg = "Sent shutdown to VM (pid ${pid})" }
+                    Err(e) => { msg = "Stop request error: ${e.display()}" }
+                  }
+                } else if pid > 0 {
+                  os.proc.kill(pid, "TERM").ignore_err("term vm")
+                  msg = "Sent SIGTERM to VM (pid ${pid})"
+                }
+                os.clock.sleep(200ms)
+                ui_mu.with(fn(var _) {
+                  push_manager_state(ui_child, os, lib_dir, defs, true, msg)
+                })
+              }
+            } else if req.action == "clone" {
+              let new_name = if req.name.trim() != "" { req.name.trim() } else { "Cloned VM" }
+              match clone_vm_bundle(os.fs, req.bundle_dir, new_name, lib_dir) {
+                Ok(dst) => {
+                  ui_mu.with(fn(var _) {
+                    push_manager_state(ui_child, os, lib_dir, defs, true, "Cloned VM to ${dst}")
+                  })
+                }
+                Err(e) => {
+                  ui_mu.with(fn(var _) {
+                    push_manager_state(ui_child, os, lib_dir, defs, false, "Clone failed: ${e.display()}")
+                  })
+                }
+              }
+            } else if req.action == "delete" {
+              match delete_vm_bundle(os.fs, req.bundle_dir) {
+                Ok(_) => {
+                  ui_mu.with(fn(var _) {
+                    push_manager_state(ui_child, os, lib_dir, defs, true, "Deleted VM bundle")
+                  })
+                }
+                Err(e) => {
+                  ui_mu.with(fn(var _) {
+                    push_manager_state(ui_child, os, lib_dir, defs, false, "Delete failed: ${e.display()}")
+                  })
+                }
+              }
+            } else if req.action == "reveal" {
+              if req.bundle_dir != "" {
+                os.proc.cmd("/usr/bin/open", ["-R", req.bundle_dir]).run().ignore_err("reveal in Finder")
+              }
+            }
+          }
+        }
+      }
+      Ok(None) | Err(_) => break
+    }
+  }
+
+  ui_done.set(true)
+  ui_child.close_stdin()
+  ui_child.wait().ignore_err("wait manager ui")
+  poller.await
+  Ok(())
+}

@@ -239,3 +239,21 @@ test "pcie slots 1..15 map to dedicated unshared GIC SPIs 35..49 below MSI range
   bus.ecam_write(UInt64(1 << 15) + 0x04, 2, 0x0006)
   expect(bus.slot_fast_bar0(1) == 0x10040000)
 }
+
+test "fdt linux direct boot populates chosen bootargs and initrd bounds" {
+  let cfg = default_board_config(512)
+  let boot = LinuxBootFdt{
+    bootargs: "console=ttyAMA0 earlycon=pl011,0x09000000 root=/dev/vda1",
+    initrd_start: 0x44000000,
+    initrd_end: 0x44800000,
+  }
+  let dtb = build_virt_fdt_linux(cfg, boot)
+  expect(dtb[0] == 0xd0 && dtb[1] == 0x0d && dtb[2] == 0xfe && dtb[3] == 0xed)
+  let total = (Int(dtb[4]) << 24) | (Int(dtb[5]) << 16) | (Int(dtb[6]) << 8) | Int(dtb[7])
+  expect(total == dtb.len())
+  let text = dtb.to_str_lossy()
+  expect(text.contains("bootargs"))
+  expect(text.contains("linux,initrd-start"))
+  expect(text.contains("linux,initrd-end"))
+  expect(text.contains("console=ttyAMA0 earlycon=pl011,0x09000000 root=/dev/vda1"))
+}

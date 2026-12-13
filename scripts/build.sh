@@ -20,7 +20,7 @@ mkdir -p "$root/bin"
 clang -O2 -Wall -Wextra -fobjc-arc \
   -framework Cocoa -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers \
   -o "$root/bin/visor-ui.tmp" \
-  "$root/ui/visor_ui_app.m"
+  "$root/ui/visor_ui_app.m" "$root/ui/visor_manager.m"
 mv -f "$root/bin/visor-ui.tmp" "$root/bin/visor-ui"
 
 xo build --entitlement=com.apple.security.hypervisor -o "$root/bin/visor.tmp" "$root/cmd/visor"

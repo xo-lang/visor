@@ -160,6 +160,7 @@ pub fn decode_control_cmd(line: Str) -> ControlCmd ! Str {
 }
 
 pub struct ControlServer {
+  pub addr: Str
   pub req_ch: Chan[ControlReq]
   listener: Listener?
   closed: Atomic[Bool]
@@ -167,6 +168,7 @@ pub struct ControlServer {
 
 pub fn control_server_none() -> ControlServer {
   ControlServer{
+    addr: "",
     req_ch: Chan.new(1),
     listener: None,
     closed: Atomic.new(true),
@@ -175,6 +177,7 @@ pub fn control_server_none() -> ControlServer {
 
 pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (net.listen, sync) {
   let listener = os.net.listen(addr).map_err(fn(e) { VmErr.Io(msg: "control listen ${addr}: ${e.display()}") })?
+  let bound_addr = listener.addr()
   let req_ch: Chan[ControlReq] = Chan.new(32)
   let closed = Atomic.new(false)
   let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
@@ -223,6 +226,7 @@ pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (ne
     }
   })
   ControlServer{
+    addr: bound_addr,
     req_ch: req_ch,
     listener: Some(listener),
     closed: closed,

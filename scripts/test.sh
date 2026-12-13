@@ -28,6 +28,16 @@ rm -f work/sparse64.img work/sparse64-clone.img
 test -f work/sparse64-clone.img
 rm -f work/sparse64.img work/sparse64-clone.img
 
+echo "==> .visorvm bundle CLI lifecycle (create, list, clone, delete)"
+rm -rf work/test-vm-lib
+./bin/visor vm create "Smoke Linux" --dir work/test-vm-lib --preset linux-direct --cpus 2 --ram-mb 512 --disk-gb 2 --headless --no-gpu >/dev/null
+./bin/visor vm list --dir work/test-vm-lib | grep -q "Smoke Linux"
+./bin/visor vm clone "Smoke Linux" "Smoke Clone" --dir work/test-vm-lib >/dev/null
+./bin/visor vm list --dir work/test-vm-lib | grep -q "Smoke Clone"
+./bin/visor vm delete "Smoke Linux" --dir work/test-vm-lib >/dev/null
+./bin/visor vm delete "Smoke Clone" --dir work/test-vm-lib >/dev/null
+rm -rf work/test-vm-lib
+
 if command -v dtc >/dev/null 2>&1; then
   echo "==> Validate FDT with dtc"
   DTC_ERR=$(./bin/visor fdt | dtc -I dtb -O dts -o /dev/null 2>&1)

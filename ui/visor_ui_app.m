@@ -788,7 +788,13 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
 }
 @end
 
+int visor_run_manager_app(const char *lib_dir);
+
 int main(int argc, char **argv) {
+  if (argc >= 2 && strcmp(argv[1], "--manager") == 0) {
+    const char *lib_dir = (argc >= 3) ? argv[2] : "";
+    return visor_run_manager_app(lib_dir);
+  }
   const char *shm_name = NULL;
   const char *title = "Visor — ARM64";
   int width = 1280;

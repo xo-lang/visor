@@ -506,14 +506,242 @@ fn parse_share_spec(spec: Str) -> (Str, Str, Bool) {
   (dir, tag, ro)
 }
 
+fn print_usage(os: Os) uses stdio {
+  os.stdio.println("usage: visor [ui | manager | run <VM> | linux --kernel PATH ... | uefi --fw PATH ... | vm <list|create|clone|stop|delete> | probe | smp-probe | snapshot-probe | net-probe | create-disk | clone-disk | fdt]")
+  os.stdio.println("  (no arguments)          Launch the Visor VM Library UI (stores VMs in ~/Visor/)")
+  os.stdio.println("  ui [--dir DIR]          Launch the Visor VM Library UI")
+  os.stdio.println("  run <NAME|BUNDLE>       Start a saved .visorvm bundle (multiple VMs may run at once)")
+  os.stdio.println("  linux --kernel PATH     Direct ARM64 Linux kernel boot (Image, Image.gz, or zboot)")
+  os.stdio.println("  uefi --fw PATH          Boot ARM64 UEFI firmware (EDK2 / Windows 11 / Linux)")
+  os.stdio.println("  vm list|create|clone|stop|delete   Manage saved .visorvm bundles in ~/Visor/")
+}
+
+fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiConfig {
+  var name = ""
+  var fw = ""
+  var vars = ""
+  var kernel = ""
+  var initrd = ""
+  var cmdline = ""
+  var prompt_match = if is_linux { "login:" } else { "Shell>" }
+  var disk = ""
+  var disk_ro = false
+  var cdrom = ""
+  var virtio_iso = ""
+  var num_vcpus = 1
+  var ram_mb = 512
+  var timeout_ms = 0
+  var trace_mmio = false
+  var send_on_prompt = ""
+  var enable_gpu = false
+  var disable_gpu = false
+  var gui = false
+  var gpu_width = 1024
+  var gpu_height = 768
+  var screenshot_path = ""
+  var share_dir = ""
+  var share_tag = "visor"
+  var share_ro = false
+  var net_mode = "nat"
+  var net_allow: List[Str] = []
+  var net_deny: List[Str] = []
+  var idle_freeze_ms = 0
+  var balloon_auto = true
+  var balloon_target_mb = 0
+  var enable_audio = false
+  var disable_audio = false
+  var save_snapshot = ""
+  var restore_snapshot = ""
+  var control_addr = ""
+  var i = start_idx
+  while i < args.len() {
+    let a = args[i]
+    if a == "--name" && i + 1 < args.len() {
+      name = args[i + 1]
+      i = i + 2
+    } else if a == "--fw" && i + 1 < args.len() {
+      fw = args[i + 1]
+      i = i + 2
+    } else if a == "--vars" && i + 1 < args.len() {
+      vars = args[i + 1]
+      i = i + 2
+    } else if a == "--kernel" && i + 1 < args.len() {
+      kernel = args[i + 1]
+      i = i + 2
+    } else if a == "--initrd" && i + 1 < args.len() {
+      initrd = args[i + 1]
+      i = i + 2
+    } else if a == "--cmdline" && i + 1 < args.len() {
+      cmdline = args[i + 1]
+      i = i + 2
+    } else if a == "--prompt" && i + 1 < args.len() {
+      prompt_match = args[i + 1]
+      i = i + 2
+    } else if a == "--disk" && i + 1 < args.len() {
+      disk = args[i + 1]
+      i = i + 2
+    } else if a == "--disk-ro" {
+      disk_ro = true
+      i = i + 1
+    } else if a == "--cdrom" && i + 1 < args.len() {
+      cdrom = args[i + 1]
+      i = i + 2
+    } else if a == "--virtio-iso" && i + 1 < args.len() {
+      virtio_iso = args[i + 1]
+      i = i + 2
+    } else if a == "--cpus" && i + 1 < args.len() {
+      num_vcpus = parse_int_or(args[i + 1], 1)
+      i = i + 2
+    } else if a == "--ram-mb" && i + 1 < args.len() {
+      ram_mb = parse_int_or(args[i + 1], 512)
+      i = i + 2
+    } else if a == "--timeout-ms" && i + 1 < args.len() {
+      timeout_ms = parse_int_or(args[i + 1], 0)
+      i = i + 2
+    } else if a == "--send" && i + 1 < args.len() {
+      send_on_prompt = args[i + 1]
+      i = i + 2
+    } else if a == "--gpu" {
+      enable_gpu = true
+      disable_gpu = false
+      i = i + 1
+    } else if a == "--no-gpu" {
+      enable_gpu = false
+      disable_gpu = true
+      i = i + 1
+    } else if a == "--gui" {
+      gui = true
+      enable_gpu = true
+      i = i + 1
+    } else if a == "--width" && i + 1 < args.len() {
+      gpu_width = parse_int_or(args[i + 1], 1024)
+      i = i + 2
+    } else if a == "--height" && i + 1 < args.len() {
+      gpu_height = parse_int_or(args[i + 1], 768)
+      i = i + 2
+    } else if a == "--screenshot" && i + 1 < args.len() {
+      screenshot_path = args[i + 1]
+      enable_gpu = true
+      i = i + 2
+    } else if a == "--share" && i + 1 < args.len() {
+      let (sd, st, sr) = parse_share_spec(args[i + 1])
+      share_dir = sd
+      share_tag = st
+      share_ro = sr
+      i = i + 2
+    } else if a == "--net" && i + 1 < args.len() {
+      net_mode = args[i + 1]
+      i = i + 2
+    } else if a == "--net-allow" && i + 1 < args.len() {
+      for p in args[i + 1].split(",") {
+        let trimmed = p.trim()
+        if trimmed != "" { net_allow.push(trimmed) }
+      }
+      i = i + 2
+    } else if a == "--net-deny" && i + 1 < args.len() {
+      for p in args[i + 1].split(",") {
+        let trimmed = p.trim()
+        if trimmed != "" { net_deny.push(trimmed) }
+      }
+      i = i + 2
+    } else if a == "--idle-freeze-ms" && i + 1 < args.len() {
+      idle_freeze_ms = parse_int_or(args[i + 1], 0)
+      i = i + 2
+    } else if a == "--no-balloon-auto" {
+      balloon_auto = false
+      i = i + 1
+    } else if a == "--balloon-target-mb" && i + 1 < args.len() {
+      balloon_target_mb = parse_int_or(args[i + 1], 0)
+      i = i + 2
+    } else if a == "--audio" {
+      enable_audio = true
+      disable_audio = false
+      i = i + 1
+    } else if a == "--no-audio" {
+      enable_audio = false
+      disable_audio = true
+      i = i + 1
+    } else if a == "--save-snapshot" && i + 1 < args.len() {
+      save_snapshot = args[i + 1]
+      i = i + 2
+    } else if a == "--restore-snapshot" && i + 1 < args.len() {
+      restore_snapshot = args[i + 1]
+      i = i + 2
+    } else if a == "--control-addr" && i + 1 < args.len() {
+      control_addr = args[i + 1]
+      i = i + 2
+    } else if a == "--trace-mmio" {
+      trace_mmio = true
+      i = i + 1
+    } else {
+      i = i + 1
+    }
+  }
+  vmm.UefiConfig{
+    vm_name: name,
+    fw_path: fw,
+    vars_path: vars,
+    kernel_path: kernel,
+    initrd_path: initrd,
+    cmdline: cmdline,
+    prompt_match: prompt_match,
+    disk_path: disk,
+    disk_ro: disk_ro,
+    cdrom_path: cdrom,
+    virtio_iso_path: virtio_iso,
+    num_vcpus: num_vcpus,
+    ram_mb: ram_mb,
+    timeout_ms: timeout_ms,
+    trace_mmio: trace_mmio,
+    send_on_prompt: send_on_prompt,
+    enable_gpu: enable_gpu,
+    disable_gpu: disable_gpu,
+    gui: gui,
+    gpu_width: gpu_width,
+    gpu_height: gpu_height,
+    screenshot_path: screenshot_path,
+    share_dir: share_dir,
+    share_tag: share_tag,
+    share_ro: share_ro,
+    net_mode: net_mode,
+    net_allow: net_allow,
+    net_deny: net_deny,
+    idle_freeze_ms: idle_freeze_ms,
+    balloon_auto: balloon_auto,
+    balloon_target_mb: balloon_target_mb,
+    enable_audio: enable_audio || (gui && !disable_audio),
+    save_snapshot_dir: save_snapshot,
+    restore_snapshot_dir: restore_snapshot,
+    control_addr: control_addr,
+  }
+}
+
 fn main(os: Os) ! {
   let args = os.env.args()
   if args.len() == 0 {
-    os.stdio.println("usage: visor <probe | fdt | uefi --fw PATH [--vars PATH] [--ram-mb 512] [--timeout-ms 0] [--trace-mmio]>")
+    vmm.run_manager_ui(os, "")?
     return Ok(())
   }
 
   match args[0] {
+    "ui" | "manager" => {
+      var dir = ""
+      var i = 1
+      while i < args.len() {
+        if args[i] == "--dir" && i + 1 < args.len() {
+          dir = args[i + 1]
+          i = i + 2
+        } else {
+          i = i + 1
+        }
+      }
+      vmm.run_manager_ui(os, dir)?
+      return Ok(())
+    }
+    "help" | "-h" | "--help" => {
+      print_usage(os)
+      return Ok(())
+    }
     "probe" => {
       run_probe(os)?
       return Ok(())
@@ -561,188 +789,207 @@ fn main(os: Os) ! {
       os.stdio.write(dtb)?
       return Ok(())
     }
-    "uefi" => {
-      var fw = ""
-      var vars = ""
-      var disk = ""
-      var disk_ro = false
-      var cdrom = ""
-      var virtio_iso = ""
-      var num_vcpus = 1
-      var ram_mb = 512
-      var timeout_ms = 0
-      var trace_mmio = false
-      var send_on_prompt = ""
-      var enable_gpu = false
-      var disable_gpu = false
-      var gui = false
-      var gpu_width = 1024
-      var gpu_height = 768
-      var screenshot_path = ""
-      var share_dir = ""
-      var share_tag = "visor"
-      var share_ro = false
-      var net_mode = "nat"
-      var net_allow: List[Str] = []
-      var net_deny: List[Str] = []
-      var idle_freeze_ms = 0
-      var balloon_auto = true
-      var balloon_target_mb = 0
-      var enable_audio = false
-      var disable_audio = false
-      var save_snapshot = ""
-      var restore_snapshot = ""
-      var control_addr = ""
-      var i = 1
+    "run" => {
+      if args.len() < 2 {
+        os.stdio.eprintln("usage: visor run <NAME|BUNDLE.visorvm> [--dir DIR] [--gui|--headless] [--cdrom PATH] [--timeout-ms N] [--control-addr ADDR]")
+        os.proc.exit(2)
+      }
+      let target = args[1]
+      var lib_dir = vmm.default_library_dir(os)
+      var ov_gui = -1
+      var ov_cdrom = ""
+      var ov_timeout = 0
+      var ov_ctl = ""
+      var ov_send = ""
+      var ov_prompt = ""
+      var i = 2
       while i < args.len() {
         let a = args[i]
-        if a == "--fw" && i + 1 < args.len() {
-          fw = args[i + 1]
-          i = i + 2
-        } else if a == "--vars" && i + 1 < args.len() {
-          vars = args[i + 1]
-          i = i + 2
-        } else if a == "--disk" && i + 1 < args.len() {
-          disk = args[i + 1]
-          i = i + 2
-        } else if a == "--disk-ro" {
-          disk_ro = true
-          i = i + 1
-        } else if a == "--cdrom" && i + 1 < args.len() {
-          cdrom = args[i + 1]
-          i = i + 2
-        } else if a == "--virtio-iso" && i + 1 < args.len() {
-          virtio_iso = args[i + 1]
-          i = i + 2
-        } else if a == "--cpus" && i + 1 < args.len() {
-          num_vcpus = parse_int_or(args[i + 1], 1)
-          i = i + 2
-        } else if a == "--ram-mb" && i + 1 < args.len() {
-          ram_mb = parse_int_or(args[i + 1], 512)
-          i = i + 2
-        } else if a == "--timeout-ms" && i + 1 < args.len() {
-          timeout_ms = parse_int_or(args[i + 1], 0)
-          i = i + 2
-        } else if a == "--send" && i + 1 < args.len() {
-          send_on_prompt = args[i + 1]
-          i = i + 2
-        } else if a == "--gpu" {
-          enable_gpu = true
-          disable_gpu = false
-          i = i + 1
-        } else if a == "--no-gpu" {
-          enable_gpu = false
-          disable_gpu = true
-          i = i + 1
+        if a == "--dir" && i + 1 < args.len() {
+          lib_dir = args[i + 1]; i = i + 2
         } else if a == "--gui" {
-          gui = true
-          enable_gpu = true
-          i = i + 1
-        } else if a == "--width" && i + 1 < args.len() {
-          gpu_width = parse_int_or(args[i + 1], 1024)
-          i = i + 2
-        } else if a == "--height" && i + 1 < args.len() {
-          gpu_height = parse_int_or(args[i + 1], 768)
-          i = i + 2
-        } else if a == "--screenshot" && i + 1 < args.len() {
-          screenshot_path = args[i + 1]
-          enable_gpu = true
-          i = i + 2
-        } else if a == "--share" && i + 1 < args.len() {
-          let (sd, st, sr) = parse_share_spec(args[i + 1])
-          share_dir = sd
-          share_tag = st
-          share_ro = sr
-          i = i + 2
-        } else if a == "--net" && i + 1 < args.len() {
-          net_mode = args[i + 1]
-          i = i + 2
-        } else if a == "--net-allow" && i + 1 < args.len() {
-          for p in args[i + 1].split(",") {
-            let trimmed = p.trim()
-            if trimmed != "" { net_allow.push(trimmed) }
-          }
-          i = i + 2
-        } else if a == "--net-deny" && i + 1 < args.len() {
-          for p in args[i + 1].split(",") {
-            let trimmed = p.trim()
-            if trimmed != "" { net_deny.push(trimmed) }
-          }
-          i = i + 2
-        } else if a == "--idle-freeze-ms" && i + 1 < args.len() {
-          idle_freeze_ms = parse_int_or(args[i + 1], 0)
-          i = i + 2
-        } else if a == "--no-balloon-auto" {
-          balloon_auto = false
-          i = i + 1
-        } else if a == "--balloon-target-mb" && i + 1 < args.len() {
-          balloon_target_mb = parse_int_or(args[i + 1], 0)
-          i = i + 2
-        } else if a == "--audio" {
-          enable_audio = true
-          disable_audio = false
-          i = i + 1
-        } else if a == "--no-audio" {
-          enable_audio = false
-          disable_audio = true
-          i = i + 1
-        } else if a == "--save-snapshot" && i + 1 < args.len() {
-          save_snapshot = args[i + 1]
-          i = i + 2
-        } else if a == "--restore-snapshot" && i + 1 < args.len() {
-          restore_snapshot = args[i + 1]
-          i = i + 2
+          ov_gui = 1; i = i + 1
+        } else if a == "--headless" {
+          ov_gui = 0; i = i + 1
+        } else if a == "--cdrom" && i + 1 < args.len() {
+          ov_cdrom = args[i + 1]; i = i + 2
+        } else if a == "--timeout-ms" && i + 1 < args.len() {
+          ov_timeout = parse_int_or(args[i + 1], 0); i = i + 2
         } else if a == "--control-addr" && i + 1 < args.len() {
-          control_addr = args[i + 1]
-          i = i + 2
-        } else if a == "--trace-mmio" {
-          trace_mmio = true
-          i = i + 1
+          ov_ctl = args[i + 1]; i = i + 2
+        } else if a == "--send" && i + 1 < args.len() {
+          ov_send = args[i + 1]; i = i + 2
+        } else if a == "--prompt" && i + 1 < args.len() {
+          ov_prompt = args[i + 1]; i = i + 2
         } else {
           i = i + 1
         }
       }
-      if fw == "" {
-        os.stdio.eprintln("error: --fw PATH is required")
+      let (bdir, cfg) = vmm.load_vm_bundle(os.fs, lib_dir, target)?
+      vmm.run_vm_bundle(os, bdir, cfg, ov_gui, ov_cdrom, ov_timeout, ov_ctl, ov_send, ov_prompt)?
+      return Ok(())
+    }
+    "vm" => {
+      if args.len() < 2 {
+        os.stdio.eprintln("usage: visor vm <list | create --name NAME ... | clone SRC NEW_NAME | stop TARGET | delete TARGET>")
         os.proc.exit(2)
       }
-      let cfg = vmm.UefiConfig{
-        fw_path: fw,
-        vars_path: vars,
-        disk_path: disk,
-        disk_ro: disk_ro,
-        cdrom_path: cdrom,
-        virtio_iso_path: virtio_iso,
-        num_vcpus: num_vcpus,
-        ram_mb: ram_mb,
-        timeout_ms: timeout_ms,
-        trace_mmio: trace_mmio,
-        send_on_prompt: send_on_prompt,
-        enable_gpu: enable_gpu,
-        disable_gpu: disable_gpu,
-        gui: gui,
-        gpu_width: gpu_width,
-        gpu_height: gpu_height,
-        screenshot_path: screenshot_path,
-        share_dir: share_dir,
-        share_tag: share_tag,
-        share_ro: share_ro,
-        net_mode: net_mode,
-        net_allow: net_allow,
-        net_deny: net_deny,
-        idle_freeze_ms: idle_freeze_ms,
-        balloon_auto: balloon_auto,
-        balloon_target_mb: balloon_target_mb,
-        enable_audio: enable_audio || (gui && !disable_audio),
-        save_snapshot_dir: save_snapshot,
-        restore_snapshot_dir: restore_snapshot,
-        control_addr: control_addr,
+      var lib_dir = vmm.default_library_dir(os)
+      for j in 2..args.len() {
+        if args[j] == "--dir" && j + 1 < args.len() {
+          lib_dir = args[j + 1]
+        }
+      }
+      match args[1] {
+        "list" => {
+          let vms = vmm.list_vm_bundles(os.fs, lib_dir)
+          if vms.len() == 0 {
+            os.stdio.println("no VMs found in ${lib_dir}")
+          } else {
+            for v in vms {
+              let st = if v.running { "running (pid=${v.pid})" } else { "stopped" }
+              os.stdio.println("${v.config.name}\t${st}\t${v.config.boot_mode}\t${v.config.cpus} vCPU\t${v.config.ram_mb} MiB\t${v.bundle_dir}")
+            }
+          }
+          return Ok(())
+        }
+        "create" => {
+          var name = ""
+          var preset = "linux-uefi"
+          var disk_gb = 0
+          var headless = false
+          var j = 2
+          while j < args.len() {
+            if args[j] == "--name" && j + 1 < args.len() {
+              name = args[j + 1]; j = j + 2
+            } else if args[j] == "--preset" && j + 1 < args.len() {
+              preset = args[j + 1]; j = j + 2
+            } else if args[j] == "--disk-gb" && j + 1 < args.len() {
+              disk_gb = parse_int_or(args[j + 1], 0); j = j + 2
+            } else if args[j] == "--headless" {
+              headless = true; j = j + 1
+            } else {
+              j = j + 1
+            }
+          }
+          if name == "" && args.len() > 2 && !args[2].starts_with("-") {
+            name = args[2]
+          }
+          if name == "" {
+            os.stdio.eprintln("error: VM name is required (pass NAME or --name NAME)")
+            os.proc.exit(2)
+          }
+          let defs = vmm.detect_host_defaults(os, lib_dir)
+          var cfg = vmm.vm_preset_config(preset, name, defs)
+          let parsed = parse_vm_flags(args, 2, preset == "linux-direct")
+          if parsed.fw_path != "" { cfg.fw_path = parsed.fw_path; cfg.boot_mode = "uefi" }
+          if parsed.vars_path != "" { cfg.vars_path = parsed.vars_path }
+          if parsed.kernel_path != "" { cfg.kernel_path = parsed.kernel_path; cfg.boot_mode = "linux" }
+          if parsed.initrd_path != "" { cfg.initrd_path = parsed.initrd_path }
+          if parsed.cmdline != "" { cfg.cmdline = parsed.cmdline }
+          if parsed.disk_path != "" { cfg.disk_path = parsed.disk_path }
+          if parsed.disk_ro { cfg.disk_ro = true }
+          if parsed.cdrom_path != "" { cfg.cdrom_path = parsed.cdrom_path }
+          if parsed.virtio_iso_path != "" { cfg.virtio_iso_path = parsed.virtio_iso_path }
+          if parsed.share_dir != "" {
+            cfg.share_dir = parsed.share_dir
+            cfg.share_tag = parsed.share_tag
+            cfg.share_ro = parsed.share_ro
+          }
+          if parsed.net_allow.len() > 0 { cfg.net_allow = parsed.net_allow }
+          if parsed.net_deny.len() > 0 { cfg.net_deny = parsed.net_deny }
+          if parsed.idle_freeze_ms > 0 { cfg.idle_freeze_ms = parsed.idle_freeze_ms }
+          if !parsed.balloon_auto { cfg.balloon_auto = false }
+          if parsed.balloon_target_mb > 0 { cfg.balloon_target_mb = parsed.balloon_target_mb }
+          if parsed.trace_mmio { cfg.trace_mmio = true }
+          for k in 2..args.len() {
+            if args[k] == "--cpus" && k + 1 < args.len() { cfg.cpus = parse_int_or(args[k + 1], cfg.cpus) }
+            if args[k] == "--ram-mb" && k + 1 < args.len() { cfg.ram_mb = parse_int_or(args[k + 1], cfg.ram_mb) }
+            if args[k] == "--width" && k + 1 < args.len() { cfg.width = parse_int_or(args[k + 1], cfg.width) }
+            if args[k] == "--height" && k + 1 < args.len() { cfg.height = parse_int_or(args[k + 1], cfg.height) }
+            if args[k] == "--net" && k + 1 < args.len() { cfg.net_mode = args[k + 1] }
+            if args[k] == "--no-gpu" { cfg.gui = false; cfg.enable_gpu = false }
+            if args[k] == "--no-audio" { cfg.audio = false }
+            if args[k] == "--audio" { cfg.audio = true }
+          }
+          if headless { cfg.gui = false }
+          let bdir = vmm.bundle_dir_for_name(lib_dir, name)
+          vmm.save_vm_bundle(os.fs, bdir, cfg)?
+          if cfg.boot_mode != "linux" {
+            vmm.ensure_bundle_vars_template(os.fs, bdir, cfg.vars_path, defs.uefi_vars)
+          }
+          if disk_gb > 0 {
+            let dname = if cfg.disk_path != "" { cfg.disk_path } else { "disk.img" }
+            let _ = vmm.create_bundle_sparse_disk(bdir, dname, disk_gb)?
+          }
+          os.stdio.println("created VM '${cfg.name}' at ${bdir}")
+          return Ok(())
+        }
+        "clone" => {
+          if args.len() < 4 {
+            os.stdio.eprintln("usage: visor vm clone <SRC> <NEW_NAME> [--dir DIR]")
+            os.proc.exit(2)
+          }
+          let dst = vmm.clone_vm_bundle(os.fs, args[2], args[3], lib_dir)?
+          os.stdio.println("cloned VM -> ${dst}")
+          return Ok(())
+        }
+        "stop" => {
+          if args.len() < 3 {
+            os.stdio.eprintln("usage: visor vm stop <NAME|BUNDLE> [--dir DIR]")
+            os.proc.exit(2)
+          }
+          let (bdir, cfg) = vmm.load_vm_bundle(os.fs, lib_dir, args[2])?
+          let (running, pid, ctl) = vmm.probe_bundle_running(os.fs, bdir)
+          if !running {
+            os.stdio.println("VM '${cfg.name}' is not running")
+            return Ok(())
+          }
+          if ctl != "" {
+            let _ = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}")?
+            os.stdio.println("sent shutdown to '${cfg.name}' (pid ${pid})")
+          } else if pid > 0 {
+            os.proc.kill(pid, "TERM")?
+            os.stdio.println("sent SIGTERM to '${cfg.name}' (pid ${pid})")
+          }
+          return Ok(())
+        }
+        "delete" => {
+          if args.len() < 3 {
+            os.stdio.eprintln("usage: visor vm delete <NAME|BUNDLE> [--dir DIR]")
+            os.proc.exit(2)
+          }
+          let (bdir, cfg) = vmm.load_vm_bundle(os.fs, lib_dir, args[2])?
+          vmm.delete_vm_bundle(os.fs, bdir)?
+          os.stdio.println("deleted VM '${cfg.name}' (${bdir})")
+          return Ok(())
+        }
+        _ => {
+          os.stdio.eprintln("unknown vm subcommand: ${args[1]}")
+          os.proc.exit(2)
+        }
+      }
+    }
+    "linux" => {
+      let cfg = parse_vm_flags(args, 1, true)
+      if cfg.kernel_path == "" {
+        os.stdio.eprintln("error: --kernel PATH is required")
+        os.proc.exit(2)
+      }
+      vmm.boot_vm(os, cfg)?
+      return Ok(())
+    }
+    "uefi" => {
+      let cfg = parse_vm_flags(args, 1, false)
+      if cfg.fw_path == "" {
+        os.stdio.eprintln("error: --fw PATH is required")
+        os.proc.exit(2)
       }
       vmm.boot_uefi(os, cfg)?
       return Ok(())
     }
     _ => {
-      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | clone-disk SRC DST | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--balloon-target-mb N] [--audio|--no-audio] [--save-snapshot DIR] [--restore-snapshot DIR] [--control-addr 127.0.0.1:PORT] [--gpu|--no-gpu] [--gui] [--screenshot PATH]>")
+      print_usage(os)
       return Ok(())
     }
   }

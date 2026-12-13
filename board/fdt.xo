@@ -174,8 +174,18 @@ pub fn default_board_config(ram_mb: Int) -> BoardConfig {
   }
 }
 
-// Builds the ARM64 virt FDT expected by EDK2 ArmVirtQemu.
+pub struct LinuxBootFdt {
+  pub bootargs: Str = ""
+  pub initrd_start: UInt64 = 0
+  pub initrd_end: UInt64 = 0
+}
+
+// Builds the ARM64 virt FDT expected by EDK2 ArmVirtQemu and direct Linux kernel boot.
 pub fn build_virt_fdt(cfg: BoardConfig) -> Bytes {
+  build_virt_fdt_linux(cfg, LinuxBootFdt{})
+}
+
+pub fn build_virt_fdt_linux(cfg: BoardConfig, boot: LinuxBootFdt) -> Bytes {
   let phandle_gic: UInt32 = 1
   let phandle_clk: UInt32 = 2
 
@@ -189,6 +199,13 @@ pub fn build_virt_fdt(cfg: BoardConfig) -> Bytes {
   // /chosen
   f.begin_node("chosen")
   f.prop_str("stdout-path", "/pl011@9000000")
+  if boot.bootargs != "" {
+    f.prop_str("bootargs", boot.bootargs)
+  }
+  if boot.initrd_end > boot.initrd_start {
+    f.prop_u64_list("linux,initrd-start", [boot.initrd_start])
+    f.prop_u64_list("linux,initrd-end", [boot.initrd_end])
+  }
   f.end_node()
 
   // /memory@40000000

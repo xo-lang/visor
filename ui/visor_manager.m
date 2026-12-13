@@ -1,0 +1,1256 @@
+// Native macOS AppKit VM Library & Creator/Editor window for Visor.
+// Launched via `bin/visor-ui --manager <library_dir>` by `vmm/manager.xo`.
+// Speaks newline-delimited JSON over stdin (ManagerResp) and stdout (ManagerReq).
+
+#import <Cocoa/Cocoa.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static NSString *json_str(NSDictionary *d, NSString *key, NSString *fallback) {
+  id v = d[key];
+  if ([v isKindOfClass:[NSString class]]) return (NSString *)v;
+  return fallback;
+}
+
+static NSInteger json_int(NSDictionary *d, NSString *key, NSInteger fallback) {
+  id v = d[key];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v integerValue];
+  if ([v isKindOfClass:[NSString class]]) return [(NSString *)v integerValue];
+  return fallback;
+}
+
+static BOOL json_bool(NSDictionary *d, NSString *key, BOOL fallback) {
+  id v = d[key];
+  if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v boolValue];
+  return fallback;
+}
+
+static NSArray<NSString *> *json_str_list(NSDictionary *d, NSString *key) {
+  id v = d[key];
+  if (![v isKindOfClass:[NSArray class]]) return @[];
+  NSMutableArray<NSString *> *out = [NSMutableArray array];
+  for (id item in (NSArray *)v) {
+    if ([item isKindOfClass:[NSString class]]) {
+      [out addObject:(NSString *)item];
+    }
+  }
+  return out;
+}
+
+static NSArray<NSString *> *split_csv(NSString *raw) {
+  NSMutableArray<NSString *> *out = [NSMutableArray array];
+  for (NSString *part in [raw componentsSeparatedByString:@","]) {
+    NSString *trimmed = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > 0) [out addObject:trimmed];
+  }
+  return out;
+}
+
+static NSTextField *make_label(NSString *text, NSRect frame, BOOL bold, NSColor *color) {
+  NSTextField *lbl = [[NSTextField alloc] initWithFrame:frame];
+  lbl.stringValue = text;
+  lbl.bezeled = NO;
+  lbl.drawsBackground = NO;
+  lbl.editable = NO;
+  lbl.selectable = NO;
+  lbl.font = bold ? [NSFont boldSystemFontOfSize:13] : [NSFont systemFontOfSize:12];
+  if (color) lbl.textColor = color;
+  lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+  return lbl;
+}
+
+static NSTextField *make_field(NSRect frame, NSString *placeholder) {
+  NSTextField *tf = [[NSTextField alloc] initWithFrame:frame];
+  tf.placeholderString = placeholder;
+  tf.font = [NSFont systemFontOfSize:12];
+  tf.bezelStyle = NSTextFieldSquareBezel;
+  tf.usesSingleLineMode = YES;
+  tf.cell.scrollable = YES;
+  tf.cell.wraps = NO;
+  return tf;
+}
+
+static NSButton *make_button(NSString *title, NSRect frame, id target, SEL action) {
+  NSButton *btn = [[NSButton alloc] initWithFrame:frame];
+  btn.title = title;
+  btn.bezelStyle = NSBezelStyleRounded;
+  btn.font = [NSFont systemFontOfSize:12];
+  btn.target = target;
+  btn.action = action;
+  return btn;
+}
+
+static NSButton *make_checkbox(NSString *title, NSRect frame) {
+  NSButton *cb = [[NSButton alloc] initWithFrame:frame];
+  cb.buttonType = NSButtonTypeSwitch;
+  cb.title = title;
+  cb.font = [NSFont systemFontOfSize:12];
+  return cb;
+}
+
+@interface FlippedView : NSView
+@end
+@implementation FlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface VisorManagerAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
+@property (nonatomic, strong) NSString *libDir;
+@property (nonatomic, strong) NSDictionary *hostDefaults;
+@property (nonatomic, strong) NSArray<NSDictionary *> *vms;
+@property (nonatomic, strong) NSString *selectedBundleDir;
+@property (nonatomic, strong) NSString *pendingSelectName;
+@property (nonatomic, assign) BOOL isCreatingNew;
+@property (nonatomic, assign) BOOL hasLoadedInitialState;
+@property (nonatomic, assign) BOOL suppressSelectionReload;
+
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) NSTextField *libSubtitleLabel;
+@property (nonatomic, strong) NSTableView *tableView;
+@property (nonatomic, strong) NSTabView *tabView;
+@property (nonatomic, strong) NSTextField *statusLabel;
+
+// Header/Footer buttons
+@property (nonatomic, strong) NSButton *startStopTopBtn;
+@property (nonatomic, strong) NSButton *startStopBottomBtn;
+@property (nonatomic, strong) NSButton *cloneBtn;
+@property (nonatomic, strong) NSButton *revealBtn;
+@property (nonatomic, strong) NSButton *deleteBtn;
+@property (nonatomic, strong) NSButton *saveBtn;
+
+// General tab fields
+@property (nonatomic, strong) NSTextField *nameField;
+@property (nonatomic, strong) NSPopUpButton *presetPopup;
+@property (nonatomic, strong) NSPopUpButton *bootModePopup;
+@property (nonatomic, strong) NSTextField *cpusField;
+@property (nonatomic, strong) NSStepper *cpusStepper;
+@property (nonatomic, strong) NSTextField *ramField;
+@property (nonatomic, strong) NSTextField *widthField;
+@property (nonatomic, strong) NSTextField *heightField;
+@property (nonatomic, strong) NSButton *guiCheck;
+@property (nonatomic, strong) NSButton *gpuCheck;
+@property (nonatomic, strong) NSButton *audioCheck;
+
+// Boot & Storage tab fields
+@property (nonatomic, strong) NSTextField *fwField;
+@property (nonatomic, strong) NSTextField *varsField;
+@property (nonatomic, strong) NSTextField *kernelField;
+@property (nonatomic, strong) NSTextField *initrdField;
+@property (nonatomic, strong) NSTextField *cmdlineField;
+@property (nonatomic, strong) NSTextField *diskField;
+@property (nonatomic, strong) NSButton *diskRoCheck;
+@property (nonatomic, strong) NSTextField *cdromField;
+@property (nonatomic, strong) NSTextField *virtioIsoField;
+
+// Sharing & Network tab fields
+@property (nonatomic, strong) NSTextField *shareDirField;
+@property (nonatomic, strong) NSTextField *shareTagField;
+@property (nonatomic, strong) NSButton *shareRoCheck;
+@property (nonatomic, strong) NSPopUpButton *netModePopup;
+@property (nonatomic, strong) NSTextField *netAllowField;
+@property (nonatomic, strong) NSTextField *netDenyField;
+
+// Efficiency & Debug tab fields
+@property (nonatomic, strong) NSTextField *idleFreezeField;
+@property (nonatomic, strong) NSButton *balloonAutoCheck;
+@property (nonatomic, strong) NSTextField *balloonTargetField;
+@property (nonatomic, strong) NSButton *traceMmioCheck;
+@property (nonatomic, strong) NSTextField *bundlePathField;
+@end
+
+@implementation VisorManagerAppDelegate
+
+- (instancetype)initWithLibDir:(NSString *)dir {
+  self = [super init];
+  if (self) {
+    _libDir = dir ?: @"";
+    _vms = @[];
+    _hostDefaults = @{};
+    _selectedBundleDir = @"";
+    _pendingSelectName = @"";
+  }
+  return self;
+}
+
+- (void)sendRequest:(NSDictionary *)req {
+  NSError *err = nil;
+  NSData *data = [NSJSONSerialization dataWithJSONObject:req options:0 error:&err];
+  if (!data || err) return;
+  fwrite(data.bytes, 1, data.length, stdout);
+  fputc('\n', stdout);
+  fflush(stdout);
+}
+
+- (void)setStatus:(NSString *)msg isError:(BOOL)isErr {
+  if (!msg || msg.length == 0) return;
+  self.statusLabel.stringValue = msg;
+  if (isErr) {
+    self.statusLabel.textColor = [NSColor systemRedColor];
+  } else {
+    self.statusLabel.textColor = [NSColor secondaryLabelColor];
+  }
+}
+
+- (void)buildMainMenu {
+  NSMenu *menubar = [[NSMenu alloc] init];
+
+  // App Menu
+  NSMenuItem *appItem = [[NSMenuItem alloc] init];
+  [menubar addItem:appItem];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Visor"];
+  [appMenu addItemWithTitle:@"About Visor" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+  [appMenu addItem:[NSMenuItem separatorItem]];
+  [appMenu addItemWithTitle:@"Quit Visor" action:@selector(terminate:) keyEquivalent:@"q"];
+  appItem.submenu = appMenu;
+
+  // File Menu
+  NSMenuItem *fileItem = [[NSMenuItem alloc] init];
+  [menubar addItem:fileItem];
+  NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+  [fileMenu addItemWithTitle:@"New Windows 11 VM" action:@selector(newWindows11VM:) keyEquivalent:@"n"];
+  [fileMenu addItemWithTitle:@"New Linux (UEFI) VM" action:@selector(newLinuxUefiVM:) keyEquivalent:@""];
+  [fileMenu addItemWithTitle:@"New Linux (Direct Kernel) VM" action:@selector(newLinuxDirectVM:) keyEquivalent:@""];
+  [fileMenu addItem:[NSMenuItem separatorItem]];
+  [fileMenu addItemWithTitle:@"Save VM" action:@selector(saveVM:) keyEquivalent:@"s"];
+  [fileMenu addItemWithTitle:@"Start / Stop VM" action:@selector(toggleStartStop:) keyEquivalent:@"r"];
+  [fileMenu addItemWithTitle:@"Clone VM…" action:@selector(cloneVM:) keyEquivalent:@"d"];
+  [fileMenu addItemWithTitle:@"Show in Finder" action:@selector(revealVM:) keyEquivalent:@""];
+  [fileMenu addItem:[NSMenuItem separatorItem]];
+  [fileMenu addItemWithTitle:@"Refresh Library" action:@selector(refreshLibrary:) keyEquivalent:@"l"];
+  [fileMenu addItemWithTitle:@"Delete VM…" action:@selector(deleteVM:) keyEquivalent:@""];
+  fileItem.submenu = fileMenu;
+
+  // Edit Menu (enables Cut/Copy/Paste/Select All in text fields)
+  NSMenuItem *editItem = [[NSMenuItem alloc] init];
+  [menubar addItem:editItem];
+  NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+  [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+  [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+  [editMenu addItem:[NSMenuItem separatorItem]];
+  [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+  [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+  [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+  [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+  editItem.submenu = editMenu;
+
+  [NSApp setMainMenu:menubar];
+}
+
+- (NSView *)buildGeneralTab {
+  FlippedView *v = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, 680, 500)];
+  CGFloat y = 16;
+  CGFloat lx = 16, lw = 140, fx = 164, fw = 470, rh = 32;
+
+  [v addSubview:make_label(@"VM Name:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.nameField = make_field(NSMakeRect(fx, y, fw, 24), @"e.g. Windows 11, Ubuntu ARM64, Alpine Dev");
+  [v addSubview:self.nameField];
+  y += rh;
+
+  [v addSubview:make_label(@"OS Preset:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 220, 26) pullsDown:NO];
+  [self.presetPopup addItemsWithTitles:@[@"Windows 11 ARM64", @"Linux (UEFI)", @"Linux (Direct Kernel)"]];
+  [v addSubview:self.presetPopup];
+  NSButton *applyPresetBtn = make_button(@"Apply Preset Defaults", NSMakeRect(fx + 230, y, 165, 26), self, @selector(applyPresetDefaults:));
+  [v addSubview:applyPresetBtn];
+  y += rh;
+
+  [v addSubview:make_label(@"Boot Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.bootModePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 220, 26) pullsDown:NO];
+  [self.bootModePopup addItemsWithTitles:@[@"UEFI Firmware (uefi)", @"Direct Linux Kernel (linux)"]];
+  self.bootModePopup.target = self;
+  self.bootModePopup.action = @selector(bootModeChanged:);
+  [v addSubview:self.bootModePopup];
+  y += rh + 8;
+
+  [v addSubview:make_label(@"vCPUs:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.cpusField = make_field(NSMakeRect(fx, y, 70, 24), @"4");
+  [v addSubview:self.cpusField];
+  self.cpusStepper = [[NSStepper alloc] initWithFrame:NSMakeRect(fx + 74, y, 19, 24)];
+  self.cpusStepper.minValue = 1;
+  self.cpusStepper.maxValue = 16;
+  self.cpusStepper.increment = 1;
+  self.cpusStepper.integerValue = 4;
+  self.cpusStepper.target = self;
+  self.cpusStepper.action = @selector(cpusStepperChanged:);
+  [v addSubview:self.cpusStepper];
+  y += rh;
+
+  [v addSubview:make_label(@"Memory (MiB):", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.ramField = make_field(NSMakeRect(fx, y, 100, 24), @"4096");
+  [v addSubview:self.ramField];
+  NSArray<NSNumber *> *ramPresets = @[@1024, @2048, @4096, @8192];
+  CGFloat rx = fx + 112;
+  for (NSNumber *mb in ramPresets) {
+    NSButton *b = make_button([NSString stringWithFormat:@"%@ GiB", @(mb.integerValue / 1024)], NSMakeRect(rx, y - 1, 64, 26), self, @selector(quickRam:));
+    b.tag = mb.integerValue;
+    [v addSubview:b];
+    rx += 70;
+  }
+  y += rh + 8;
+
+  [v addSubview:make_label(@"Display Size:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.widthField = make_field(NSMakeRect(fx, y, 74, 24), @"1280");
+  [v addSubview:self.widthField];
+  [v addSubview:make_label(@"×", NSMakeRect(fx + 80, y + 3, 16, 20), NO, nil)];
+  self.heightField = make_field(NSMakeRect(fx + 96, y, 74, 24), @"800");
+  [v addSubview:self.heightField];
+  NSButton *r1 = make_button(@"1280×800", NSMakeRect(fx + 180, y - 1, 84, 26), self, @selector(quickRes:));
+  r1.tag = (1280 << 16) | 800;
+  [v addSubview:r1];
+  NSButton *r2 = make_button(@"1440×900", NSMakeRect(fx + 270, y - 1, 84, 26), self, @selector(quickRes:));
+  r2.tag = (1440 << 16) | 900;
+  [v addSubview:r2];
+  NSButton *r3 = make_button(@"1920×1080", NSMakeRect(fx + 360, y - 1, 90, 26), self, @selector(quickRes:));
+  r3.tag = (1920 << 16) | 1080;
+  [v addSubview:r3];
+  y += rh + 10;
+
+  self.guiCheck = make_checkbox(@"Open native macOS GUI window (--gui)", NSMakeRect(fx, y, 360, 22));
+  [v addSubview:self.guiCheck];
+  y += 28;
+  self.gpuCheck = make_checkbox(@"Enable VirtIO-GPU 2D display (--gpu)", NSMakeRect(fx, y, 360, 22));
+  [v addSubview:self.gpuCheck];
+  y += 28;
+  self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, y, 360, 22));
+  [v addSubview:self.audioCheck];
+
+  return v;
+}
+
+- (NSView *)buildBootStorageTab {
+  FlippedView *v = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, 680, 500)];
+  CGFloat y = 14;
+  CGFloat lx = 16, lw = 132, fx = 156, fw = 392, bx = 556, bw = 82, rh = 32;
+
+  [v addSubview:make_label(@"UEFI Boot", NSMakeRect(lx, y, 200, 18), YES, [NSColor secondaryLabelColor])];
+  y += 22;
+
+  [v addSubview:make_label(@"UEFI Firmware:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.fwField = make_field(NSMakeRect(fx, y, fw, 24), @"/opt/homebrew/share/qemu/edk2-aarch64-code.fd");
+  [v addSubview:self.fwField];
+  NSButton *bFw = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  bFw.tag = 1;
+  [v addSubview:bFw];
+  y += rh;
+
+  [v addSubview:make_label(@"UEFI Vars:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.varsField = make_field(NSMakeRect(fx, y, fw, 24), @"vars.fd (relative to bundle or absolute path)");
+  [v addSubview:self.varsField];
+  NSButton *bVars = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  bVars.tag = 2;
+  [v addSubview:bVars];
+  y += rh + 8;
+
+  [v addSubview:make_label(@"Direct Linux Kernel Boot (no UEFI required)", NSMakeRect(lx, y, 360, 18), YES, [NSColor secondaryLabelColor])];
+  y += 22;
+
+  [v addSubview:make_label(@"Kernel Image:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.kernelField = make_field(NSMakeRect(fx, y, fw, 24), @"ARM64 Image, Image.gz, or EFI zboot (vmlinuz)");
+  [v addSubview:self.kernelField];
+  NSButton *bKernel = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  bKernel.tag = 3;
+  [v addSubview:bKernel];
+  y += rh;
+
+  [v addSubview:make_label(@"Initrd / Initramfs:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.initrdField = make_field(NSMakeRect(fx, y, fw, 24), @"Optional initramfs / initrd path");
+  [v addSubview:self.initrdField];
+  NSButton *bInitrd = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  bInitrd.tag = 4;
+  [v addSubview:bInitrd];
+  y += rh;
+
+  [v addSubview:make_label(@"Kernel Cmdline:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.cmdlineField = make_field(NSMakeRect(fx, y, fw + bw + 8, 24), @"console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000");
+  [v addSubview:self.cmdlineField];
+  y += rh + 10;
+
+  [v addSubview:make_label(@"Disks & Media", NSMakeRect(lx, y, 200, 18), YES, [NSColor secondaryLabelColor])];
+  y += 22;
+
+  [v addSubview:make_label(@"Primary Disk:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.diskField = make_field(NSMakeRect(fx, y, fw - 114, 24), @"disk.img");
+  [v addSubview:self.diskField];
+  NSButton *bCreateDisk = make_button(@"Create Sparse…", NSMakeRect(fx + fw - 108, y - 1, 108, 26), self, @selector(createSparseDisk:));
+  [v addSubview:bCreateDisk];
+  NSButton *bDisk = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  bDisk.tag = 5;
+  [v addSubview:bDisk];
+  y += 28;
+
+  self.diskRoCheck = make_checkbox(@"Mount primary disk read-only (--disk-ro)", NSMakeRect(fx, y, 320, 22));
+  [v addSubview:self.diskRoCheck];
+  y += 28;
+
+  [v addSubview:make_label(@"CD-ROM ISO:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.cdromField = make_field(NSMakeRect(fx, y, fw, 24), @"Optional installer or live ISO");
+  [v addSubview:self.cdromField];
+  NSButton *bCd = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  bCd.tag = 6;
+  [v addSubview:bCd];
+  y += rh;
+
+  [v addSubview:make_label(@"VirtIO Driver ISO:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.virtioIsoField = make_field(NSMakeRect(fx, y, fw, 24), @"Optional virtio-win ISO for Windows guests");
+  [v addSubview:self.virtioIsoField];
+  NSButton *bVio = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFile:));
+  bVio.tag = 7;
+  [v addSubview:bVio];
+
+  return v;
+}
+
+- (NSView *)buildSharingNetTab {
+  FlippedView *v = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, 680, 500)];
+  CGFloat y = 16;
+  CGFloat lx = 16, lw = 140, fx = 164, fw = 384, bx = 556, bw = 82, rh = 34;
+
+  [v addSubview:make_label(@"Host Folder Sharing (VirtIO-FS)", NSMakeRect(lx, y, 300, 18), YES, [NSColor secondaryLabelColor])];
+  y += 24;
+
+  [v addSubview:make_label(@"Shared Folder:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.shareDirField = make_field(NSMakeRect(fx, y, fw, 24), @"Optional macOS folder to share with guest");
+  [v addSubview:self.shareDirField];
+  NSButton *bShare = make_button(@"Browse…", NSMakeRect(bx, y - 1, bw, 26), self, @selector(browseFolder:));
+  [v addSubview:bShare];
+  y += rh;
+
+  [v addSubview:make_label(@"Share Mount Tag:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.shareTagField = make_field(NSMakeRect(fx, y, 160, 24), @"visor");
+  [v addSubview:self.shareTagField];
+  self.shareRoCheck = make_checkbox(@"Read-Only share (--share-ro)", NSMakeRect(fx + 178, y + 1, 220, 22));
+  [v addSubview:self.shareRoCheck];
+  y += rh + 18;
+
+  [v addSubview:make_label(@"Networking (VirtIO-Net)", NSMakeRect(lx, y, 300, 18), YES, [NSColor secondaryLabelColor])];
+  y += 24;
+
+  [v addSubview:make_label(@"Network Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.netModePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 200, 26) pullsDown:NO];
+  [self.netModePopup addItemsWithTitles:@[@"NAT (Userspace)", @"None (Airgapped)"]];
+  [v addSubview:self.netModePopup];
+  y += rh;
+
+  [v addSubview:make_label(@"Allowed Hosts:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.netAllowField = make_field(NSMakeRect(fx, y, fw + bw + 8, 24), @"Optional comma-separated allowlist (e.g. github.com, *.ubuntu.com)");
+  [v addSubview:self.netAllowField];
+  y += rh;
+
+  [v addSubview:make_label(@"Denied Hosts:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.netDenyField = make_field(NSMakeRect(fx, y, fw + bw + 8, 24), @"Optional comma-separated denylist");
+  [v addSubview:self.netDenyField];
+
+  return v;
+}
+
+- (NSView *)buildEfficiencyTab {
+  FlippedView *v = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, 680, 500)];
+  CGFloat y = 16;
+  CGFloat lx = 16, lw = 165, fx = 188, rh = 34;
+
+  [v addSubview:make_label(@"Battery & Memory Reclamation", NSMakeRect(lx, y, 300, 18), YES, [NSColor secondaryLabelColor])];
+  y += 24;
+
+  [v addSubview:make_label(@"Idle Auto-Freeze (ms):", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.idleFreezeField = make_field(NSMakeRect(fx, y, 120, 24), @"0");
+  [v addSubview:self.idleFreezeField];
+  [v addSubview:make_label(@"0 = disabled (pauses hidden/idle VM for 0% host CPU)", NSMakeRect(fx + 130, y + 4, 330, 18), NO, [NSColor secondaryLabelColor])];
+  y += rh;
+
+  self.balloonAutoCheck = make_checkbox(@"Enable automatic VirtIO-Balloon memory reclamation (--balloon-auto)", NSMakeRect(fx, y, 440, 22));
+  [v addSubview:self.balloonAutoCheck];
+  y += 30;
+
+  [v addSubview:make_label(@"Manual Balloon (MiB):", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.balloonTargetField = make_field(NSMakeRect(fx, y, 120, 24), @"0");
+  [v addSubview:self.balloonTargetField];
+  [v addSubview:make_label(@"0 = automatic", NSMakeRect(fx + 130, y + 4, 200, 18), NO, [NSColor secondaryLabelColor])];
+  y += rh + 16;
+
+  [v addSubview:make_label(@"Diagnostics & Bundle", NSMakeRect(lx, y, 300, 18), YES, [NSColor secondaryLabelColor])];
+  y += 24;
+
+  self.traceMmioCheck = make_checkbox(@"Trace MMIO exits to stdout (--trace-mmio)", NSMakeRect(fx, y, 360, 22));
+  [v addSubview:self.traceMmioCheck];
+  y += 36;
+
+  [v addSubview:make_label(@"Bundle Path:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
+  self.bundlePathField = make_field(NSMakeRect(fx, y, 450, 24), @"(Unsaved — click Save VM to create in ~/Visor)");
+  self.bundlePathField.editable = NO;
+  self.bundlePathField.drawsBackground = NO;
+  self.bundlePathField.bezeled = NO;
+  self.bundlePathField.selectable = YES;
+  self.bundlePathField.textColor = [NSColor secondaryLabelColor];
+  [v addSubview:self.bundlePathField];
+
+  return v;
+}
+
+- (void)buildWindow {
+  NSRect frame = NSMakeRect(0, 0, 980, 660);
+  NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                            NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+  self.window = [[NSWindow alloc] initWithContentRect:frame
+                                            styleMask:style
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
+  self.window.title = @"Visor — Virtual Machines";
+  self.window.minSize = NSMakeSize(900, 600);
+  self.window.delegate = self;
+  [self.window center];
+
+  NSView *root = self.window.contentView;
+  CGFloat W = root.bounds.size.width;
+  CGFloat H = root.bounds.size.height;
+  CGFloat headerH = 54;
+  CGFloat footerH = 48;
+  CGFloat sidebarW = 264;
+
+  // Header bar
+  NSView *header = [[NSView alloc] initWithFrame:NSMakeRect(0, H - headerH, W, headerH)];
+  header.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  [root addSubview:header];
+
+  NSTextField *titleLbl = make_label(@"Visor Library", NSMakeRect(16, 26, 220, 20), YES, nil);
+  titleLbl.font = [NSFont boldSystemFontOfSize:15];
+  [header addSubview:titleLbl];
+  self.libSubtitleLabel = make_label(self.libDir.length > 0 ? self.libDir : @"~/Visor", NSMakeRect(16, 7, 300, 16), NO, [NSColor secondaryLabelColor]);
+  self.libSubtitleLabel.font = [NSFont systemFontOfSize:11];
+  [header addSubview:self.libSubtitleLabel];
+
+  // Top action buttons (anchored right)
+  CGFloat bx = W - 16;
+  NSButton *refreshBtn = make_button(@"Refresh", NSMakeRect(bx - 74, 14, 74, 28), self, @selector(refreshLibrary:));
+  refreshBtn.autoresizingMask = NSViewMinXMargin;
+  [header addSubview:refreshBtn];
+  bx -= 82;
+
+  self.deleteBtn = make_button(@"Delete", NSMakeRect(bx - 70, 14, 70, 28), self, @selector(deleteVM:));
+  self.deleteBtn.autoresizingMask = NSViewMinXMargin;
+  [header addSubview:self.deleteBtn];
+  bx -= 78;
+
+  self.revealBtn = make_button(@"Finder", NSMakeRect(bx - 70, 14, 70, 28), self, @selector(revealVM:));
+  self.revealBtn.autoresizingMask = NSViewMinXMargin;
+  [header addSubview:self.revealBtn];
+  bx -= 78;
+
+  self.cloneBtn = make_button(@"Clone…", NSMakeRect(bx - 74, 14, 74, 28), self, @selector(cloneVM:));
+  self.cloneBtn.autoresizingMask = NSViewMinXMargin;
+  [header addSubview:self.cloneBtn];
+  bx -= 82;
+
+  self.startStopTopBtn = make_button(@"Start", NSMakeRect(bx - 82, 14, 82, 28), self, @selector(toggleStartStop:));
+  self.startStopTopBtn.autoresizingMask = NSViewMinXMargin;
+  [header addSubview:self.startStopTopBtn];
+  bx -= 92;
+
+  NSButton *newBtn = make_button(@"+ New VM ▾", NSMakeRect(bx - 104, 14, 104, 28), self, @selector(showNewVmMenu:));
+  newBtn.autoresizingMask = NSViewMinXMargin;
+  [header addSubview:newBtn];
+
+  // Top divider
+  NSBox *topLine = [[NSBox alloc] initWithFrame:NSMakeRect(0, H - headerH, W, 1)];
+  topLine.boxType = NSBoxSeparator;
+  topLine.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+  [root addSubview:topLine];
+
+  // Left sidebar (table of saved .visorvm bundles)
+  NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, footerH, sidebarW, H - headerH - footerH)];
+  scroll.autoresizingMask = NSViewHeightSizable;
+  scroll.hasVerticalScroller = YES;
+  scroll.borderType = NSNoBorder;
+  scroll.drawsBackground = YES;
+  scroll.backgroundColor = [NSColor controlBackgroundColor];
+
+  self.tableView = [[NSTableView alloc] initWithFrame:scroll.bounds];
+  self.tableView.headerView = nil;
+  self.tableView.rowHeight = 48;
+  self.tableView.dataSource = self;
+  self.tableView.delegate = self;
+  self.tableView.target = self;
+  self.tableView.doubleAction = @selector(tableDoubleClicked:);
+  self.tableView.usesAlternatingRowBackgroundColors = NO;
+  self.tableView.style = NSTableViewStyleSourceList;
+
+  NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"vm"];
+  col.width = sidebarW - 8;
+  [self.tableView addTableColumn:col];
+  scroll.documentView = self.tableView;
+  [root addSubview:scroll];
+
+  // Vertical divider
+  NSBox *vLine = [[NSBox alloc] initWithFrame:NSMakeRect(sidebarW, footerH, 1, H - headerH - footerH)];
+  vLine.boxType = NSBoxSeparator;
+  vLine.autoresizingMask = NSViewHeightSizable;
+  [root addSubview:vLine];
+
+  // Right tabbed editor
+  self.tabView = [[NSTabView alloc] initWithFrame:NSMakeRect(sidebarW + 12, footerH + 10, W - sidebarW - 24, H - headerH - footerH - 20)];
+  self.tabView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+  NSTabViewItem *t1 = [[NSTabViewItem alloc] initWithIdentifier:@"general"];
+  t1.label = @"General";
+  t1.view = [self buildGeneralTab];
+  [self.tabView addTabViewItem:t1];
+
+  NSTabViewItem *t2 = [[NSTabViewItem alloc] initWithIdentifier:@"boot"];
+  t2.label = @"Boot & Storage";
+  t2.view = [self buildBootStorageTab];
+  [self.tabView addTabViewItem:t2];
+
+  NSTabViewItem *t3 = [[NSTabViewItem alloc] initWithIdentifier:@"net"];
+  t3.label = @"Sharing & Network";
+  t3.view = [self buildSharingNetTab];
+  [self.tabView addTabViewItem:t3];
+
+  NSTabViewItem *t4 = [[NSTabViewItem alloc] initWithIdentifier:@"eff"];
+  t4.label = @"Efficiency & Debug";
+  t4.view = [self buildEfficiencyTab];
+  [self.tabView addTabViewItem:t4];
+
+  [root addSubview:self.tabView];
+
+  // Bottom divider & footer
+  NSBox *botLine = [[NSBox alloc] initWithFrame:NSMakeRect(0, footerH, W, 1)];
+  botLine.boxType = NSBoxSeparator;
+  botLine.autoresizingMask = NSViewWidthSizable;
+  [root addSubview:botLine];
+
+  NSView *footer = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, footerH)];
+  footer.autoresizingMask = NSViewWidthSizable;
+  [root addSubview:footer];
+
+  self.statusLabel = make_label(@"Loading library…", NSMakeRect(16, 14, W - 260, 20), NO, [NSColor secondaryLabelColor]);
+  self.statusLabel.autoresizingMask = NSViewWidthSizable;
+  [footer addSubview:self.statusLabel];
+
+  self.startStopBottomBtn = make_button(@"Start VM", NSMakeRect(W - 114, 10, 98, 28), self, @selector(toggleStartStop:));
+  self.startStopBottomBtn.autoresizingMask = NSViewMinXMargin;
+  [footer addSubview:self.startStopBottomBtn];
+
+  self.saveBtn = make_button(@"Save VM", NSMakeRect(W - 216, 10, 94, 28), self, @selector(saveVM:));
+  self.saveBtn.autoresizingMask = NSViewMinXMargin;
+  [footer addSubview:self.saveBtn];
+
+  [self loadPresetIntoForm:@"linux-uefi" name:@"New Linux VM" clearBundle:YES];
+  [self updateButtonStates];
+}
+
+- (NSDictionary *)selectedVmEntry {
+  if (self.selectedBundleDir.length == 0) return nil;
+  for (NSDictionary *entry in self.vms) {
+    if ([json_str(entry, @"bundle_dir", @"") isEqualToString:self.selectedBundleDir]) {
+      return entry;
+    }
+  }
+  return nil;
+}
+
+- (void)updateButtonStates {
+  NSDictionary *entry = [self selectedVmEntry];
+  BOOL hasSaved = (entry != nil && !self.isCreatingNew);
+  BOOL running = hasSaved && json_bool(entry, @"running", NO);
+
+  self.startStopTopBtn.enabled = hasSaved;
+  self.startStopBottomBtn.enabled = hasSaved;
+  self.startStopTopBtn.title = running ? @"Stop" : @"Start";
+  self.startStopBottomBtn.title = running ? @"Stop VM" : @"Start VM";
+  self.cloneBtn.enabled = hasSaved && !running;
+  self.revealBtn.enabled = hasSaved;
+  self.deleteBtn.enabled = hasSaved && !running;
+  self.saveBtn.title = self.isCreatingNew ? @"Create VM" : @"Save VM";
+}
+
+- (void)updateBootFieldHints {
+  BOOL isLinux = (self.bootModePopup.indexOfSelectedItem == 1);
+  self.fwField.enabled = !isLinux;
+  self.varsField.enabled = !isLinux;
+  self.kernelField.enabled = isLinux;
+  self.initrdField.enabled = isLinux;
+  self.cmdlineField.enabled = isLinux;
+}
+
+- (void)populateFormFromConfig:(NSDictionary *)cfg bundleDir:(NSString *)bdir {
+  self.nameField.stringValue = json_str(cfg, @"name", @"New VM");
+  NSString *preset = json_str(cfg, @"os_preset", @"linux-uefi");
+  if ([preset isEqualToString:@"windows11"]) [self.presetPopup selectItemAtIndex:0];
+  else if ([preset isEqualToString:@"linux-direct"]) [self.presetPopup selectItemAtIndex:2];
+  else [self.presetPopup selectItemAtIndex:1];
+
+  NSString *bm = json_str(cfg, @"boot_mode", @"uefi");
+  [self.bootModePopup selectItemAtIndex:([bm isEqualToString:@"linux"] ? 1 : 0)];
+
+  NSInteger cpus = json_int(cfg, @"cpus", 4);
+  if (cpus < 1) cpus = 1;
+  self.cpusField.stringValue = [NSString stringWithFormat:@"%ld", (long)cpus];
+  self.cpusStepper.integerValue = cpus;
+  self.ramField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"ram_mb", 4096)];
+  self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"width", 1280)];
+  self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"height", 800)];
+  self.guiCheck.state = json_bool(cfg, @"gui", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.gpuCheck.state = json_bool(cfg, @"enable_gpu", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.audioCheck.state = json_bool(cfg, @"audio", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+
+  self.fwField.stringValue = json_str(cfg, @"fw_path", @"");
+  self.varsField.stringValue = json_str(cfg, @"vars_path", @"");
+  self.kernelField.stringValue = json_str(cfg, @"kernel_path", @"");
+  self.initrdField.stringValue = json_str(cfg, @"initrd_path", @"");
+  self.cmdlineField.stringValue = json_str(cfg, @"cmdline", @"");
+  self.diskField.stringValue = json_str(cfg, @"disk_path", @"");
+  self.diskRoCheck.state = json_bool(cfg, @"disk_ro", NO) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.cdromField.stringValue = json_str(cfg, @"cdrom_path", @"");
+  self.virtioIsoField.stringValue = json_str(cfg, @"virtio_iso_path", @"");
+
+  self.shareDirField.stringValue = json_str(cfg, @"share_dir", @"");
+  self.shareTagField.stringValue = json_str(cfg, @"share_tag", @"visor");
+  self.shareRoCheck.state = json_bool(cfg, @"share_ro", NO) ? NSControlStateValueOn : NSControlStateValueOff;
+  NSString *nm = json_str(cfg, @"net_mode", @"nat");
+  [self.netModePopup selectItemAtIndex:([nm isEqualToString:@"none"] ? 1 : 0)];
+  self.netAllowField.stringValue = [json_str_list(cfg, @"net_allow") componentsJoinedByString:@", "];
+  self.netDenyField.stringValue = [json_str_list(cfg, @"net_deny") componentsJoinedByString:@", "];
+
+  self.idleFreezeField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"idle_freeze_ms", 0)];
+  self.balloonAutoCheck.state = json_bool(cfg, @"balloon_auto", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.balloonTargetField.stringValue = [NSString stringWithFormat:@"%ld", (long)json_int(cfg, @"balloon_target_mb", 0)];
+  self.traceMmioCheck.state = json_bool(cfg, @"trace_mmio", NO) ? NSControlStateValueOn : NSControlStateValueOff;
+
+  if (bdir.length > 0) {
+    self.bundlePathField.stringValue = bdir;
+  } else {
+    self.bundlePathField.stringValue = @"(Unsaved — click Create VM to save in ~/Visor)";
+  }
+  [self updateBootFieldHints];
+}
+
+- (NSDictionary *)collectConfigFromForm {
+  NSString *preset = @"linux-uefi";
+  if (self.presetPopup.indexOfSelectedItem == 0) preset = @"windows11";
+  else if (self.presetPopup.indexOfSelectedItem == 2) preset = @"linux-direct";
+
+  NSString *bootMode = (self.bootModePopup.indexOfSelectedItem == 1) ? @"linux" : @"uefi";
+  NSInteger cpus = MAX(1, self.cpusField.integerValue);
+  NSInteger ramMb = MAX(128, self.ramField.integerValue);
+  NSInteger w = MAX(640, self.widthField.integerValue);
+  NSInteger h = MAX(480, self.heightField.integerValue);
+  NSString *name = [self.nameField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (name.length == 0) name = @"New VM";
+
+  NSString *tag = [self.shareTagField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (tag.length == 0) tag = @"visor";
+
+  return @{
+    @"version": @1,
+    @"name": name,
+    @"os_preset": preset,
+    @"boot_mode": bootMode,
+    @"cpus": @(cpus),
+    @"ram_mb": @(ramMb),
+    @"gui": @(self.guiCheck.state == NSControlStateValueOn),
+    @"enable_gpu": @(self.gpuCheck.state == NSControlStateValueOn),
+    @"width": @(w),
+    @"height": @(h),
+    @"audio": @(self.audioCheck.state == NSControlStateValueOn),
+    @"fw_path": [self.fwField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"vars_path": [self.varsField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"kernel_path": [self.kernelField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"initrd_path": [self.initrdField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"cmdline": [self.cmdlineField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"disk_path": [self.diskField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"disk_ro": @(self.diskRoCheck.state == NSControlStateValueOn),
+    @"cdrom_path": [self.cdromField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"virtio_iso_path": [self.virtioIsoField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"share_dir": [self.shareDirField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
+    @"share_tag": tag,
+    @"share_ro": @(self.shareRoCheck.state == NSControlStateValueOn),
+    @"net_mode": (self.netModePopup.indexOfSelectedItem == 1) ? @"none" : @"nat",
+    @"net_allow": split_csv(self.netAllowField.stringValue),
+    @"net_deny": split_csv(self.netDenyField.stringValue),
+    @"idle_freeze_ms": @(MAX(0, self.idleFreezeField.integerValue)),
+    @"balloon_auto": @(self.balloonAutoCheck.state == NSControlStateValueOn),
+    @"balloon_target_mb": @(MAX(0, self.balloonTargetField.integerValue)),
+    @"trace_mmio": @(self.traceMmioCheck.state == NSControlStateValueOn),
+  };
+}
+
+- (void)loadPresetIntoForm:(NSString *)preset name:(NSString *)name clearBundle:(BOOL)clearBundle {
+  NSString *uefiFw = json_str(self.hostDefaults, @"uefi_fw", @"");
+  NSString *winFw = json_str(self.hostDefaults, @"win11_fw", uefiFw);
+  NSDictionary *cfg;
+  if ([preset isEqualToString:@"windows11"]) {
+    cfg = @{
+      @"name": name,
+      @"os_preset": @"windows11",
+      @"boot_mode": @"uefi",
+      @"cpus": @4,
+      @"ram_mb": @4096,
+      @"gui": @YES,
+      @"enable_gpu": @YES,
+      @"width": @1280,
+      @"height": @800,
+      @"audio": @YES,
+      @"fw_path": winFw,
+      @"vars_path": @"vars.fd",
+      @"disk_path": @"disk.img",
+      @"share_tag": @"visor",
+      @"net_mode": @"nat",
+      @"balloon_auto": @YES,
+    };
+  } else if ([preset isEqualToString:@"linux-direct"]) {
+    cfg = @{
+      @"name": name,
+      @"os_preset": @"linux-direct",
+      @"boot_mode": @"linux",
+      @"cpus": @4,
+      @"ram_mb": @2048,
+      @"gui": @YES,
+      @"enable_gpu": @YES,
+      @"width": @1280,
+      @"height": @800,
+      @"audio": @YES,
+      @"cmdline": @"console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
+      @"share_tag": @"visor",
+      @"net_mode": @"nat",
+      @"balloon_auto": @YES,
+    };
+  } else {
+    cfg = @{
+      @"name": name,
+      @"os_preset": @"linux-uefi",
+      @"boot_mode": @"uefi",
+      @"cpus": @4,
+      @"ram_mb": @2048,
+      @"gui": @YES,
+      @"enable_gpu": @YES,
+      @"width": @1280,
+      @"height": @800,
+      @"audio": @YES,
+      @"fw_path": uefiFw,
+      @"vars_path": @"vars.fd",
+      @"disk_path": @"disk.img",
+      @"share_tag": @"visor",
+      @"net_mode": @"nat",
+      @"balloon_auto": @YES,
+    };
+  }
+  if (clearBundle) {
+    self.isCreatingNew = YES;
+    self.selectedBundleDir = @"";
+    self.suppressSelectionReload = YES;
+    [self.tableView deselectAll:nil];
+    self.suppressSelectionReload = NO;
+  }
+  [self populateFormFromConfig:cfg bundleDir:self.selectedBundleDir];
+  [self updateButtonStates];
+  [self.window makeFirstResponder:self.nameField];
+}
+
+// --- UI Actions ---
+
+- (void)showNewVmMenu:(id)sender {
+  NSButton *btn = (NSButton *)sender;
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"New VM"];
+  [menu addItemWithTitle:@"Windows 11 ARM64 (UEFI)" action:@selector(newWindows11VM:) keyEquivalent:@""];
+  [menu addItemWithTitle:@"Linux (UEFI)" action:@selector(newLinuxUefiVM:) keyEquivalent:@""];
+  [menu addItemWithTitle:@"Linux (Direct Kernel)" action:@selector(newLinuxDirectVM:) keyEquivalent:@""];
+  [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, btn.bounds.size.height + 4) inView:btn];
+}
+
+- (void)newWindows11VM:(id)sender {
+  (void)sender;
+  [self loadPresetIntoForm:@"windows11" name:@"Windows 11" clearBundle:YES];
+  [self setStatus:@"Configure your new Windows 11 VM, then click Create VM." isError:NO];
+}
+
+- (void)newLinuxUefiVM:(id)sender {
+  (void)sender;
+  [self loadPresetIntoForm:@"linux-uefi" name:@"Linux ARM64" clearBundle:YES];
+  [self setStatus:@"Configure your new Linux (UEFI) VM, then click Create VM." isError:NO];
+}
+
+- (void)newLinuxDirectVM:(id)sender {
+  (void)sender;
+  [self loadPresetIntoForm:@"linux-direct" name:@"Linux Direct" clearBundle:YES];
+  [self setStatus:@"Select an ARM64 kernel (Image, Image.gz, or EFI zboot) and optional initrd, then click Create VM." isError:NO];
+}
+
+- (void)applyPresetDefaults:(id)sender {
+  (void)sender;
+  NSString *preset = @"linux-uefi";
+  if (self.presetPopup.indexOfSelectedItem == 0) preset = @"windows11";
+  else if (self.presetPopup.indexOfSelectedItem == 2) preset = @"linux-direct";
+  NSString *curName = self.nameField.stringValue.length > 0 ? self.nameField.stringValue : @"New VM";
+  [self loadPresetIntoForm:preset name:curName clearBundle:self.isCreatingNew];
+}
+
+- (void)bootModeChanged:(id)sender {
+  (void)sender;
+  [self updateBootFieldHints];
+}
+
+- (void)cpusStepperChanged:(id)sender {
+  (void)sender;
+  self.cpusField.stringValue = [NSString stringWithFormat:@"%ld", (long)self.cpusStepper.integerValue];
+}
+
+- (void)quickRam:(id)sender {
+  NSButton *b = (NSButton *)sender;
+  self.ramField.stringValue = [NSString stringWithFormat:@"%ld", (long)b.tag];
+}
+
+- (void)quickRes:(id)sender {
+  NSButton *b = (NSButton *)sender;
+  NSInteger w = (b.tag >> 16) & 0xffff;
+  NSInteger h = b.tag & 0xffff;
+  self.widthField.stringValue = [NSString stringWithFormat:@"%ld", (long)w];
+  self.heightField.stringValue = [NSString stringWithFormat:@"%ld", (long)h];
+}
+
+- (void)browseFile:(id)sender {
+  NSButton *b = (NSButton *)sender;
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.canChooseFiles = YES;
+  panel.canChooseDirectories = NO;
+  panel.allowsMultipleSelection = NO;
+  if ([panel runModal] == NSModalResponseOK && panel.URL) {
+    NSString *p = panel.URL.path;
+    switch (b.tag) {
+      case 1: self.fwField.stringValue = p; break;
+      case 2: self.varsField.stringValue = p; break;
+      case 3: self.kernelField.stringValue = p; break;
+      case 4: self.initrdField.stringValue = p; break;
+      case 5: self.diskField.stringValue = p; break;
+      case 6: self.cdromField.stringValue = p; break;
+      case 7: self.virtioIsoField.stringValue = p; break;
+      default: break;
+    }
+  }
+}
+
+- (void)browseFolder:(id)sender {
+  (void)sender;
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  panel.canChooseFiles = NO;
+  panel.canChooseDirectories = YES;
+  panel.allowsMultipleSelection = NO;
+  if ([panel runModal] == NSModalResponseOK && panel.URL) {
+    self.shareDirField.stringValue = panel.URL.path;
+  }
+}
+
+- (void)createSparseDisk:(id)sender {
+  (void)sender;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = @"Create Sparse Disk Image";
+  alert.informativeText = @"Enter the virtual disk size in GiB (APFS sparse — uses almost zero space until written):";
+  [alert addButtonWithTitle:@"Create"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 140, 24)];
+  input.stringValue = @"64";
+  alert.accessoryView = input;
+  if ([alert runModal] == NSAlertFirstButtonReturn) {
+    NSInteger gb = input.integerValue;
+    if (gb <= 0 || gb > 4096) {
+      [self setStatus:@"Disk size must be between 1 and 4096 GiB." isError:YES];
+      return;
+    }
+    self.diskField.stringValue = @"disk.img";
+    NSDictionary *cfg = [self collectConfigFromForm];
+    self.pendingSelectName = cfg[@"name"];
+    [self sendRequest:@{
+      @"action": @"save",
+      @"bundle_dir": self.isCreatingNew ? @"" : (self.selectedBundleDir ?: @""),
+      @"disk_gb": @(gb),
+      @"config": cfg,
+    }];
+  }
+}
+
+- (void)saveVM:(id)sender {
+  (void)sender;
+  NSDictionary *cfg = [self collectConfigFromForm];
+  self.pendingSelectName = cfg[@"name"];
+  [self sendRequest:@{
+    @"action": @"save",
+    @"bundle_dir": self.isCreatingNew ? @"" : (self.selectedBundleDir ?: @""),
+    @"disk_gb": @0,
+    @"config": cfg,
+  }];
+}
+
+- (void)toggleStartStop:(id)sender {
+  (void)sender;
+  NSDictionary *entry = [self selectedVmEntry];
+  if (!entry) return;
+  BOOL running = json_bool(entry, @"running", NO);
+  [self sendRequest:@{
+    @"action": running ? @"stop" : @"start",
+    @"bundle_dir": self.selectedBundleDir,
+  }];
+}
+
+- (void)tableDoubleClicked:(id)sender {
+  (void)sender;
+  NSDictionary *entry = [self selectedVmEntry];
+  if (!entry) return;
+  if (!json_bool(entry, @"running", NO)) {
+    [self sendRequest:@{
+      @"action": @"start",
+      @"bundle_dir": self.selectedBundleDir,
+    }];
+  }
+}
+
+- (void)cloneVM:(id)sender {
+  (void)sender;
+  NSDictionary *entry = [self selectedVmEntry];
+  if (!entry) return;
+  NSString *curName = json_str(entry[@"config"], @"name", @"VM");
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.messageText = [NSString stringWithFormat:@"Clone \"%@\"", curName];
+  alert.informativeText = @"Uses APFS Copy-on-Write so cloning a 64 GiB disk is nearly instant and uses zero extra space:";
+  [alert addButtonWithTitle:@"Clone"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSTextField *input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  input.stringValue = [NSString stringWithFormat:@"%@ Copy", curName];
+  alert.accessoryView = input;
+  if ([alert runModal] == NSAlertFirstButtonReturn) {
+    NSString *newName = [input.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (newName.length == 0) return;
+    self.pendingSelectName = newName;
+    [self sendRequest:@{
+      @"action": @"clone",
+      @"bundle_dir": self.selectedBundleDir,
+      @"name": newName,
+    }];
+  }
+}
+
+- (void)revealVM:(id)sender {
+  (void)sender;
+  if (self.selectedBundleDir.length == 0) return;
+  [self sendRequest:@{
+    @"action": @"reveal",
+    @"bundle_dir": self.selectedBundleDir,
+  }];
+}
+
+- (void)deleteVM:(id)sender {
+  (void)sender;
+  NSDictionary *entry = [self selectedVmEntry];
+  if (!entry) return;
+  NSString *curName = json_str(entry[@"config"], @"name", @"VM");
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText = [NSString stringWithFormat:@"Delete \"%@\"?", curName];
+  alert.informativeText = [NSString stringWithFormat:@"This permanently deletes the bundle folder and any disk image stored inside:\n%@", self.selectedBundleDir];
+  [alert addButtonWithTitle:@"Delete"];
+  [alert addButtonWithTitle:@"Cancel"];
+  if ([alert runModal] == NSAlertFirstButtonReturn) {
+    NSString *bdir = self.selectedBundleDir;
+    self.selectedBundleDir = @"";
+    [self sendRequest:@{
+      @"action": @"delete",
+      @"bundle_dir": bdir,
+    }];
+  }
+}
+
+- (void)refreshLibrary:(id)sender {
+  (void)sender;
+  [self sendRequest:@{@"action": @"list"}];
+}
+
+// --- Incoming State Handler ---
+
+- (void)handleBackendResponse:(NSDictionary *)resp {
+  BOOL ok = json_bool(resp, @"ok", YES);
+  NSString *msg = json_str(resp, @"message", @"");
+  if ([resp[@"defaults"] isKindOfClass:[NSDictionary class]]) {
+    self.hostDefaults = resp[@"defaults"];
+    NSString *ld = json_str(self.hostDefaults, @"lib_dir", @"");
+    if (ld.length > 0) {
+      self.libDir = ld;
+      self.libSubtitleLabel.stringValue = ld;
+    }
+  }
+  NSArray *vms = [resp[@"vms"] isKindOfClass:[NSArray class]] ? resp[@"vms"] : @[];
+  self.vms = vms;
+  [self setStatus:msg isError:!ok];
+
+  BOOL firstLoad = !self.hasLoadedInitialState;
+  self.hasLoadedInitialState = YES;
+
+  NSInteger selectIdx = -1;
+  if (self.pendingSelectName.length > 0) {
+    for (NSInteger i = 0; i < (NSInteger)vms.count; i++) {
+      NSString *nm = json_str(vms[i][@"config"], @"name", @"");
+      if ([nm isEqualToString:self.pendingSelectName]) {
+        selectIdx = i;
+        self.selectedBundleDir = json_str(vms[i], @"bundle_dir", @"");
+        self.isCreatingNew = NO;
+        break;
+      }
+    }
+    self.pendingSelectName = @"";
+  } else if (firstLoad && vms.count > 0) {
+    selectIdx = 0;
+    self.selectedBundleDir = json_str(vms[0], @"bundle_dir", @"");
+    self.isCreatingNew = NO;
+  } else if (!self.isCreatingNew && self.selectedBundleDir.length > 0) {
+    for (NSInteger i = 0; i < (NSInteger)vms.count; i++) {
+      if ([json_str(vms[i], @"bundle_dir", @"") isEqualToString:self.selectedBundleDir]) {
+        selectIdx = i;
+        break;
+      }
+    }
+  } else if (!self.isCreatingNew && vms.count > 0) {
+    selectIdx = 0;
+    self.selectedBundleDir = json_str(vms[0], @"bundle_dir", @"");
+  }
+
+  self.suppressSelectionReload = YES;
+  [self.tableView reloadData];
+  if (selectIdx >= 0) {
+    [self.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)selectIdx] byExtendingSelection:NO];
+  } else if (!self.isCreatingNew) {
+    [self.tableView deselectAll:nil];
+  }
+  self.suppressSelectionReload = NO;
+
+  if (firstLoad && vms.count == 0) {
+    [self loadPresetIntoForm:@"linux-uefi" name:@"New Linux VM" clearBundle:YES];
+  } else if (selectIdx >= 0 && (firstLoad || (msg.length > 0 && ![msg hasPrefix:@"Started"] && ![msg hasPrefix:@"Sent"]))) {
+    NSDictionary *entry = vms[(NSUInteger)selectIdx];
+    [self populateFormFromConfig:entry[@"config"] bundleDir:json_str(entry, @"bundle_dir", @"")];
+  }
+  [self updateButtonStates];
+}
+
+// --- NSTableViewDataSource / Delegate ---
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+  (void)tableView;
+  return (NSInteger)self.vms.count;
+}
+
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row {
+  (void)tableColumn;
+  if (row < 0 || row >= (NSInteger)self.vms.count) return nil;
+  NSDictionary *entry = self.vms[(NSUInteger)row];
+  NSDictionary *cfg = [entry[@"config"] isKindOfClass:[NSDictionary class]] ? entry[@"config"] : @{};
+  BOOL running = json_bool(entry, @"running", NO);
+  NSInteger pid = json_int(entry, @"pid", 0);
+  NSString *name = json_str(cfg, @"name", @"VM");
+  NSString *bm = [json_str(cfg, @"boot_mode", @"uefi") isEqualToString:@"linux"] ? @"Linux" : @"UEFI";
+  NSInteger cpus = json_int(cfg, @"cpus", 4);
+  NSInteger ram = json_int(cfg, @"ram_mb", 4096);
+
+  NSTableCellView *cell = [tableView makeViewWithIdentifier:@"VmCell" owner:self];
+  if (!cell) {
+    cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, 250, 48)];
+    cell.identifier = @"VmCell";
+
+    NSTextField *dot = make_label(@"●", NSMakeRect(8, 22, 16, 18), YES, [NSColor systemGrayColor]);
+    dot.tag = 101;
+    [cell addSubview:dot];
+
+    NSTextField *title = make_label(@"", NSMakeRect(26, 22, 218, 18), YES, nil);
+    title.tag = 102;
+    [cell addSubview:title];
+
+    NSTextField *sub = make_label(@"", NSMakeRect(26, 5, 218, 15), NO, [NSColor secondaryLabelColor]);
+    sub.font = [NSFont systemFontOfSize:11];
+    sub.tag = 103;
+    [cell addSubview:sub];
+  }
+
+  NSTextField *dot = [cell viewWithTag:101];
+  NSTextField *title = [cell viewWithTag:102];
+  NSTextField *sub = [cell viewWithTag:103];
+
+  dot.stringValue = running ? @"●" : @"○";
+  dot.textColor = running ? [NSColor systemGreenColor] : [NSColor tertiaryLabelColor];
+  title.stringValue = name;
+  if (running && pid > 0) {
+    sub.stringValue = [NSString stringWithFormat:@"Running (PID %ld) · %@ · %ld vCPU", (long)pid, bm, (long)cpus];
+  } else if (running) {
+    sub.stringValue = [NSString stringWithFormat:@"Running · %@ · %ld vCPU", bm, (long)cpus];
+  } else {
+    sub.stringValue = [NSString stringWithFormat:@"%@ · %ld vCPU · %ld MiB", bm, (long)cpus, (long)ram];
+  }
+  return cell;
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+  (void)notification;
+  if (self.suppressSelectionReload) return;
+  NSInteger row = self.tableView.selectedRow;
+  if (row >= 0 && row < (NSInteger)self.vms.count) {
+    NSDictionary *entry = self.vms[(NSUInteger)row];
+    self.isCreatingNew = NO;
+    self.selectedBundleDir = json_str(entry, @"bundle_dir", @"");
+    [self populateFormFromConfig:entry[@"config"] bundleDir:self.selectedBundleDir];
+  }
+  [self updateButtonStates];
+}
+
+// --- Application Lifecycle ---
+
+- (void)startStdinReader {
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    while ((len = getline(&line, &cap, stdin)) >= 0) {
+      if (len <= 0) continue;
+      NSData *data = [NSData dataWithBytes:line length:(NSUInteger)len];
+      NSError *err = nil;
+      id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+      if (!err && [obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [self handleBackendResponse:dict];
+        });
+      }
+    }
+    free(line);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [NSApp terminate:nil];
+    });
+  });
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  (void)notification;
+  [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+  [self buildMainMenu];
+  [self buildWindow];
+  [self.window makeKeyAndOrderFront:nil];
+  [NSApp activateIgnoringOtherApps:YES];
+  [self startStdinReader];
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+  (void)sender;
+  return YES;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+  (void)notification;
+  [self sendRequest:@{@"action": @"quit"}];
+}
+
+@end
+
+int visor_run_manager_app(const char *lib_dir) {
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    NSString *dir = lib_dir ? [NSString stringWithUTF8String:lib_dir] : @"";
+    VisorManagerAppDelegate *del = [[VisorManagerAppDelegate alloc] initWithLibDir:dir];
+    [NSApp setDelegate:del];
+    [NSApp run];
+  }
+  return 0;
+}

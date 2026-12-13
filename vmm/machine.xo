@@ -93,23 +93,28 @@ fn (m: HvScsiBackends) flush_target(target_id: Int) -> Bool uses ffi {
 }
 
 pub struct UefiConfig {
-  pub fw_path: Str
-  pub vars_path: Str
-  pub disk_path: Str
-  pub disk_ro: Bool
-  pub cdrom_path: Str
-  pub virtio_iso_path: Str
-  pub num_vcpus: Int
-  pub ram_mb: Int
-  pub timeout_ms: Int
-  pub trace_mmio: Bool
-  pub send_on_prompt: Str
-  pub enable_gpu: Bool
+  pub vm_name: Str = ""
+  pub fw_path: Str = ""
+  pub vars_path: Str = ""
+  pub kernel_path: Str = ""
+  pub initrd_path: Str = ""
+  pub cmdline: Str = ""
+  pub prompt_match: Str = "Shell>"
+  pub disk_path: Str = ""
+  pub disk_ro: Bool = false
+  pub cdrom_path: Str = ""
+  pub virtio_iso_path: Str = ""
+  pub num_vcpus: Int = 1
+  pub ram_mb: Int = 512
+  pub timeout_ms: Int = 0
+  pub trace_mmio: Bool = false
+  pub send_on_prompt: Str = ""
+  pub enable_gpu: Bool = false
   pub disable_gpu: Bool = false
-  pub gui: Bool
-  pub gpu_width: Int
-  pub gpu_height: Int
-  pub screenshot_path: Str
+  pub gui: Bool = false
+  pub gpu_width: Int = 1024
+  pub gpu_height: Int = 768
+  pub screenshot_path: Str = ""
   pub share_dir: Str = ""
   pub share_tag: Str = "visor"
   pub share_ro: Bool = false
@@ -123,6 +128,8 @@ pub struct UefiConfig {
   pub save_snapshot_dir: Str = ""
   pub restore_snapshot_dir: Str = ""
   pub control_addr: Str = ""
+  pub run_state_path: Str = ""
+  pub host_pid: Int = 0
 }
 
 struct HvAudioSink {
@@ -804,7 +811,8 @@ fn dispatch_mmio_write(
         if st.tx_tail.len() > 128 {
           st.tx_tail = st.tx_tail[st.tx_tail.len() - 128..st.tx_tail.len()]
         }
-        if st.tx_tail.contains("Shell>") {
+        let match_str = if deps.ucfg.prompt_match != "" { deps.ucfg.prompt_match } else { "Shell>" }
+        if st.tx_tail.contains(match_str) {
           st.sent_script = true
           let sbytes = deps.ucfg.send_on_prompt.bytes()
           for i in 0..sbytes.len() {
@@ -1166,10 +1174,17 @@ fn destroy_cpus(cpus: List[hv.Vcpu]) uses ffi {
   for c in cpus { c.destroy().ignore_err("teardown") }
 }
 
-// Boots an EDK2 ARM64 UEFI image with 1..N pinned SMP vCPUs, ACPI 2.0 tables,
-// VirtIO-PCI devices, vTPM 2.0 CRB, and optional interactive Metal NSWindow UI.
+// Unified VM runner: boots either EDK2 ARM64 UEFI or Direct ARM64 Linux kernel.
+pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
+  boot_uefi(os, ucfg)
+}
+
+// Boots an EDK2 ARM64 UEFI image or direct ARM64 Linux kernel with 1..N pinned SMP vCPUs,
+// ACPI 2.0 / FDT, VirtIO-PCI devices, vTPM 2.0 CRB, and optional interactive Metal NSWindow UI.
 pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net) {
   let ncpus = if ucfg.num_vcpus > 0 { ucfg.num_vcpus } else { 1 }
+  let is_direct_linux = ucfg.kernel_path != ""
+  let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
   var bcfg = board.default_board_config(ucfg.ram_mb)
   bcfg.num_vcpus = ncpus
 
@@ -1183,17 +1198,19 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   hv.gic_create(bcfg.gicd_base, bcfg.gicr_base, msi_base, msi_base_id, msi_count)
     .map_err(fn(e) { VmErr.Hv(err: e) })?
 
-  // Flash 0 (0x0000_0000, 64 MiB): read+execute UEFI firmware code.
+  // Flash 0 (0x0000_0000, 64 MiB): read+execute UEFI firmware code (kept mapped empty in direct Linux mode).
   let flash0 = hv.mem_alloc(bcfg.flash0_base, bcfg.flash0_size, hv.MEM_RX)
     .map_err(fn(e) { VmErr.Hv(err: e) })?
   defer { flash0.free().ignore_err("teardown") }
-  let loaded_fw = flash0.load_file(0, ucfg.fw_path)
-    .map_err(fn(e) { VmErr.Hv(err: e) })?
-  os.stdio.eprintln("visor: loaded firmware ${ucfg.fw_path} (${loaded_fw} B) at 0x0")
+  if !is_direct_linux {
+    let loaded_fw = flash0.load_file(0, ucfg.fw_path)
+      .map_err(fn(e) { VmErr.Hv(err: e) })?
+    os.stdio.eprintln("visor: loaded firmware ${ucfg.fw_path} (${loaded_fw} B) at 0x0")
+  }
 
   // Flash 1 (0x0400_0000, 64 MiB): emulated CFI PFlash01 for UEFI NVRAM vars.
   var flash1 = board.pflash_new(Int(bcfg.flash1_size))
-  if ucfg.vars_path != "" {
+  if !is_direct_linux && ucfg.vars_path != "" {
     let vbytes = os.fs.read(ucfg.vars_path)
       .map_err(fn(e) { VmErr.Io(msg: "read vars ${ucfg.vars_path}: ${e.display()}") })?
     flash1.load_initial(vbytes)
@@ -1205,9 +1222,54 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     .map_err(fn(e) { VmErr.Hv(err: e) })?
   defer { ram.free().ignore_err("teardown") }
 
-  let dtb = board.build_virt_fdt(bcfg)
-  ram.write_bytes(0, dtb).map_err(fn(e) { VmErr.Hv(err: e) })?
-  os.stdio.eprintln("visor: installed FDT (${dtb.len()} B) at 0x${hex64(bcfg.ram_base)}, CPUs=${ncpus}, RAM=${ucfg.ram_mb} MiB")
+  var boot_pc: UInt64 = bcfg.flash0_base
+  var boot_x0: UInt64 = bcfg.ram_base
+  if is_direct_linux {
+    let raw_kern = os.fs.read(ucfg.kernel_path)
+      .map_err(fn(e) { VmErr.Io(msg: "read kernel ${ucfg.kernel_path}: ${e.display()}") })?
+    let kinfo = parse_and_unpack_arm64_kernel(raw_kern)?
+    var initrd_bytes = "".bytes()
+    if ucfg.initrd_path != "" {
+      initrd_bytes = os.fs.read(ucfg.initrd_path)
+        .map_err(fn(e) { VmErr.Io(msg: "read initrd ${ucfg.initrd_path}: ${e.display()}") })?
+    }
+    let layout = compute_linux_layout(
+      bcfg.ram_base,
+      bcfg.ram_size,
+      kinfo.text_offset,
+      kinfo.image_size,
+      UInt64(kinfo.image.len()),
+      UInt64(initrd_bytes.len()),
+    )?
+    ram.write_bytes(layout.kernel_ipa - bcfg.ram_base, kinfo.image).map_err(fn(e) { VmErr.Hv(err: e) })?
+    os.stdio.eprintln("visor: loaded Linux kernel ${ucfg.kernel_path} (${kinfo.format}, ${kinfo.image.len()} B) at 0x${hex64(layout.kernel_ipa)}")
+    var initrd_end: UInt64 = 0
+    if initrd_bytes.len() > 0 {
+      ram.write_bytes(layout.initrd_ipa - bcfg.ram_base, initrd_bytes).map_err(fn(e) { VmErr.Hv(err: e) })?
+      initrd_end = layout.initrd_ipa + UInt64(initrd_bytes.len())
+      os.stdio.eprintln("visor: loaded initrd ${ucfg.initrd_path} (${initrd_bytes.len()} B) at 0x${hex64(layout.initrd_ipa)}")
+    }
+    let cmdline = if ucfg.cmdline != "" {
+      ucfg.cmdline
+    } else if ucfg.gui {
+      "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000"
+    } else {
+      "console=ttyAMA0 earlycon=pl011,0x09000000"
+    }
+    let dtb = board.build_virt_fdt_linux(bcfg, board.LinuxBootFdt{
+      bootargs: cmdline,
+      initrd_start: layout.initrd_ipa,
+      initrd_end: initrd_end,
+    })
+    ram.write_bytes(layout.fdt_ipa - bcfg.ram_base, dtb).map_err(fn(e) { VmErr.Hv(err: e) })?
+    os.stdio.eprintln("visor: installed Linux FDT (${dtb.len()} B) at 0x${hex64(layout.fdt_ipa)}, cmdline=\"${cmdline}\", CPUs=${ncpus}, RAM=${ucfg.ram_mb} MiB")
+    boot_pc = layout.kernel_ipa
+    boot_x0 = layout.fdt_ipa
+  } else {
+    let dtb = board.build_virt_fdt(bcfg)
+    ram.write_bytes(0, dtb).map_err(fn(e) { VmErr.Hv(err: e) })?
+    os.stdio.eprintln("visor: installed FDT (${dtb.len()} B) at 0x${hex64(bcfg.ram_base)}, CPUs=${ncpus}, RAM=${ucfg.ram_mb} MiB")
+  }
 
   let uart = board.pl011_new()
   let rtc = board.pl031_new()
@@ -1393,8 +1455,11 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
 
   cpus[0].set_reg(hv.REG_CPSR, hv.CPSR_EL1H).map_err(fn(e) { VmErr.Hv(err: e) })?
-  cpus[0].set_reg(hv.REG_PC, bcfg.flash0_base).map_err(fn(e) { VmErr.Hv(err: e) })?
-  cpus[0].set_reg(hv.REG_X0, bcfg.ram_base).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpus[0].set_reg(hv.REG_PC, boot_pc).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpus[0].set_reg(hv.REG_X0, boot_x0).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpus[0].set_reg(hv.REG_X1, 0).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpus[0].set_reg(hv.REG_X2, 0).map_err(fn(e) { VmErr.Hv(err: e) })?
+  cpus[0].set_reg(hv.REG_X3, 0).map_err(fn(e) { VmErr.Hv(err: e) })?
 
   var restored_online: List[Bool] = []
   for _ in 0..ncpus { restored_online.push(false) }
@@ -1409,7 +1474,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
 
   if ucfg.gui {
-    ui.init("Visor — ARM64", gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
+    ui.init(win_title, gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
   }
   defer {
     if ucfg.gui { ui.close() }
@@ -1595,12 +1660,21 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   let has_ctl = ucfg.control_addr != ""
   let ctl_srv = if has_ctl {
     let srv = control_server_start(ucfg.control_addr, os)?
-    os.stdio.eprintln("visor: control server listening on ${ucfg.control_addr}")
+    os.stdio.eprintln("visor: control server listening on ${srv.addr}")
     srv
   } else {
     control_server_none()
   }
   defer { ctl_srv.close() }
+  if ucfg.run_state_path != "" {
+    let state_json = "{\"pid\":${ucfg.host_pid},\"control_addr\":\"${ctl_srv.addr}\"}\n"
+    os.fs.write(ucfg.run_state_path, state_json.bytes()).ignore_err("write run state")
+  }
+  defer {
+    if ucfg.run_state_path != "" {
+      os.fs.remove(ucfg.run_state_path).ignore_err("remove run state")
+    }
+  }
   var pending_keys: List[(Int, Bool)] = []
   var pending_key_head = 0
   var pending_click_up: Int? = None
@@ -1998,11 +2072,11 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "menu pause", os) {
                 freeze_count = freeze_count + 1
               }
-              ui.set_title("Visor — ARM64 [Paused]")
+              ui.set_title("${win_title} [Paused]")
               os.stdio.eprintln("visor: VM paused (0% CPU)")
             } else {
               wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "menu resume", os)
-              ui.set_title("Visor — ARM64")
+              ui.set_title(win_title)
               os.stdio.eprintln("visor: VM resumed")
             }
             had_gui_ev = false

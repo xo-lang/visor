@@ -1,0 +1,480 @@
+// Portable `.visorvm` VM bundle format and unified configuration in pure Xo.
+// Every CLI flag maps 1:1 to `VmConfig` stored as `~/Visor/<Name>.visorvm/config.json`.
+use std/json
+use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/storage
+
+pub struct VmConfig {
+  pub version: Int = 1
+  pub name: Str = "New VM"
+  pub os_preset: Str = "linux-uefi"   // "windows11" | "linux-uefi" | "linux-direct"
+  pub boot_mode: Str = "uefi"         // "uefi" | "linux"
+  pub cpus: Int = 4
+  pub ram_mb: Int = 4096
+  pub gui: Bool = true
+  pub enable_gpu: Bool = true
+  pub width: Int = 1280
+  pub height: Int = 800
+  pub audio: Bool = true
+  pub fw_path: Str = ""
+  pub vars_path: Str = ""
+  pub kernel_path: Str = ""
+  pub initrd_path: Str = ""
+  pub cmdline: Str = ""
+  pub disk_path: Str = ""
+  pub disk_ro: Bool = false
+  pub cdrom_path: Str = ""
+  pub virtio_iso_path: Str = ""
+  pub share_dir: Str = ""
+  pub share_tag: Str = "visor"
+  pub share_ro: Bool = false
+  pub net_mode: Str = "nat"           // "nat" | "none"
+  pub net_allow: List[Str] = []
+  pub net_deny: List[Str] = []
+  pub idle_freeze_ms: Int = 0
+  pub balloon_auto: Bool = true
+  pub balloon_target_mb: Int = 0
+  pub trace_mmio: Bool = false
+} derive Json
+
+pub struct VmRunState {
+  pub pid: Int = 0
+  pub control_addr: Str = ""
+} derive Json
+
+pub struct VmBundleInfo {
+  pub bundle_dir: Str
+  pub config: VmConfig
+  pub running: Bool
+  pub pid: Int
+  pub control_addr: Str
+} derive Json
+
+pub struct HostDefaults {
+  pub lib_dir: Str
+  pub uefi_fw: Str
+  pub uefi_vars: Str
+  pub win11_fw: Str
+} derive Json
+
+pub fn default_library_dir(os: Os) -> Str uses env {
+  match os.env.home() {
+    Ok(h) => "${h}/Visor"
+    Err(_) => "Visor"
+  }
+}
+
+pub fn home_dir_or_empty(os: Os) -> Str uses env {
+  match os.env.home() {
+    Ok(h) => h
+    Err(_) => ""
+  }
+}
+
+pub fn detect_host_defaults(os: Os, lib_dir: Str) -> HostDefaults uses (fs.read, env) {
+  var uefi_fw = ""
+  var uefi_vars = ""
+  var win11_fw = ""
+  let qemu_fw = "/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+  let qemu_vars = "/opt/homebrew/share/qemu/edk2-arm-vars.fd"
+  if os.fs.exists(qemu_fw) ?? _ => false {
+    uefi_fw = qemu_fw
+  }
+  if os.fs.exists(qemu_vars) ?? _ => false {
+    uefi_vars = qemu_vars
+  }
+  let ms_candidates = [
+    "work/aavmf/usr/share/AAVMF/AAVMF_CODE.ms.fd",
+    "${lib_dir}/AAVMF_CODE.ms.fd",
+  ]
+  for c in ms_candidates {
+    if os.fs.exists(c) ?? _ => false {
+      win11_fw = c
+      break
+    }
+  }
+  if win11_fw == "" {
+    win11_fw = uefi_fw
+  }
+  HostDefaults{
+    lib_dir: lib_dir,
+    uefi_fw: uefi_fw,
+    uefi_vars: uefi_vars,
+    win11_fw: win11_fw,
+  }
+}
+
+pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig {
+  let clean_name = if name.trim() != "" { name.trim() } else { "New VM" }
+  if preset == "windows11" {
+    return VmConfig{
+      name: clean_name,
+      os_preset: "windows11",
+      boot_mode: "uefi",
+      cpus: 4,
+      ram_mb: 4096,
+      gui: true,
+      enable_gpu: true,
+      width: 1280,
+      height: 800,
+      audio: true,
+      fw_path: defs.win11_fw,
+      vars_path: "vars.fd",
+      disk_path: "disk.img",
+    }
+  }
+  if preset == "linux-direct" {
+    return VmConfig{
+      name: clean_name,
+      os_preset: "linux-direct",
+      boot_mode: "linux",
+      cpus: 4,
+      ram_mb: 2048,
+      gui: true,
+      enable_gpu: true,
+      width: 1280,
+      height: 800,
+      audio: true,
+      cmdline: "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
+      disk_path: "",
+    }
+  }
+  VmConfig{
+    name: clean_name,
+    os_preset: "linux-uefi",
+    boot_mode: "uefi",
+    cpus: 4,
+    ram_mb: 2048,
+    gui: true,
+    enable_gpu: true,
+    width: 1280,
+    height: 800,
+    audio: true,
+    fw_path: defs.uefi_fw,
+    vars_path: "vars.fd",
+    disk_path: "disk.img",
+  }
+}
+
+// Sanitizes a VM name into a safe single-component filename (no slashes or traversal).
+pub fn sanitize_bundle_name(raw: Str) -> Str {
+  let trimmed = raw.trim()
+  let b = trimmed.bytes()
+  var out = BytesBuilder.with_capacity(b.len())
+  for i in 0..b.len() {
+    let ch = b[i]
+    if ch == 0x2f || ch == 0x5c || ch == 0x3a || ch < 0x20 || ch == 0x7f {
+      out.write_byte(0x2d) // '-'
+    } else {
+      out.write_byte(ch)
+    }
+  }
+  var s = out.freeze().to_str_lossy().trim()
+  while s.starts_with(".") {
+    s = s[1..s.len()]
+  }
+  if s.ends_with(".visorvm") {
+    s = s[0..(s.len() - 8)].trim()
+  }
+  if s == "" { "Untitled VM" } else { s }
+}
+
+pub fn bundle_dir_for_name(lib_dir: Str, name: Str) -> Str {
+  "${lib_dir}/${sanitize_bundle_name(name)}.visorvm"
+}
+
+pub fn resolve_bundle_path(bundle_dir: Str, home_dir: Str, raw: Str) -> Str {
+  let s = raw.trim()
+  if s == "" { return "" }
+  if s.starts_with("/") { return s }
+  if s.starts_with("~/") && home_dir != "" {
+    return "${home_dir}/${s[2..s.len()]}"
+  }
+  if bundle_dir != "" {
+    return "${bundle_dir}/${s}"
+  }
+  s
+}
+
+pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> UefiConfig {
+  let is_linux = cfg.boot_mode == "linux"
+  UefiConfig{
+    vm_name: cfg.name,
+    fw_path: if is_linux { "" } else { resolve_bundle_path(bundle_dir, home_dir, cfg.fw_path) },
+    vars_path: if is_linux { "" } else { resolve_bundle_path(bundle_dir, home_dir, cfg.vars_path) },
+    kernel_path: if is_linux { resolve_bundle_path(bundle_dir, home_dir, cfg.kernel_path) } else { "" },
+    initrd_path: if is_linux { resolve_bundle_path(bundle_dir, home_dir, cfg.initrd_path) } else { "" },
+    cmdline: if is_linux { cfg.cmdline } else { "" },
+    disk_path: resolve_bundle_path(bundle_dir, home_dir, cfg.disk_path),
+    disk_ro: cfg.disk_ro,
+    cdrom_path: resolve_bundle_path(bundle_dir, home_dir, cfg.cdrom_path),
+    virtio_iso_path: resolve_bundle_path(bundle_dir, home_dir, cfg.virtio_iso_path),
+    num_vcpus: if cfg.cpus > 0 { cfg.cpus } else { 1 },
+    ram_mb: if cfg.ram_mb >= 128 { cfg.ram_mb } else { 512 },
+    trace_mmio: cfg.trace_mmio,
+    enable_gpu: cfg.enable_gpu || cfg.gui,
+    disable_gpu: !cfg.enable_gpu && !cfg.gui,
+    gui: cfg.gui,
+    gpu_width: if cfg.width >= 640 { cfg.width } else { 1280 },
+    gpu_height: if cfg.height >= 480 { cfg.height } else { 800 },
+    share_dir: resolve_bundle_path(bundle_dir, home_dir, cfg.share_dir),
+    share_tag: if cfg.share_tag != "" { cfg.share_tag } else { "visor" },
+    share_ro: cfg.share_ro,
+    net_mode: if cfg.net_mode != "" { cfg.net_mode } else { "nat" },
+    net_allow: cfg.net_allow,
+    net_deny: cfg.net_deny,
+    idle_freeze_ms: if cfg.idle_freeze_ms > 0 { cfg.idle_freeze_ms } else { 0 },
+    balloon_auto: cfg.balloon_auto,
+    balloon_target_mb: if cfg.balloon_target_mb > 0 { cfg.balloon_target_mb } else { 0 },
+    enable_audio: cfg.audio,
+  }
+}
+
+pub fn save_vm_bundle(fs: Fs, bundle_dir: Str, cfg: VmConfig) -> () ! VmErr uses fs.write {
+  fs.create_dir_all(bundle_dir).map_err(fn(e) { VmErr.Io(msg: "mkdir ${bundle_dir}: ${e.display()}") })?
+  let encoded = json.encode_indent(cfg, "", "  ")
+  var out = BytesBuilder.with_capacity(encoded.len() + 1)
+  out.write(encoded)
+  out.write_byte(0x0a)
+  fs.write("${bundle_dir}/config.json", out.freeze())
+    .map_err(fn(e) { VmErr.Io(msg: "write ${bundle_dir}/config.json: ${e.display()}") })?
+  Ok(())
+}
+
+fn dir_of_path(path: Str) -> Str {
+  let b = path.bytes()
+  var last = -1
+  for i in 0..b.len() {
+    if b[i] == 0x2f { last = i }
+  }
+  if last <= 0 { "." } else { path[0..last] }
+}
+
+// Loads a `.visorvm` bundle by directory path, `config.json` path, or VM name in `lib_dir`.
+pub fn load_vm_bundle(fs: Fs, lib_dir: Str, target: Str) -> (Str, VmConfig) ! VmErr uses fs.read {
+  var bundle_dir = target.trim()
+  while bundle_dir.len() > 1 && bundle_dir.ends_with("/") {
+    bundle_dir = bundle_dir[0..(bundle_dir.len() - 1)]
+  }
+  var cfg_path = ""
+  if bundle_dir.ends_with("/config.json") || bundle_dir == "config.json" {
+    cfg_path = bundle_dir
+    bundle_dir = dir_of_path(bundle_dir)
+  } else if fs.exists("${bundle_dir}/config.json") ?? _ => false {
+    cfg_path = "${bundle_dir}/config.json"
+  } else {
+    let by_name = bundle_dir_for_name(lib_dir, bundle_dir)
+    if fs.exists("${by_name}/config.json") ?? _ => false {
+      bundle_dir = by_name
+      cfg_path = "${by_name}/config.json"
+    } else if fs.exists("${lib_dir}/${bundle_dir}/config.json") ?? _ => false {
+      bundle_dir = "${lib_dir}/${bundle_dir}"
+      cfg_path = "${bundle_dir}/config.json"
+    } else {
+      return Err(VmErr.Io(msg: "VM bundle not found: ${target}"))
+    }
+  }
+  let raw = fs.read(cfg_path).map_err(fn(e) { VmErr.Io(msg: "read ${cfg_path}: ${e.display()}") })?
+  let cfg = json.decode[VmConfig](raw).map_err(fn(e) { VmErr.Io(msg: "parse ${cfg_path}: ${e.display()}") })?
+  Ok((bundle_dir, cfg))
+}
+
+pub fn probe_bundle_running(fs: Fs, bundle_dir: Str) -> (Bool, Int, Str) uses fs {
+  let lock_path = "${bundle_dir}/vm.lock"
+  if !(fs.exists(lock_path) ?? _ => false) {
+    return (false, 0, "")
+  }
+  match fs.try_lock(lock_path) {
+    Ok(Some(lk)) => {
+      lk.unlock()
+      (false, 0, "")
+    }
+    Ok(None) => {
+      let rs_path = "${bundle_dir}/vm.run.json"
+      match fs.read(rs_path) {
+        Ok(raw) => {
+          match json.decode[VmRunState](raw) {
+            Ok(rs) => (true, rs.pid, rs.control_addr)
+            Err(_) => (true, 0, "")
+          }
+        }
+        Err(_) => (true, 0, "")
+      }
+    }
+    Err(_) => (false, 0, "")
+  }
+}
+
+pub fn list_vm_bundles(fs: Fs, lib_dir: Str) -> List[VmBundleInfo] uses fs {
+  var out: List[VmBundleInfo] = []
+  let entries = match fs.read_dir(lib_dir) {
+    Ok(xs) => xs
+    Err(_) => return out
+  }
+  for fi in entries {
+    if !fi.is_dir || !fi.name.ends_with(".visorvm") { continue }
+    let bdir = "${lib_dir}/${fi.name}"
+    match load_vm_bundle(fs, lib_dir, bdir) {
+      Ok((dir, cfg)) => {
+        let (running, pid, ctl) = probe_bundle_running(fs, dir)
+        out.push(VmBundleInfo{
+          bundle_dir: dir,
+          config: cfg,
+          running: running,
+          pid: pid,
+          control_addr: ctl,
+        })
+      }
+      Err(_) => {}
+    }
+  }
+  // Simple insertion sort by VM name (case-insensitive) for stable UI ordering.
+  for i in 1..out.len() {
+    let cur = out[i]
+    let cur_k = cur.config.name.to_lower()
+    var j = i
+    while j > 0 && out[j - 1].config.name.to_lower() > cur_k {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[j] = cur
+  }
+  out
+}
+
+pub fn ensure_bundle_vars_template(fs: Fs, bundle_dir: Str, vars_rel: Str, template_vars: Str) uses fs {
+  if vars_rel == "" || vars_rel.starts_with("/") || template_vars == "" { return }
+  let dst = "${bundle_dir}/${vars_rel}"
+  if fs.exists(dst) ?? _ => false { return }
+  if fs.exists(template_vars) ?? _ => false {
+    fs.copy(template_vars, dst).ignore_err("copy vars template")
+  }
+}
+
+pub fn create_bundle_sparse_disk(bundle_dir: Str, filename: Str, size_gb: Int) -> Str ! VmErr uses ffi {
+  if size_gb <= 0 || size_gb > 4096 {
+    return Err(VmErr.Io(msg: "disk size must be between 1 and 4096 GiB"))
+  }
+  let fname = if filename.trim() != "" { filename.trim() } else { "disk.img" }
+  let full = if fname.starts_with("/") { fname } else { "${bundle_dir}/${fname}" }
+  let bytes = UInt64(size_gb) * 1024 * 1024 * 1024
+  hv.disk_create_sparse(full, bytes).map_err(fn(e) { VmErr.Hv(err: e) })?
+  Ok(full)
+}
+
+pub fn clone_vm_bundle(fs: Fs, src_bundle: Str, new_name: Str, lib_dir: Str) -> Str ! VmErr uses (ffi, fs) {
+  let (src_dir, src_cfg) = load_vm_bundle(fs, lib_dir, src_bundle)?
+  let (running, _, _) = probe_bundle_running(fs, src_dir)
+  if running {
+    return Err(VmErr.Io(msg: "cannot clone '${src_cfg.name}' while it is running; stop it first"))
+  }
+  let dst_dir = bundle_dir_for_name(lib_dir, new_name)
+  if fs.exists("${dst_dir}/config.json") ?? _ => false {
+    return Err(VmErr.Io(msg: "VM bundle already exists: ${dst_dir}"))
+  }
+  fs.create_dir_all(dst_dir).map_err(fn(e) { VmErr.Io(msg: "mkdir ${dst_dir}: ${e.display()}") })?
+
+  // APFS CoW-clone bundle-local disk image and copy bundle-local UEFI vars.
+  if src_cfg.disk_path != "" && !src_cfg.disk_path.starts_with("/") {
+    let s_disk = "${src_dir}/${src_cfg.disk_path}"
+    let d_disk = "${dst_dir}/${src_cfg.disk_path}"
+    if fs.exists(s_disk) ?? _ => false {
+      let _ = storage.clone_disk_cow(fs, s_disk, d_disk)
+        .map_err(fn(e) { VmErr.Io(msg: "clone disk: ${e.display()}") })?
+    }
+  }
+  if src_cfg.vars_path != "" && !src_cfg.vars_path.starts_with("/") {
+    let s_vars = "${src_dir}/${src_cfg.vars_path}"
+    let d_vars = "${dst_dir}/${src_cfg.vars_path}"
+    if fs.exists(s_vars) ?? _ => false {
+      fs.copy(s_vars, d_vars).map_err(fn(e) { VmErr.Io(msg: "copy vars: ${e.display()}") })?
+    }
+  }
+
+  var next_cfg = src_cfg
+  next_cfg.name = new_name.trim()
+  save_vm_bundle(fs, dst_dir, next_cfg)?
+  Ok(dst_dir)
+}
+
+pub fn delete_vm_bundle(fs: Fs, bundle_dir: Str) -> () ! VmErr uses fs {
+  let (running, _, _) = probe_bundle_running(fs, bundle_dir)
+  if running {
+    return Err(VmErr.Io(msg: "cannot delete running VM; stop it first"))
+  }
+  if !bundle_dir.ends_with(".visorvm") {
+    return Err(VmErr.Io(msg: "refusing to delete non-.visorvm path: ${bundle_dir}"))
+  }
+  fs.remove_all(bundle_dir).map_err(fn(e) { VmErr.Io(msg: "delete ${bundle_dir}: ${e.display()}") })?
+  Ok(())
+}
+
+// Sends a single newline-delimited JSON command to a running VM's control server.
+pub fn send_vm_control_cmd(os: Os, control_addr: Str, cmd_json: Str) -> Str ! VmErr uses net.dial {
+  if control_addr == "" {
+    return Err(VmErr.Io(msg: "VM has no active control address"))
+  }
+  let conn = os.net.dial_timeout(control_addr, 3s)
+    .map_err(fn(e) { VmErr.Io(msg: "connect control ${control_addr}: ${e.display()}") })?
+  defer { conn.close() }
+  conn.write("${cmd_json}\n".bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "send control cmd: ${e.display()}") })?
+  match conn.read(4096) {
+    Ok(Some(b)) => Ok(b.to_str_lossy().trim())
+    Ok(None) => Ok("{\"ok\":true}")
+    Err(e) => Err(VmErr.Io(msg: "read control reply: ${e.display()}"))
+  }
+}
+
+// Locks the `.visorvm` bundle against concurrent runs, attaches an ephemeral control
+// socket + `vm.run.json`, and boots the VM (UEFI or Direct Linux).
+pub fn run_vm_bundle(
+  os: Os,
+  bundle_dir: Str,
+  cfg: VmConfig,
+  override_gui: Int,         // -1 = keep config, 0 = force headless, 1 = force gui
+  override_cdrom: Str,
+  override_timeout_ms: Int,
+  override_control_addr: Str,
+  override_send: Str,
+  override_prompt: Str,
+) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+  let lock_path = "${bundle_dir}/vm.lock"
+  let lock_opt = os.fs.try_lock(lock_path)
+    .map_err(fn(e) { VmErr.Io(msg: "lock ${lock_path}: ${e.display()}") })?
+  let lk = match lock_opt {
+    Some(l) => l
+    None => return Err(VmErr.Io(msg: "VM '${cfg.name}' (${bundle_dir}) is already running"))
+  }
+  defer { lk.unlock() }
+
+  let home = home_dir_or_empty(os)
+  var ucfg = bundle_to_uefi_config(bundle_dir, home, cfg)
+  if override_gui == 0 {
+    ucfg.gui = false
+  } else if override_gui == 1 {
+    ucfg.gui = true
+    ucfg.enable_gpu = true
+    ucfg.disable_gpu = false
+  }
+  if override_cdrom != "" {
+    ucfg.cdrom_path = override_cdrom
+  }
+  if override_timeout_ms > 0 {
+    ucfg.timeout_ms = override_timeout_ms
+  }
+  if override_send != "" {
+    ucfg.send_on_prompt = override_send
+  }
+  if override_prompt != "" {
+    ucfg.prompt_match = override_prompt
+  }
+  ucfg.control_addr = if override_control_addr != "" { override_control_addr } else { "127.0.0.1:0" }
+  ucfg.run_state_path = "${bundle_dir}/vm.run.json"
+  ucfg.host_pid = os.proc.pid()
+
+  if ucfg.kernel_path == "" && ucfg.fw_path == "" {
+    return Err(VmErr.Io(msg: "VM '${cfg.name}' has neither fw_path (UEFI) nor kernel_path (Direct Linux) configured"))
+  }
+  boot_vm(os, ucfg)
+}
