@@ -1,0 +1,240 @@
+// Headless autonomous VM control server (--control-addr 127.0.0.1:PORT).
+// Accepts newline-delimited JSON commands to capture VirtioGpu PNG screenshots,
+// inject keyboard/mouse input into BOTH xHCI USB HID and VirtIO-Input, send
+// PL011 serial input, query live VMM statistics, and cleanly shut down the VM.
+use std/json
+
+pub enum ControlCmd {
+  Screenshot(path: Str)
+  Key(code: Int, down: Bool)
+  TypeText(text: Str)
+  MouseMove(x: Int, y: Int)
+  MouseClick(button: Int, x: Int, y: Int)
+  SerialSend(text: Str)
+  Stats
+  Shutdown
+} derive Json(tag: "cmd")
+
+pub struct ControlReq {
+  pub cmd: ControlCmd
+  pub reply_ch: Chan[Str]
+}
+
+// Translates an ASCII byte to (macOS virtual keycode, needs_shift).
+// Returns (-1, false) for unmapped control bytes.
+pub fn ascii_to_mac_key(ch: UInt8) -> (Int, Bool) {
+  match ch {
+    // Lowercase a-z
+    0x61 => (0x00, false) // a
+    0x62 => (0x0b, false) // b
+    0x63 => (0x08, false) // c
+    0x64 => (0x02, false) // d
+    0x65 => (0x0e, false) // e
+    0x66 => (0x03, false) // f
+    0x67 => (0x05, false) // g
+    0x68 => (0x04, false) // h
+    0x69 => (0x22, false) // i
+    0x6a => (0x26, false) // j
+    0x6b => (0x28, false) // k
+    0x6c => (0x25, false) // l
+    0x6d => (0x2e, false) // m
+    0x6e => (0x2d, false) // n
+    0x6f => (0x1f, false) // o
+    0x70 => (0x23, false) // p
+    0x71 => (0x0c, false) // q
+    0x72 => (0x0f, false) // r
+    0x73 => (0x01, false) // s
+    0x74 => (0x11, false) // t
+    0x75 => (0x20, false) // u
+    0x76 => (0x09, false) // v
+    0x77 => (0x0d, false) // w
+    0x78 => (0x07, false) // x
+    0x79 => (0x10, false) // y
+    0x7a => (0x06, false) // z
+    // Uppercase A-Z
+    0x41 => (0x00, true)
+    0x42 => (0x0b, true)
+    0x43 => (0x08, true)
+    0x44 => (0x02, true)
+    0x45 => (0x0e, true)
+    0x46 => (0x03, true)
+    0x47 => (0x05, true)
+    0x48 => (0x04, true)
+    0x49 => (0x22, true)
+    0x4a => (0x26, true)
+    0x4b => (0x28, true)
+    0x4c => (0x25, true)
+    0x4d => (0x2e, true)
+    0x4e => (0x2d, true)
+    0x4f => (0x1f, true)
+    0x50 => (0x23, true)
+    0x51 => (0x0c, true)
+    0x52 => (0x0f, true)
+    0x53 => (0x01, true)
+    0x54 => (0x11, true)
+    0x55 => (0x20, true)
+    0x56 => (0x09, true)
+    0x57 => (0x0d, true)
+    0x58 => (0x07, true)
+    0x59 => (0x10, true)
+    0x5a => (0x06, true)
+    // Digits 0-9
+    0x31 => (0x12, false) // 1
+    0x32 => (0x13, false) // 2
+    0x33 => (0x14, false) // 3
+    0x34 => (0x15, false) // 4
+    0x35 => (0x17, false) // 5
+    0x36 => (0x16, false) // 6
+    0x37 => (0x1a, false) // 7
+    0x38 => (0x1c, false) // 8
+    0x39 => (0x19, false) // 9
+    0x30 => (0x1d, false) // 0
+    // Shifted digit symbols
+    0x21 => (0x12, true)  // !
+    0x40 => (0x13, true)  // @
+    0x23 => (0x14, true)  // #
+    0x24 => (0x15, true)  // $
+    0x25 => (0x17, true)  // %
+    0x5e => (0x16, true)  // ^
+    0x26 => (0x1a, true)  // &
+    0x2a => (0x1c, true)  // *
+    0x28 => (0x19, true)  // (
+    0x29 => (0x1d, true)  // )
+    // Whitespace & control keys
+    0x0a | 0x0d => (0x24, false) // Return
+    0x1b => (0x35, false)        // Escape
+    0x08 | 0x7f => (0x33, false) // Backspace
+    0x09 => (0x30, false)        // Tab
+    0x20 => (0x31, false)        // Space
+    // Punctuation (unshifted & shifted)
+    0x2d => (0x1b, false) // -
+    0x5f => (0x1b, true)  // _
+    0x3d => (0x18, false) // =
+    0x2b => (0x18, true)  // +
+    0x5b => (0x21, false) // [
+    0x7b => (0x21, true)  // {
+    0x5d => (0x1e, false) // ]
+    0x7d => (0x1e, true)  // }
+    0x5c => (0x2a, false) // \
+    0x7c => (0x2a, true)  // |
+    0x3b => (0x29, false) // ;
+    0x3a => (0x29, true)  // :
+    0x27 => (0x27, false) // '
+    0x22 => (0x27, true)  // "
+    0x60 => (0x32, false) // `
+    0x7e => (0x32, true)  // ~
+    0x2c => (0x2b, false) // ,
+    0x3c => (0x2b, true)  // <
+    0x2e => (0x2f, false) // .
+    0x3e => (0x2f, true)  // >
+    0x2f => (0x2c, false) // /
+    0x3f => (0x2c, true)  // ?
+    _ => (-1, false)
+  }
+}
+
+pub const MAC_KC_LSHIFT: Int = 0x38
+
+pub fn expand_text_to_keys(text: Str) -> List[(Int, Bool)] {
+  var out: List[(Int, Bool)] = []
+  let b = text.bytes()
+  for i in 0..b.len() {
+    let (kc, shift) = ascii_to_mac_key(b[i])
+    if kc >= 0 {
+      if shift { out.push((MAC_KC_LSHIFT, true)) }
+      out.push((kc, true))
+      out.push((kc, false))
+      if shift { out.push((MAC_KC_LSHIFT, false)) }
+    }
+  }
+  out
+}
+
+pub fn decode_control_cmd(line: Str) -> ControlCmd ! Str {
+  let trimmed = line.trim()
+  if trimmed == "" { return Err("empty command") }
+  match json.decode[ControlCmd](trimmed.bytes()) {
+    Ok(c) => Ok(c)
+    Err(e) => Err("invalid json command: ${e.display()}")
+  }
+}
+
+pub struct ControlServer {
+  pub req_ch: Chan[ControlReq]
+  listener: Listener?
+  closed: Atomic[Bool]
+}
+
+pub fn control_server_none() -> ControlServer {
+  ControlServer{
+    req_ch: Chan.new(1),
+    listener: None,
+    closed: Atomic.new(true),
+  }
+}
+
+pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (net.listen, sync) {
+  let listener = os.net.listen(addr).map_err(fn(e) { VmErr.Io(msg: "control listen ${addr}: ${e.display()}") })?
+  let req_ch: Chan[ControlReq] = Chan.new(32)
+  let closed = Atomic.new(false)
+  let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
+    while !closed.get() {
+      match listener.accept() {
+        Err(_) => break
+        Ok(conn) => {
+          let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
+            defer { conn.close() }
+            var buf = BytesBuilder.new()
+            while !closed.get() {
+              match conn.read(4096) {
+                Ok(Some(chunk)) => {
+                  buf.write(chunk)
+                  let all = buf.freeze()
+                  var start = 0
+                  for i in 0..all.len() {
+                    if all[i] == 0x0a {
+                      let line = all[start..i].clone().to_str_lossy()
+                      start = i + 1
+                      let resp = match decode_control_cmd(line) {
+                        Ok(cmd) => {
+                          let rch: Chan[Str] = Chan.new(1)
+                          req_ch.send(ControlReq{cmd: cmd, reply_ch: rch})
+                          match rch.recv() {
+                            Some(r) => r
+                            None => "{\"ok\":false,\"error\":\"vm stopped\"}"
+                          }
+                        }
+                        Err(msg) => "{\"ok\":false,\"error\":\"${msg}\"}"
+                      }
+                      conn.write("${resp}\n".bytes()).ignore_err("ctl write")
+                    }
+                  }
+                  buf = BytesBuilder.new()
+                  if start < all.len() {
+                    buf.write(all[start..all.len()])
+                  }
+                }
+                Ok(None) | Err(_) => break
+              }
+            }
+          })
+        }
+      }
+    }
+  })
+  ControlServer{
+    req_ch: req_ch,
+    listener: Some(listener),
+    closed: closed,
+  }
+}
+
+pub fn (s: ControlServer) close() uses sync {
+  if !s.closed.swap(true) {
+    match s.listener {
+      Some(l) => l.close()
+      None => {}
+    }
+    s.req_ch.close()
+  }
+}

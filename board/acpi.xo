@@ -316,7 +316,9 @@ fn build_fadt(dsdt_offset_in_tables: Int) -> Bytes {
   write_u64_le(b, 0) // 132: X_FIRMWARE_CTRL
   write_u64_le(b, UInt64(dsdt_offset_in_tables)) // 140: X_DSDT (patched by table-loader!)
   for _ in 148..276 { b.write_byte(0) }
-  finalize_table(b.freeze())
+  // Leave checksum byte (offset 9) at 0 so EDK2 QemuFwCfgAcpiPlatformDxe's
+  // CalculateCheckSum8 (via loader_add_checksum) computes the exact post-patch checksum.
+  b.freeze()
 }
 
 // MADT (APIC, Rev 4) describing GICv3 Distributor, Redistributors, MSI frame, and vCPUs.

@@ -171,3 +171,89 @@ pub fn (var inp: VirtioInput) mmio_write(bar_off: UInt64, val: UInt64, mem: Gues
     None => false
   }
 }
+
+// Translates a macOS virtual keycode (HIToolbox / NSEvent.keyCode) into a
+// standard Linux evdev KEY_* code for virtio-input (returns 0 if unmapped).
+pub fn mac_keycode_to_evdev(kc: Int) -> UInt16 {
+  match kc {
+    0x35 => 1   // KEY_ESC
+    0x12 => 2   // KEY_1
+    0x13 => 3   // KEY_2
+    0x14 => 4   // KEY_3
+    0x15 => 5   // KEY_4
+    0x17 => 6   // KEY_5
+    0x16 => 7   // KEY_6
+    0x1a => 8   // KEY_7
+    0x1c => 9   // KEY_8
+    0x19 => 10  // KEY_9
+    0x1d => 11  // KEY_0
+    0x1b => 12  // KEY_MINUS
+    0x18 => 13  // KEY_EQUAL
+    0x33 => 14  // KEY_BACKSPACE
+    0x30 => 15  // KEY_TAB
+    0x0c => 16  // KEY_Q
+    0x0d => 17  // KEY_W
+    0x0e => 18  // KEY_E
+    0x0f => 19  // KEY_R
+    0x11 => 20  // KEY_T
+    0x10 => 21  // KEY_Y
+    0x20 => 22  // KEY_U
+    0x22 => 23  // KEY_I
+    0x1f => 24  // KEY_O
+    0x23 => 25  // KEY_P
+    0x21 => 26  // KEY_LEFTBRACE
+    0x1e => 27  // KEY_RIGHTBRACE
+    0x24 => 28  // KEY_ENTER
+    0x3b => 29  // KEY_LEFTCTRL
+    0x00 => 30  // KEY_A
+    0x01 => 31  // KEY_S
+    0x02 => 32  // KEY_D
+    0x03 => 33  // KEY_F
+    0x05 => 34  // KEY_G
+    0x04 => 35  // KEY_H
+    0x26 => 36  // KEY_J
+    0x28 => 37  // KEY_K
+    0x25 => 38  // KEY_L
+    0x29 => 39  // KEY_SEMICOLON
+    0x27 => 40  // KEY_APOSTROPHE
+    0x32 => 41  // KEY_GRAVE
+    0x38 => 42  // KEY_LEFTSHIFT
+    0x2a => 43  // KEY_BACKSLASH
+    0x06 => 44  // KEY_Z
+    0x07 => 45  // KEY_X
+    0x08 => 46  // KEY_C
+    0x09 => 47  // KEY_V
+    0x0b => 48  // KEY_B
+    0x2d => 49  // KEY_N
+    0x2e => 50  // KEY_M
+    0x2b => 51  // KEY_COMMA
+    0x2f => 52  // KEY_DOT
+    0x2c => 53  // KEY_SLASH
+    0x3c => 54  // KEY_RIGHTSHIFT
+    0x3a => 56  // KEY_LEFTALT
+    0x31 => 57  // KEY_SPACE
+    0x39 => 58  // KEY_CAPSLOCK
+    0x7a => 59  // KEY_F1
+    0x78 => 60  // KEY_F2
+    0x63 => 61  // KEY_F3
+    0x76 => 62  // KEY_F4
+    0x60 => 63  // KEY_F5
+    0x61 => 64  // KEY_F6
+    0x62 => 65  // KEY_F7
+    0x64 => 66  // KEY_F8
+    0x65 => 67  // KEY_F9
+    0x6d => 68  // KEY_F10
+    0x67 => 87  // KEY_F11
+    0x6f => 88  // KEY_F12
+    0x3e => 97  // KEY_RIGHTCTRL
+    0x3d => 100 // KEY_RIGHTALT
+    0x7e => 103 // KEY_UP
+    0x7b => 105 // KEY_LEFT
+    0x7c => 106 // KEY_RIGHT
+    0x7d => 108 // KEY_DOWN
+    0x75 => 111 // KEY_DELETE
+    0x37 => 125 // KEY_LEFTMETA
+    0x36 => 126 // KEY_RIGHTMETA
+    _ => 0
+  }
+}

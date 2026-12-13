@@ -103,7 +103,8 @@ Making macOS stay snappy while Windows is available on demand is a primary goal:
 - [x] `virtio-blk` / `virtio-scsi` for disk + ISO CD-ROM (`edk2` FAT + UDF boot verified).
 - [x] Minimal `xHCI` USB 3.0 HID keyboard (incl. AppKit modifiers) & absolute tablet pointer (`XhciDxe` + `UsbKbDxe` verified).
 - [x] `virtio-gpu` 2D + `ui/` Objective-C `NSWindow` + Metal `CAMetalLayer` dirty-rect scanout + PNG screenshot export.
-- [ ] **Exit criterion:** Boot an unmodified Windows 11 ARM64 ISO, pass TPM 2.0 & Secure Boot checks, load `viogpudo`, and verify a responsive HiDPI 2D desktop.
+- [x] **Real ARM64 OS Verification (Alpine Linux 3.25.0 `aarch64`, Kernel `7.3.7-1-virt`):** Booted end-to-end via EDK2 UEFI + GRUB + ACPI 2.0 on 4-vCPU SMP (`nproc=4`), verifying live `virtio-blk` (`/dev/vda1`), `virtio-scsi`, `virtio-gpu` (`fb0`), `virtio-fs` (`mount -t virtiofs`), `virtio-net` NAT (DHCP + ICMP + DNS + outbound HTTP `wget`), `virtio-snd` (`/dev/snd/pcmC0D0p`), `virtio-vsock` (`/dev/vsock`), `virtio-input` + `xHCI` USB HID, and autonomous screen/keyboard/mouse driving via `--control-addr`.
+- [ ] **Windows 11 Exit Criterion:** Boot an unmodified Windows 11 ARM64 ISO, pass TPM 2.0 & Secure Boot checks, load `viogpudo`, and verify a responsive HiDPI 2D desktop.
 
 ### Stage 3: Daily-Driver Polish, Memory Efficiency & Shared Xo Guest Agent *(core VMM + host integration built; Windows ISO verification pending)*
 - [x] `virtio-net` + pure-Xo Sans-I/O user-space NAT (`net/nat.xo`, ARP/DHCP/ICMP/DNS/UDP/TCP, `--net-allow`/`--net-deny`, ADR 0006; `VirtioNetDxe` attach verified).

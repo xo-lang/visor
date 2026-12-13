@@ -62,7 +62,7 @@ pub fn virtio_scsi_new(pci_slot: Int) -> VirtioScsi {
   var cfg = scsi_zero(36)
   cfg.put_le(0x00, 1, 4)
   cfg.put_le(0x04, 128, 4)
-  cfg.put_le(0x08, 2048, 4)
+  cfg.put_le(0x08, 512, 4)
   cfg.put_le(0x0c, 32, 4)
   cfg.put_le(0x10, 0, 4)
   cfg.put_le(0x14, 96, 4)

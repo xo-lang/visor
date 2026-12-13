@@ -451,6 +451,7 @@ fn main(os: Os) ! {
       var disable_audio = false
       var save_snapshot = ""
       var restore_snapshot = ""
+      var control_addr = ""
       var i = 1
       while i < args.len() {
         let a = args[i]
@@ -545,6 +546,9 @@ fn main(os: Os) ! {
         } else if a == "--restore-snapshot" && i + 1 < args.len() {
           restore_snapshot = args[i + 1]
           i = i + 2
+        } else if a == "--control-addr" && i + 1 < args.len() {
+          control_addr = args[i + 1]
+          i = i + 2
         } else if a == "--trace-mmio" {
           trace_mmio = true
           i = i + 1
@@ -585,12 +589,13 @@ fn main(os: Os) ! {
         enable_audio: enable_audio || (gui && !disable_audio),
         save_snapshot_dir: save_snapshot,
         restore_snapshot_dir: restore_snapshot,
+        control_addr: control_addr,
       }
       vmm.boot_uefi(os, cfg)?
       return Ok(())
     }
     _ => {
-      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | clone-disk SRC DST | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--balloon-target-mb N] [--audio|--no-audio] [--save-snapshot DIR] [--restore-snapshot DIR] [--gpu] [--gui] [--screenshot PATH]>")
+      os.stdio.println("usage: visor <probe | smp-probe | snapshot-probe [DIR] | create-disk PATH GB | clone-disk SRC DST | fdt | uefi --fw PATH [--cpus N] [--vars PATH] [--disk PATH] [--cdrom PATH] [--share DIR[:TAG][:ro]] [--net nat|none] [--net-allow HOSTS] [--net-deny HOSTS] [--idle-freeze-ms N] [--balloon-target-mb N] [--audio|--no-audio] [--save-snapshot DIR] [--restore-snapshot DIR] [--control-addr 127.0.0.1:PORT] [--gpu] [--gui] [--screenshot PATH]>")
       return Ok(())
     }
   }

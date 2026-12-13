@@ -1,0 +1,28 @@
+test "control server JSON command decoding and ASCII key expansion" {
+  match decode_control_cmd("{\"cmd\":\"Screenshot\",\"path\":\"work/s.png\"}") {
+    Ok(ControlCmd.Screenshot(path)) => expect(path == "work/s.png")
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"MouseClick\",\"button\":0,\"x\":16384,\"y\":8192}") {
+    Ok(ControlCmd.MouseClick(button, x, y)) => {
+      expect(button == 0)
+      expect(x == 16384)
+      expect(y == 8192)
+    }
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"TypeText\",\"text\":\"Ab!\\n\"}") {
+    Ok(ControlCmd.TypeText(text)) => {
+      let evs = expand_text_to_keys(text)
+      // 'A' = shift+a (4 evs), 'b' = b (2 evs), '!' = shift+1 (4 evs), '\n' = Return (2 evs) => 12 events.
+      expect(evs.len() == 12)
+      let (k0, d0) = evs[0]
+      let (k1, d1) = evs[1]
+      expect(k0 == MAC_KC_LSHIFT && d0)
+      expect(k1 == 0x00 && d1)
+      let (klast, dlast) = evs[11]
+      expect(klast == 0x24 && !dlast)
+    }
+    _ => expect(false)
+  }
+}

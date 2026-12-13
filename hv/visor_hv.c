@@ -583,7 +583,7 @@ int64_t vhv_gpa_write_u32(uint64_t ipa, uint32_t val) {
 }
 
 #define MAX_DISKS 16
-#define DISK_IO_BUF_CAP (1024 * 1024)
+#define DISK_IO_BUF_CAP (4 * 1024 * 1024)
 
 typedef struct {
   int used;

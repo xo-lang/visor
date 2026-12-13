@@ -138,4 +138,16 @@ test "acpi bundle signatures and fw_cfg file directory" {
   // ID selector 0x0001 (big-endian 0x0100) returns 0x03 (DMA enabled)
   let _ = fc.mmio_write(0x08, 2, 0x0100)
   expect(fc.mmio_read(0x00, 4) == 3)
+
+  // Regression: FADT (FACP) has a loader_add_checksum entry, so its initial checksum byte
+  // at offset +9 MUST be 0 before EDK2's CalculateCheckSum8 runs (otherwise FADT fails validation).
+  var facp_off = -1
+  for i in 0..(acpi.tables.len() - 4) {
+    if acpi.tables[i] == 0x46 && acpi.tables[i + 1] == 0x41 && acpi.tables[i + 2] == 0x43 && acpi.tables[i + 3] == 0x50 {
+      facp_off = i
+      break
+    }
+  }
+  expect(facp_off > 0)
+  expect(acpi.tables[facp_off + 9] == 0)
 }

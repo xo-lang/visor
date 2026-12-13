@@ -120,6 +120,7 @@ pub struct UefiConfig {
   pub enable_audio: Bool = false
   pub save_snapshot_dir: Str = ""
   pub restore_snapshot_dir: Str = ""
+  pub control_addr: Str = ""
 }
 
 struct HvAudioSink {
@@ -185,22 +186,15 @@ struct MachineBus {
   kbd: virtio.VirtioInput
   tablet: virtio.VirtioInput
   vsock: virtio.VirtioVsock
-  uart_irq_high: Bool
-  blk_irq_high: Bool
-  scsi_irq_high: Bool
-  gpu_irq_high: Bool
-  balloon_irq_high: Bool
-  kbd_irq_high: Bool
-  tablet_irq_high: Bool
-  vsock_irq_high: Bool
   fs: virtio.VirtioFs
-  fs_irq_high: Bool
   net_dev: virtio.VirtioNet
-  net_irq_high: Bool
   snd_dev: virtio.VirtioSnd
-  snd_irq_high: Bool
   xhci: usb.XhciController
-  xhci_irq_high: Bool
+  uart_irq_high: Bool
+  spi35_high: Bool
+  spi36_high: Bool
+  spi37_high: Bool
+  spi38_high: Bool
   online_mask: UInt64
   stop_reason: Str
   seen_unknown_pages: Set[UInt64]
@@ -338,6 +332,31 @@ fn freeze_vcpus(
   true
 }
 
+// Computes wired-OR level for the 4 shared PCIe INTx GIC SPI lines (35..38)
+// so clearing one device's ISR never drops another sharing device's pending IRQ.
+fn sync_pcie_irqs(var st: MachineBus) uses ffi {
+  let spi35 = st.balloon.transport.irq_level() || st.fs.transport.irq_level()
+  let spi36 = st.blk.transport.irq_level() || st.kbd.transport.irq_level() || st.xhci.irq_level()
+  let spi37 = st.gpu.transport.irq_level() || st.tablet.transport.irq_level() || st.net_dev.transport.irq_level()
+  let spi38 = st.scsi.transport.irq_level() || st.vsock.transport.irq_level() || st.snd_dev.transport.irq_level()
+  if spi35 != st.spi35_high {
+    st.spi35_high = spi35
+    hv.gic_set_spi(35, spi35).ignore_err("spi35")
+  }
+  if spi36 != st.spi36_high {
+    st.spi36_high = spi36
+    hv.gic_set_spi(36, spi36).ignore_err("spi36")
+  }
+  if spi37 != st.spi37_high {
+    st.spi37_high = spi37
+    hv.gic_set_spi(37, spi37).ignore_err("spi37")
+  }
+  if spi38 != st.spi38_high {
+    st.spi38_high = spi38
+    hv.gic_set_spi(38, spi38).ignore_err("spi38")
+  }
+}
+
 fn pump_vsock_host(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
@@ -348,11 +367,7 @@ fn pump_vsock_host(
     if out_pkts.len() > 0 {
       for pkt in out_pkts { st.vsock.enqueue_rx(pkt) }
       let _ = st.vsock.flush_rx(deps.gmem)
-      let vlvl = st.vsock.transport.irq_level()
-      if vlvl != st.vsock_irq_high {
-        st.vsock_irq_high = vlvl
-        hv.gic_set_spi(board.pcie_slot_irq(st.vsock.pci_slot), vlvl).ignore_err("vsock irq")
-      }
+      sync_pcie_irqs(st)
     }
     tx
   })
@@ -361,12 +376,100 @@ fn pump_vsock_host(
 fn apply_balloon_target(bus_mu: Mutex[MachineBus], target_pages: UInt32) uses (ffi, sync) {
   bus_mu.with(fn(var st) {
     st.balloon.set_target_pages(target_pages)
-    let blvl = st.balloon.transport.irq_level()
-    if blvl != st.balloon_irq_high {
-      st.balloon_irq_high = blvl
-      hv.gic_set_spi(board.pcie_slot_irq(st.balloon.pci_slot), blvl).ignore_err("balloon irq")
+    sync_pcie_irqs(st)
+  })
+}
+
+fn inject_mac_key(bus_mu: Mutex[MachineBus], deps: MachineDeps, mac_kc: Int, down: Bool) uses (ffi, sync) {
+  let ev_code = virtio.mac_keycode_to_evdev(mac_kc)
+  let val: UInt32 = if down { 1 } else { 0 }
+  bus_mu.with(fn(var st) {
+    // Route to virtio-input once the guest OS brings up vioinput/virtio_input;
+    // otherwise deliver via xHCI USB HID (UEFI, GRUB, Windows Setup). Avoids double-typing.
+    if st.kbd.transport.queues[0].ready && ev_code != 0 {
+      st.kbd.push_event(virtio.EV_KEY, ev_code, val)
+      st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+      let _ = st.kbd.flush_events(deps.gmem)
+    } else {
+      st.xhci.push_mac_key(mac_kc, down)
+      let _ = st.xhci.flush_hid(deps.gmem)
+    }
+    sync_pcie_irqs(st)
+  })
+}
+
+fn inject_pointer_move(bus_mu: Mutex[MachineBus], deps: MachineDeps, x: Int, y: Int) uses (ffi, sync) {
+  let cx = if x < 0 { 0 } else if x > 32767 { 32767 } else { x }
+  let cy = if y < 0 { 0 } else if y > 32767 { 32767 } else { y }
+  bus_mu.with(fn(var st) {
+    if st.tablet.transport.queues[0].ready {
+      st.tablet.push_event(virtio.EV_ABS, virtio.ABS_X, UInt32(cx))
+      st.tablet.push_event(virtio.EV_ABS, virtio.ABS_Y, UInt32(cy))
+      st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+      let _ = st.tablet.flush_events(deps.gmem)
+    } else {
+      st.xhci.push_pointer_move(cx, cy)
+      let _ = st.xhci.flush_hid(deps.gmem)
+    }
+    sync_pcie_irqs(st)
+  })
+}
+
+fn inject_mouse_btn(bus_mu: Mutex[MachineBus], deps: MachineDeps, button: Int, down: Bool) uses (ffi, sync) {
+  let btn = if button == 1 { virtio.BTN_RIGHT } else { virtio.BTN_LEFT }
+  let val: UInt32 = if down { 1 } else { 0 }
+  bus_mu.with(fn(var st) {
+    if st.tablet.transport.queues[0].ready {
+      st.tablet.push_event(virtio.EV_KEY, btn, val)
+      st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+      let _ = st.tablet.flush_events(deps.gmem)
+    } else {
+      st.xhci.push_mouse_btn(button == 1, down)
+      let _ = st.xhci.flush_hid(deps.gmem)
+    }
+    sync_pcie_irqs(st)
+  })
+}
+
+fn inject_serial_input(bus_mu: Mutex[MachineBus], text: Str) uses (ffi, sync) {
+  let sb = text.bytes()
+  if sb.len() == 0 { return }
+  bus_mu.with(fn(var st) {
+    for i in 0..sb.len() {
+      st.uart.push_rx(sb[i])
+    }
+    let ulvl = st.uart.irq_level()
+    if ulvl != st.uart_irq_high {
+      st.uart_irq_high = ulvl
+      hv.gic_set_spi(33, ulvl).ignore_err("uart rx irq")
     }
   })
+}
+
+fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (fs, sync) {
+  let snap = bus_mu.with_read(fn(st) { st.gpu.scanout_rgba() })
+  match snap {
+    Some((sw, sh, rgba)) => {
+      let img = image.Image{width: sw, height: sh, model: image.Model.NRGBA, pix: rgba, stride: sw * 4}
+      match png.encode(img) {
+        Ok(png_bytes) => {
+          match os.fs.write(path, png_bytes) {
+            Ok(_) => "{\"ok\":true,\"width\":${sw},\"height\":${sh},\"bytes\":${png_bytes.len()}}"
+            Err(e) => "{\"ok\":false,\"error\":\"write png: ${e.display()}\"}"
+          }
+        }
+        Err(e) => "{\"ok\":false,\"error\":\"encode png: ${e.display()}\"}"
+      }
+    }
+    None => "{\"ok\":false,\"error\":\"no active scanout\"}"
+  }
+}
+
+fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses sync {
+  let (exits, flushes, scan_id, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec) = bus_mu.with_read(fn(st) {
+    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count)
+  })
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_insn(pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt32? uses ffi {
@@ -453,11 +556,6 @@ fn process_mmio_write(
           match deps.blk_disk {
             Some(fd) => {
               let _ = st.blk.mmio_write_direct(hit.offset, wval, deps.gmem, deps.gmem, deps.blk_direct, fd)
-              let lvl = st.blk.transport.irq_level()
-              if lvl != st.blk_irq_high {
-                st.blk_irq_high = lvl
-                hv.gic_set_spi(board.pcie_slot_irq(st.blk.pci_slot), lvl).ignore_err("blk irq")
-              }
             }
             None => {}
           }
@@ -465,55 +563,20 @@ fn process_mmio_write(
           if st.gpu.mmio_write(hit.offset, wval, deps.gmem) {
             dirty_gpu = true
           }
-          let lvl = st.gpu.transport.irq_level()
-          if lvl != st.gpu_irq_high {
-            st.gpu_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.gpu.pci_slot), lvl).ignore_err("gpu irq")
-          }
         } else if deps.has_scsi && hit.slot == st.scsi.pci_slot && hit.bar_idx == 0 {
           let _ = st.scsi.mmio_write(hit.offset, wval, deps.gmem, deps.scsi_backends)
-          let lvl = st.scsi.transport.irq_level()
-          if lvl != st.scsi_irq_high {
-            st.scsi_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.scsi.pci_slot), lvl).ignore_err("scsi irq")
-          }
         } else if hit.slot == st.balloon.pci_slot && hit.bar_idx == 0 {
           let _ = st.balloon.mmio_write(hit.offset, wval, deps.gmem, deps.reclaimer)
-          let lvl = st.balloon.transport.irq_level()
-          if lvl != st.balloon_irq_high {
-            st.balloon_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.balloon.pci_slot), lvl).ignore_err("balloon irq")
-          }
         } else if hit.slot == st.kbd.pci_slot && hit.bar_idx == 0 {
           let _ = st.kbd.mmio_write(hit.offset, wval, deps.gmem)
-          let lvl = st.kbd.transport.irq_level()
-          if lvl != st.kbd_irq_high {
-            st.kbd_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.kbd.pci_slot), lvl).ignore_err("kbd irq")
-          }
         } else if hit.slot == st.tablet.pci_slot && hit.bar_idx == 0 {
           let _ = st.tablet.mmio_write(hit.offset, wval, deps.gmem)
-          let lvl = st.tablet.transport.irq_level()
-          if lvl != st.tablet_irq_high {
-            st.tablet_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.tablet.pci_slot), lvl).ignore_err("tablet irq")
-          }
         } else if hit.slot == st.vsock.pci_slot && hit.bar_idx == 0 {
           let _ = st.vsock.mmio_write(hit.offset, wval, deps.gmem)
-          let lvl = st.vsock.transport.irq_level()
-          if lvl != st.vsock_irq_high {
-            st.vsock_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.vsock.pci_slot), lvl).ignore_err("vsock irq")
-          }
         } else if deps.has_fs && hit.slot == st.fs.pci_slot && hit.bar_idx == 0 {
           let did = st.fs.mmio_write(hit.offset, wval, deps.gmem, deps.fs_backend)
           if deps.ucfg.trace_mmio && did {
             os.stdio.eprintln("visor: fsFUSE ${st.fs.last_debug}")
-          }
-          let lvl = st.fs.transport.irq_level()
-          if lvl != st.fs_irq_high {
-            st.fs_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.fs.pci_slot), lvl).ignore_err("fs irq")
           }
         } else if deps.has_net && hit.slot == st.net_dev.pci_slot && hit.bar_idx == 0 {
           let tx_frames = st.net_dev.mmio_write(hit.offset, wval, deps.gmem)
@@ -525,26 +588,12 @@ fn process_mmio_write(
             st.net_dev.enqueue_rx(rf)
           }
           let _ = st.net_dev.flush_rx(deps.gmem)
-          let lvl = st.net_dev.transport.irq_level()
-          if lvl != st.net_irq_high {
-            st.net_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), lvl).ignore_err("net irq")
-          }
         } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
           let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
-          let lvl = st.snd_dev.transport.irq_level()
-          if lvl != st.snd_irq_high {
-            st.snd_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.snd_dev.pci_slot), lvl).ignore_err("snd irq")
-          }
         } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
           st.xhci.mmio_write(hit.offset, size, wval, deps.gmem)
-          let lvl = st.xhci.irq_level()
-          if lvl != st.xhci_irq_high {
-            st.xhci_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), lvl).ignore_err("xhci irq")
-          }
         }
+        sync_pcie_irqs(st)
       }
       None => {}
     }
@@ -600,106 +649,34 @@ fn process_mmio_read(
   if pa >= board.PCIE_MMIO_BASE && pa < board.PCIE_MMIO_BASE + board.PCIE_MMIO_SIZE {
     match st.pcie.find_bar(pa) {
       Some(hit) => {
+        var rval: UInt64 = 0
         if deps.has_blk && hit.slot == st.blk.pci_slot && hit.bar_idx == 0 {
-          let rval = st.blk.mmio_read(hit.offset, size)
-          let lvl = st.blk.transport.irq_level()
-          if lvl != st.blk_irq_high {
-            st.blk_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.blk.pci_slot), lvl).ignore_err("blk irq")
-          }
-          return rval
+          rval = st.blk.mmio_read(hit.offset, size)
+        } else if deps.has_gpu && hit.slot == st.gpu.pci_slot && hit.bar_idx == 0 {
+          rval = st.gpu.mmio_read(hit.offset, size)
+        } else if deps.has_scsi && hit.slot == st.scsi.pci_slot && hit.bar_idx == 0 {
+          rval = st.scsi.mmio_read(hit.offset, size)
+        } else if hit.slot == st.balloon.pci_slot && hit.bar_idx == 0 {
+          rval = st.balloon.mmio_read(hit.offset)
+        } else if hit.slot == st.kbd.pci_slot && hit.bar_idx == 0 {
+          rval = st.kbd.mmio_read(hit.offset, size)
+        } else if hit.slot == st.tablet.pci_slot && hit.bar_idx == 0 {
+          rval = st.tablet.mmio_read(hit.offset, size)
+        } else if hit.slot == st.vsock.pci_slot && hit.bar_idx == 0 {
+          rval = st.vsock.mmio_read(hit.offset, size)
+        } else if deps.has_fs && hit.slot == st.fs.pci_slot && hit.bar_idx == 0 {
+          rval = st.fs.mmio_read(hit.offset, size)
+        } else if deps.has_net && hit.slot == st.net_dev.pci_slot && hit.bar_idx == 0 {
+          rval = st.net_dev.mmio_read(hit.offset, size)
+        } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
+          rval = st.snd_dev.mmio_read(hit.offset, size)
+        } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
+          rval = st.xhci.mmio_read(hit.offset, size)
+        } else {
+          return 0
         }
-        if deps.has_gpu && hit.slot == st.gpu.pci_slot && hit.bar_idx == 0 {
-          let rval = st.gpu.mmio_read(hit.offset, size)
-          let lvl = st.gpu.transport.irq_level()
-          if lvl != st.gpu_irq_high {
-            st.gpu_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.gpu.pci_slot), lvl).ignore_err("gpu irq")
-          }
-          return rval
-        }
-        if deps.has_scsi && hit.slot == st.scsi.pci_slot && hit.bar_idx == 0 {
-          let rval = st.scsi.mmio_read(hit.offset, size)
-          let lvl = st.scsi.transport.irq_level()
-          if lvl != st.scsi_irq_high {
-            st.scsi_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.scsi.pci_slot), lvl).ignore_err("scsi irq")
-          }
-          return rval
-        }
-        if hit.slot == st.balloon.pci_slot && hit.bar_idx == 0 {
-          let rval = st.balloon.mmio_read(hit.offset)
-          let lvl = st.balloon.transport.irq_level()
-          if lvl != st.balloon_irq_high {
-            st.balloon_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.balloon.pci_slot), lvl).ignore_err("balloon irq")
-          }
-          return rval
-        }
-        if hit.slot == st.kbd.pci_slot && hit.bar_idx == 0 {
-          let rval = st.kbd.mmio_read(hit.offset, size)
-          let lvl = st.kbd.transport.irq_level()
-          if lvl != st.kbd_irq_high {
-            st.kbd_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.kbd.pci_slot), lvl).ignore_err("kbd irq")
-          }
-          return rval
-        }
-        if hit.slot == st.tablet.pci_slot && hit.bar_idx == 0 {
-          let rval = st.tablet.mmio_read(hit.offset, size)
-          let lvl = st.tablet.transport.irq_level()
-          if lvl != st.tablet_irq_high {
-            st.tablet_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.tablet.pci_slot), lvl).ignore_err("tablet irq")
-          }
-          return rval
-        }
-        if hit.slot == st.vsock.pci_slot && hit.bar_idx == 0 {
-          let rval = st.vsock.mmio_read(hit.offset, size)
-          let lvl = st.vsock.transport.irq_level()
-          if lvl != st.vsock_irq_high {
-            st.vsock_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.vsock.pci_slot), lvl).ignore_err("vsock irq")
-          }
-          return rval
-        }
-        if deps.has_fs && hit.slot == st.fs.pci_slot && hit.bar_idx == 0 {
-          let rval = st.fs.mmio_read(hit.offset, size)
-          let lvl = st.fs.transport.irq_level()
-          if lvl != st.fs_irq_high {
-            st.fs_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.fs.pci_slot), lvl).ignore_err("fs irq")
-          }
-          return rval
-        }
-        if deps.has_net && hit.slot == st.net_dev.pci_slot && hit.bar_idx == 0 {
-          let rval = st.net_dev.mmio_read(hit.offset, size)
-          let lvl = st.net_dev.transport.irq_level()
-          if lvl != st.net_irq_high {
-            st.net_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), lvl).ignore_err("net irq")
-          }
-          return rval
-        }
-        if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
-          let rval = st.snd_dev.mmio_read(hit.offset, size)
-          let lvl = st.snd_dev.transport.irq_level()
-          if lvl != st.snd_irq_high {
-            st.snd_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.snd_dev.pci_slot), lvl).ignore_err("snd irq")
-          }
-          return rval
-        }
-        if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
-          let rval = st.xhci.mmio_read(hit.offset, size)
-          let lvl = st.xhci.irq_level()
-          if lvl != st.xhci_irq_high {
-            st.xhci_irq_high = lvl
-            hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), lvl).ignore_err("xhci irq")
-          }
-          return rval
-        }
-        return 0
+        sync_pcie_irqs(st)
+        return rval
       }
       None => return 0
     }
@@ -981,7 +958,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
 
-  let has_gpu = ucfg.enable_gpu || ucfg.gui || ucfg.screenshot_path != ""
+  let has_gpu = ucfg.enable_gpu || ucfg.gui || ucfg.screenshot_path != "" || ucfg.control_addr != ""
   let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
   let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
   let gpu = virtio.virtio_gpu_new(2, gw, gh)
@@ -1099,17 +1076,10 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     snd_dev: snd_dev,
     xhci: xhci,
     uart_irq_high: false,
-    blk_irq_high: false,
-    scsi_irq_high: false,
-    gpu_irq_high: false,
-    balloon_irq_high: false,
-    kbd_irq_high: false,
-    tablet_irq_high: false,
-    vsock_irq_high: false,
-    fs_irq_high: false,
-    net_irq_high: false,
-    snd_irq_high: false,
-    xhci_irq_high: false,
+    spi35_high: false,
+    spi36_high: false,
+    spi37_high: false,
+    spi38_high: false,
     online_mask: 1,
     stop_reason: "",
     seen_unknown_pages: #{},
@@ -1233,6 +1203,19 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     tasks.push(t)
   }
 
+  let has_ctl = ucfg.control_addr != ""
+  let ctl_srv = if has_ctl {
+    let srv = control_server_start(ucfg.control_addr, os)?
+    os.stdio.eprintln("visor: control server listening on ${ucfg.control_addr}")
+    srv
+  } else {
+    control_server_none()
+  }
+  defer { ctl_srv.close() }
+  var pending_keys: List[(Int, Bool)] = []
+  var pending_key_head = 0
+  var pending_click_up: Int? = None
+
   if ucfg.balloon_auto || ucfg.balloon_target_mb > 0 {
     hv.mem_pressure_init()
   }
@@ -1244,6 +1227,81 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   let start_ms = os.clock.now().unix_millis()
   while !stopped.get() {
     var vsock_out_pkts: List[virtio.VsockPacket] = []
+
+    // Drip queued autonomous TypeText key events (1 event per 8ms tick) and release pending clicks.
+    match pending_click_up {
+      Some(btn) => {
+        inject_mouse_btn(bus_mu, deps, btn, false)
+        pending_click_up = None
+        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-click-up", os)
+      }
+      None => {}
+    }
+    if pending_key_head < pending_keys.len() {
+      let (kc, down) = pending_keys[pending_key_head]
+      pending_key_head = pending_key_head + 1
+      if pending_key_head >= pending_keys.len() {
+        pending_keys = []
+        pending_key_head = 0
+      }
+      inject_mac_key(bus_mu, deps, kc, down)
+      wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-key", os)
+    }
+
+    if has_ctl {
+      var ctl_done = false
+      while !ctl_done {
+        match ctl_srv.req_ch.try_recv() {
+          None => { ctl_done = true }
+          Some(req) => {
+            match req.cmd {
+              ControlCmd.Screenshot(path) => {
+                req.reply_ch.send(save_gpu_png_json(bus_mu, os, path))
+              }
+              ControlCmd.Key(code, down) => {
+                inject_mac_key(bus_mu, deps, code, down)
+                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-key", os)
+                req.reply_ch.send("{\"ok\":true}")
+              }
+              ControlCmd.TypeText(text) => {
+                let evs = expand_text_to_keys(text)
+                for ev in evs { pending_keys.push(ev) }
+                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-type", os)
+                req.reply_ch.send("{\"ok\":true,\"queued\":${evs.len()}}")
+              }
+              ControlCmd.MouseMove(x, y) => {
+                inject_pointer_move(bus_mu, deps, x, y)
+                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-mouse", os)
+                req.reply_ch.send("{\"ok\":true}")
+              }
+              ControlCmd.MouseClick(button, x, y) => {
+                inject_pointer_move(bus_mu, deps, x, y)
+                inject_mouse_btn(bus_mu, deps, button, true)
+                pending_click_up = Some(button)
+                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-click", os)
+                req.reply_ch.send("{\"ok\":true}")
+              }
+              ControlCmd.SerialSend(text) => {
+                inject_serial_input(bus_mu, text)
+                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-serial", os)
+                req.reply_ch.send("{\"ok\":true,\"bytes\":${text.bytes().len()}}")
+              }
+              ControlCmd.Stats => {
+                req.reply_ch.send(query_stats_json(bus_mu, frozen.get(), agent_host.connected))
+              }
+              ControlCmd.Shutdown => {
+                bus_mu.with(fn(var st) { st.stop_reason = "control shutdown" })
+                stopped.set(true)
+                req.reply_ch.send("{\"ok\":true}")
+                ctl_done = true
+              }
+            }
+          }
+        }
+      }
+      if stopped.get() { break }
+    }
+
     if ucfg.gui {
       if !ui.poll() {
         bus_mu.with(fn(var st) { st.stop_reason = "window closed by user" })
@@ -1267,11 +1325,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         if ev.kind == ui.EV_RESIZE {
           bus_mu.with(fn(var st) {
             st.gpu.resize_display(ev.x, ev.y)
-            let glvl = st.gpu.transport.irq_level()
-            if glvl != st.gpu_irq_high {
-              st.gpu_irq_high = glvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.gpu.pci_slot), glvl).ignore_err("gpu irq")
-            }
+            sync_pcie_irqs(st)
           })
           match agent_host.make_resize_pkt(ev.x, ev.y, ev.code) {
             Some(pkt) => vsock_out_pkts.push(pkt)
@@ -1279,59 +1333,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
           continue
         }
-        bus_mu.with(fn(var st) {
-          if ev.kind == ui.EV_KEY {
-            st.kbd.push_event(virtio.EV_KEY, UInt16(ev.code & 0xffff), UInt32(ev.value))
-            st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
-            let _ = st.kbd.flush_events(deps.gmem)
-            let lvl = st.kbd.transport.irq_level()
-            if lvl != st.kbd_irq_high {
-              st.kbd_irq_high = lvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.kbd.pci_slot), lvl).ignore_err("kbd irq")
-            }
-            st.xhci.push_mac_key(ev.code, ev.value != 0)
-            let _ = st.xhci.flush_hid(deps.gmem)
-            let xlvl = st.xhci.irq_level()
-            if xlvl != st.xhci_irq_high {
-              st.xhci_irq_high = xlvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), xlvl).ignore_err("xhci irq")
-            }
-          } else if ev.kind == ui.EV_POINTER_MOVE {
-            st.tablet.push_event(virtio.EV_ABS, virtio.ABS_X, UInt32(ev.x))
-            st.tablet.push_event(virtio.EV_ABS, virtio.ABS_Y, UInt32(ev.y))
-            st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
-            let _ = st.tablet.flush_events(deps.gmem)
-            let lvl = st.tablet.transport.irq_level()
-            if lvl != st.tablet_irq_high {
-              st.tablet_irq_high = lvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.tablet.pci_slot), lvl).ignore_err("tablet irq")
-            }
-            st.xhci.push_pointer_move(ev.x, ev.y)
-            let _ = st.xhci.flush_hid(deps.gmem)
-            let xlvl = st.xhci.irq_level()
-            if xlvl != st.xhci_irq_high {
-              st.xhci_irq_high = xlvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), xlvl).ignore_err("xhci irq")
-            }
-          } else if ev.kind == ui.EV_MOUSE_BTN {
-            let btn = if ev.code == 1 { virtio.BTN_RIGHT } else { virtio.BTN_LEFT }
-            st.tablet.push_event(virtio.EV_KEY, btn, UInt32(ev.value))
-            st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
-            let _ = st.tablet.flush_events(deps.gmem)
-            let lvl = st.tablet.transport.irq_level()
-            if lvl != st.tablet_irq_high {
-              st.tablet_irq_high = lvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.tablet.pci_slot), lvl).ignore_err("tablet irq")
-            }
-            st.xhci.push_mouse_btn(ev.code == 1, ev.value != 0)
-            let _ = st.xhci.flush_hid(deps.gmem)
-            let xlvl = st.xhci.irq_level()
-            if xlvl != st.xhci_irq_high {
-              st.xhci_irq_high = xlvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.xhci.pci_slot), xlvl).ignore_err("xhci irq")
-            }
-          }
-        })
+        if ev.kind == ui.EV_KEY {
+          inject_mac_key(bus_mu, deps, ev.code, ev.value != 0)
+        } else if ev.kind == ui.EV_POINTER_MOVE {
+          inject_pointer_move(bus_mu, deps, ev.x, ev.y)
+        } else if ev.kind == ui.EV_MOUSE_BTN {
+          inject_mouse_btn(bus_mu, deps, ev.code, ev.value != 0)
+        }
       }
       if had_gui_ev {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui", os)
@@ -1411,11 +1419,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         bus_mu.with(fn(var st) {
           for rf in rx_frames { st.net_dev.enqueue_rx(rf) }
           if st.net_dev.flush_rx(deps.gmem) {
-            let nlvl = st.net_dev.transport.irq_level()
-            if nlvl != st.net_irq_high {
-              st.net_irq_high = nlvl
-              hv.gic_set_spi(board.pcie_slot_irq(st.net_dev.pci_slot), nlvl).ignore_err("net irq")
-            }
+            sync_pcie_irqs(st)
           }
         })
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "net-rx", os)
@@ -1489,6 +1493,10 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   }
   if ucfg.trace_mmio {
     os.stdio.eprintln("visor: xhci cmds=${xhci_cmds}, xfers=${xhci_xfers}, net tx=${net_tx}, rx=${net_rx}, blk_zc=${blk_zc}")
+    for i in 0..cpus.len() {
+      let c = cpus[i]
+      os.stdio.eprintln("visor: cpu${i} PC=0x${hex64(c.get_reg(hv.REG_PC))} CPSR=0x${hex64(c.get_reg(hv.REG_CPSR))} SCTLR=0x${hex64(c.get_sys_reg(hv.SYS_SCTLR_EL1))} TTBR0=0x${hex64(c.get_sys_reg(hv.SYS_TTBR0_EL1))} TTBR1=0x${hex64(c.get_sys_reg(hv.SYS_TTBR1_EL1))} ELR=0x${hex64(c.get_sys_reg(hv.SYS_ELR_EL1))} VBAR=0x${hex64(c.get_sys_reg(hv.SYS_VBAR_EL1))}")
+    }
   }
   if has_gpu {
     os.stdio.eprintln("visor: virtio-gpu flushes=${flush_cnt}, scanout_res=${scan_id}")
