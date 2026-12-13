@@ -129,6 +129,16 @@ struct HvAudioSink {
   enabled: Bool
 }
 
+struct HvScanoutSink {
+  enabled: Bool
+}
+
+fn (s: HvScanoutSink) write_row(fb_w: Int, fb_h: Int, rx: Int, ry: Int, data: Bytes) uses ffi {
+  if s.enabled {
+    ui.fb_write_row(fb_w, fb_h, rx, ry, data)
+  }
+}
+
 fn (s: HvAudioSink) open(sample_rate: Int, channels: Int) -> Bool uses ffi {
   if !s.enabled { return true }
   ui.audio_open(sample_rate, channels)
@@ -174,36 +184,36 @@ pub fn hex64(v: UInt64) -> Str {
   buf.freeze().to_str_lossy()
 }
 
+// Lock-free edge-filtered GIC SPI assertion for dedicated per-slot PCIe INTx lines (35..49).
+// Always call while holding that slot's device mutex so raise/lower transitions on the same
+// slot are strictly serialized without any cross-device IRQ lock.
+fn set_slot_irq(spi_high: List[Atomic[Bool]], slot: Int, level: Bool) uses (ffi, sync) {
+  if slot < 1 || slot >= spi_high.len() { return }
+  let prev = spi_high[slot].swap(level)
+  if prev != level {
+    hv.gic_set_spi(board.pcie_slot_irq(slot), level).ignore_err("pcie spi")
+  }
+}
+
 struct MachineBus {
   uart: board.Pl011
   rtc: board.Pl031
   tpm_dev: tpm.TpmCrb
   fwcfg: board.FwCfg
   flash1: board.PFlash
-  pcie: board.PcieBus
-  blk: virtio.VirtioBlk
   scsi: virtio.VirtioScsi
-  gpu: virtio.VirtioGpu
   balloon: virtio.VirtioBalloon
   kbd: virtio.VirtioInput
   tablet: virtio.VirtioInput
   vsock: virtio.VirtioVsock
   fs: virtio.VirtioFs
-  net_dev: virtio.VirtioNet
   snd_dev: virtio.VirtioSnd
-  xhci: usb.XhciController
-  cdrom_disk: hv.FileDisk?
   uart_irq_high: Bool
-  spi35_high: Bool
-  spi36_high: Bool
-  spi37_high: Bool
-  spi38_high: Bool
   online_mask: UInt64
   stop_reason: Str
   seen_unknown_pages: Set[UInt64]
   tx_tail: Str
   sent_script: Bool
-  total_exits: Int
 }
 
 struct MachineDeps {
@@ -226,6 +236,17 @@ struct MachineDeps {
   nat: vnet.HostNat
   has_snd: Bool
   audio_sink: HvAudioSink
+  scanout_sink: HvScanoutSink
+  pcie_mu: Mutex[board.PcieBus]
+  gpu_mu: Mutex[virtio.VirtioGpu]
+  blk_mu: Mutex[virtio.VirtioBlk]
+  net_mu: Mutex[virtio.VirtioNet]
+  xhci_mu: Mutex[usb.XhciController]
+  spi_high: List[Atomic[Bool]]
+  cdrom_mu: Mutex[hv.FileDisk?]
+  blk_kick_ch: Chan[Int]
+  ramfb_active: Atomic[Bool]
+  total_exits: Atomic[Int]
 }
 
 struct StepOutcome {
@@ -335,117 +356,140 @@ fn freeze_vcpus(
   true
 }
 
-// Computes wired-OR level for the 4 shared PCIe INTx GIC SPI lines (35..38)
-// so clearing one device's ISR never drops another sharing device's pending IRQ.
-fn sync_pcie_irqs(var st: MachineBus) uses ffi {
-  let spi35 = st.balloon.transport.irq_level() || st.fs.transport.irq_level()
-  let spi36 = st.blk.transport.irq_level() || st.kbd.transport.irq_level() || st.xhci.irq_level()
-  let spi37 = st.gpu.transport.irq_level() || st.tablet.transport.irq_level() || st.net_dev.transport.irq_level()
-  let spi38 = st.scsi.transport.irq_level() || st.vsock.transport.irq_level() || st.snd_dev.transport.irq_level()
-  if spi35 != st.spi35_high {
-    st.spi35_high = spi35
-    hv.gic_set_spi(35, spi35).ignore_err("spi35")
-  }
-  if spi36 != st.spi36_high {
-    st.spi36_high = spi36
-    hv.gic_set_spi(36, spi36).ignore_err("spi36")
-  }
-  if spi37 != st.spi37_high {
-    st.spi37_high = spi37
-    hv.gic_set_spi(37, spi37).ignore_err("spi37")
-  }
-  if spi38 != st.spi38_high {
-    st.spi38_high = spi38
-    hv.gic_set_spi(38, spi38).ignore_err("spi38")
-  }
-}
-
 fn pump_vsock_host(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   out_pkts: List[virtio.VsockPacket],
 ) -> List[virtio.VsockPacket] uses (ffi, sync) {
   bus_mu.with(fn(var st) {
-    let tx = st.vsock.drain_tx()
+    let drained = st.vsock.drain_tx()
     if out_pkts.len() > 0 {
       for pkt in out_pkts { st.vsock.enqueue_rx(pkt) }
       let _ = st.vsock.flush_rx(deps.gmem)
-      sync_pcie_irqs(st)
+      set_slot_irq(deps.spi_high, st.vsock.pci_slot, st.vsock.transport.irq_level())
     }
-    tx
+    drained
   })
 }
 
-fn apply_balloon_target(bus_mu: Mutex[MachineBus], target_pages: UInt32) uses (ffi, sync) {
+fn apply_balloon_target(bus_mu: Mutex[MachineBus], deps: MachineDeps, target_pages: UInt32) uses (ffi, sync) {
   bus_mu.with(fn(var st) {
     st.balloon.set_target_pages(target_pages)
-    sync_pcie_irqs(st)
+    set_slot_irq(deps.spi_high, st.balloon.pci_slot, st.balloon.transport.irq_level())
   })
 }
 
 fn inject_mac_key(bus_mu: Mutex[MachineBus], deps: MachineDeps, mac_kc: Int, down: Bool) uses (ffi, sync) {
   let ev_code = virtio.mac_keycode_to_evdev(mac_kc)
   let val: UInt32 = if down { 1 } else { 0 }
-  bus_mu.with(fn(var st) {
-    // Route to virtio-input once the guest OS brings up vioinput/virtio_input;
-    // otherwise deliver via xHCI USB HID (UEFI, GRUB, Windows Setup). Avoids double-typing.
-    if st.kbd.transport.queues[0].ready && ev_code != 0 {
-      st.kbd.push_event(virtio.EV_KEY, ev_code, val)
-      st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
-      let _ = st.kbd.flush_events(deps.gmem)
-    } else {
-      st.xhci.push_mac_key(mac_kc, down)
-      let _ = st.xhci.flush_hid(deps.gmem)
-    }
-    sync_pcie_irqs(st)
+  // Route to virtio-input once the guest OS brings up vioinput/virtio_input;
+  // otherwise deliver via xHCI USB HID (UEFI, GRUB, Windows Setup). Avoids double-typing.
+  let used_virtio = if ev_code != 0 {
+    bus_mu.with(fn(var st) {
+      if st.kbd.transport.queues[0].ready {
+        st.kbd.push_event(virtio.EV_KEY, ev_code, val)
+        st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+        let _ = st.kbd.flush_events(deps.gmem)
+        set_slot_irq(deps.spi_high, st.kbd.pci_slot, st.kbd.transport.irq_level())
+        true
+      } else {
+        false
+      }
+    })
+  } else {
+    false
+  }
+  if used_virtio {
+    return
+  }
+  deps.xhci_mu.with(fn(var x) {
+    x.push_mac_key(mac_kc, down)
+    let _ = x.flush_hid(deps.gmem)
+    set_slot_irq(deps.spi_high, 9, x.irq_level())
   })
 }
 
 fn inject_pointer_move(bus_mu: Mutex[MachineBus], deps: MachineDeps, x: Int, y: Int) uses (ffi, sync) {
   let cx = if x < 0 { 0 } else if x > 32767 { 32767 } else { x }
   let cy = if y < 0 { 0 } else if y > 32767 { 32767 } else { y }
-  bus_mu.with(fn(var st) {
-    if st.xhci.tablet_ready() {
-      st.xhci.push_pointer_move(cx, cy)
-      let _ = st.xhci.flush_hid(deps.gmem)
-    } else if st.tablet.transport.queues[0].ready {
+  let used_xhci = deps.xhci_mu.with(fn(var xc) {
+    if xc.tablet_ready() {
+      xc.push_pointer_move(cx, cy)
+      let _ = xc.flush_hid(deps.gmem)
+      set_slot_irq(deps.spi_high, 9, xc.irq_level())
+      true
+    } else {
+      false
+    }
+  })
+  if used_xhci {
+    return
+  }
+  let used_vtab = bus_mu.with(fn(var st) {
+    if st.tablet.transport.queues[0].ready {
       st.tablet.push_event(virtio.EV_ABS, virtio.ABS_X, UInt32(cx))
       st.tablet.push_event(virtio.EV_ABS, virtio.ABS_Y, UInt32(cy))
       st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
       let _ = st.tablet.flush_events(deps.gmem)
+      set_slot_irq(deps.spi_high, st.tablet.pci_slot, st.tablet.transport.irq_level())
+      true
     } else {
-      st.xhci.push_pointer_move(cx, cy)
-      let _ = st.xhci.flush_hid(deps.gmem)
+      false
     }
-    sync_pcie_irqs(st)
+  })
+  if used_vtab {
+    return
+  }
+  deps.xhci_mu.with(fn(var xc) {
+    xc.push_pointer_move(cx, cy)
+    let _ = xc.flush_hid(deps.gmem)
+    set_slot_irq(deps.spi_high, 9, xc.irq_level())
   })
 }
 
 fn inject_mouse_btn(bus_mu: Mutex[MachineBus], deps: MachineDeps, button: Int, down: Bool) uses (ffi, sync) {
   let btn = if button == 1 { virtio.BTN_RIGHT } else { virtio.BTN_LEFT }
   let val: UInt32 = if down { 1 } else { 0 }
-  bus_mu.with(fn(var st) {
-    if st.xhci.tablet_ready() {
-      st.xhci.push_mouse_btn(button == 1, down)
-      let _ = st.xhci.flush_hid(deps.gmem)
-    } else if st.tablet.transport.queues[0].ready {
+  let used_xhci = deps.xhci_mu.with(fn(var xc) {
+    if xc.tablet_ready() {
+      xc.push_mouse_btn(button == 1, down)
+      let _ = xc.flush_hid(deps.gmem)
+      set_slot_irq(deps.spi_high, 9, xc.irq_level())
+      true
+    } else {
+      false
+    }
+  })
+  if used_xhci {
+    return
+  }
+  let used_vtab = bus_mu.with(fn(var st) {
+    if st.tablet.transport.queues[0].ready {
       st.tablet.push_event(virtio.EV_KEY, btn, val)
       st.tablet.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
       let _ = st.tablet.flush_events(deps.gmem)
+      set_slot_irq(deps.spi_high, st.tablet.pci_slot, st.tablet.transport.irq_level())
+      true
     } else {
-      st.xhci.push_mouse_btn(button == 1, down)
-      let _ = st.xhci.flush_hid(deps.gmem)
+      false
     }
-    sync_pcie_irqs(st)
+  })
+  if used_vtab {
+    return
+  }
+  deps.xhci_mu.with(fn(var xc) {
+    xc.push_mouse_btn(button == 1, down)
+    let _ = xc.flush_hid(deps.gmem)
+    set_slot_irq(deps.spi_high, 9, xc.irq_level())
   })
 }
 
-fn inject_scroll(bus_mu: Mutex[MachineBus], deps: MachineDeps, delta: Int) uses (ffi, sync) {
+fn inject_scroll(deps: MachineDeps, delta: Int) uses (ffi, sync) {
   if delta == 0 { return }
-  bus_mu.with(fn(var st) {
-    st.xhci.push_scroll(delta)
-    let _ = st.xhci.flush_hid(deps.gmem)
-    sync_pcie_irqs(st)
+  deps.xhci_mu.with(fn(var xc) {
+    xc.push_scroll(delta)
+    let _ = xc.flush_hid(deps.gmem)
+    set_slot_irq(deps.spi_high, 9, xc.irq_level())
   })
 }
 
@@ -486,8 +530,9 @@ fn ramfb_read_rgba(cfg: board.RamfbConfig) -> (Int, Int, Bytes)? uses ffi {
   Some((cfg.width, cfg.height, out.freeze()))
 }
 
-fn capture_active_rgba(bus_mu: Mutex[MachineBus]) -> (Int, Int, Bytes)? uses (sync, ffi) {
-  let (gpu_snap, gpu_resets, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_rgba(), st.gpu.reset_count, st.fwcfg.ramfb) })
+fn capture_active_rgba(bus_mu: Mutex[MachineBus], deps: MachineDeps) -> (Int, Int, Bytes)? uses (sync, ffi) {
+  let (gpu_snap, gpu_resets) = deps.gpu_mu.with_read(fn(g) { (g.scanout_rgba(), g.reset_count) })
+  let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
   // Prefer VirtIO-GPU once the OS driver takes over (reset_count >= 2) or when ramfb is inactive.
   // During UEFI / early Windows boot (reset_count < 2), ramfb holds live BasicDisplay output.
   if !rfb.active || gpu_resets >= 2 {
@@ -502,8 +547,8 @@ fn capture_active_rgba(bus_mu: Mutex[MachineBus]) -> (Int, Int, Bytes)? uses (sy
   }
 }
 
-fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (fs, sync, ffi) {
-  let snap = capture_active_rgba(bus_mu)
+fn save_gpu_png_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, os: Os, path: Str) -> Str uses (fs, sync, ffi) {
+  let snap = capture_active_rgba(bus_mu, deps)
   match snap {
     Some((sw, sh, rgba)) => {
       let img = image.Image{width: sw, height: sh, model: image.Model.NRGBA, pix: rgba, stride: sw * 4}
@@ -521,12 +566,18 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], os: Os, path: Str) -> Str uses (
   }
 }
 
-fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bool) -> Str uses (ffi, sync) {
-  let (exits, flushes, scan_id, cur_res, cur_x, cur_y, cur_upd, rfb, tab_rdy, kbd_rdy, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.gpu.flush_count, st.gpu.scanout_res_id, st.gpu.cursor_res_id, st.gpu.cursor_x, st.gpu.cursor_y, st.gpu.cursor_updates, st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
+fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, agent_connected: Bool) -> Str uses (ffi, sync) {
+  let exits = deps.total_exits.get()
+  let (flushes, scan_id, cur_res, cur_x, cur_y, cur_upd) = deps.gpu_mu.with_read(fn(g) {
+    (g.flush_count, g.scanout_res_id, g.cursor_res_id, g.cursor_x, g.cursor_y, g.cursor_updates)
   })
-  let (usb_aud_f, usb_aud_b, aud_peak, aud_muted, aud_alt, aud_vol, aud_sc, aud_idt, aud_dbg) = bus_mu.with_read(fn(st) {
-    (st.xhci.audio_tx_frames, st.xhci.audio_tx_bytes, st.xhci.audio_peak_sample, st.xhci.audio_muted, st.xhci.audio_alt_setting, st.xhci.audio_vol_l, st.xhci.audio_set_cur_count, st.xhci.audio_idt_count, st.xhci.audio_debug_summary(HvGuestMem{}))
+  let (net_tx, net_rx) = deps.net_mu.with_read(fn(n) { (n.tx_packets, n.rx_packets) })
+  let blk_zc = deps.blk_mu.with_read(fn(b) { b.zero_copy_reads })
+  let (rfb, tab_rdy, kbd_rdy, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
+    (st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
+  })
+  let (xhci_cmds, xhci_xfers, usb_aud_f, usb_aud_b, aud_peak, aud_muted, aud_alt, aud_vol, aud_sc, aud_idt, aud_dbg) = deps.xhci_mu.with_read(fn(x) {
+    (x.cmd_count, x.transfer_count, x.audio_tx_frames, x.audio_tx_bytes, x.audio_peak_sample, x.audio_muted, x.audio_alt_setting, x.audio_vol_l, x.audio_set_cur_count, x.audio_idt_count, x.audio_debug_summary(HvGuestMem{}))
   })
   let au_buf = ui.audio_stat(0)
   let au_ur = ui.audio_stat(1)
@@ -568,9 +619,10 @@ fn read_guest_insn(cpu: hv.Vcpu, pc: UInt64, flash0: hv.MemRegion, ram: hv.MemRe
   None
 }
 
-// Handles an MMIO write inside the bus mutex; returns (gpu_dirty, uart_tx_bytes).
-fn process_mmio_write(
-  var st: MachineBus,
+// Dispatches an MMIO write to the target device's own mutex (zero cross-device lock contention).
+// Returns (gpu_dirty, uart_tx_bytes).
+fn dispatch_mmio_write(
+  bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   os: Os,
   pa: UInt64,
@@ -578,222 +630,308 @@ fn process_mmio_write(
   wval: UInt64,
   pc: UInt64,
 ) -> (Bool, Bytes) uses (ffi, fs, clock, stdio, sync, net) {
-  let bcfg = deps.bcfg
-  if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
-    st.uart.write(pa - bcfg.uart_base, UInt32(wval & 0xffffffff))
-    let tx = st.uart.drain_tx()
-    if tx.len() > 0 && !st.sent_script {
-      st.tx_tail = st.tx_tail + tx.to_str_lossy()
-      if st.tx_tail.len() > 128 {
-        st.tx_tail = st.tx_tail[st.tx_tail.len() - 128..st.tx_tail.len()]
-      }
-      if st.tx_tail.contains("Shell>") {
-        st.sent_script = true
-        let sbytes = deps.ucfg.send_on_prompt.bytes()
-        for i in 0..sbytes.len() {
-          st.uart.push_rx(sbytes[i])
-        }
-      }
-    }
-    let lvl = st.uart.irq_level()
-    if lvl != st.uart_irq_high {
-      st.uart_irq_high = lvl
-      hv.gic_set_spi(board.PL011_SPI_INTID, lvl).ignore_err("uart irq")
-    }
-    return (false, tx)
-  }
-  if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
-    st.rtc.write(pa - bcfg.rtc_base, UInt32(wval & 0xffffffff), os.clock.now().unix())
-    return (false, "".bytes())
-  }
-  if pa >= board.FWCFG_BASE && pa < board.FWCFG_BASE + board.FWCFG_SIZE {
-    match st.fwcfg.mmio_write(pa - board.FWCFG_BASE, size, wval) {
-      Some(dma_gpa) => {
-        let desc = hv.gpa_read(dma_gpa, 16)
-        let res = st.fwcfg.exec_dma(desc)
-        if res.needs_guest_read && res.write_len > 0 {
-          let wdata = hv.gpa_read(res.src_gpa, res.write_len)
-          let _ = st.fwcfg.apply_dma_write(res.write_sel, res.write_off, wdata)
-          if st.fwcfg.ramfb.active {
-            let r = st.fwcfg.ramfb
-            os.stdio.eprintln("visor: ramfb active ${r.width}x${r.height} stride=${r.stride} gpa=0x${hex64(r.addr)} fourcc=0x${hex64(UInt64(r.fourcc))}")
-          }
-        }
-        if deps.ucfg.trace_mmio {
-          os.stdio.eprintln("visor: fw_cfg DMA sel=0x${hex64(UInt64(st.fwcfg.selector))} read=${res.has_write} write=${res.needs_guest_read} len=${res.data.len()}/${res.write_len} gpa=0x${hex64(res.dst_gpa)}")
-        }
-        if res.has_write && res.data.len() > 0 {
-          hv.gpa_write(res.dst_gpa, res.data).ignore_err("fwcfg dma write")
-        }
-        hv.gpa_write_u32(dma_gpa, res.done_control_be).ignore_err("fwcfg dma ctrl")
-      }
-      None => {}
-    }
-    return (false, "".bytes())
-  }
-  if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
-    st.flash1.write(pa - bcfg.flash1_base, size, wval)
-    return (false, "".bytes())
-  }
-  if pa >= bcfg.flash0_base && pa < bcfg.flash0_base + bcfg.flash0_size {
-    return (false, "".bytes())
-  }
-  if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
-    st.pcie.ecam_write(pa - board.PCIE_ECAM_BASE, size, wval)
-    return (false, "".bytes())
-  }
   if pa >= board.PCIE_MMIO_BASE && pa < board.PCIE_MMIO_BASE + board.PCIE_MMIO_SIZE {
-    var dirty_gpu = false
-    match st.pcie.find_bar(pa) {
+    match deps.pcie_mu.with_read(fn(p) { p.find_bar(pa) }) {
       Some(hit) => {
-        if deps.has_blk && hit.slot == st.blk.pci_slot && hit.bar_idx == 0 {
-          match deps.blk_disk {
-            Some(fd) => {
-              let _ = st.blk.mmio_write_direct(hit.offset, wval, deps.gmem, deps.gmem, deps.blk_direct, fd)
-            }
+        if hit.bar_idx != 0 { return (false, "".bytes()) }
+        if deps.has_blk && hit.slot == 1 {
+          let kicked = deps.blk_mu.with(fn(var b) {
+            let k = b.write_notify(hit.offset, wval)
+            set_slot_irq(deps.spi_high, 1, b.transport.irq_level())
+            k
+          })
+          if kicked {
+            let _ = deps.blk_kick_ch.try_send(1)
+          }
+          return (false, "".bytes())
+        }
+        if deps.has_gpu && hit.slot == 2 {
+          let (dirty_gpu, cur_img_opt, send_cur_pos, cx, cy, cvis) = deps.gpu_mu.with(fn(var g) {
+            let img_before = g.cursor_img_seq
+            let pos_before = g.cursor_pos_seq
+            let d = g.mmio_write_sink(hit.offset, wval, deps.gmem, deps.scanout_sink)
+            set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+            let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat() } else { None }
+            let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
+            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0)
+          })
+          match cur_img_opt {
+            Some((cw, ch, cbgra, cpix)) => ui.set_cursor_image(cw, ch, cbgra, cpix)
             None => {}
           }
-        } else if deps.has_gpu && hit.slot == st.gpu.pci_slot && hit.bar_idx == 0 {
-          if st.gpu.mmio_write(hit.offset, wval, deps.gmem) {
-            dirty_gpu = true
+          if send_cur_pos {
+            ui.set_cursor_pos(cx, cy, cvis)
           }
-        } else if deps.has_scsi && hit.slot == st.scsi.pci_slot && hit.bar_idx == 0 {
-          let sbm = HvScsiBackends{cdrom: st.cdrom_disk, virtio_iso: deps.virtio_iso}
-          let _ = st.scsi.mmio_write(hit.offset, wval, deps.gmem, sbm)
-        } else if hit.slot == st.balloon.pci_slot && hit.bar_idx == 0 {
-          let _ = st.balloon.mmio_write(hit.offset, wval, deps.gmem, deps.reclaimer)
-        } else if hit.slot == st.kbd.pci_slot && hit.bar_idx == 0 {
-          let _ = st.kbd.mmio_write(hit.offset, wval, deps.gmem)
-        } else if hit.slot == st.tablet.pci_slot && hit.bar_idx == 0 {
-          let _ = st.tablet.mmio_write(hit.offset, wval, deps.gmem)
-        } else if hit.slot == st.vsock.pci_slot && hit.bar_idx == 0 {
-          let _ = st.vsock.mmio_write(hit.offset, wval, deps.gmem)
-        } else if deps.has_fs && hit.slot == st.fs.pci_slot && hit.bar_idx == 0 {
-          let did = st.fs.mmio_write(hit.offset, wval, deps.gmem, deps.fs_backend)
-          if deps.ucfg.trace_mmio && did {
-            os.stdio.eprintln("visor: fsFUSE ${st.fs.last_debug}")
+          return (dirty_gpu, "".bytes())
+        }
+        if hit.slot == 9 {
+          let cd_opt = deps.cdrom_mu.with_read(fn(c) { c })
+          let now_ns = os.clock.now().unix_nanos()
+          let traces = deps.xhci_mu.with(fn(var x) {
+            x.tick_mfindex_ns(now_ns)
+            let sbm = HvScsiBackends{cdrom: cd_opt, virtio_iso: deps.virtio_iso}
+            x.trace_enabled = deps.ucfg.trace_mmio
+            x.mmio_write_scsi(hit.offset, size, wval, deps.gmem, sbm)
+            set_slot_irq(deps.spi_high, 9, x.irq_level())
+            x.drain_trace()
+          })
+          for tl in traces {
+            os.stdio.eprintln("visor: ${tl}")
           }
-        } else if deps.has_net && hit.slot == st.net_dev.pci_slot && hit.bar_idx == 0 {
-          let tx_frames = st.net_dev.mmio_write(hit.offset, wval, deps.gmem)
+          return (false, "".bytes())
+        }
+        if deps.has_net && hit.slot == 10 {
+          let tx_frames = deps.net_mu.with(fn(var n) {
+            let tf = n.mmio_write(hit.offset, wval, deps.gmem)
+            set_slot_irq(deps.spi_high, 10, n.transport.irq_level())
+            tf
+          })
+          // Dispatch NAT TX completely outside net_mu so net_rx_task never stalls.
           for tf in tx_frames {
             deps.nat.handle_tx(tf)
           }
-          let net_room = 384 - st.net_dev.rx_pending_len()
-          if net_room > 0 {
-            let rx_frames = deps.nat.drain_rx_max(net_room)
-            for rf in rx_frames {
-              st.net_dev.enqueue_rx(rf)
+          deps.net_mu.with(fn(var n) {
+            let net_room = 384 - n.rx_pending_len()
+            if net_room > 0 {
+              let rx_frames = deps.nat.drain_rx_max(net_room)
+              for rf in rx_frames {
+                n.enqueue_rx(rf)
+              }
             }
-          }
-          let _ = st.net_dev.flush_rx(deps.gmem)
-        } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
-          let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
-        } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
-          st.xhci.tick_mfindex_ns(os.clock.now().unix_nanos())
-          let sbm = HvScsiBackends{cdrom: st.cdrom_disk, virtio_iso: deps.virtio_iso}
-          st.xhci.trace_enabled = deps.ucfg.trace_mmio
-          st.xhci.mmio_write_scsi(hit.offset, size, wval, deps.gmem, sbm)
-          for tl in st.xhci.drain_trace() {
-            os.stdio.eprintln("visor: ${tl}")
-          }
+            let _ = n.flush_rx(deps.gmem)
+            set_slot_irq(deps.spi_high, 10, n.transport.irq_level())
+          })
+          return (false, "".bytes())
         }
-        sync_pcie_irqs(st)
+        let cd_opt = if deps.has_scsi && hit.slot == 3 { deps.cdrom_mu.with_read(fn(c) { c }) } else { None }
+        bus_mu.with(fn(var st) {
+          if deps.has_scsi && hit.slot == st.scsi.pci_slot {
+            let sbm = HvScsiBackends{cdrom: cd_opt, virtio_iso: deps.virtio_iso}
+            let _ = st.scsi.mmio_write(hit.offset, wval, deps.gmem, sbm)
+            set_slot_irq(deps.spi_high, st.scsi.pci_slot, st.scsi.transport.irq_level())
+          } else if hit.slot == st.balloon.pci_slot {
+            let _ = st.balloon.mmio_write(hit.offset, wval, deps.gmem, deps.reclaimer)
+            set_slot_irq(deps.spi_high, st.balloon.pci_slot, st.balloon.transport.irq_level())
+          } else if hit.slot == st.kbd.pci_slot {
+            let _ = st.kbd.mmio_write(hit.offset, wval, deps.gmem)
+            set_slot_irq(deps.spi_high, st.kbd.pci_slot, st.kbd.transport.irq_level())
+          } else if hit.slot == st.tablet.pci_slot {
+            let _ = st.tablet.mmio_write(hit.offset, wval, deps.gmem)
+            set_slot_irq(deps.spi_high, st.tablet.pci_slot, st.tablet.transport.irq_level())
+          } else if hit.slot == st.vsock.pci_slot {
+            let _ = st.vsock.mmio_write(hit.offset, wval, deps.gmem)
+            set_slot_irq(deps.spi_high, st.vsock.pci_slot, st.vsock.transport.irq_level())
+          } else if deps.has_fs && hit.slot == st.fs.pci_slot {
+            let did = st.fs.mmio_write(hit.offset, wval, deps.gmem, deps.fs_backend)
+            if deps.ucfg.trace_mmio && did {
+              os.stdio.eprintln("visor: fsFUSE ${st.fs.last_debug}")
+            }
+            set_slot_irq(deps.spi_high, st.fs.pci_slot, st.fs.transport.irq_level())
+          } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot {
+            let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
+            set_slot_irq(deps.spi_high, st.snd_dev.pci_slot, st.snd_dev.transport.irq_level())
+          }
+        })
+        return (false, "".bytes())
       }
-      None => {}
+      None => return (false, "".bytes())
     }
-    return (dirty_gpu, "".bytes())
   }
-  if pa >= tpm.TPM_CRB_BASE && pa < tpm.TPM_CRB_BASE + tpm.TPM_CRB_SIZE {
-    st.tpm_dev.write(pa - tpm.TPM_CRB_BASE, size, wval, deps.tpm_backend)
+  if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
+    deps.pcie_mu.with(fn(var p) { p.ecam_write(pa - board.PCIE_ECAM_BASE, size, wval) })
     return (false, "".bytes())
   }
-  if deps.ucfg.trace_mmio {
-    let page = pa & 0xfffffffffffff000
-    if !st.seen_unknown_pages.contains(page) {
-      st.seen_unknown_pages.add(page)
-      os.stdio.eprintln("visor: unmapped MMIO write PA=0x${hex64(pa)} size=${size} val=0x${hex64(wval)} PC=0x${hex64(pc)}")
+  bus_mu.with(fn(var st) {
+    let bcfg = deps.bcfg
+    if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
+      st.uart.write(pa - bcfg.uart_base, UInt32(wval & 0xffffffff))
+      let tx = st.uart.drain_tx()
+      if tx.len() > 0 && !st.sent_script {
+        st.tx_tail = st.tx_tail + tx.to_str_lossy()
+        if st.tx_tail.len() > 128 {
+          st.tx_tail = st.tx_tail[st.tx_tail.len() - 128..st.tx_tail.len()]
+        }
+        if st.tx_tail.contains("Shell>") {
+          st.sent_script = true
+          let sbytes = deps.ucfg.send_on_prompt.bytes()
+          for i in 0..sbytes.len() {
+            st.uart.push_rx(sbytes[i])
+          }
+        }
+      }
+      let lvl = st.uart.irq_level()
+      if lvl != st.uart_irq_high {
+        st.uart_irq_high = lvl
+        hv.gic_set_spi(board.PL011_SPI_INTID, lvl).ignore_err("uart irq")
+      }
+      return (false, tx)
     }
-  }
-  (false, "".bytes())
+    if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
+      st.rtc.write(pa - bcfg.rtc_base, UInt32(wval & 0xffffffff), os.clock.now().unix())
+      return (false, "".bytes())
+    }
+    if pa >= board.FWCFG_BASE && pa < board.FWCFG_BASE + board.FWCFG_SIZE {
+      match st.fwcfg.mmio_write(pa - board.FWCFG_BASE, size, wval) {
+        Some(dma_gpa) => {
+          let desc = hv.gpa_read(dma_gpa, 16)
+          let res = st.fwcfg.exec_dma(desc)
+          if res.needs_guest_read && res.write_len > 0 {
+            let wdata = hv.gpa_read(res.src_gpa, res.write_len)
+            let _ = st.fwcfg.apply_dma_write(res.write_sel, res.write_off, wdata)
+            if st.fwcfg.ramfb.active {
+              deps.ramfb_active.set(true)
+              let r = st.fwcfg.ramfb
+              os.stdio.eprintln("visor: ramfb active ${r.width}x${r.height} stride=${r.stride} gpa=0x${hex64(r.addr)} fourcc=0x${hex64(UInt64(r.fourcc))}")
+            }
+          }
+          if deps.ucfg.trace_mmio {
+            os.stdio.eprintln("visor: fw_cfg DMA sel=0x${hex64(UInt64(st.fwcfg.selector))} read=${res.has_write} write=${res.needs_guest_read} len=${res.data.len()}/${res.write_len} gpa=0x${hex64(res.dst_gpa)}")
+          }
+          if res.has_write && res.data.len() > 0 {
+            hv.gpa_write(res.dst_gpa, res.data).ignore_err("fwcfg dma write")
+          }
+          hv.gpa_write_u32(dma_gpa, res.done_control_be).ignore_err("fwcfg dma ctrl")
+        }
+        None => {}
+      }
+      return (false, "".bytes())
+    }
+    if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
+      st.flash1.write(pa - bcfg.flash1_base, size, wval)
+      return (false, "".bytes())
+    }
+    if pa >= bcfg.flash0_base && pa < bcfg.flash0_base + bcfg.flash0_size {
+      return (false, "".bytes())
+    }
+    if pa >= tpm.TPM_CRB_BASE && pa < tpm.TPM_CRB_BASE + tpm.TPM_CRB_SIZE {
+      st.tpm_dev.write(pa - tpm.TPM_CRB_BASE, size, wval, deps.tpm_backend)
+      return (false, "".bytes())
+    }
+    if deps.ucfg.trace_mmio {
+      let page = pa & 0xfffffffffffff000
+      if !st.seen_unknown_pages.contains(page) {
+        st.seen_unknown_pages.add(page)
+        os.stdio.eprintln("visor: unmapped MMIO write PA=0x${hex64(pa)} size=${size} val=0x${hex64(wval)} PC=0x${hex64(pc)}")
+      }
+    }
+    (false, "".bytes())
+  })
 }
 
-fn process_mmio_read(
-  var st: MachineBus,
+fn dispatch_mmio_read(
+  bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   os: Os,
   pa: UInt64,
   size: Int,
   pc: UInt64,
-) -> UInt64 uses (ffi, clock, stdio) {
-  let bcfg = deps.bcfg
-  if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
-    let rval = UInt64(st.uart.read(pa - bcfg.uart_base))
-    let lvl = st.uart.irq_level()
-    if lvl != st.uart_irq_high {
-      st.uart_irq_high = lvl
-      hv.gic_set_spi(board.PL011_SPI_INTID, lvl).ignore_err("uart irq")
-    }
-    return rval
-  }
-  if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
-    return UInt64(st.rtc.read(pa - bcfg.rtc_base, os.clock.now().unix()))
-  }
-  if pa >= board.FWCFG_BASE && pa < board.FWCFG_BASE + board.FWCFG_SIZE {
-    return st.fwcfg.mmio_read(pa - board.FWCFG_BASE, size)
-  }
-  if pa >= tpm.TPM_CRB_BASE && pa < tpm.TPM_CRB_BASE + tpm.TPM_CRB_SIZE {
-    return st.tpm_dev.read(pa - tpm.TPM_CRB_BASE, size)
-  }
-  if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
-    return st.flash1.read(pa - bcfg.flash1_base, size)
-  }
-  if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
-    return st.pcie.ecam_read(pa - board.PCIE_ECAM_BASE, size)
-  }
+) -> UInt64 uses (ffi, clock, stdio, sync) {
   if pa >= board.PCIE_MMIO_BASE && pa < board.PCIE_MMIO_BASE + board.PCIE_MMIO_SIZE {
-    match st.pcie.find_bar(pa) {
+    match deps.pcie_mu.with_read(fn(p) { p.find_bar(pa) }) {
       Some(hit) => {
-        var rval: UInt64 = 0
-        if deps.has_blk && hit.slot == st.blk.pci_slot && hit.bar_idx == 0 {
-          rval = st.blk.mmio_read(hit.offset, size)
-        } else if deps.has_gpu && hit.slot == st.gpu.pci_slot && hit.bar_idx == 0 {
-          rval = st.gpu.mmio_read(hit.offset, size)
-        } else if deps.has_scsi && hit.slot == st.scsi.pci_slot && hit.bar_idx == 0 {
-          rval = st.scsi.mmio_read(hit.offset, size)
-        } else if hit.slot == st.balloon.pci_slot && hit.bar_idx == 0 {
-          rval = st.balloon.mmio_read(hit.offset)
-        } else if hit.slot == st.kbd.pci_slot && hit.bar_idx == 0 {
-          rval = st.kbd.mmio_read(hit.offset, size)
-        } else if hit.slot == st.tablet.pci_slot && hit.bar_idx == 0 {
-          rval = st.tablet.mmio_read(hit.offset, size)
-        } else if hit.slot == st.vsock.pci_slot && hit.bar_idx == 0 {
-          rval = st.vsock.mmio_read(hit.offset, size)
-        } else if deps.has_fs && hit.slot == st.fs.pci_slot && hit.bar_idx == 0 {
-          rval = st.fs.mmio_read(hit.offset, size)
-        } else if deps.has_net && hit.slot == st.net_dev.pci_slot && hit.bar_idx == 0 {
-          rval = st.net_dev.mmio_read(hit.offset, size)
-        } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot && hit.bar_idx == 0 {
-          rval = st.snd_dev.mmio_read(hit.offset, size)
-        } else if hit.slot == st.xhci.pci_slot && hit.bar_idx == 0 {
-          st.xhci.tick_mfindex_ns(os.clock.now().unix_nanos())
-          rval = st.xhci.mmio_read(hit.offset, size)
-        } else {
-          return 0
+        if hit.bar_idx != 0 { return 0 }
+        if deps.has_blk && hit.slot == 1 {
+          return deps.blk_mu.with(fn(var b) {
+            let r = b.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, 1, b.transport.irq_level())
+            r
+          })
         }
-        sync_pcie_irqs(st)
-        return rval
+        if deps.has_gpu && hit.slot == 2 {
+          return deps.gpu_mu.with(fn(var g) {
+            let r = g.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+            r
+          })
+        }
+        if hit.slot == 9 {
+          let now_ns = os.clock.now().unix_nanos()
+          return deps.xhci_mu.with(fn(var x) {
+            x.tick_mfindex_ns(now_ns)
+            let r = x.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, 9, x.irq_level())
+            r
+          })
+        }
+        if deps.has_net && hit.slot == 10 {
+          return deps.net_mu.with(fn(var n) {
+            let r = n.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, 10, n.transport.irq_level())
+            r
+          })
+        }
+        return bus_mu.with(fn(var st) {
+          if deps.has_scsi && hit.slot == st.scsi.pci_slot {
+            let r = st.scsi.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, st.scsi.pci_slot, st.scsi.transport.irq_level())
+            r
+          } else if hit.slot == st.balloon.pci_slot {
+            let r = st.balloon.mmio_read(hit.offset)
+            set_slot_irq(deps.spi_high, st.balloon.pci_slot, st.balloon.transport.irq_level())
+            r
+          } else if hit.slot == st.kbd.pci_slot {
+            let r = st.kbd.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, st.kbd.pci_slot, st.kbd.transport.irq_level())
+            r
+          } else if hit.slot == st.tablet.pci_slot {
+            let r = st.tablet.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, st.tablet.pci_slot, st.tablet.transport.irq_level())
+            r
+          } else if hit.slot == st.vsock.pci_slot {
+            let r = st.vsock.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, st.vsock.pci_slot, st.vsock.transport.irq_level())
+            r
+          } else if deps.has_fs && hit.slot == st.fs.pci_slot {
+            let r = st.fs.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, st.fs.pci_slot, st.fs.transport.irq_level())
+            r
+          } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot {
+            let r = st.snd_dev.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, st.snd_dev.pci_slot, st.snd_dev.transport.irq_level())
+            r
+          } else {
+            UInt64(0)
+          }
+        })
       }
       None => return 0
     }
   }
-  if deps.ucfg.trace_mmio {
-    let page = pa & 0xfffffffffffff000
-    if !st.seen_unknown_pages.contains(page) {
-      st.seen_unknown_pages.add(page)
-      os.stdio.eprintln("visor: unmapped MMIO read PA=0x${hex64(pa)} size=${size} PC=0x${hex64(pc)}")
-    }
+  if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
+    return deps.pcie_mu.with_read(fn(p) { p.ecam_read(pa - board.PCIE_ECAM_BASE, size) })
   }
-  0
+  bus_mu.with(fn(var st) {
+    let bcfg = deps.bcfg
+    if pa >= bcfg.uart_base && pa < bcfg.uart_base + board.PL011_SIZE {
+      let rval = UInt64(st.uart.read(pa - bcfg.uart_base))
+      let lvl = st.uart.irq_level()
+      if lvl != st.uart_irq_high {
+        st.uart_irq_high = lvl
+        hv.gic_set_spi(board.PL011_SPI_INTID, lvl).ignore_err("uart irq")
+      }
+      return rval
+    }
+    if pa >= bcfg.rtc_base && pa < bcfg.rtc_base + board.PL031_SIZE {
+      return UInt64(st.rtc.read(pa - bcfg.rtc_base, os.clock.now().unix()))
+    }
+    if pa >= board.FWCFG_BASE && pa < board.FWCFG_BASE + board.FWCFG_SIZE {
+      return st.fwcfg.mmio_read(pa - board.FWCFG_BASE, size)
+    }
+    if pa >= tpm.TPM_CRB_BASE && pa < tpm.TPM_CRB_BASE + tpm.TPM_CRB_SIZE {
+      return st.tpm_dev.read(pa - tpm.TPM_CRB_BASE, size)
+    }
+    if pa >= bcfg.flash1_base && pa < bcfg.flash1_base + bcfg.flash1_size {
+      return st.flash1.read(pa - bcfg.flash1_base, size)
+    }
+    if deps.ucfg.trace_mmio {
+      let page = pa & 0xfffffffffffff000
+      if !st.seen_unknown_pages.contains(page) {
+        st.seen_unknown_pages.add(page)
+        os.stdio.eprintln("visor: unmapped MMIO read PA=0x${hex64(pa)} size=${size} PC=0x${hex64(pc)}")
+      }
+    }
+    UInt64(0)
+  })
 }
 
 fn handle_vcpu_exit(
@@ -821,8 +959,8 @@ fn handle_vcpu_exit(
     let arg2 = ex.x2
     let arg3 = ex.x3
 
+    let _ = deps.total_exits.add(1)
     let (keep, stop_all, ret_val, has_ret, starts) = bus_mu.with(fn(var st) {
-      st.total_exits = st.total_exits + 1
       match handle_psci(fn_id, arg1, arg2, arg3, deps.bcfg.num_vcpus, st.online_mask) {
         Continue(ret) => (true, false, ret, true, [])
         CpuOn(target_mpidr, entry_addr, context_id) => {
@@ -916,6 +1054,7 @@ fn handle_vcpu_exit(
     var tx_bytes = "".bytes()
     var wr_reg = hv.NO_REG
     var wr_val: UInt64 = 0
+    let _ = deps.total_exits.add(1)
     if da.is_write {
       let wval: UInt64 = if da.srt == 31 {
         0
@@ -925,32 +1064,25 @@ fn handle_vcpu_exit(
         cpu.get_reg(da.srt)
       }
       let wval2: UInt64 = if !is_pair || pair_rt2 == 31 { 0 } else { cpu.get_reg(pair_rt2) }
-      let (dg, tx) = bus_mu.with(fn(var st) {
-        st.total_exits = st.total_exits + 1
-        let (dg1, tx1) = process_mmio_write(st, deps, os, ex.pa, da.size, wval, pc)
-        if is_pair {
-          let (dg2, tx2) = process_mmio_write(st, deps, os, ex.pa + UInt64(da.size), da.size, wval2, pc)
-          var b = BytesBuilder.with_capacity(tx1.len() + tx2.len())
-          if tx1.len() > 0 { b.write(tx1) }
-          if tx2.len() > 0 { b.write(tx2) }
-          (dg1 || dg2, b.freeze())
-        } else {
-          (dg1, tx1)
-        }
-      })
-      dirty_gpu = dg
-      tx_bytes = tx
+      let (dg1, tx1) = dispatch_mmio_write(bus_mu, deps, os, ex.pa, da.size, wval, pc)
+      if is_pair {
+        let (dg2, tx2) = dispatch_mmio_write(bus_mu, deps, os, ex.pa + UInt64(da.size), da.size, wval2, pc)
+        var b = BytesBuilder.with_capacity(tx1.len() + tx2.len())
+        if tx1.len() > 0 { b.write(tx1) }
+        if tx2.len() > 0 { b.write(tx2) }
+        dirty_gpu = dg1 || dg2
+        tx_bytes = b.freeze()
+      } else {
+        dirty_gpu = dg1
+        tx_bytes = tx1
+      }
     } else {
-      let (rval, rval2) = bus_mu.with(fn(var st) {
-        st.total_exits = st.total_exits + 1
-        let v1 = process_mmio_read(st, deps, os, ex.pa, da.size, pc)
-        let v2: UInt64 = if is_pair {
-          process_mmio_read(st, deps, os, ex.pa + UInt64(da.size), da.size, pc)
-        } else {
-          0
-        }
-        (v1, v2)
-      })
+      let rval = dispatch_mmio_read(bus_mu, deps, os, ex.pa, da.size, pc)
+      let rval2: UInt64 = if is_pair {
+        dispatch_mmio_read(bus_mu, deps, os, ex.pa + UInt64(da.size), da.size, pc)
+      } else {
+        0
+      }
       if da.srt != 31 {
         wr_reg = da.srt
         wr_val = if da.sign_ext { apply_sign_extend(rval, da.size, da.sf) } else { rval }
@@ -1230,41 +1362,44 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     if ucfg.gui { ui.close() }
   }
 
+  let pcie_mu = Mutex.new(pcie)
+  let gpu_mu = Mutex.new(gpu)
+  let blk_mu = Mutex.new(blk)
+  let net_mu = Mutex.new(net_dev)
+  let xhci_mu = Mutex.new(xhci)
+  var spi_high: List[Atomic[Bool]] = []
+  for _ in 0..16 {
+    spi_high.push(Atomic.new(false))
+  }
+  let cdrom_mu = Mutex.new(cdrom_opt)
+  let blk_kick_ch: Chan[Int] = Chan.new(16)
+  let ramfb_active = Atomic.new(false)
+  let total_exits = Atomic.new(0)
+
   let bus_mu = Mutex.new(MachineBus{
     uart: uart,
     rtc: rtc,
     tpm_dev: tpm_dev,
     fwcfg: fwcfg,
     flash1: flash1,
-    pcie: pcie,
-    blk: blk,
     scsi: scsi,
-    gpu: gpu,
     balloon: balloon,
     kbd: kbd,
     tablet: tablet,
     vsock: vsock,
     fs: fs_dev,
-    net_dev: net_dev,
     snd_dev: snd_dev,
-    xhci: xhci,
-    cdrom_disk: cdrom_opt,
     uart_irq_high: false,
-    spi35_high: false,
-    spi36_high: false,
-    spi37_high: false,
-    spi38_high: false,
     online_mask: 1,
     stop_reason: "",
     seen_unknown_pages: #{},
     tx_tail: "",
     sent_script: ucfg.send_on_prompt == "",
-    total_exits: 0,
   })
   defer {
-    let cur_cd = bus_mu.with(fn(var st) {
-      let old = st.cdrom_disk
-      st.cdrom_disk = None
+    let cur_cd = cdrom_mu.with(fn(var cur) {
+      let old = cur
+      cur = None
       old
     })
     match cur_cd {
@@ -1292,9 +1427,20 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     nat: nat_router,
     has_snd: has_snd,
     audio_sink: audio_sink,
+    scanout_sink: HvScanoutSink{enabled: ucfg.gui},
+    pcie_mu: pcie_mu,
+    gpu_mu: gpu_mu,
+    blk_mu: blk_mu,
+    net_mu: net_mu,
+    xhci_mu: xhci_mu,
+    spi_high: spi_high,
+    cdrom_mu: cdrom_mu,
+    blk_kick_ch: blk_kick_ch,
+    ramfb_active: ramfb_active,
+    total_exits: total_exits,
   }
   let stopped = Atomic.new(false)
-  let gpu_dirty = Atomic.new(false)
+  let gpu_kick_ch: Chan[Int] = Chan.new(1)
   let frozen = Atomic.new(false)
   let last_active_ms = Atomic.new(os.clock.now().unix_millis())
   var wake_chs: List[Chan[()]] = []
@@ -1362,8 +1508,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
             if out.tx_bytes.len() > 0 {
               os.stdio.write(out.tx_bytes).ignore_err("stdout")
             }
-            if out.dirty_gpu {
-              gpu_dirty.set(true)
+            if out.dirty_gpu && ucfg.gui {
+              let _ = gpu_kick_ch.try_send(1)
             }
             for (tid, entry, ctx) in out.cpu_starts {
               if tid > 0 && tid < start_chs.len() {
@@ -1418,12 +1564,44 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       os.stdio.eprintln("visor: warning: CoreAudio output open(48000, 2) failed")
     }
   }
+  // Async off-vCPU VirtIO-BLK worker fiber: pops pending requests under blk_mu, executes
+  // pread/pwrite/fsync completely unlocked so vCPUs/GPU/audio/net never stall on disk I/O.
+  let blk_task = os.tasks.spawn(fn() -> () uses (ffi, fs, sync, clock, stdio) {
+    if !has_blk { return }
+    match deps.blk_disk {
+      None => return
+      Some(fd) => {
+        let ro = deps.blk_mu.with_read(fn(b) { b.read_only })
+        while !stopped.get() {
+          match deps.blk_kick_ch.recv() {
+            None => break
+            Some(_) => {
+              while !stopped.get() {
+                let reqs = deps.blk_mu.with(fn(var b) { b.pop_pending_reqs(deps.gmem) })
+                if reqs.len() == 0 { break }
+                var results: List[(UInt16, UInt64, UInt8, UInt32, Bool)] = []
+                for req in reqs {
+                  results.push(virtio.execute_blk_req(req, ro, deps.gmem, deps.gmem, deps.blk_direct, fd))
+                }
+                deps.blk_mu.with(fn(var b) {
+                  let _ = b.complete_reqs(deps.gmem, results)
+                  set_slot_irq(deps.spi_high, 1, b.transport.irq_level())
+                })
+                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "blk", os)
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+
   // Event-driven VirtIO-NET RX delivery fiber: wakes in <0.1 ms whenever host TCP/UDP/DNS
-  // frames arrive instead of waiting for the 8 ms main-loop poll tick.
+  // frames arrive, locking only net_mu (zero contention with GPU/BLK/xHCI).
   let net_rx_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !has_net { return }
     while !stopped.get() {
-      let room = 384 - bus_mu.with_read(fn(st) { st.net_dev.rx_pending_len() })
+      let room = 384 - deps.net_mu.with_read(fn(n) { n.rx_pending_len() })
       if room <= 0 {
         os.clock.sleep(1ms)
         continue
@@ -1433,10 +1611,10 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         Some(rx_frames) => {
           if stopped.get() { break }
           if rx_frames.len() > 0 {
-            bus_mu.with(fn(var st) {
-              for rf in rx_frames { st.net_dev.enqueue_rx(rf) }
-              if st.net_dev.flush_rx(deps.gmem) {
-                sync_pcie_irqs(st)
+            deps.net_mu.with(fn(var n) {
+              for rf in rx_frames { n.enqueue_rx(rf) }
+              if n.flush_rx(deps.gmem) {
+                set_slot_irq(deps.spi_high, 10, n.transport.irq_level())
               }
             })
             wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "net-rx", os)
@@ -1448,19 +1626,19 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   })
 
   // Dedicated USB Audio Isochronous pump fiber: ticks every 2 ms while streaming with
-  // live 125 us MFINDEX resolution so startup chimes and video audio never stutter or stall.
+  // live 125 us MFINDEX resolution, locking only xhci_mu.
   let audio_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !has_snd { return }
     var opened = usb_audio_opened
     while !stopped.get() {
       let now_ns_aud = os.clock.now().unix_nanos()
-      let (audio_chunks, active_alt) = bus_mu.with(fn(var st) {
-        let wrapped = st.xhci.tick_mfindex_wrap(now_ns_aud, deps.gmem)
-        let pumped = st.xhci.pump_audio_isoch(deps.gmem, 64)
+      let (audio_chunks, active_alt) = deps.xhci_mu.with(fn(var x) {
+        let wrapped = x.tick_mfindex_wrap(now_ns_aud, deps.gmem)
+        let pumped = x.pump_audio_isoch(deps.gmem, 64)
         if wrapped || pumped {
-          sync_pcie_irqs(st)
+          set_slot_irq(deps.spi_high, 9, x.irq_level())
         }
-        (st.xhci.drain_audio_pcm(), st.xhci.audio_alt_setting != 0)
+        (x.drain_audio_pcm(), x.audio_alt_setting != 0)
       })
       if audio_chunks.len() > 0 {
         var merged = BytesBuilder.with_capacity(audio_chunks.len() * 192)
@@ -1483,10 +1661,133 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   })
 
-  var manual_paused = false
+  let manual_paused = Atomic.new(false)
+  let gui_ctrl_ch: Chan[ui.UiEvent] = Chan.new(64)
+  // Event-driven GUI input fiber: blocks in kernel poll() on the visor-ui socketpair
+  // (0% idle CPU) and injects mouse/click/key/scroll events in <0.1 ms.
+  let input_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+    if !ucfg.gui { return }
+    while !stopped.get() {
+      let ready = ui.wait_events(50)
+      if stopped.get() { break }
+      if ready == 0 { continue }
+      if ready < 0 || !ui.poll() {
+        bus_mu.with(fn(var st) {
+          if st.stop_reason == "" { st.stop_reason = "window closed by user" }
+        })
+        stopped.set(true)
+        break
+      }
+      var had_input = false
+      while true {
+        let ev = ui.next_event()
+        if ev.kind == ui.EV_NONE { break }
+        if ev.kind == ui.EV_KEY {
+          if !manual_paused.get() {
+            inject_mac_key(bus_mu, deps, ev.code, ev.value != 0)
+            had_input = true
+          }
+        } else if ev.kind == ui.EV_POINTER_MOVE {
+          if !manual_paused.get() {
+            inject_pointer_move(bus_mu, deps, ev.x, ev.y)
+            had_input = true
+          }
+        } else if ev.kind == ui.EV_MOUSE_BTN {
+          if !manual_paused.get() {
+            inject_mouse_btn(bus_mu, deps, ev.code, ev.value != 0)
+            had_input = true
+          }
+        } else if ev.kind == ui.EV_SCROLL {
+          if !manual_paused.get() {
+            inject_scroll(deps, ev.value)
+            had_input = true
+          }
+        } else {
+          let _ = gui_ctrl_ch.try_send(ev)
+        }
+      }
+      if had_input && !manual_paused.get() {
+        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui-input", os)
+      }
+    }
+    gui_ctrl_ch.close()
+  })
+
+  // Event-driven zero-copy GPU present fiber: wakes in <0.1 ms on RESOURCE_FLUSH / SET_SCANOUT,
+  // paces bursts at <=120 Hz (8 ms floor) without dropping the latest frame, and sleeps at 0% CPU when idle.
+  let gpu_present_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock) {
+    if !ucfg.gui || !has_gpu { return }
+    var last_present_ms = 0
+    while !stopped.get() {
+      match gpu_kick_ch.recv() {
+        None => break
+        Some(_) => {
+          if stopped.get() { break }
+          let now_ms = os.clock.now().unix_millis()
+          let dt = now_ms - last_present_ms
+          if last_present_ms > 0 && dt >= 0 && dt < 8 {
+            let wait_ms = 8 - dt
+            if wait_ms >= 6 {
+              os.clock.sleep(6ms)
+            } else if wait_ms >= 3 {
+              os.clock.sleep(3ms)
+            } else {
+              os.clock.sleep(1ms)
+            }
+          }
+          // Drain any coalesced kick queued during pacing sleep.
+          let _ = gpu_kick_ch.try_recv()
+          if stopped.get() { break }
+          last_present_ms = os.clock.now().unix_millis()
+          let rfb_active = deps.ramfb_active.get()
+          let (meta_opt, snap_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
+            if rfb_active && g.reset_count < 2 {
+              return (None, None, None)
+            }
+            match g.scanout_meta() {
+              None => (None, None, None)
+              Some((rid, w, h, is_bgra, synced)) => {
+                if synced {
+                  // Fast path: dirty rows already written straight into zero-copy SHM slot 0!
+                  (Some((w, h, is_bgra)), None, None)
+                } else {
+                  // First frame of a new scanout resource: seed SHM slot 0 once + sync cursor.
+                  g.scanout_synced_res = rid
+                  let cur_opt = g.cursor_image_flat()
+                  (Some((w, h, is_bgra)), g.take_scanout_snapshot(), cur_opt)
+                }
+              }
+            }
+          })
+          match cur_seed {
+            Some((cw, ch, cbgra, cpix)) => {
+              ui.set_cursor_image(cw, ch, cbgra, cpix)
+              let (cx, cy, cvis) = deps.gpu_mu.with_read(fn(g) { (g.cursor_x, g.cursor_y, g.cursor_res_id != 0) })
+              ui.set_cursor_pos(cx, cy, cvis)
+            }
+            None => {}
+          }
+          match snap_opt {
+            Some(snap) => {
+              let pix = virtio.snapshot_flat_nocursor(snap)
+              ui.present(pix, snap.width, snap.height, snap.is_bgra).ignore_err("present seed")
+            }
+            None => {
+              match meta_opt {
+                Some((w, h, is_bgra)) => {
+                  ui.present_shm(w, h, is_bgra).ignore_err("present shm")
+                }
+                None => {}
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+
   let start_ms = os.clock.now().unix_millis()
   var last_rto_ms = start_ms
-  var last_present_ms = 0
   while !stopped.get() {
     var vsock_out_pkts: List[virtio.VsockPacket] = []
 
@@ -1520,7 +1821,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           Some(req) => {
             match req.cmd {
               ControlCmd.Screenshot(path) => {
-                req.reply_ch.send(save_gpu_png_json(bus_mu, os, path))
+                req.reply_ch.send(save_gpu_png_json(bus_mu, deps, os, path))
               }
               ControlCmd.Key(code, down) => {
                 inject_mac_key(bus_mu, deps, code, down)
@@ -1551,7 +1852,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
                 req.reply_ch.send("{\"ok\":true,\"bytes\":${text.bytes().len()}}")
               }
               ControlCmd.Stats => {
-                req.reply_ch.send(query_stats_json(bus_mu, frozen.get(), agent_host.connected || agent_bridge.connected.get()))
+                req.reply_ch.send(query_stats_json(bus_mu, deps, frozen.get(), agent_host.connected || agent_bridge.connected.get()))
               }
               ControlCmd.Shutdown => {
                 bus_mu.with(fn(var st) { st.stop_reason = "control shutdown" })
@@ -1567,16 +1868,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
 
     if ucfg.gui {
-      if !ui.poll() {
-        bus_mu.with(fn(var st) { st.stop_reason = "window closed by user" })
-        stopped.set(true)
-        break
-      }
       var had_gui_ev = false
       var hide_requested = false
       while true {
-        let ev = ui.next_event()
-        if ev.kind == ui.EV_NONE { break }
+        let ev = match gui_ctrl_ch.try_recv() {
+          Some(e) => e
+          None => break
+        }
         if ev.kind == ui.EV_VISIBILITY {
           if ev.value != 0 {
             had_gui_ev = true
@@ -1587,9 +1885,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         }
         had_gui_ev = true
         if ev.kind == ui.EV_RESIZE {
-          bus_mu.with(fn(var st) {
-            st.gpu.resize_display(ev.x, ev.y)
-            sync_pcie_irqs(st)
+          deps.gpu_mu.with(fn(var g) {
+            g.resize_display(ev.x, ev.y)
+            set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
           })
           match agent_host.make_resize_pkt(ev.x, ev.y, ev.code) {
             Some(pkt) => vsock_out_pkts.push(pkt)
@@ -1639,8 +1937,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
             pending_keys.push((0x3a, false))
             pending_keys.push((0x3b, false))
           } else if ev.code == ui.MENU_PAUSE_TOGGLE {
-            manual_paused = !manual_paused
-            if manual_paused {
+            let now_paused = !manual_paused.get()
+            manual_paused.set(now_paused)
+            if now_paused {
               if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "menu pause", os) {
                 freeze_count = freeze_count + 1
               }
@@ -1683,7 +1982,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               }
               Err(e) => os.stdio.eprintln("visor: save snapshot failed: ${e.display()}")
             }
-            if !was_frozen && !manual_paused {
+            if !was_frozen && !manual_paused.get() {
               wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "after save snapshot", os)
             }
           } else if ev.code == ui.MENU_RESTORE_SNAP && ev.path != "" {
@@ -1695,22 +1994,24 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               Ok(rst) => os.stdio.eprintln("visor: restored snapshot from ${ev.path} (${rst.saved_pages}/${rst.total_pages} pages, gic=${rst.gic_bytes} B)")
               Err(e) => os.stdio.eprintln("visor: restore snapshot failed: ${e.display()}")
             }
-            if !manual_paused {
+            if !manual_paused.get() {
               wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "after restore snapshot", os)
             }
           } else if ev.code == ui.MENU_SCREENSHOT && ev.path != "" {
-            let res = save_gpu_png_json(bus_mu, os, ev.path)
+            let res = save_gpu_png_json(bus_mu, deps, os, ev.path)
             os.stdio.eprintln("visor: screenshot ${ev.path}: ${res}")
           } else if ev.code == ui.MENU_MOUNT_ISO && ev.path != "" {
             match hv.disk_open(ev.path, true) {
               Ok(fd) => {
                 let sz = fd.size_bytes()
-                let prev = bus_mu.with(fn(var st) {
-                  let old = st.cdrom_disk
-                  st.cdrom_disk = Some(fd)
-                  st.xhci.hotplug_cdrom(1, sz, deps.gmem)
-                  sync_pcie_irqs(st)
+                let prev = deps.cdrom_mu.with(fn(var cur) {
+                  let old = cur
+                  cur = Some(fd)
                   old
+                })
+                deps.xhci_mu.with(fn(var x) {
+                  x.hotplug_cdrom(1, sz, deps.gmem)
+                  set_slot_irq(deps.spi_high, 9, x.irq_level())
                 })
                 match prev {
                   Some(old_fd) => old_fd.close().ignore_err("close prev cdrom")
@@ -1721,12 +2022,14 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               Err(e) => os.stdio.eprintln("visor: mount ISO ${ev.path} failed: ${e.display()}")
             }
           } else if ev.code == ui.MENU_EJECT_ISO {
-            let prev = bus_mu.with(fn(var st) {
-              let old = st.cdrom_disk
-              st.cdrom_disk = None
-              st.xhci.hotplug_cdrom(1, 0, deps.gmem)
-              sync_pcie_irqs(st)
+            let prev = deps.cdrom_mu.with(fn(var cur) {
+              let old = cur
+              cur = None
               old
+            })
+            deps.xhci_mu.with(fn(var x) {
+              x.hotplug_cdrom(1, 0, deps.gmem)
+              set_slot_irq(deps.spi_high, 9, x.irq_level())
             })
             match prev {
               Some(old_fd) => old_fd.close().ignore_err("eject cdrom")
@@ -1740,26 +2043,17 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
               os.stdio.eprintln("visor: no --share directory configured")
             }
           } else if ev.code == ui.MENU_RES_PRESET && ev.x >= 640 && ev.y >= 480 {
-            bus_mu.with(fn(var st) {
-              st.gpu.resize_display(ev.x, ev.y)
-              sync_pcie_irqs(st)
+            deps.gpu_mu.with(fn(var g) {
+              g.resize_display(ev.x, ev.y)
+              set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
             })
             os.stdio.eprintln("visor: requested guest display resolution ${ev.x}x${ev.y}")
           }
           continue
         }
-        if ev.kind == ui.EV_KEY {
-          if !manual_paused { inject_mac_key(bus_mu, deps, ev.code, ev.value != 0) }
-        } else if ev.kind == ui.EV_POINTER_MOVE {
-          if !manual_paused { inject_pointer_move(bus_mu, deps, ev.x, ev.y) }
-        } else if ev.kind == ui.EV_MOUSE_BTN {
-          if !manual_paused { inject_mouse_btn(bus_mu, deps, ev.code, ev.value != 0) }
-        } else if ev.kind == ui.EV_SCROLL {
-          if !manual_paused { inject_scroll(bus_mu, deps, ev.value) }
-        }
       }
       if stopped.get() { break }
-      if had_gui_ev && !manual_paused {
+      if had_gui_ev && !manual_paused.get() {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui", os)
       } else if hide_requested && ucfg.idle_freeze_ms > 0 {
         if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "window hidden", os) {
@@ -1787,33 +2081,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
         }
       }
-      let now_ms_gui = os.clock.now().unix_millis()
-      let presented_gpu = if gpu_dirty.get() && (now_ms_gui - last_present_ms >= 8) {
-        let _ = gpu_dirty.swap(false)
-        last_present_ms = now_ms_gui
-        // O(1) refcount snapshot under bus_mu (< 5 us), then cursor blend + SHM present unlocked!
-        let snap_opt = bus_mu.with_read(fn(st) {
-          if st.fwcfg.ramfb.active && st.gpu.reset_count < 2 {
-            return None
-          }
-          st.gpu.take_scanout_snapshot()
-        })
-        match snap_opt {
-          Some(snap) => {
-            let pix = virtio.snapshot_blend_cursor(snap)
-            ui.present(pix, snap.width, snap.height, snap.is_bgra).ignore_err("present")
-            true
-          }
-          None => false
-        }
-      } else {
-        false
-      }
-      if !presented_gpu {
-        ramfb_poll_ctr = (ramfb_poll_ctr + 1) % 4
-        if ramfb_poll_ctr == 0 {
-          let (gpu_os_active, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_res_id != 0 && st.gpu.reset_count >= 2, st.fwcfg.ramfb) })
-          if !gpu_os_active && rfb.active {
+      // Early UEFI / Windows boot ramfb display poll (stops once OS VirtIO-GPU takes over).
+      ramfb_poll_ctr = (ramfb_poll_ctr + 1) % 4
+      if ramfb_poll_ctr == 0 && deps.ramfb_active.get() {
+        let gpu_os_active = deps.gpu_mu.with_read(fn(g) { g.scanout_res_id != 0 && g.reset_count >= 2 })
+        if !gpu_os_active {
+          let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
+          if rfb.active {
             match ramfb_read_rgba(rfb) {
               Some((rw, rh, rgba)) => {
                 ui.present(rgba, rw, rh, false).ignore_err("ramfb present")
@@ -1882,7 +2156,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
         let lvl = hv.mem_pressure_level()
         match balloon_pol.update_pressure(lvl) {
           Some(pages) => {
-            apply_balloon_target(bus_mu, pages)
+            apply_balloon_target(bus_mu, deps, pages)
             if ucfg.trace_mmio {
               os.stdio.eprintln("visor: balloon target=${pages} pages (pressure=${lvl})")
             }
@@ -1921,15 +2195,20 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     if frozen.get() && !ucfg.gui {
       os.clock.sleep(25ms)
     } else if ucfg.gui {
-      os.clock.sleep(4ms)
+      os.clock.sleep(16ms)
     } else {
       os.clock.sleep(8ms)
     }
   }
 
+  deps.blk_kick_ch.close()
+  gpu_kick_ch.close()
   nat_router.close()
+  blk_task.await
   net_rx_task.await
   audio_task.await
+  input_task.await
+  gpu_present_task.await
   for sch in start_chs { sch.close() }
   for wch in wake_chs { wch.close() }
   for c in cpus { c.exit_now().ignore_err("shutdown") }
@@ -1966,10 +2245,13 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     }
   }
 
-  let (exits, stop_reason, flush_cnt, scan_id, xhci_cmds, xhci_xfers, net_tx, net_rx, blk_zc) = bus_mu.with_read(fn(st) {
-    (st.total_exits, st.stop_reason, st.gpu.flush_count, st.gpu.scanout_res_id, st.xhci.cmd_count, st.xhci.transfer_count, st.net_dev.tx_packets, st.net_dev.rx_packets, st.blk.zero_copy_reads)
-  })
-  let snap_rgba = capture_active_rgba(bus_mu)
+  let exits = deps.total_exits.get()
+  let stop_reason = bus_mu.with_read(fn(st) { st.stop_reason })
+  let (flush_cnt, scan_id) = deps.gpu_mu.with_read(fn(g) { (g.flush_count, g.scanout_res_id) })
+  let (xhci_cmds, xhci_xfers) = deps.xhci_mu.with_read(fn(x) { (x.cmd_count, x.transfer_count) })
+  let (net_tx, net_rx) = deps.net_mu.with_read(fn(n) { (n.tx_packets, n.rx_packets) })
+  let blk_zc = deps.blk_mu.with_read(fn(b) { b.zero_copy_reads })
+  let snap_rgba = capture_active_rgba(bus_mu, deps)
   if stop_reason != "" {
     os.stdio.eprintln("\nvisor: stopped (${stop_reason}) after ${exits} exits")
   }

@@ -855,3 +855,190 @@ test "virtio-gpu build_edid_128 produces valid VESA EDID 1.4 block" {
   for i in 0..128 { sum = sum + Int(edid[i]) }
   expect((sum & 0xff) == 0)
 }
+
+struct RecordingScanoutSink {
+  rows: Mutex[List[(Int, Int, Int)]] // (rx, ry, byte_len)
+}
+
+fn (s: RecordingScanoutSink) write_row(fb_w: Int, fb_h: Int, rx: Int, ry: Int, data: Bytes) uses ffi {
+  let _ = fb_w
+  let _ = fb_h
+  s.rows.with(fn(var xs) { xs.push((rx, ry, data.len())) })
+}
+
+test "virtio-blk async split pop/execute/complete path runs I/O unlocked" {
+  let mem = fake_mem_new(0x10000)
+  var raw_disk = BytesBuilder.with_capacity(2048)
+  for _ in 0..2048 { raw_disk.write_byte(0) }
+  var dbytes = raw_disk.freeze()
+  dbytes.put(1024, "ASYNC_BLK_OK".bytes())
+  let disk = mem_disk_new(dbytes, false)
+
+  var blk = virtio_blk_new(1, 2048, false)
+  let _ = blk.write_notify(0x16, 0)
+  let _ = blk.write_notify(0x18, 16)
+  let _ = blk.write_notify(0x20, 0x1000)
+  let _ = blk.write_notify(0x28, 0x2000)
+  let _ = blk.write_notify(0x30, 0x3000)
+  let _ = blk.write_notify(0x1c, 1)
+
+  // READ sector 2 (offset 1024)
+  let _ = mem.write_u32(0x4000, 0)
+  let _ = mem.write_u32(0x4008, 2)
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 16)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 512)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x101e, 2)
+  let _ = mem.write_u32(0x1020, 0x4100)
+  let _ = mem.write_u32(0x1028, 1)
+  let _ = mem.write_u16(0x102c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+
+  // Queue notify returns true without executing I/O yet.
+  expect(blk.write_notify(0x1000, 0))
+  expect(mem.read_u16(0x3002) == 0)
+
+  // Worker pops pending request, executes unlocked, and completes ring + IRQ.
+  let reqs = blk.pop_pending_reqs(mem)
+  expect(reqs.len() == 1)
+  var results: List[(UInt16, UInt64, UInt8, UInt32, Bool)] = []
+  for r in reqs {
+    results.push(execute_blk_req_backend(r, false, mem, disk))
+  }
+  expect(blk.complete_reqs(mem, results))
+  expect(mem.read_u16(0x3002) == 1)
+  expect(mem.read_bytes(0x4100, 1)[0] == 0)
+  expect(mem.read_bytes(0x5000, 12).to_str_lossy() == "ASYNC_BLK_OK")
+  expect(blk.transport.irq_level())
+}
+
+test "virtio-gpu scanout sink streams dirty rows and cursor moves skip full scanout" {
+  let mem = fake_mem_new(0x20000)
+  var gpu = virtio_gpu_new(2, 4, 4)
+  let sink = RecordingScanoutSink{rows: Mutex.new([])}
+  let s_res = gpu_resource_new(1, GPU_FMT_B8G8R8X8, 4, 4, "".bytes())
+  gpu.resources.put(1, s_res)
+  gpu.scanout_res_id = 1
+  gpu.scanout_synced_res = 1 // mark SHM slot 0 seeded
+
+  // Configure queue 0 (controlq) and queue 1 (cursorq)
+  let _ = gpu.mmio_write_sink(0x16, 0, mem, sink)
+  let _ = gpu.mmio_write_sink(0x18, 16, mem, sink)
+  let _ = gpu.mmio_write_sink(0x20, 0x1000, mem, sink)
+  let _ = gpu.mmio_write_sink(0x28, 0x2000, mem, sink)
+  let _ = gpu.mmio_write_sink(0x30, 0x3000, mem, sink)
+  let _ = gpu.mmio_write_sink(0x1c, 1, mem, sink)
+  let _ = gpu.mmio_write_sink(0x16, 1, mem, sink)
+  let _ = gpu.mmio_write_sink(0x18, 16, mem, sink)
+  let _ = gpu.mmio_write_sink(0x20, 0x1400, mem, sink)
+  let _ = gpu.mmio_write_sink(0x28, 0x2400, mem, sink)
+  let _ = gpu.mmio_write_sink(0x30, 0x3400, mem, sink)
+  let _ = gpu.mmio_write_sink(0x1c, 1, mem, sink)
+
+  var sr = gpu.resources.get_or_fault(1, "res 1")
+  sr.backing = [GpuMemEntry{addr: 0x8000, len: 64}]
+  gpu.resources.put(1, sr)
+
+  // TRANSFER_TO_HOST_2D for 2 rows at rx=1, ry=1, rw=2, rh=2 -> sink receives 2 row writes of 8 bytes each
+  let _ = mem.write_u32(0x4000, 0x0105)
+  let _ = mem.write_u32(0x4018, 1)
+  let _ = mem.write_u32(0x401c, 1)
+  let _ = mem.write_u32(0x4020, 2)
+  let _ = mem.write_u32(0x4024, 2)
+  let _ = mem.write_u32(0x4028, 20) // row 1 * 16 + col 1 * 4
+  let _ = mem.write_u32(0x4030, 1)
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 56)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 24)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+  let _ = gpu.mmio_write_sink(0x1000, 0, mem, sink)
+  let written_rows = sink.rows.with_read(fn(xs) { xs })
+  expect(written_rows.len() == 2)
+  expect(written_rows[0] == (1, 1, 8))
+  expect(written_rows[1] == (1, 2, 8))
+
+  // MOVE_CURSOR on queue 1 bumps cursor_pos_seq without marking scanout dirty (mmio_write_sink returns false).
+  let pos_before = gpu.cursor_pos_seq
+  let _ = mem.write_u32(0x6000, 0x0301) // GPU_CMD_MOVE_CURSOR
+  let _ = mem.write_u32(0x601c, 22)     // x = 22
+  let _ = mem.write_u32(0x6020, 33)     // y = 33
+  let _ = mem.write_u32(0x1400, 0x6000)
+  let _ = mem.write_u32(0x1408, 56)
+  let _ = mem.write_u16(0x140c, 0)
+  let _ = mem.write_u16(0x2404, 0)
+  let _ = mem.write_u16(0x2402, 1)
+  let scanout_dirty = gpu.mmio_write_sink(0x1004, 1, mem, sink)
+  expect(!scanout_dirty)
+  expect(gpu.cursor_pos_seq == pos_before + 1)
+  expect(gpu.cursor_x == 22 && gpu.cursor_y == 33)
+}
+
+test "virtio-net advertises CSUM/GUEST_CSUM/HOST_TSO4 and sets DATA_VALID on RX IPv4 TCP" {
+  let mem = fake_mem_new(0x20000)
+  var net = virtio_net_new(10, default_guest_mac(), true)
+
+  // Verify feature bits in page 0: CSUM(0), GUEST_CSUM(1), MAC(5), HOST_TSO4(11), STATUS(16).
+  let _ = net.mmio_write(0x00, 0, mem)
+  let f0 = net.mmio_read(0x04, 4)
+  expect((f0 & 1) != 0)          // VIRTIO_NET_F_CSUM
+  expect((f0 & (1 << 1)) != 0)   // VIRTIO_NET_F_GUEST_CSUM
+  expect((f0 & (1 << 5)) != 0)   // VIRTIO_NET_F_MAC
+  expect((f0 & (1 << 11)) != 0)  // VIRTIO_NET_F_HOST_TSO4
+  expect((f0 & (1 << 16)) != 0)  // VIRTIO_NET_F_STATUS
+
+  // Negotiate GUEST_CSUM + VERSION_1 and set DRIVER_OK (4).
+  let _ = net.mmio_write(0x08, 0, mem)
+  let _ = net.mmio_write(0x0c, UInt64(VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS), mem)
+  let _ = net.mmio_write(0x08, 1, mem)
+  let _ = net.mmio_write(0x0c, 1, mem)
+  let _ = net.mmio_write(0x14, 4, mem)
+
+  // Configure RX queue 0: desc=0x1000, avail=0x2000, used=0x3000, size=16, ready=1
+  let _ = net.mmio_write(0x16, 0, mem)
+  let _ = net.mmio_write(0x18, 16, mem)
+  let _ = net.mmio_write(0x20, 0x1000, mem)
+  let _ = net.mmio_write(0x28, 0x2000, mem)
+  let _ = net.mmio_write(0x30, 0x3000, mem)
+  let _ = net.mmio_write(0x1c, 1, mem)
+
+  // Post 2 RX buffers at 0x4000 and 0x5000 (2048 B each).
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 2048)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 2048)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2006, 1)
+  let _ = mem.write_u16(0x2002, 2)
+
+  // Enqueue one IPv4 TCP frame (ethertype=0x0800, proto=6) and one ARP frame (ethertype=0x0806).
+  var tcp_frame = BytesBuilder.with_capacity(54)
+  for _ in 0..12 { tcp_frame.write_byte(0) }
+  tcp_frame.write_byte(0x08); tcp_frame.write_byte(0x00) // IPv4
+  for _ in 0..9 { tcp_frame.write_byte(0) }
+  tcp_frame.write_byte(6) // TCP
+  for _ in 0..30 { tcp_frame.write_byte(0) }
+  var arp_frame = BytesBuilder.with_capacity(42)
+  for _ in 0..12 { arp_frame.write_byte(0) }
+  arp_frame.write_byte(0x08); arp_frame.write_byte(0x06) // ARP
+  for _ in 0..28 { arp_frame.write_byte(0) }
+
+  net.enqueue_rx(tcp_frame.freeze())
+  net.enqueue_rx(arp_frame.freeze())
+  expect(net.flush_rx(mem))
+  // Packet 0 (IPv4 TCP) must have virtio_net_hdr_v1.flags = DATA_VALID (2).
+  expect(mem.read_bytes(0x4000, 1)[0] == 2)
+  // Packet 1 (ARP) must leave flags = 0.
+  expect(mem.read_bytes(0x5000, 1)[0] == 0)
+}

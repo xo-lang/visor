@@ -29,6 +29,8 @@
 
 #define VUI_FRAME_MAGIC 0x56554946u /* 'VUIF' */
 #define VUI_TITLE_MAGIC 0x56554954u /* 'VUIT' */
+#define VUI_CURSOR_IMG_MAGIC 0x56554349u /* 'VUCI' */
+#define VUI_CURSOR_POS_MAGIC 0x56554350u /* 'VUCP' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
 #define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
 #define VUI_EV_MENU 7
@@ -66,10 +68,20 @@ static NSWindow *g_window = nil;
 static CAMetalLayer *g_layer = nil;
 static id<MTLDevice> g_device = nil;
 static id<MTLCommandQueue> g_queue = nil;
+static id<MTLBuffer> g_shm_buf = nil;
 static id<MTLTexture> g_staging = nil;
+static id<MTLTexture> g_cursor_tex = nil;
+static id<MTLRenderPipelineState> g_cur_pso_bgra = nil;
+static id<MTLRenderPipelineState> g_cur_pso_rgba = nil;
 static uint32_t g_tex_w = 0;
 static uint32_t g_tex_h = 0;
 static uint32_t g_tex_bgra = 1;
+static uint32_t g_cur_w = 0;
+static uint32_t g_cur_h = 0;
+static int32_t g_cur_x = 0;
+static int32_t g_cur_y = 0;
+static int g_cur_visible = 0;
+static VuiFrameMsg g_last_frame = {0, 0, 0, 1, 0, 0};
 static BOOL g_closed = NO;
 static BOOL g_paused = NO;
 static NSMenuItem *g_pause_item = nil;
@@ -128,6 +140,72 @@ static void apply_aspect_ratio(uint32_t w, uint32_t h, BOOL resize_to_exact) {
   [g_window setContentSize:NSMakeSize(floor(target_w), floor(target_h))];
 }
 
+static void init_metal_cursor_pipelines(void) {
+  if (!g_device) return;
+  NSString *src =
+      @"#include <metal_stdlib>\n"
+       "using namespace metal;\n"
+       "struct CurOut { float4 pos [[position]]; float2 uv; };\n"
+       "vertex CurOut cur_vs(uint vid [[vertex_id]], constant float4 &rect [[buffer(0)]]) {\n"
+       "  const float2 q[4] = { float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0), float2(1.0, 1.0) };\n"
+       "  float2 uv = q[vid];\n"
+       "  float2 sp = rect.xy + uv * rect.zw;\n"
+       "  CurOut o;\n"
+       "  o.pos = float4(sp.x * 2.0 - 1.0, 1.0 - sp.y * 2.0, 0.0, 1.0);\n"
+       "  o.uv = uv;\n"
+       "  return o;\n"
+       "}\n"
+       "fragment float4 cur_fs(CurOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+       "  constexpr sampler s(mag_filter::nearest, min_filter::nearest);\n"
+       "  return tex.sample(s, in.uv);\n"
+       "}\n";
+  NSError *err = nil;
+  id<MTLLibrary> lib = [g_device newLibraryWithSource:src options:nil error:&err];
+  if (!lib) return;
+  id<MTLFunction> vs = [lib newFunctionWithName:@"cur_vs"];
+  id<MTLFunction> fs = [lib newFunctionWithName:@"cur_fs"];
+  if (!vs || !fs) return;
+
+  MTLPixelFormat fmts[2] = {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA8Unorm};
+  for (int i = 0; i < 2; i++) {
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.colorAttachments[0].pixelFormat = fmts[i];
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    id<MTLRenderPipelineState> pso = [g_device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (i == 0) g_cur_pso_bgra = pso;
+    else g_cur_pso_rgba = pso;
+  }
+}
+
+static void update_cursor_texture(uint32_t w, uint32_t h, uint32_t is_bgra, const unsigned char *pixels) {
+  if (!g_device || !pixels || w == 0 || h == 0 || w > 256 || h > 256) return;
+  @autoreleasepool {
+    MTLPixelFormat fmt = is_bgra ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+    if (!g_cursor_tex || g_cur_w != w || g_cur_h != h || g_cursor_tex.pixelFormat != fmt) {
+      MTLTextureDescriptor *desc =
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                             width:(NSUInteger)w
+                                                            height:(NSUInteger)h
+                                                         mipmapped:NO];
+      desc.usage = MTLTextureUsageShaderRead;
+      g_cursor_tex = [g_device newTextureWithDescriptor:desc];
+      if (!g_cursor_tex) return;
+      g_cur_w = w;
+      g_cur_h = h;
+    }
+    MTLRegion r = MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h);
+    [g_cursor_tex replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:(NSUInteger)(w * 4)];
+  }
+}
+
 static pthread_mutex_t g_frame_mu = PTHREAD_MUTEX_INITIALIZER;
 static VuiFrameMsg g_pending_frame;
 static int g_has_pending_frame = 0;
@@ -144,15 +222,17 @@ static void present_frame(VuiFrameMsg msg) {
     const unsigned char *pixels = g_shm + ((size_t)msg.slot * VUI_SHM_SLOT_BYTES);
     MTLPixelFormat fmt = msg.is_bgra ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
     BOOL size_changed = (g_tex_w != msg.width || g_tex_h != msg.height);
-    if (!g_staging || size_changed || g_tex_bgra != msg.is_bgra) {
-      MTLTextureDescriptor *desc =
-          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                             width:(NSUInteger)msg.width
-                                                            height:(NSUInteger)msg.height
-                                                         mipmapped:NO];
-      desc.usage = MTLTextureUsageShaderRead;
-      g_staging = [g_device newTextureWithDescriptor:desc];
-      if (!g_staging) return;
+    if (size_changed || g_tex_bgra != msg.is_bgra || (!g_shm_buf && !g_staging)) {
+      if (!g_shm_buf) {
+        MTLTextureDescriptor *desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                               width:(NSUInteger)msg.width
+                                                              height:(NSUInteger)msg.height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        g_staging = [g_device newTextureWithDescriptor:desc];
+        if (!g_staging) return;
+      }
       g_tex_w = msg.width;
       g_tex_h = msg.height;
       g_tex_bgra = msg.is_bgra;
@@ -164,12 +244,6 @@ static void present_frame(VuiFrameMsg msg) {
       }
     }
 
-    MTLRegion region = MTLRegionMake2D(0, 0, (NSUInteger)msg.width, (NSUInteger)msg.height);
-    [g_staging replaceRegion:region
-                 mipmapLevel:0
-                   withBytes:pixels
-                 bytesPerRow:(NSUInteger)(msg.width * 4)];
-
     id<CAMetalDrawable> drawable = [g_layer nextDrawable];
     if (!drawable) return;
 
@@ -177,18 +251,87 @@ static void present_frame(VuiFrameMsg msg) {
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     NSUInteger cw = MIN((NSUInteger)msg.width, drawable.texture.width);
     NSUInteger ch = MIN((NSUInteger)msg.height, drawable.texture.height);
-    [blit copyFromTexture:g_staging
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(cw, ch, 1)
-                toTexture:drawable.texture
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (g_shm_buf) {
+      // Zero-copy Apple Silicon unified-memory GPU blit straight from POSIX SHM!
+      [blit copyFromBuffer:g_shm_buf
+              sourceOffset:(NSUInteger)msg.slot * (NSUInteger)VUI_SHM_SLOT_BYTES
+         sourceBytesPerRow:(NSUInteger)(msg.width * 4)
+       sourceBytesPerImage:(NSUInteger)(msg.width * msg.height * 4)
+                sourceSize:MTLSizeMake(cw, ch, 1)
+                 toTexture:drawable.texture
+          destinationSlice:0
+          destinationLevel:0
+         destinationOrigin:MTLOriginMake(0, 0, 0)];
+    } else {
+      MTLRegion region = MTLRegionMake2D(0, 0, (NSUInteger)msg.width, (NSUInteger)msg.height);
+      [g_staging replaceRegion:region
+                   mipmapLevel:0
+                     withBytes:pixels
+                   bytesPerRow:(NSUInteger)(msg.width * 4)];
+      [blit copyFromTexture:g_staging
+                sourceSlice:0
+                sourceLevel:0
+               sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(cw, ch, 1)
+                  toTexture:drawable.texture
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    }
     [blit endEncoding];
+
+    // GPU hardware cursor overlay (zero CPU alpha-blending or framebuffer copy on mouse move).
+    int cur_vis = 0;
+    int32_t cx = 0, cy = 0;
+    pthread_mutex_lock(&g_frame_mu);
+    cur_vis = g_cur_visible;
+    cx = g_cur_x;
+    cy = g_cur_y;
+    pthread_mutex_unlock(&g_frame_mu);
+
+    id<MTLRenderPipelineState> pso = msg.is_bgra ? g_cur_pso_bgra : g_cur_pso_rgba;
+    if (cur_vis && g_cursor_tex && g_cur_w > 0 && g_cur_h > 0 && pso && cw > 0 && ch > 0) {
+      MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+      rpd.colorAttachments[0].texture = drawable.texture;
+      rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+      rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+      id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+      [enc setRenderPipelineState:pso];
+      float rect[4] = {
+        (float)cx / (float)cw,
+        (float)cy / (float)ch,
+        (float)g_cur_w / (float)cw,
+        (float)g_cur_h / (float)ch,
+      };
+      [enc setVertexBytes:rect length:sizeof(rect) atIndex:0];
+      [enc setFragmentTexture:g_cursor_tex atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+      [enc endEncoding];
+    }
+
     [cb presentDrawable:drawable];
     [cb commit];
+  }
+}
+
+static void schedule_coalesced_present_locked(void) {
+  if (!g_present_scheduled && g_has_pending_frame) {
+    g_present_scheduled = 1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      VuiFrameMsg latest;
+      int have = 0;
+      pthread_mutex_lock(&g_frame_mu);
+      if (g_has_pending_frame) {
+        latest = g_pending_frame;
+        g_has_pending_frame = 0;
+        have = 1;
+      }
+      g_present_scheduled = 0;
+      pthread_mutex_unlock(&g_frame_mu);
+      if (have) {
+        present_frame(latest);
+      }
+    });
   }
 }
 
@@ -506,6 +649,14 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   g_layer.contentsGravity = kCAGravityResizeAspect;
   g_layer.drawableSize = CGSizeMake((CGFloat)self.winWidth, (CGFloat)self.winHeight);
 
+  if (g_device && g_shm) {
+    g_shm_buf = [g_device newBufferWithBytesNoCopy:g_shm
+                                            length:VUI_SHM_TOTAL_BYTES
+                                           options:MTLResourceStorageModeShared
+                                       deallocator:nil];
+  }
+  init_metal_cursor_pipelines();
+
   NSView *view = g_window.contentView;
   view.layer = g_layer;
   view.wantsLayer = YES;
@@ -550,35 +701,48 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
         dispatch_async(dispatch_get_main_queue(), ^{
           if (g_window && nsTitle) g_window.title = nsTitle;
         });
+      } else if (msg.magic == VUI_CURSOR_IMG_MAGIC && msg.bytes > 0 && msg.bytes <= 256u * 256u * 4u) {
+        unsigned char *cbuf = (unsigned char *)malloc(msg.bytes);
+        if (!cbuf) return;
+        size_t cgot = 0;
+        while (cgot < msg.bytes) {
+          ssize_t n = read(g_sock_fd, cbuf + cgot, msg.bytes - cgot);
+          if (n > 0) { cgot += (size_t)n; }
+          else if (n < 0 && errno == EINTR) { continue; }
+          else { free(cbuf); return; }
+        }
+        uint32_t cw = msg.width, ch = msg.height, cbgra = msg.is_bgra;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          update_cursor_texture(cw, ch, cbgra, cbuf);
+          free(cbuf);
+          pthread_mutex_lock(&g_frame_mu);
+          if (g_last_frame.magic == VUI_FRAME_MAGIC) {
+            g_pending_frame = g_last_frame;
+            g_has_pending_frame = 1;
+            schedule_coalesced_present_locked();
+          }
+          pthread_mutex_unlock(&g_frame_mu);
+        });
+      } else if (msg.magic == VUI_CURSOR_POS_MAGIC) {
+        pthread_mutex_lock(&g_frame_mu);
+        g_cur_x = (int32_t)msg.width;
+        g_cur_y = (int32_t)msg.height;
+        g_cur_visible = msg.is_bgra ? 1 : 0;
+        if (g_last_frame.magic == VUI_FRAME_MAGIC) {
+          g_pending_frame = g_last_frame;
+          g_has_pending_frame = 1;
+          schedule_coalesced_present_locked();
+        }
+        pthread_mutex_unlock(&g_frame_mu);
       } else {
         // Coalesce incoming frames so at most one present_frame block is queued on the
         // AppKit main thread, preventing [g_layer nextDrawable] from backlogging input events.
-        int need_schedule = 0;
         pthread_mutex_lock(&g_frame_mu);
+        g_last_frame = msg;
         g_pending_frame = msg;
         g_has_pending_frame = 1;
-        if (!g_present_scheduled) {
-          g_present_scheduled = 1;
-          need_schedule = 1;
-        }
+        schedule_coalesced_present_locked();
         pthread_mutex_unlock(&g_frame_mu);
-        if (need_schedule) {
-          dispatch_async(dispatch_get_main_queue(), ^{
-            VuiFrameMsg latest;
-            int have = 0;
-            pthread_mutex_lock(&g_frame_mu);
-            if (g_has_pending_frame) {
-              latest = g_pending_frame;
-              g_has_pending_frame = 0;
-              have = 1;
-            }
-            g_present_scheduled = 0;
-            pthread_mutex_unlock(&g_frame_mu);
-            if (have) {
-              present_frame(latest);
-            }
-          });
-        }
       }
     }
   });

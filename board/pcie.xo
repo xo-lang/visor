@@ -8,7 +8,7 @@ pub const PCIE_PIO_SIZE: UInt64 = 0x00010000  // 64 KiB
 pub const PCIE_ECAM_BASE: UInt64 = 0x30000000
 pub const PCIE_ECAM_SIZE: UInt64 = 0x10000000 // 256 MiB (256 buses)
 
-// PCI INTx lines map to GIC SPIs 3, 4, 5, 6 (INTIDs 35, 36, 37, 38).
+// PCI INTx lines map 1:1 to dedicated GIC SPIs 3..17 (INTIDs 35..49) for slots 1..15.
 pub const PCIE_SPI_BASE_INTID: UInt32 = 35
 
 pub struct PciBar {
@@ -76,9 +76,12 @@ pub fn pcie_new() -> PcieBus {
   bus
 }
 
-// Returns the GIC SPI INTID for a device on bus 0 using standard INTA# swizzling
-// matching the FDT interrupt-map: (slot + pin - 1) % 4, with pin = 1 (INTA#).
+// Returns the dedicated unshared GIC SPI INTID for a PCIe device on bus 0 (slots 1..15
+// map to INTIDs 35..49 = GIC SPIs 3..17, matching both FDT interrupt-map and ACPI _PRT).
 pub fn pcie_slot_irq(slot: Int) -> UInt32 {
+  if slot >= 1 && slot < 16 {
+    return PCIE_SPI_BASE_INTID + UInt32(slot - 1)
+  }
   PCIE_SPI_BASE_INTID + UInt32(slot & 3)
 }
 

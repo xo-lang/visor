@@ -240,7 +240,7 @@ fn build_dsdt(cfg: BoardConfig) -> Bytes {
   pci_crs.write_byte(0x79)
   pci_crs.write_byte(0x00)
 
-  // _PRT (PCI Routing Table): route bus 0 devices 0..31 INTA#..INTD# -> GIC SPIs 35..38
+  // _PRT (PCI Routing Table): route bus 0 devices 1..15 INTA# -> dedicated GIC SPIs 35..49
   var prt_entries: List[Bytes] = []
   for slot in 1..16 {
     let gsi = Int(pcie_slot_irq(slot))

@@ -208,3 +208,27 @@ test "pflash dirty tracking and export_bytes round-trip" {
   expect(exported[19] == 0x12)
   expect(exported[4096] == 0xff)
 }
+
+test "pcie slots 1..15 map to dedicated unshared GIC SPIs 35..49 below MSI range" {
+  var seen: Set[UInt32] = #{}
+  for slot in 1..16 {
+    let intid = pcie_slot_irq(slot)
+    expect(intid == 35 + UInt32(slot - 1))
+    expect(intid >= 35 && intid <= 49)
+    expect(intid < 64) // Must not overlap GICv2m MSI frame [64..127]
+    expect(!seen.contains(intid))
+    seen.add(intid)
+  }
+  expect(seen.len() == 15)
+
+  // Verify PCI config Interrupt Line matches dedicated SPI for hot devices (blk=1, gpu=2, xhci=9, net=10).
+  var bus = pcie_new()
+  bus.add_virtio_pci(1, 2, 0x010000)
+  bus.add_virtio_pci(2, 16, 0x038000)
+  bus.add_xhci_pci(9)
+  bus.add_virtio_pci(10, 1, 0x020000)
+  expect(Int(bus.ecam_read(UInt64(1 << 15) + 0x3c, 1)) == 35)
+  expect(Int(bus.ecam_read(UInt64(2 << 15) + 0x3c, 1)) == 36)
+  expect(Int(bus.ecam_read(UInt64(9 << 15) + 0x3c, 1)) == 43)
+  expect(Int(bus.ecam_read(UInt64(10 << 15) + 0x3c, 1)) == 44)
+}

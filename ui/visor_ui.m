@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -23,6 +24,8 @@ extern char **environ;
 
 #define VUI_FRAME_MAGIC 0x56554946u /* 'VUIF' */
 #define VUI_TITLE_MAGIC 0x56554954u /* 'VUIT' */
+#define VUI_CURSOR_IMG_MAGIC 0x56554349u /* 'VUCI' */
+#define VUI_CURSOR_POS_MAGIC 0x56554350u /* 'VUCP' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
 #define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
 #define VUI_EV_MENU 7
@@ -38,6 +41,7 @@ typedef struct {
 } VuiFrameMsg;
 
 static int g_sock_fd = -1;
+static pthread_mutex_t g_sock_w_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_child_pid = -1;
 static unsigned char *g_shm = NULL;
 static char g_shm_name[64] = {0};
@@ -234,6 +238,11 @@ int64_t vui_set_title(const char *title) {
   memset(&msg, 0, sizeof(msg));
   msg.magic = VUI_TITLE_MAGIC;
   msg.bytes = (uint32_t)tlen;
+  pthread_mutex_lock(&g_sock_w_mu);
+  if (!g_window_open || g_sock_fd < 0) {
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
   const unsigned char *p = (const unsigned char *)&msg;
   size_t left = sizeof(msg);
   while (left > 0) {
@@ -241,7 +250,7 @@ int64_t vui_set_title(const char *title) {
     if (w > 0) { p += w; left -= (size_t)w; }
     else if (w < 0 && errno == EINTR) { continue; }
     else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { usleep(500); }
-    else { return -1; }
+    else { pthread_mutex_unlock(&g_sock_w_mu); return -1; }
   }
   p = (const unsigned char *)title;
   left = tlen;
@@ -250,9 +259,129 @@ int64_t vui_set_title(const char *title) {
     if (w > 0) { p += w; left -= (size_t)w; }
     else if (w < 0 && errno == EINTR) { continue; }
     else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { usleep(500); }
-    else { return -1; }
+    else { pthread_mutex_unlock(&g_sock_w_mu); return -1; }
+  }
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return 0;
+}
+
+static int send_msg_locked(const void *hdr, size_t hdr_len, const void *payload, size_t payload_len) {
+  const unsigned char *p = (const unsigned char *)hdr;
+  size_t left = hdr_len;
+  while (left > 0) {
+    ssize_t w = write(g_sock_fd, p, left);
+    if (w > 0) {
+      p += w;
+      left -= (size_t)w;
+    } else if (w < 0 && errno == EINTR) {
+      continue;
+    } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      if (left == hdr_len && payload_len == 0) return 0; // non-blocking skip if pipe busy
+      usleep(500);
+    } else {
+      g_window_open = 0;
+      return -1;
+    }
+  }
+  if (payload && payload_len > 0) {
+    p = (const unsigned char *)payload;
+    left = payload_len;
+    while (left > 0) {
+      ssize_t w = write(g_sock_fd, p, left);
+      if (w > 0) {
+        p += w;
+        left -= (size_t)w;
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        usleep(500);
+      } else {
+        g_window_open = 0;
+        return -1;
+      }
+    }
   }
   return 0;
+}
+
+int64_t vui_fb_write_row(int64_t fb_w, int64_t fb_h, int64_t rx, int64_t ry,
+                         const unsigned char *row, int64_t n) {
+  if (!g_window_open || !g_shm || !row || n <= 0) return 0;
+  if (fb_w <= 0 || fb_h <= 0 || fb_w > 8192 || fb_h > 8192) return -1;
+  if (rx < 0 || ry < 0 || ry >= fb_h || rx >= fb_w) return 0;
+  uint64_t off = ((uint64_t)ry * (uint64_t)fb_w + (uint64_t)rx) * 4ull;
+  uint64_t max_row = ((uint64_t)fb_w - (uint64_t)rx) * 4ull;
+  uint64_t copy_n = (uint64_t)n;
+  if (copy_n > max_row) copy_n = max_row;
+  if (off + copy_n > VUI_SHM_SLOT_BYTES) return -1;
+  memcpy(g_shm + off, row, (size_t)copy_n);
+  return 0;
+}
+
+int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra) {
+  if (!g_window_open || g_sock_fd < 0 || !g_shm) return -1;
+  if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;
+  uint64_t need = (uint64_t)width * (uint64_t)height * 4ull;
+  if (need > VUI_SHM_SLOT_BYTES) return -1;
+
+  pthread_mutex_lock(&g_sock_w_mu);
+  if (!g_window_open || g_sock_fd < 0) {
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
+  VuiFrameMsg msg;
+  msg.magic = VUI_FRAME_MAGIC;
+  msg.width = (uint32_t)width;
+  msg.height = (uint32_t)height;
+  msg.is_bgra = is_bgra ? 1u : 0u;
+  msg.slot = 0u;
+  msg.bytes = (uint32_t)need;
+  int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc;
+}
+
+int64_t vui_set_cursor_image(int64_t width, int64_t height, int64_t is_bgra,
+                             const unsigned char *pixels, int64_t n) {
+  if (!g_window_open || g_sock_fd < 0 || !pixels || n <= 0) return 0;
+  if (width <= 0 || height <= 0 || width > 256 || height > 256) return -1;
+  uint64_t need = (uint64_t)width * (uint64_t)height * 4ull;
+  if ((uint64_t)n < need) return -1;
+
+  pthread_mutex_lock(&g_sock_w_mu);
+  if (!g_window_open || g_sock_fd < 0) {
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
+  VuiFrameMsg msg;
+  msg.magic = VUI_CURSOR_IMG_MAGIC;
+  msg.width = (uint32_t)width;
+  msg.height = (uint32_t)height;
+  msg.is_bgra = is_bgra ? 1u : 0u;
+  msg.slot = 0u;
+  msg.bytes = (uint32_t)need;
+  int rc = send_msg_locked(&msg, sizeof(msg), pixels, (size_t)need);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc;
+}
+
+int64_t vui_set_cursor_pos(int64_t x, int64_t y, int64_t visible) {
+  if (!g_window_open || g_sock_fd < 0) return 0;
+  pthread_mutex_lock(&g_sock_w_mu);
+  if (!g_window_open || g_sock_fd < 0) {
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
+  VuiFrameMsg msg;
+  msg.magic = VUI_CURSOR_POS_MAGIC;
+  msg.width = (uint32_t)(int32_t)x;
+  msg.height = (uint32_t)(int32_t)y;
+  msg.is_bgra = visible ? 1u : 0u;
+  msg.slot = 0u;
+  msg.bytes = 0u;
+  int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc;
 }
 
 int64_t vui_present(const unsigned char *pixels, int64_t n,
@@ -262,37 +391,38 @@ int64_t vui_present(const unsigned char *pixels, int64_t n,
   uint64_t need = (uint64_t)width * (uint64_t)height * 4ull;
   if (need > VUI_SHM_SLOT_BYTES || (uint64_t)n < need) return -1;
 
-  uint32_t slot = g_frame_seq & 1u;
+  pthread_mutex_lock(&g_sock_w_mu);
+  if (!g_window_open || g_sock_fd < 0 || !g_shm) {
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
   g_frame_seq++;
-  memcpy(g_shm + ((size_t)slot * VUI_SHM_SLOT_BYTES), pixels, (size_t)need);
+  memcpy(g_shm, pixels, (size_t)need);
 
   VuiFrameMsg msg;
   msg.magic = VUI_FRAME_MAGIC;
   msg.width = (uint32_t)width;
   msg.height = (uint32_t)height;
   msg.is_bgra = is_bgra ? 1u : 0u;
-  msg.slot = slot;
+  msg.slot = 0u;
   msg.bytes = (uint32_t)need;
+  int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc;
+}
 
-  const unsigned char *p = (const unsigned char *)&msg;
-  size_t left = sizeof(msg);
-  while (left > 0) {
-    ssize_t w = write(g_sock_fd, p, left);
-    if (w > 0) {
-      p += w;
-      left -= (size_t)w;
-    } else if (w < 0 && errno == EINTR) {
-      continue;
-    } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      // Helper is momentarily busy presenting a previous frame; skip if nothing sent yet.
-      if (left == sizeof(msg)) return 0;
-      usleep(500);
-    } else {
-      g_window_open = 0;
-      return -1;
-    }
-  }
-  return 0;
+int64_t vui_wait_events(int64_t timeout_ms) {
+  if (!g_window_open || g_sock_fd < 0) return -1;
+  struct pollfd pfd;
+  pfd.fd = g_sock_fd;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int t = (timeout_ms < 0) ? -1 : (int)timeout_ms;
+  int rc = poll(&pfd, 1, t);
+  if (rc > 0) return 1;
+  if (rc == 0) return 0;
+  if (errno == EINTR) return 0;
+  return -1;
 }
 
 int64_t vui_poll(void) {

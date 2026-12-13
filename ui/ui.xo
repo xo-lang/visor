@@ -26,6 +26,27 @@ pub fn present(pixels: Bytes, width: Int, height: Int, is_bgra: Bool) -> () ! Ui
   Ok(())
 }
 
+pub fn fb_write_row(fb_w: Int, fb_h: Int, rx: Int, ry: Int, row: Bytes) uses ffi {
+  let _ = raw.vui_fb_write_row(fb_w, fb_h, rx, ry, row)
+}
+
+pub fn present_shm(width: Int, height: Int, is_bgra: Bool) -> () ! UiErr uses ffi {
+  let flag = if is_bgra { 1 } else { 0 }
+  if raw.vui_present_shm(width, height, flag) != 0 {
+    return Err(UiErr.Failed(msg: "vui_present_shm failed"))
+  }
+  Ok(())
+}
+
+pub fn set_cursor_image(width: Int, height: Int, is_bgra: Bool, pixels: Bytes) uses ffi {
+  let flag = if is_bgra { 1 } else { 0 }
+  let _ = raw.vui_set_cursor_image(width, height, flag, pixels)
+}
+
+pub fn set_cursor_pos(x: Int, y: Int, visible: Bool) uses ffi {
+  let _ = raw.vui_set_cursor_pos(x, y, if visible { 1 } else { 0 })
+}
+
 pub fn set_title(title: Str) uses ffi {
   let _ = raw.vui_set_title(title)
 }
@@ -63,6 +84,10 @@ pub struct UiEvent {
   pub x: Int
   pub y: Int
   pub path: Str
+}
+
+pub fn wait_events(timeout_ms: Int) -> Int uses ffi {
+  Int(raw.vui_wait_events(timeout_ms))
 }
 
 pub fn poll() -> Bool uses ffi {

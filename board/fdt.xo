@@ -298,26 +298,24 @@ pub fn build_virt_fdt(cfg: BoardConfig) -> Bytes {
     // 32-bit non-prefetchable MMIO window (0x0200_0000), identity mapped
     0x02000000, 0, UInt32(PCIE_MMIO_BASE),  0, UInt32(PCIE_MMIO_BASE),  0, UInt32(PCIE_MMIO_SIZE),
   ])
-  // interrupt-map-mask: match dev[1:0] (bits 12:11 of addr_hi = 0x1800) and pin (1..4 = 7)
-  f.prop_u32_list("interrupt-map-mask", [0x1800, 0, 0, 7])
-  // Swizzle 4 dev groups x 4 pins -> GIC SPIs 3, 4, 5, 6 (level-high = 4).
+  // interrupt-map-mask: match dev[4:0] (bits 15:11 of addr_hi = 0xf800), ignore pin.
+  f.prop_u32_list("interrupt-map-mask", [0xf800, 0, 0, 0])
+  // Direct 1:1 unshared routing for bus 0 slots 1..15 -> GIC SPIs 3..17 (INTIDs 35..49, level-high = 4).
   // GICv3 has #address-cells = 2 and #interrupt-cells = 3, so each parent entry
   // carries 2 zero unit-address cells before the 3 GIC interrupt cells.
   var imap: List[UInt32] = []
-  for dev in 0..4 {
-    for pin in 1..=4 {
-      let spi: UInt32 = 3 + UInt32((dev + pin - 1) & 3)
-      imap.push(UInt32(dev << 11))
-      imap.push(0)
-      imap.push(0)
-      imap.push(UInt32(pin))
-      imap.push(phandle_gic)
-      imap.push(0) // GIC parent addr hi
-      imap.push(0) // GIC parent addr lo
-      imap.push(0) // GIC SPI
-      imap.push(spi)
-      imap.push(4) // level-high
-    }
+  for dev in 1..16 {
+    let spi: UInt32 = 3 + UInt32(dev - 1)
+    imap.push(UInt32(dev << 11))
+    imap.push(0)
+    imap.push(0)
+    imap.push(0)
+    imap.push(phandle_gic)
+    imap.push(0) // GIC parent addr hi
+    imap.push(0) // GIC parent addr lo
+    imap.push(0) // GIC SPI
+    imap.push(spi)
+    imap.push(4) // level-high
   }
   f.prop_u32_list("interrupt-map", imap)
   f.end_node()

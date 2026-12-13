@@ -847,7 +847,9 @@ pub fn (var n: NatSwitch) handle_tx(frame: Bytes) -> List[NatAction] {
   let ip = frame[14..frame.len()].clone()
   if (Int(ip[0]) >> 4) != 4 { return actions }
   let ihl = (Int(ip[0]) & 0x0f) * 4
-  let tot_len = be16(ip, 2)
+  let raw_tot = be16(ip, 2)
+  // Windows netkvm.sys HOST_TSO4 super-frames may leave IPv4 tot_len == 0; derive from frame length.
+  let tot_len = if raw_tot == 0 { ip.len() } else { raw_tot }
   if ihl < 20 || tot_len < ihl || tot_len > ip.len() { return actions }
 
   let proto = Int(ip[9])

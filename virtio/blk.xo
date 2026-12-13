@@ -175,8 +175,155 @@ fn read_blk_fallback(mem: GuestMem, disk: BlockBackend, sector: UInt64, descs: L
   (VIRTIO_BLK_S_OK, written)
 }
 
-fn handle_blk_non_read(
-  b: VirtioBlk,
+pub struct BlkPendingReq {
+  pub head: UInt16
+  pub req_type: UInt32
+  pub sector: UInt64
+  pub descs: List[VringDesc]
+}
+
+// Writes VirtIO-BLK config/notify registers without synchronously executing disk I/O.
+// Returns true if queue 0 was notified (caller should wake the async VirtIO-BLK worker).
+pub fn (var b: VirtioBlk) write_notify(bar_off: UInt64, val: UInt64) -> Bool {
+  match b.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => qidx == 0
+    None => false
+  }
+}
+
+// Pops all available VirtIO-BLK requests from queue 0 without performing blocking I/O.
+pub fn (var b: VirtioBlk) pop_pending_reqs(mem: GuestMem) -> List[BlkPendingReq] uses ffi {
+  var q = b.transport.queues[0]
+  var out: List[BlkPendingReq] = []
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        let descs = collect_blk_descs(q, mem, head)
+        if descs.len() < 2 {
+          q.push_used(mem, head, 0)
+          continue
+        }
+        let hdr_addr = descs[0].addr
+        let req_type = mem.read_u32(hdr_addr)
+        let sector = mem.read_u64(hdr_addr + 8)
+        out.push(BlkPendingReq{head: head, req_type: req_type, sector: sector, descs: descs})
+      }
+    }
+  }
+  b.transport.queues[0] = q
+  out
+}
+
+// Executes a single VirtIO-BLK request completely outside blk_mu (safe to run on a worker fiber).
+// Returns (head, status_addr, status_byte, bytes_written, used_zero_copy).
+pub fn execute_blk_req(
+  req: BlkPendingReq,
+  read_only: Bool,
+  mem: GuestMem,
+  zmem: ZeroCopyMem,
+  direct_file: File?,
+  disk: BlockBackend,
+) -> (UInt16, UInt64, UInt8, UInt32, Bool) uses (ffi, fs.read) {
+  let status_desc = req.descs[req.descs.len() - 1]
+  var status: UInt8 = VIRTIO_BLK_S_OK
+  var written: UInt32 = 1
+  var used_zc = false
+
+  if req.req_type == VIRTIO_BLK_T_IN {
+    match direct_file {
+      Some(df) => {
+        let disk_sz = disk.size_bytes()
+        var byte_off = req.sector * 512
+        var reqs: List[ReadReq] = []
+        var req_written: UInt32 = 1
+        var can_direct = true
+        for i in 1..(req.descs.len() - 1) {
+          let d = req.descs[i]
+          let n = Int(d.len)
+          if n <= 0 || byte_off > disk_sz || UInt64(n) > disk_sz - byte_off {
+            can_direct = false
+            break
+          }
+          let dst = zmem.mut_bytes(d.addr, n)
+          if dst.len() != n {
+            can_direct = false
+            break
+          }
+          reqs.push(ReadReq{file: df, offset: Int(byte_off), dst: dst})
+          byte_off = byte_off + UInt64(n)
+          req_written = req_written + d.len
+        }
+        if can_direct && reqs.len() > 0 {
+          match read_ranges(reqs) {
+            Ok(_) => {
+              written = req_written
+              used_zc = true
+            }
+            Err(_) => {
+              let (fs_st, fs_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
+              status = fs_st
+              written = fs_wr
+            }
+          }
+        } else {
+          let (fb_st, fb_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
+          status = fb_st
+          written = fb_wr
+        }
+      }
+      None => {
+        let (fb_st, fb_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
+        status = fb_st
+        written = fb_wr
+      }
+    }
+  } else {
+    let (nr_st, nr_wr) = handle_blk_non_read_ro(read_only, mem, disk, req.req_type, req.sector, req.descs)
+    status = nr_st
+    written = nr_wr
+  }
+  (req.head, status_desc.addr, status, written, used_zc)
+}
+
+// Pure-Xo backend-only request execution (for unit tests and non-direct backends).
+pub fn execute_blk_req_backend(
+  req: BlkPendingReq,
+  read_only: Bool,
+  mem: GuestMem,
+  disk: BlockBackend,
+) -> (UInt16, UInt64, UInt8, UInt32, Bool) uses ffi {
+  let status_desc = req.descs[req.descs.len() - 1]
+  var status: UInt8 = VIRTIO_BLK_S_OK
+  var written: UInt32 = 1
+  if req.req_type == VIRTIO_BLK_T_IN {
+    let (fb_st, fb_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
+    status = fb_st
+    written = fb_wr
+  } else {
+    let (nr_st, nr_wr) = handle_blk_non_read_ro(read_only, mem, disk, req.req_type, req.sector, req.descs)
+    status = nr_st
+    written = nr_wr
+  }
+  (req.head, status_desc.addr, status, written, false)
+}
+
+// Writes completed request status bytes, pushes used ring entries, and raises VirtIO-BLK IRQ.
+pub fn (var b: VirtioBlk) complete_reqs(mem: GuestMem, results: List[(UInt16, UInt64, UInt8, UInt32, Bool)]) -> Bool uses ffi {
+  if results.len() == 0 { return false }
+  var q = b.transport.queues[0]
+  for (head, status_addr, status, written, used_zc) in results {
+    if used_zc { b.zero_copy_reads = b.zero_copy_reads + 1 }
+    let _ = mem.write_u8(status_addr, status)
+    q.push_used(mem, head, written)
+  }
+  b.transport.queues[0] = q
+  b.transport.raise_irq()
+  true
+}
+
+fn handle_blk_non_read_ro(
+  read_only: Bool,
   mem: GuestMem,
   disk: BlockBackend,
   req_type: UInt32,
@@ -186,7 +333,7 @@ fn handle_blk_non_read(
   var status: UInt8 = VIRTIO_BLK_S_OK
   var written: UInt32 = 1
   if req_type == VIRTIO_BLK_T_OUT {
-    if b.read_only {
+    if read_only {
       status = VIRTIO_BLK_S_IOERR
     } else {
       var byte_off = sector * 512
@@ -213,6 +360,17 @@ fn handle_blk_non_read(
     status = VIRTIO_BLK_S_UNSUPP
   }
   (status, written)
+}
+
+fn handle_blk_non_read(
+  b: VirtioBlk,
+  mem: GuestMem,
+  disk: BlockBackend,
+  req_type: UInt32,
+  sector: UInt64,
+  descs: List[VringDesc],
+) -> (UInt8, UInt32) uses ffi {
+  handle_blk_non_read_ro(b.read_only, mem, disk, req_type, sector, descs)
 }
 
 fn (var b: VirtioBlk) process_queue(mem: GuestMem, disk: BlockBackend) -> Bool uses ffi {

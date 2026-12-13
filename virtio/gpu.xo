@@ -72,6 +72,20 @@ pub fn gpu_resource_new(id: UInt32, format: UInt32, width: Int, height: Int, ini
   }
 }
 
+pub interface ScanoutSink {
+  fn write_row(self, fb_w: Int, fb_h: Int, rx: Int, ry: Int, data: Bytes) uses ffi
+}
+
+struct NullScanoutSink {}
+
+fn (s: NullScanoutSink) write_row(fb_w: Int, fb_h: Int, rx: Int, ry: Int, data: Bytes) uses ffi {
+  let _ = fb_w
+  let _ = fb_h
+  let _ = rx
+  let _ = ry
+  let _ = data
+}
+
 pub struct VirtioGpu {
   pub pci_slot: Int
   pub display_width: Int
@@ -80,6 +94,7 @@ pub struct VirtioGpu {
   pub config: Bytes
   pub resources: Map[UInt32, GpuResource]
   pub scanout_res_id: UInt32
+  pub scanout_synced_res: UInt32 = 0
   pub flush_count: Int
   pub reset_count: Int = 0
   pub cursor_res_id: UInt32 = 0
@@ -88,6 +103,8 @@ pub struct VirtioGpu {
   pub cursor_hot_x: Int = 0
   pub cursor_hot_y: Int = 0
   pub cursor_updates: Int = 0
+  pub cursor_img_seq: Int = 0
+  pub cursor_pos_seq: Int = 0
 }
 
 fn gpu_zero_bytes(n: Int) -> Bytes {
@@ -155,8 +172,9 @@ pub fn (var g: VirtioGpu) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
   g.transport.read_common_or_isr(bar_off)
 }
 
-// Processes a VirtIO-GPU BAR0 write. Returns true if a scanout flush occurred.
-pub fn (var g: VirtioGpu) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem) -> Bool uses ffi {
+// Processes a VirtIO-GPU BAR0 write with optional zero-copy dirty-row scanout sink.
+// Returns true if a scanout flush occurred (cursor-only moves update cursor_pos_seq instead).
+pub fn (var g: VirtioGpu) mmio_write_sink(bar_off: UInt64, val: UInt64, mem: GuestMem, sink: ScanoutSink) -> Bool uses ffi {
   if bar_off >= 0x3000 && bar_off < 0x4000 {
     let off = Int(bar_off - 0x3000)
     if off == 0x04 {
@@ -170,17 +188,27 @@ pub fn (var g: VirtioGpu) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem
   if bar_off == 0x14 && (val & 0xff) == 0 {
     g.reset_count = g.reset_count + 1
     g.scanout_res_id = 0
+    g.scanout_synced_res = 0
     g.cursor_res_id = 0
+    g.cursor_pos_seq = g.cursor_pos_seq + 1
     g.resources = {}
   }
   match g.transport.write_common_or_notify(bar_off, val) {
     Some(qidx) => {
-      if qidx == 0 { return g.process_ctrlq(mem) }
-      if qidx == 1 { return g.process_cursorq(mem) }
+      if qidx == 0 { return g.process_ctrlq(mem, sink) }
+      if qidx == 1 {
+        let _ = g.process_cursorq(mem)
+        return false
+      }
       false
     }
     None => false
   }
+}
+
+// Processes a VirtIO-GPU BAR0 write without an external scanout sink.
+pub fn (var g: VirtioGpu) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem) -> Bool uses ffi {
+  g.mmio_write_sink(bar_off, val, mem, NullScanoutSink{})
 }
 
 fn read_u32_le(b: Bytes, off: Int) -> UInt32 {
@@ -205,6 +233,14 @@ fn make_ctrl_hdr(resp_type: UInt32, flags: UInt32, fence_id: UInt64, ctx_id: UIn
 
 // Reads `len` bytes from scatter-gather `backing` starting at `src_off` using cursor `(start_idx, start_pos)`.
 fn read_backing_span(backing: List[GpuMemEntry], start_idx: Int, start_pos: UInt64, src_off: UInt64, len: Int, mem: GuestMem) -> Bytes uses ffi {
+  if len <= 0 { return "".bytes() }
+  if start_idx < backing.len() && src_off >= start_pos {
+    let e0 = backing[start_idx]
+    let in0 = src_off - start_pos
+    if in0 + UInt64(len) <= UInt64(e0.len) {
+      return mem.read_bytes(e0.addr + in0, len)
+    }
+  }
   var out = BytesBuilder.with_capacity(len)
   var i = start_idx
   var pos = start_pos
@@ -315,7 +351,7 @@ pub fn build_edid_128(raw_w: Int, raw_h: Int) -> Bytes {
   e
 }
 
-fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
+fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool uses ffi {
   var q = g.transport.queues[0]
   var completed = false
   var flushed = false
@@ -387,14 +423,24 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
           }
         } else if cmd_type == GPU_CMD_RESOURCE_UNREF {
           let res_id = read_u32_le(req, 24)
-          if g.scanout_res_id == res_id { g.scanout_res_id = 0 }
-          if g.cursor_res_id == res_id { g.cursor_res_id = 0 }
+          if g.scanout_res_id == res_id {
+            g.scanout_res_id = 0
+            g.scanout_synced_res = 0
+          }
+          if g.cursor_res_id == res_id {
+            g.cursor_res_id = 0
+            g.cursor_pos_seq = g.cursor_pos_seq + 1
+          }
           g.resources.remove(res_id)
         } else if cmd_type == GPU_CMD_SET_SCANOUT {
           let scanout_id = read_u32_le(req, 40)
           let res_id = read_u32_le(req, 44)
           if scanout_id == 0 {
+            if g.scanout_res_id != res_id {
+              g.scanout_synced_res = 0
+            }
             g.scanout_res_id = res_id
+            if res_id != 0 { flushed = true }
           }
         } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
           let res_id = read_u32_le(req, 24)
@@ -447,6 +493,7 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
               var b_pos: UInt64 = 0
               let n_back = nr.backing.len()
               let row_bytes = rw * 4
+              let live_scanout = res_id == g.scanout_res_id && res_id != 0 && g.scanout_synced_res == res_id
               for row in 0..rh {
                 let y = ry + row
                 if y < 0 || y >= nr.height || rx < 0 || rx + rw > nr.width || row_bytes <= 0 { continue }
@@ -457,6 +504,9 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
                 }
                 let data = read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
                 if data.len() == row_bytes && y < rows.len() {
+                  if live_scanout {
+                    sink.write_row(nr.width, nr.height, rx, y, data)
+                  }
                   if rx == 0 && rw == nr.width {
                     rows[y] = data
                   } else {
@@ -472,6 +522,9 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
               }
               nr.rows = rows
               g.resources.put(res_id, nr)
+              if res_id == g.cursor_res_id && res_id != 0 {
+                g.cursor_img_seq = g.cursor_img_seq + 1
+              }
             }
             None => {
               resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
@@ -557,11 +610,14 @@ fn (var g: VirtioGpu) process_cursorq(mem: GuestMem) -> Bool uses ffi {
               g.cursor_hot_y = Int(read_u32_le(req, 48))
             }
             g.cursor_updates = g.cursor_updates + 1
+            g.cursor_img_seq = g.cursor_img_seq + 1
+            g.cursor_pos_seq = g.cursor_pos_seq + 1
             dirty = true
           } else if cmd_type == GPU_CMD_MOVE_CURSOR {
             g.cursor_x = cx
             g.cursor_y = cy
             g.cursor_updates = g.cursor_updates + 1
+            g.cursor_pos_seq = g.cursor_pos_seq + 1
             dirty = true
           }
         }
@@ -632,6 +688,53 @@ pub fn (g: VirtioGpu) take_scanout_snapshot() -> ScanoutSnapshot? {
         cur_bgra: false,
         cur_rows: [],
       })
+    }
+  }
+}
+
+// Flattens the scanout rows without software cursor blending (used once per scanout resource
+// to seed the zero-copy shared framebuffer before dirty-rect row updates take over).
+pub fn snapshot_flat_nocursor(snap: ScanoutSnapshot) -> Bytes {
+  let stride = snap.width * 4
+  var flat = BytesBuilder.with_capacity(stride * snap.height)
+  for y in 0..snap.height {
+    if y < snap.rows.len() {
+      flat.write(snap.rows[y])
+    } else {
+      flat.write(gpu_zero_bytes(stride))
+    }
+  }
+  flat.freeze()
+}
+
+// Returns the active cursor resource flattened into a tight BGRA8/RGBA8 buffer for GPU upload.
+pub fn (g: VirtioGpu) cursor_image_flat() -> (Int, Int, Bool, Bytes)? {
+  if g.cursor_res_id == 0 { return None }
+  match g.resources.get(g.cursor_res_id) {
+    None => None
+    Some(cur) => {
+      let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
+      let stride = cur.width * 4
+      var flat = BytesBuilder.with_capacity(stride * cur.height)
+      for y in 0..cur.height {
+        if y < cur.rows.len() {
+          flat.write(cur.rows[y])
+        } else {
+          flat.write(gpu_zero_bytes(stride))
+        }
+      }
+      Some((cur.width, cur.height, cur_bgra, flat.freeze()))
+    }
+  }
+}
+
+// Returns active scanout metadata (res_id, width, height, is_bgra, already_synced_to_shm).
+pub fn (g: VirtioGpu) scanout_meta() -> (UInt32, Int, Int, Bool, Bool)? {
+  match g.scanout_resource() {
+    None => None
+    Some(r) => {
+      let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
+      Some((r.id, r.width, r.height, is_bgra, g.scanout_synced_res == r.id))
     }
   }
 }

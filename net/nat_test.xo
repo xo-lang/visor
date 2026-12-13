@@ -335,3 +335,62 @@ test "nat RFC 7323 window scale, coalesced PSH batching, and HostNat 4 MiB strea
   expect(sw.tcp_send_avail(fid) == 262144)
   expect(sw.tick_rto().len() == 0)
 }
+
+test "nat tcp handles HOST_TSO4 super-frame with IPv4 tot_len == 0 and 4 KiB payload" {
+  let gmac = default_guest_mac()
+  let gwmac = default_gateway_mac()
+  var sw = nat_switch_new(default_nat_policy(true), gmac)
+  let ext_ip: UInt32 = 0x5db8d822
+
+  // Establish TCP flow via SYN -> SYN-ACK.
+  var syn = BytesBuilder.with_capacity(20)
+  syn.write_be(42000, 2)
+  syn.write_be(443, 2)
+  syn.write_be(5000, 4)
+  syn.write_be(0, 4)
+  syn.write_byte(0x50)
+  syn.write_byte(0x02) // SYN
+  syn.write_be(65535, 2)
+  syn.write_be(0, 4)
+  var fid = 0
+  match sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, syn.freeze()))[0] {
+    TcpDial(id, _, _) => { fid = id }
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
+  }
+  let _ = sw.on_tcp_connected(fid)
+
+  // Build a 4096-byte HOST_TSO4 TCP TX frame with IPv4 tot_len == 0 (Windows netkvm.sys convention).
+  var tso_tcp = BytesBuilder.with_capacity(20 + 4096)
+  tso_tcp.write_be(42000, 2)
+  tso_tcp.write_be(443, 2)
+  tso_tcp.write_be(5001, 4) // guest_next_seq
+  tso_tcp.write_be(0, 4)
+  tso_tcp.write_byte(0x50)
+  tso_tcp.write_byte(0x18) // PSH|ACK
+  tso_tcp.write_be(65535, 2)
+  tso_tcp.write_be(0, 4) // partial/zero checksum
+  for _ in 0..4096 { tso_tcp.write_byte(0x41) }
+  var tso_frame = make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, tso_tcp.freeze())
+  // Zero out IPv4 tot_len (bytes 16..17 of Ethernet frame) to simulate TSO4 super-frame.
+  tso_frame.put_le(16, 0, 2)
+
+  let acts = sw.handle_tx(tso_frame)
+  var wrote_len = 0
+  var got_ack = false
+  for a in acts {
+    match a {
+      TcpWrite(id, data) => {
+        expect(id == fid)
+        wrote_len = data.len()
+      }
+      SendRx(f) => {
+        // Cumulative ACK must acknowledge seq 5001 + 4096 = 9097.
+        expect(be32(f, 14 + 20 + 8) == 9097)
+        got_ack = true
+      }
+      DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => {}
+    }
+  }
+  expect(wrote_len == 4096)
+  expect(got_ack)
+}

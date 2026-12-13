@@ -1,10 +1,14 @@
 // Modern VirtIO-NET device (VirtIO 1.0, Device ID 1) in pure Xo.
-// Uses standard 12-byte virtio_net_hdr_v1 framing (no offloads/mrg_rxbuf) so both
-// EDK2 VirtioNetDxe and Windows virtio-win netkvm.sys operate out of the box.
+// Uses standard 12-byte virtio_net_hdr_v1 framing with checksum + HOST_TSO4 offloads so
+// EDK2 VirtioNetDxe, Linux virtio_net, and Windows virtio-win netkvm.sys operate at full speed.
 
+pub const VIRTIO_NET_F_CSUM: UInt64 = UInt64(1) << 0
+pub const VIRTIO_NET_F_GUEST_CSUM: UInt64 = UInt64(1) << 1
 pub const VIRTIO_NET_F_MAC: UInt64 = UInt64(1) << 5
+pub const VIRTIO_NET_F_HOST_TSO4: UInt64 = UInt64(1) << 11
 pub const VIRTIO_NET_F_STATUS: UInt64 = UInt64(1) << 16
 
+const VIRTIO_NET_HDR_F_DATA_VALID: UInt8 = 2
 const VIRTIO_NET_S_LINK_UP: UInt16 = 1
 const VIRTIO_NET_HDR_LEN: Int = 12
 const NET_Q_RX: Int = 0
@@ -34,7 +38,7 @@ pub struct VirtioNet {
 }
 
 pub fn virtio_net_new(pci_slot: Int, mac: Bytes, link_up: Bool) -> VirtioNet {
-  let features = VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1
+  let features = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1
   VirtioNet{
     pci_slot: pci_slot,
     transport: transport_new(features, 2, 512),
@@ -82,7 +86,7 @@ fn read_tx_chain(q: VirtQueue, mem: GuestMem, head: UInt16) -> Bytes uses ffi {
     guard = guard + 1
     let d = q.read_desc(mem, cur)
     if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
-      let chunk_len = Int(d.len).min(65536)
+      let chunk_len = Int(d.len).min(65568)
       b.write(mem.read_bytes(d.addr, chunk_len))
     }
     if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
@@ -113,10 +117,18 @@ fn write_rx_chain(q: VirtQueue, mem: GuestMem, head: UInt16, pkt: Bytes) -> Int 
   written
 }
 
-fn make_rx_packet(frame: Bytes) -> Bytes {
+fn make_rx_packet(frame: Bytes, guest_csum: Bool) -> Bytes {
   var b = BytesBuilder.with_capacity(VIRTIO_NET_HDR_LEN + frame.len())
-  // virtio_net_hdr_v1: 10 zero bytes + num_buffers = 1 (LE16)
-  for _ in 0..10 { b.write_byte(0) }
+  // virtio_net_hdr_v1: flags(1), gso_type(1), hdr_len(2), gso_size(2), csum_start(2), csum_offset(2), num_buffers(2)
+  var flags: UInt8 = 0
+  if guest_csum && frame.len() >= 34 && frame[12] == 0x08 && frame[13] == 0x00 {
+    let proto = frame[23]
+    if proto == 6 || proto == 17 {
+      flags = VIRTIO_NET_HDR_F_DATA_VALID
+    }
+  }
+  b.write_byte(flags)
+  for _ in 0..9 { b.write_byte(0) }
   b.write_le(1, 2)
   b.write(frame)
   b.freeze()
@@ -148,12 +160,13 @@ pub fn (var n: VirtioNet) flush_rx(mem: GuestMem) -> Bool uses ffi {
   }
 
   var q = n.transport.queues[NET_Q_RX]
+  let guest_csum = (n.transport.driver_features & VIRTIO_NET_F_GUEST_CSUM) != 0
   var delivered = false
   while n.rx_head < n.rx_pending.len() {
     let avail = q.pop_avail(mem)
     match avail {
       Some(head) => {
-        let pkt = make_rx_packet(n.rx_pending[n.rx_head])
+        let pkt = make_rx_packet(n.rx_pending[n.rx_head], guest_csum)
         let written = write_rx_chain(q, mem, head, pkt)
         q.push_used(mem, head, UInt32(written))
         n.rx_head = n.rx_head + 1

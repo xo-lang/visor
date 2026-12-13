@@ -15,6 +15,18 @@ int64_t vui_init(const char *title, int64_t width, int64_t height);
 int64_t vui_present(const unsigned char *pixels, int64_t n,
                     int64_t width, int64_t height, int64_t is_bgra);
 
+// Writes a dirty scanline span directly into the zero-copy shared framebuffer (slot 0).
+int64_t vui_fb_write_row(int64_t fb_w, int64_t fb_h, int64_t rx, int64_t ry,
+                         const unsigned char *row, int64_t n);
+
+// Presents the current zero-copy shared framebuffer (slot 0) with a 24-byte IPC notify.
+int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra);
+
+// Updates the GPU hardware cursor texture (64x64 BGRA8/RGBA8) and live cursor position.
+int64_t vui_set_cursor_image(int64_t width, int64_t height, int64_t is_bgra,
+                             const unsigned char *pixels, int64_t n);
+int64_t vui_set_cursor_pos(int64_t x, int64_t y, int64_t visible);
+
 // Updates the macOS window title live (e.g. "Visor — ARM64 [Paused]").
 int64_t vui_set_title(const char *title);
 
@@ -38,6 +50,10 @@ typedef struct vui_bytes {
   const void *p;
   int64_t n;
 } vui_bytes;
+
+// Blocks up to timeout_ms waiting for socket events from bin/visor-ui.
+// Returns 1 if events/EOF are ready, 0 on timeout, -1 if closed.
+int64_t vui_wait_events(int64_t timeout_ms);
 
 // Pumps pending AppKit events without blocking. Returns 1 while window is open,
 // 0 if the user closed the window.
