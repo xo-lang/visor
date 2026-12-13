@@ -50,6 +50,7 @@ pub struct VirtioGpu {
   pub resources: Map[UInt32, GpuResource]
   pub scanout_res_id: UInt32
   pub flush_count: Int
+  pub reset_count: Int = 0
 }
 
 fn gpu_zero_bytes(n: Int) -> Bytes {
@@ -100,7 +101,7 @@ pub fn (var g: VirtioGpu) resize_display(width: Int, height: Int) {
   g.display_height = height
   let cur = Int(g.config[0]) | (Int(g.config[1]) << 8) | (Int(g.config[2]) << 16) | (Int(g.config[3]) << 24)
   g.config.put_le(0x00, cur | GPU_EVENT_DISPLAY, 4)
-  g.transport.config_gen = g.transport.config_gen + 1
+  g.transport.config_gen = UInt8((Int(g.transport.config_gen) + 1) & 0xff)
   g.transport.isr_status = g.transport.isr_status | 2 // Configuration change interrupt
 }
 
@@ -128,6 +129,11 @@ pub fn (var g: VirtioGpu) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem
       g.config.put_le(0x00, next, 4)
     }
     return false
+  }
+  if bar_off == 0x14 && (val & 0xff) == 0 {
+    g.reset_count = g.reset_count + 1
+    g.scanout_res_id = 0
+    g.resources = {}
   }
   match g.transport.write_common_or_notify(bar_off, val) {
     Some(qidx) => {

@@ -50,6 +50,7 @@ typedef struct {
   pthread_cond_t req_cv;
   pthread_cond_t rsp_cv;
   int init_done;
+  int shutting_down;
   hv_return_t init_rc;
   vcpu_op_kind op;
   uint32_t arg_reg;
@@ -855,7 +856,7 @@ static void *pinned_vcpu_thread(void *arg) {
         pthread_mutex_lock(&s->mu);
         s->rsp_rc = op_rc;
         s->op = VCPU_OP_NONE;
-        pthread_cond_signal(&s->rsp_cv);
+        pthread_cond_broadcast(&s->rsp_cv);
         pthread_mutex_unlock(&s->mu);
         return NULL;
       default:
@@ -868,13 +869,17 @@ static void *pinned_vcpu_thread(void *arg) {
     s->rsp_exit = out_exit;
     s->rsp_step = out_step;
     s->op = VCPU_OP_NONE;
-    pthread_cond_signal(&s->rsp_cv);
+    pthread_cond_broadcast(&s->rsp_cv);
   }
 }
 
 static hv_return_t pinned_call(vcpu_slot *s, vcpu_op_kind op, uint32_t reg, uint64_t val,
                                uint64_t *out_val, vhv_exit *out_exit) {
   pthread_mutex_lock(&s->mu);
+  if (s->shutting_down && op != VCPU_OP_DESTROY) {
+    pthread_mutex_unlock(&s->mu);
+    return HV_ERROR;
+  }
   s->arg_reg = reg;
   s->arg_val = val;
   s->op = op;
@@ -976,7 +981,22 @@ int64_t vhv_vcpu_destroy(int64_t handle) {
   if (!s) return -1;
   hv_return_t rc;
   if (s->pinned) {
-    rc = pinned_call(s, VCPU_OP_DESTROY, 0, 0, NULL, NULL);
+    pthread_mutex_lock(&s->mu);
+    s->shutting_down = 1;
+    while (s->op != VCPU_OP_NONE) {
+      hv_vcpu_t vc = s->vcpu;
+      pthread_mutex_unlock(&s->mu);
+      hv_vcpus_exit(&vc, 1);
+      usleep(1000);
+      pthread_mutex_lock(&s->mu);
+    }
+    s->op = VCPU_OP_DESTROY;
+    pthread_cond_signal(&s->req_cv);
+    while (s->op != VCPU_OP_NONE) {
+      pthread_cond_wait(&s->rsp_cv, &s->mu);
+    }
+    rc = s->rsp_rc;
+    pthread_mutex_unlock(&s->mu);
     pthread_join(s->thread, NULL);
     pthread_cond_destroy(&s->rsp_cv);
     pthread_cond_destroy(&s->req_cv);
@@ -1039,6 +1059,11 @@ vhv_step_out vhv_vcpu_step(int64_t handle, uint32_t set_pc, uint64_t next_pc,
   }
   if (s->pinned) {
     pthread_mutex_lock(&s->mu);
+    if (s->shutting_down) {
+      pthread_mutex_unlock(&s->mu);
+      out.status = -1;
+      return out;
+    }
     s->step_set_pc = set_pc;
     s->step_next_pc = next_pc;
     s->step_wr_reg = wr_reg;
@@ -1197,9 +1222,26 @@ int64_t vhv_apfs_clonefile(const char *src, const char *dst) {
     set_errno_err("clonefile", EINVAL);
     return -1;
   }
-  if (clonefile(src, dst, 0) != 0) {
-    set_errno_err("clonefile", errno);
-    return -1;
+  if (clonefile(src, dst, 0) == 0) {
+    return 0;
   }
-  return 0;
+  if (errno == EEXIST) {
+    // Atomically replace existing destination via a sibling temp clone.
+    char tmp[1024];
+    int n = snprintf(tmp, sizeof(tmp), "%s.visor_clone_%d", dst, (int)getpid());
+    if (n > 0 && (size_t)n < sizeof(tmp)) {
+      unlink(tmp);
+      if (clonefile(src, tmp, 0) == 0) {
+        if (rename(tmp, dst) == 0) {
+          return 0;
+        }
+        int saved = errno;
+        unlink(tmp);
+        set_errno_err("rename", saved);
+        return -1;
+      }
+    }
+  }
+  set_errno_err("clonefile", errno);
+  return -1;
 }

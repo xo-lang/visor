@@ -706,3 +706,54 @@ test "virtio-snd PCM control lifecycle and txq playback streaming" {
   expect(played == 256)
   expect(closed)
 }
+
+test "virtqueue last_avail_idx and used_idx wrap across 65535 to 0" {
+  let mem = fake_mem_new(0x10000)
+  var q = virtqueue_new(16)
+  q.ready = true
+  q.desc_addr = 0x1000
+  q.avail_addr = 0x2000
+  q.used_addr = 0x3000
+  q.last_avail_idx = 65535
+  q.used_idx = 65535
+
+  // Ring slot for 65535 % 16 == 15; guest publishes avail_idx = 1 (wrapped past 0).
+  let _ = mem.write_u16(UInt64(0x2004 + 15 * 2), 7)
+  let _ = mem.write_u16(UInt64(0x2004), 3)
+  let _ = mem.write_u16(0x2002, 1)
+
+  match q.pop_avail(mem) {
+    Some(h) => expect(h == 7)
+    None => expect(false)
+  }
+  expect(q.last_avail_idx == 0)
+
+  match q.pop_avail(mem) {
+    Some(h) => expect(h == 3)
+    None => expect(false)
+  }
+  expect(q.last_avail_idx == 1)
+
+  q.push_used(mem, 7, 512)
+  expect(q.used_idx == 0)
+  expect(mem.read_u16(0x3002) == 0)
+  q.push_used(mem, 3, 1024)
+  expect(q.used_idx == 1)
+  expect(mem.read_u16(0x3002) == 1)
+}
+
+test "virtio-gpu reset clears scanout and config_gen wraps at 255" {
+  let mem = fake_mem_new(0x10000)
+  var gpu = virtio_gpu_new(2, 1280, 800)
+  gpu.scanout_res_id = 1
+  gpu.transport.config_gen = 255
+  gpu.resize_display(1920, 1080)
+  expect(gpu.transport.config_gen == 0)
+  expect(gpu.display_width == 1920)
+  expect(gpu.display_height == 1080)
+
+  // Status reset (write 0 to common_cfg+0x14) increments reset_count and clears scanout.
+  let _ = gpu.mmio_write(0x14, 0, mem)
+  expect(gpu.reset_count == 1)
+  expect(gpu.scanout_res_id == 0)
+}

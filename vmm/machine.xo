@@ -470,10 +470,18 @@ fn ramfb_read_rgba(cfg: board.RamfbConfig) -> (Int, Int, Bytes)? uses ffi {
 }
 
 fn capture_active_rgba(bus_mu: Mutex[MachineBus]) -> (Int, Int, Bytes)? uses (sync, ffi) {
-  let (gpu_snap, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_rgba(), st.fwcfg.ramfb) })
-  match gpu_snap {
+  let (gpu_snap, gpu_resets, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_rgba(), st.gpu.reset_count, st.fwcfg.ramfb) })
+  // Prefer VirtIO-GPU once the OS driver takes over (reset_count >= 2) or when ramfb is inactive.
+  // During UEFI / early Windows boot (reset_count < 2), ramfb holds live BasicDisplay output.
+  if !rfb.active || gpu_resets >= 2 {
+    match gpu_snap {
+      Some(s) => return Some(s)
+      None => {}
+    }
+  }
+  match ramfb_read_rgba(rfb) {
     Some(s) => Some(s)
-    None => ramfb_read_rgba(rfb)
+    None => gpu_snap
   }
 }
 
@@ -1479,6 +1487,9 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       }
       let presented_gpu = if gpu_dirty.swap(false) {
         bus_mu.with_read(fn(st) {
+          if st.fwcfg.ramfb.active && st.gpu.reset_count < 2 {
+            return false
+          }
           match st.gpu.scanout_resource() {
             Some(res) => {
               let is_bgra = res.format == virtio.GPU_FMT_B8G8R8A8 || res.format == virtio.GPU_FMT_B8G8R8X8
@@ -1494,8 +1505,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
       if !presented_gpu {
         ramfb_poll_ctr = (ramfb_poll_ctr + 1) % 4
         if ramfb_poll_ctr == 0 {
-          let (has_gpu_scan, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_res_id != 0, st.fwcfg.ramfb) })
-          if !has_gpu_scan && rfb.active {
+          let (gpu_os_active, rfb) = bus_mu.with_read(fn(st) { (st.gpu.scanout_res_id != 0 && st.gpu.reset_count >= 2, st.fwcfg.ramfb) })
+          if !gpu_os_active && rfb.active {
             match ramfb_read_rgba(rfb) {
               Some((rw, rh, rgba)) => {
                 ui.present(rgba, rw, rh, false).ignore_err("ramfb present")
@@ -1629,6 +1640,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
     os.stdio.eprintln("\nvisor: stopped (${stop_reason}) after ${exits} exits")
   }
   if first_err != "" {
+    os.stdio.eprintln("\nvisor: fatal guest error after ${exits} exits: ${first_err}")
     return Err(VmErr.Guest(msg: first_err))
   }
   if ucfg.idle_freeze_ms > 0 {

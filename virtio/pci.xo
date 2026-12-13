@@ -87,7 +87,7 @@ pub fn (var q: VirtQueue) pop_avail(mem: GuestMem) -> UInt16? uses ffi {
   }
   let ring_slot = UInt64(q.last_avail_idx) % UInt64(q.size)
   let head = mem.read_u16(q.avail_addr + 4 + ring_slot * 2)
-  q.last_avail_idx = q.last_avail_idx + 1
+  q.last_avail_idx = UInt16((Int(q.last_avail_idx) + 1) & 0xffff)
   Some(head)
 }
 
@@ -98,7 +98,7 @@ pub fn (var q: VirtQueue) push_used(mem: GuestMem, head: UInt16, written: UInt32
   let elem = q.used_addr + 4 + ring_slot * 8
   let _ = mem.write_u32(elem, UInt32(head))
   let _ = mem.write_u32(elem + 4, written)
-  q.used_idx = q.used_idx + 1
+  q.used_idx = UInt16((Int(q.used_idx) + 1) & 0xffff)
   let _ = mem.write_u16(q.used_addr + 2, q.used_idx)
 }
 
