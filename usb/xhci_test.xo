@@ -505,13 +505,72 @@ test "xhci UAC1 volume scaling, IDT SET_CUR, and FrameID-gated Isoch OUT" {
   x.mmio_write(0x1038, 8, enq | 8, mem)
   expect(!x.irq_level())
 
-  // Enable USBCMD.EWE (bit 10) and roll MFINDEX across 2048 ms -> must post TRB_MFINDEX_WRAP (Type 39)!
+  // Enable USBCMD.EWE (bit 10) and roll MFINDEX across 2048 ms -> must post TRB_MFINDEX_WRAP (Type 39),
+  // even if tick_mfindex_ns() runs on an MMIO read right after the wrap boundary!
   x.mmio_write(0x20, 4, UInt64((1 << 10) | 5), mem)
   let idx_before = x.ev_idx
   expect(!x.tick_mfindex_wrap(2047 * 1000000, mem))
-  expect(x.tick_mfindex_wrap(2049 * 1000000, mem))
+  x.tick_mfindex_ns(2049 * 1000000) // simulate vCPU reading MFINDEX right after rollover
+  expect(x.tick_mfindex_wrap(2050 * 1000000, mem))
   expect(x.mfindex_wraps == 1)
   expect(x.irq_level())
   let wrap_ctrl = mem.read_u32(ev_ring + UInt64(idx_before) * 16 + 12)
   expect(((wrap_ctrl >> 10) & 0x3f) == 39)
+
+  // Verify SIA=1 Isoch OUT pacing: 3 back-to-back SIA=1 TDs must pace at 1 TD per 1 ms (8 uframes),
+  // NOT drain all 3 instantly in a burst!
+  let ep1_sia: UInt64 = 0x8200
+  let _ = mem.write_u32(in_ctx + 4, UInt32((1 << 0) | (1 << 2)))
+  let _ = mem.write_u32(in_ctx + 32 + 2 * 32 + 8, UInt32(ep1_sia | 1))
+  write_trb(mem, cmd_ring + 48, in_ctx, 0, UInt32((1 << 24) | (12 << 10) | 1))
+  x.mmio_write(0x2000, 4, 0, mem)
+
+  let sia_ctrl: UInt32 = UInt32(0x80000000) | UInt32((5 << 10) | (1 << 5) | 1) // SIA=1, TRB_ISOCH, IOC=1, C=1
+  write_trb(mem, ep1_sia, pcm_buf, 4, sia_ctrl)
+  write_trb(mem, ep1_sia + 16, pcm_buf, 4, sia_ctrl)
+  write_trb(mem, ep1_sia + 32, pcm_buf, 4, sia_ctrl)
+  let f0 = x.audio_tx_frames
+  x.tick_mfindex(3000)
+  x.mmio_write(0x2004, 4, 2, mem) // Ring doorbell at 3000 ms -> only 1 TD should fire!
+  expect(x.audio_tx_frames == f0 + 1)
+  expect(x.audio_sia_frames == 1)
+  // Still at 3000 ms (3000.5 ms) -> 2nd TD must wait!
+  x.tick_mfindex_ns(3000 * 1000000 + 500000)
+  expect(!x.pump_audio_isoch(mem, 8))
+  expect(x.audio_tx_frames == f0 + 1)
+  // Advance 2 ms -> remaining 2 TDs execute smoothly; no premature CC_RING_UNDERRUN on finish!
+  let ur_before = x.audio_underruns
+  x.tick_mfindex(3002)
+  expect(x.pump_audio_isoch(mem, 8))
+  expect(x.audio_tx_frames == f0 + 3)
+  expect(x.audio_sia_frames == 3)
+  expect(x.audio_underruns == ur_before)
+  // Next ESIT (+2 ms) with ring still dry -> CC_RING_UNDERRUN posts once!
+  x.tick_mfindex(3004)
+  expect(x.pump_audio_isoch(mem, 8))
+  expect(x.audio_underruns == ur_before + 1)
+
+  // Verify TRB_EVENT_DATA honors IOC=0 vs IOC=1 on Isoch OUT!
+  let ed_ev_before = x.ev_idx
+  let isoch_chain_ctrl: UInt32 = UInt32(0x80000000) | UInt32((5 << 10) | (1 << 4) | 1) // SIA=1, CH=1, C=1
+  write_trb(mem, ep1_sia + 48, pcm_buf, 4, isoch_chain_ctrl)
+  write_trb(mem, ep1_sia + 64, 0xaaaa, 0, UInt32((7 << 10) | 1)) // TRB_EVENT_DATA IOC=0
+  x.mmio_write(0x2004, 4, 2, mem)
+  expect(x.audio_ed_ioc0 == 1)
+  expect(x.ev_idx == ed_ev_before)
+  write_trb(mem, ep1_sia + 80, pcm_buf, 4, isoch_chain_ctrl)
+  write_trb(mem, ep1_sia + 96, 0xbbbb, 0, UInt32((7 << 10) | (1 << 5) | 1)) // TRB_EVENT_DATA IOC=1
+  x.tick_mfindex(3006)
+  expect(x.pump_audio_isoch(mem, 8))
+  expect(x.audio_ed_ioc1 == 1)
+  expect(x.ev_idx == (ed_ev_before + 1) % 32)
+
+  // Verify negative S16LE sample scaling preserves sign (no unsigned corruption at -6 dB).
+  var neg_b = BytesBuilder.with_capacity(4)
+  neg_b.write_le((-10000) & 0xffff, 2)
+  neg_b.write_le((-10000) & 0xffff, 2)
+  let neg_scaled = uac1_apply_volume(neg_b.freeze(), -6 * 256, -6 * 256)
+  let nu = Int(neg_scaled[0]) | (Int(neg_scaled[1]) << 8)
+  let ns = if nu >= 32768 { nu - 65536 } else { nu }
+  expect(ns < -4900 && ns > -5100)
 }

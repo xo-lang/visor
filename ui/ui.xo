@@ -103,6 +103,10 @@ pub fn audio_write(pcm: Bytes) -> Bool uses ffi {
   raw.vui_audio_write(pcm) == 0
 }
 
+pub fn audio_stat(which: Int) -> Int uses ffi {
+  Int(raw.vui_audio_stat(which))
+}
+
 pub fn audio_close() uses ffi {
   raw.vui_audio_close()
 }

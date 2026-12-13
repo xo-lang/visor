@@ -528,7 +528,10 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], frozen: Bool, agent_connected: Bo
   let (usb_aud_f, usb_aud_b, aud_peak, aud_muted, aud_alt, aud_vol, aud_sc, aud_idt, aud_dbg) = bus_mu.with_read(fn(st) {
     (st.xhci.audio_tx_frames, st.xhci.audio_tx_bytes, st.xhci.audio_peak_sample, st.xhci.audio_muted, st.xhci.audio_alt_setting, st.xhci.audio_vol_l, st.xhci.audio_set_cur_count, st.xhci.audio_idt_count, st.xhci.audio_debug_summary(HvGuestMem{}))
   })
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  let au_buf = ui.audio_stat(0)
+  let au_ur = ui.audio_stat(1)
+  let au_dr = ui.audio_stat(2)
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -1483,6 +1486,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   var manual_paused = false
   let start_ms = os.clock.now().unix_millis()
   var last_rto_ms = start_ms
+  var last_present_ms = 0
   while !stopped.get() {
     var vsock_out_pkts: List[virtio.VsockPacket] = []
 
@@ -1783,19 +1787,25 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
           }
         }
       }
-      let presented_gpu = if gpu_dirty.swap(false) {
-        bus_mu.with_read(fn(st) {
+      let now_ms_gui = os.clock.now().unix_millis()
+      let presented_gpu = if gpu_dirty.get() && (now_ms_gui - last_present_ms >= 8) {
+        let _ = gpu_dirty.swap(false)
+        last_present_ms = now_ms_gui
+        // O(1) refcount snapshot under bus_mu (< 5 us), then cursor blend + SHM present unlocked!
+        let snap_opt = bus_mu.with_read(fn(st) {
           if st.fwcfg.ramfb.active && st.gpu.reset_count < 2 {
-            return false
+            return None
           }
-          match st.gpu.scanout_pixels_with_cursor() {
-            Some((w, h, is_bgra, pix)) => {
-              ui.present(pix, w, h, is_bgra).ignore_err("present")
-              true
-            }
-            None => false
-          }
+          st.gpu.take_scanout_snapshot()
         })
+        match snap_opt {
+          Some(snap) => {
+            let pix = virtio.snapshot_blend_cursor(snap)
+            ui.present(pix, snap.width, snap.height, snap.is_bgra).ignore_err("present")
+            true
+          }
+          None => false
+        }
       } else {
         false
       }
@@ -1910,6 +1920,8 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
 
     if frozen.get() && !ucfg.gui {
       os.clock.sleep(25ms)
+    } else if ucfg.gui {
+      os.clock.sleep(4ms)
     } else {
       os.clock.sleep(8ms)
     }

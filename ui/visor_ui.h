@@ -55,9 +55,10 @@ vui_bytes vui_get_clipboard(void);
 int64_t vui_set_clipboard(const unsigned char *s, int64_t n);
 int64_t vui_open_url(const char *url);
 
-// CoreAudio (AudioQueue) S16LE PCM playback output.
+// CoreAudio (HAL AudioUnit) S16LE PCM playback output.
 int64_t vui_audio_open(int64_t sample_rate, int64_t channels);
 int64_t vui_audio_write(const unsigned char *pcm, int64_t n);
+int64_t vui_audio_stat(int64_t which);
 void vui_audio_close(void);
 
 // Closes the window and releases resources.

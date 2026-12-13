@@ -762,9 +762,7 @@ test "virtio-gpu hardware cursor composites onto scanout" {
   let mem = fake_mem_new(0x20000)
   var gpu = virtio_gpu_new(2, 4, 4)
   // Create 4x4 scanout resource (id=1, black) and 2x2 red cursor resource (id=2).
-  let s_res = GpuResource{
-    id: 1, format: GPU_FMT_B8G8R8X8, width: 4, height: 4, backing: [], pixels: gpu_zero_bytes(4 * 4 * 4),
-  }
+  let s_res = gpu_resource_new(1, GPU_FMT_B8G8R8X8, 4, 4, "".bytes())
   var c_pix = BytesBuilder.with_capacity(2 * 2 * 4)
   for _ in 0..4 {
     c_pix.write_byte(0)   // B
@@ -772,9 +770,7 @@ test "virtio-gpu hardware cursor composites onto scanout" {
     c_pix.write_byte(255) // R
     c_pix.write_byte(255) // A
   }
-  let c_res = GpuResource{
-    id: 2, format: GPU_FMT_B8G8R8A8, width: 2, height: 2, backing: [], pixels: c_pix.freeze(),
-  }
+  let c_res = gpu_resource_new(2, GPU_FMT_B8G8R8A8, 2, 2, c_pix.freeze())
   gpu.resources.put(1, s_res)
   gpu.resources.put(2, c_res)
   gpu.scanout_res_id = 1
@@ -792,7 +788,56 @@ test "virtio-gpu hardware cursor composites onto scanout" {
     }
     None => expect(false)
   }
-  let _ = mem
+
+  // Test partial dirty-rect TRANSFER_TO_HOST_2D (rx=1, ry=2, rw=2, rh=2) across split backing pages
+  // plus lock-free take_scanout_snapshot() + snapshot_blend_cursor().
+  let _ = gpu.mmio_write(0x16, 0, mem)
+  let _ = gpu.mmio_write(0x18, 16, mem)
+  let _ = gpu.mmio_write(0x20, 0x1000, mem)
+  let _ = gpu.mmio_write(0x28, 0x2000, mem)
+  let _ = gpu.mmio_write(0x30, 0x3000, mem)
+  let _ = gpu.mmio_write(0x1c, 1, mem)
+  let fb1: UInt64 = 0x8000
+  let fb2: UInt64 = 0x9000 // split 64-byte 4x4 RGBA buffer across two 32-byte backing entries
+  var s_res2 = gpu.resources.get_or_fault(1, "resource 1 inserted above")
+  s_res2.backing = [GpuMemEntry{addr: fb1, len: 32}, GpuMemEntry{addr: fb2, len: 32}]
+  gpu.resources.put(1, s_res2)
+  // Paint green pixels at (1,2) and (2,3) in guest backing memory.
+  let _ = mem.write_u32(fb2 + 4, 0xff00ff00)      // row 2, x=1 (BGRA: B=0, G=255, R=0, A=255)
+  let _ = mem.write_u32(fb2 + 16 + 8, 0xff00ff00) // row 3, x=2
+  // TRANSFER_TO_HOST_2D: req=0x4000 (56B), resp=0x5000 (24B)
+  let _ = mem.write_u32(0x4000, 0x0105)
+  let _ = mem.write_u32(0x4018, 1) // rect.x = 1
+  let _ = mem.write_u32(0x401c, 2) // rect.y = 2
+  let _ = mem.write_u32(0x4020, 2) // rect.width = 2
+  let _ = mem.write_u32(0x4024, 2) // rect.height = 2
+  let _ = mem.write_u32(0x4028, 36) // offset = 2 * 16 + 4 = 36
+  let _ = mem.write_u32(0x402c, 0)
+  let _ = mem.write_u32(0x4030, 1) // resource_id = 1
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 56)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 24)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+  let _ = gpu.mmio_write(0x1000, 0, mem)
+  expect(mem.read_u32(0x5000) == 0x1100)
+
+  // Verify snapshot_blend_cursor includes both the red cursor at (1,2) (opaque red wins over green)
+  // and untouched green pixel at (2,3) outside cursor [1..2, 1..2].
+  match gpu.take_scanout_snapshot() {
+    Some(snap) => {
+      let bgra = snapshot_blend_cursor(snap)
+      let p12 = (2 * 4 + 1) * 4
+      expect(bgra[p12] == 0 && bgra[p12 + 1] == 0 && bgra[p12 + 2] == 255) // cursor red overlaps (1,2)
+      let p23 = (3 * 4 + 2) * 4
+      expect(bgra[p23] == 0 && bgra[p23 + 1] == 255 && bgra[p23 + 2] == 0) // partial transfer green at (2,3)
+    }
+    None => expect(false)
+  }
 }
 
 test "virtio-gpu build_edid_128 produces valid VESA EDID 1.4 block" {

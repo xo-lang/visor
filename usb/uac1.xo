@@ -158,11 +158,11 @@ pub fn usb_uac1_config_desc() -> Bytes {
   b.write_byte(0xbb)
   b.write_byte(0x00)
 
-  // 11. Standard Audio Data Endpoint Descriptor (9 B: EP1 OUT Isoch Adaptive 192 B/ms)
+  // 11. Standard Audio Data Endpoint Descriptor (9 B: EP1 OUT Isoch Synchronous 192 B/ms)
   b.write_byte(9)
   b.write_byte(5)    // ENDPOINT
   b.write_byte(0x01) // EP1 OUT
-  b.write_byte(0x09) // Isochronous | Adaptive
+  b.write_byte(0x0d) // Isochronous | Synchronous (locks 48 kHz to USB 1 ms SOF, matching QEMU)
   b.write_le(192, 2) // wMaxPacketSize = 48 frames * 4 bytes = 192 B/ms
   b.write_byte(1)    // bInterval = 1 ms
   b.write_byte(0)    // bRefresh

@@ -42,7 +42,34 @@ pub struct GpuResource {
   pub width: Int
   pub height: Int
   pub backing: List[GpuMemEntry]
-  pub pixels: Bytes // BGRA8/RGBA8 tightly packed, width * height * 4 bytes
+  pub rows: List[Bytes] // height scanlines of width * 4 bytes (avoids 4-8 MiB CoW copies under Mutex)
+}
+
+// Allocates a GPU resource partitioned into per-scanline Bytes chunks.
+pub fn gpu_resource_new(id: UInt32, format: UInt32, width: Int, height: Int, init_pixels: Bytes) -> GpuResource {
+  let stride = width * 4
+  var rows: List[Bytes] = []
+  if stride > 0 && height > 0 {
+    if init_pixels.len() >= stride * height {
+      for y in 0..height {
+        let off = y * stride
+        rows.push(init_pixels[off..(off + stride)].clone())
+      }
+    } else {
+      let zrow = gpu_zero_bytes(stride)
+      for _ in 0..height {
+        rows.push(zrow)
+      }
+    }
+  }
+  GpuResource{
+    id: id,
+    format: format,
+    width: width,
+    height: height,
+    backing: [],
+    rows: rows,
+  }
 }
 
 pub struct VirtioGpu {
@@ -176,14 +203,15 @@ fn make_ctrl_hdr(resp_type: UInt32, flags: UInt32, fence_id: UInt64, ctx_id: UIn
   b.freeze()
 }
 
-// Copies bytes from a resource's scatter-gather backing pages into `dst` at `[dst_off..]`.
-fn copy_from_backing(backing: List[GpuMemEntry], src_off: UInt64, len: Int, mem: GuestMem) -> Bytes uses ffi {
+// Reads `len` bytes from scatter-gather `backing` starting at `src_off` using cursor `(start_idx, start_pos)`.
+fn read_backing_span(backing: List[GpuMemEntry], start_idx: Int, start_pos: UInt64, src_off: UInt64, len: Int, mem: GuestMem) -> Bytes uses ffi {
   var out = BytesBuilder.with_capacity(len)
-  var pos: UInt64 = 0
+  var i = start_idx
+  var pos = start_pos
   var need_off = src_off
   var remaining = len
-  for entry in backing {
-    if remaining <= 0 { break }
+  while i < backing.len() && remaining > 0 {
+    let entry = backing[i]
     let elen = UInt64(entry.len)
     if need_off < pos + elen {
       let in_entry = need_off - pos
@@ -194,7 +222,10 @@ fn copy_from_backing(backing: List[GpuMemEntry], src_off: UInt64, len: Int, mem:
       need_off = need_off + UInt64(take)
       remaining = remaining - take
     }
-    pos = pos + elen
+    if remaining > 0 {
+      pos = pos + elen
+      i = i + 1
+    }
   }
   out.freeze()
 }
@@ -352,15 +383,7 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
           if res_id == 0 || w <= 0 || h <= 0 || w > 8192 || h > 8192 {
             resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id)
           } else {
-            let res = GpuResource{
-              id: res_id,
-              format: fmt,
-              width: w,
-              height: h,
-              backing: [],
-              pixels: gpu_zero_bytes(w * h * 4),
-            }
-            g.resources.put(res_id, res)
+            g.resources.put(res_id, gpu_resource_new(res_id, fmt, w, h, "".bytes()))
           }
         } else if cmd_type == GPU_CMD_RESOURCE_UNREF {
           let res_id = read_u32_le(req, 24)
@@ -418,30 +441,36 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem) -> Bool uses ffi {
           match g.resources.get(res_id) {
             Some(r) => {
               var nr = r
+              var rows = nr.rows
               let stride = nr.width * 4
-              // Fast path: full-width transfer (most common in UEFI & viogpudo).
-              if rx == 0 && rw == nr.width && ry >= 0 && ry + rh <= nr.height {
-                let nbytes = rw * rh * 4
-                let data = copy_from_backing(nr.backing, offset, nbytes, mem)
-                if data.len() == nbytes {
-                  nr.pixels.put(ry * stride, data)
+              var b_idx = 0
+              var b_pos: UInt64 = 0
+              let n_back = nr.backing.len()
+              let row_bytes = rw * 4
+              for row in 0..rh {
+                let y = ry + row
+                if y < 0 || y >= nr.height || rx < 0 || rx + rw > nr.width || row_bytes <= 0 { continue }
+                let row_off = offset + UInt64(row * stride)
+                while b_idx < n_back && b_pos + UInt64(nr.backing[b_idx].len) <= row_off {
+                  b_pos = b_pos + UInt64(nr.backing[b_idx].len)
+                  b_idx = b_idx + 1
                 }
-              } else {
-                // Row-by-row dirty rect transfer.
-                for row in 0..rh {
-                  let y = ry + row
-                  if y < 0 || y >= nr.height { continue }
-                  let row_off = offset + UInt64(row * stride)
-                  let row_bytes = rw * 4
-                  let dst_off = y * stride + rx * 4
-                  if rx >= 0 && rx + rw <= nr.width {
-                    let data = copy_from_backing(nr.backing, row_off, row_bytes, mem)
-                    if data.len() == row_bytes {
-                      nr.pixels.put(dst_off, data)
-                    }
+                let data = read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
+                if data.len() == row_bytes && y < rows.len() {
+                  if rx == 0 && rw == nr.width {
+                    rows[y] = data
+                  } else {
+                    let old_row = rows[y]
+                    var rb = BytesBuilder.with_capacity(stride)
+                    if rx > 0 { rb.write(old_row[0..(rx * 4)]) }
+                    rb.write(data)
+                    let end_b = (rx + rw) * 4
+                    if end_b < stride && end_b <= old_row.len() { rb.write(old_row[end_b..stride]) }
+                    rows[y] = rb.freeze()
                   }
                 }
               }
+              nr.rows = rows
               g.resources.put(res_id, nr)
             }
             None => {
@@ -548,60 +577,142 @@ fn (var g: VirtioGpu) process_cursorq(mem: GuestMem) -> Bool uses ffi {
   dirty
 }
 
-// Returns the active scanout pixels (preserving native BGRA/RGBA format) with the
-// VirtIO-GPU hardware cursor alpha-blended in place when active.
-pub fn (g: VirtioGpu) scanout_pixels_with_cursor() -> (Int, Int, Bool, Bytes)? {
+pub struct ScanoutSnapshot {
+  pub width: Int
+  pub height: Int
+  pub is_bgra: Bool
+  pub rows: List[Bytes]
+  pub has_cursor: Bool
+  pub cur_w: Int
+  pub cur_h: Int
+  pub cur_x: Int
+  pub cur_y: Int
+  pub cur_bgra: Bool
+  pub cur_rows: List[Bytes]
+}
+
+// O(1) refcount snapshot of the active scanout and optional hardware cursor.
+// Call under bus_mu, then blend cursor and flatten completely outside bus_mu.
+pub fn (g: VirtioGpu) take_scanout_snapshot() -> ScanoutSnapshot? {
   match g.scanout_resource() {
     None => None
     Some(r) => {
       let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
-      if g.cursor_res_id == 0 {
-        return Some((r.width, r.height, is_bgra, r.pixels))
-      }
-      match g.resources.get(g.cursor_res_id) {
-        None => Some((r.width, r.height, is_bgra, r.pixels))
-        Some(cur) => {
-          var pix = r.pixels
-          let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
-          let swap_rb = cur_bgra != is_bgra
-          for cy in 0..cur.height {
-            let dy = g.cursor_y + cy
-            if dy < 0 || dy >= r.height { continue }
-            for cx in 0..cur.width {
-              let dx = g.cursor_x + cx
-              if dx < 0 || dx >= r.width { continue }
-              let co = (cy * cur.width + cx) * 4
-              let a = Int(cur.pixels[co + 3])
-              if a == 0 { continue }
-              let doff = (dy * r.width + dx) * 4
-              let c0 = Int(cur.pixels[co + (if swap_rb { 2 } else { 0 })])
-              let c1 = Int(cur.pixels[co + 1])
-              let c2 = Int(cur.pixels[co + (if swap_rb { 0 } else { 2 })])
-              if a == 255 {
-                var px = BytesBuilder.with_capacity(4)
-                px.write_byte(UInt8(c0))
-                px.write_byte(UInt8(c1))
-                px.write_byte(UInt8(c2))
-                px.write_byte(255)
-                pix.put(doff, px.freeze())
-              } else {
-                let inv = 255 - a
-                let o0 = (c0 * a + Int(pix[doff + 0]) * inv) / 255
-                let o1 = (c1 * a + Int(pix[doff + 1]) * inv) / 255
-                let o2 = (c2 * a + Int(pix[doff + 2]) * inv) / 255
-                var px = BytesBuilder.with_capacity(4)
-                px.write_byte(UInt8(o0))
-                px.write_byte(UInt8(o1))
-                px.write_byte(UInt8(o2))
-                px.write_byte(255)
-                pix.put(doff, px.freeze())
-              }
-            }
+      if g.cursor_res_id != 0 {
+        match g.resources.get(g.cursor_res_id) {
+          Some(cur) => {
+            let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
+            return Some(ScanoutSnapshot{
+              width: r.width,
+              height: r.height,
+              is_bgra: is_bgra,
+              rows: r.rows,
+              has_cursor: true,
+              cur_w: cur.width,
+              cur_h: cur.height,
+              cur_x: g.cursor_x,
+              cur_y: g.cursor_y,
+              cur_bgra: cur_bgra,
+              cur_rows: cur.rows,
+            })
           }
-          Some((r.width, r.height, is_bgra, pix))
+          None => {}
         }
       }
+      Some(ScanoutSnapshot{
+        width: r.width,
+        height: r.height,
+        is_bgra: is_bgra,
+        rows: r.rows,
+        has_cursor: false,
+        cur_w: 0,
+        cur_h: 0,
+        cur_x: 0,
+        cur_y: 0,
+        cur_bgra: false,
+        cur_rows: [],
+      })
     }
+  }
+}
+
+// Blends the hardware cursor into intersecting scanline rows (only touching <= cur_h rows)
+// and flattens the scanout into a contiguous pixel buffer completely outside bus_mu.
+pub fn snapshot_blend_cursor(snap: ScanoutSnapshot) -> Bytes {
+  let stride = snap.width * 4
+  var out_rows = snap.rows
+  if snap.has_cursor && snap.cur_h > 0 && snap.cur_w > 0 {
+    let swap_rb = snap.cur_bgra != snap.is_bgra
+    for cy in 0..snap.cur_h {
+      let dy = snap.cur_y + cy
+      if dy < 0 || dy >= snap.height || dy >= out_rows.len() || cy >= snap.cur_rows.len() { continue }
+      let x0 = if snap.cur_x < 0 { 0 } else { snap.cur_x }
+      let x1_raw = snap.cur_x + snap.cur_w
+      let x1 = if x1_raw > snap.width { snap.width } else { x1_raw }
+      if x0 >= x1 { continue }
+      let dst_row = out_rows[dy]
+      let cur_row = snap.cur_rows[cy]
+      if dst_row.len() < stride { continue }
+      var span_b = BytesBuilder.with_capacity((x1 - x0) * 4)
+      var row_dirty = false
+      for dx in x0..x1 {
+        let cx = dx - snap.cur_x
+        let co = cx * 4
+        let doff = dx * 4
+        let a = if co + 3 < cur_row.len() { Int(cur_row[co + 3]) } else { 0 }
+        if a == 0 {
+          span_b.write_byte(dst_row[doff])
+          span_b.write_byte(dst_row[doff + 1])
+          span_b.write_byte(dst_row[doff + 2])
+          span_b.write_byte(dst_row[doff + 3])
+          continue
+        }
+        row_dirty = true
+        let c0 = Int(cur_row[co + (if swap_rb { 2 } else { 0 })])
+        let c1 = Int(cur_row[co + 1])
+        let c2 = Int(cur_row[co + (if swap_rb { 0 } else { 2 })])
+        if a == 255 {
+          span_b.write_byte(UInt8(c0))
+          span_b.write_byte(UInt8(c1))
+          span_b.write_byte(UInt8(c2))
+          span_b.write_byte(255)
+        } else {
+          let inv = 255 - a
+          let o0 = (c0 * a + Int(dst_row[doff + 0]) * inv) / 255
+          let o1 = (c1 * a + Int(dst_row[doff + 1]) * inv) / 255
+          let o2 = (c2 * a + Int(dst_row[doff + 2]) * inv) / 255
+          span_b.write_byte(UInt8(o0))
+          span_b.write_byte(UInt8(o1))
+          span_b.write_byte(UInt8(o2))
+          span_b.write_byte(255)
+        }
+      }
+      if row_dirty {
+        var rb = BytesBuilder.with_capacity(stride)
+        if x0 > 0 { rb.write(dst_row[0..(x0 * 4)]) }
+        rb.write(span_b.freeze())
+        if x1 < snap.width { rb.write(dst_row[(x1 * 4)..stride]) }
+        out_rows[dy] = rb.freeze()
+      }
+    }
+  }
+  var flat = BytesBuilder.with_capacity(stride * snap.height)
+  for y in 0..snap.height {
+    if y < out_rows.len() {
+      flat.write(out_rows[y])
+    } else {
+      flat.write(gpu_zero_bytes(stride))
+    }
+  }
+  flat.freeze()
+}
+
+// Returns the active scanout pixels (preserving native BGRA/RGBA format) with the
+// VirtIO-GPU hardware cursor alpha-blended in place when active.
+pub fn (g: VirtioGpu) scanout_pixels_with_cursor() -> (Int, Int, Bool, Bytes)? {
+  match g.take_scanout_snapshot() {
+    None => None
+    Some(snap) => Some((snap.width, snap.height, snap.is_bgra, snapshot_blend_cursor(snap)))
   }
 }
 

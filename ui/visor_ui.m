@@ -431,7 +431,10 @@ int64_t vui_open_url(const char *url) {
 
 #define VUI_AUDIO_RING_BYTES 131072u /* 128 KiB (~682 ms at 48 kHz S16LE stereo) */
 #define VUI_AUDIO_RING_MASK (VUI_AUDIO_RING_BYTES - 1u)
-#define VUI_AUDIO_PREROLL_BYTES 6144u /* 32 ms jitter absorption pre-roll */
+#define VUI_AUDIO_PREROLL_BYTES 12288u /* 64 ms jitter cushion before playback starts */
+#define VUI_AUDIO_MAX_BUF_BYTES 61440u /* 320 ms overflow cap */
+#define VUI_AUDIO_TRIM_TARGET_BYTES 24576u /* 128 ms post-trim target on long-term clock drift */
+#define VUI_AUDIO_FADE_FRAMES 32u /* ~0.67 ms anti-click ramp at 48 kHz */
 
 static pthread_mutex_t g_au_mu = PTHREAD_MUTEX_INITIALIZER;
 static AudioUnit g_au = NULL;
@@ -441,7 +444,23 @@ static uint32_t g_au_w = 0;
 static uint32_t g_au_count = 0;
 static uint32_t g_au_frame_bytes = 4;
 static int g_au_primed = 0;
-static int g_au_wait_ticks = 0;
+static int g_au_idle_ticks = 0;
+static uint32_t g_au_prev_count = 0;
+static int g_au_was_silent = 1;
+static int64_t g_au_underruns = 0;
+static int64_t g_au_drops = 0;
+
+static void vui_au_fade_s16(uint8_t *buf, uint32_t frames, uint32_t channels, int fade_in) {
+  if (!buf || frames == 0 || (channels != 1 && channels != 2)) return;
+  int16_t *samples = (int16_t *)buf;
+  for (uint32_t i = 0; i < frames; i++) {
+    int32_t num = fade_in ? (int32_t)i : (int32_t)(frames - 1u - i);
+    for (uint32_t c = 0; c < channels; c++) {
+      int32_t v = samples[i * channels + c];
+      samples[i * channels + c] = (int16_t)((v * num) / (int32_t)frames);
+    }
+  }
+}
 
 static OSStatus vui_au_render_cb(void *inRefCon,
                                  AudioUnitRenderActionFlags *ioActionFlags,
@@ -454,7 +473,9 @@ static OSStatus vui_au_render_cb(void *inRefCon,
   (void)inBusNumber;
   if (!ioData || ioData->mNumberBuffers == 0) return noErr;
   uint8_t *dst = (uint8_t *)ioData->mBuffers[0].mData;
-  uint32_t need = inNumberFrames * g_au_frame_bytes;
+  uint32_t fb = g_au_frame_bytes ? g_au_frame_bytes : 4u;
+  uint32_t channels = fb / 2u;
+  uint32_t need = inNumberFrames * fb;
   if (need > ioData->mBuffers[0].mDataByteSize) {
     need = ioData->mBuffers[0].mDataByteSize;
   }
@@ -462,19 +483,30 @@ static OSStatus vui_au_render_cb(void *inRefCon,
 
   pthread_mutex_lock(&g_au_mu);
   if (!g_au_primed && g_au_count > 0) {
-    if (g_au_count >= VUI_AUDIO_PREROLL_BYTES || ++g_au_wait_ticks >= 2) {
+    if (g_au_count >= VUI_AUDIO_PREROLL_BYTES) {
       g_au_primed = 1;
-      g_au_wait_ticks = 0;
+      g_au_idle_ticks = 0;
+    } else if (g_au_count == g_au_prev_count) {
+      // Producer stopped writing (short chime / end-of-stream tail): flush after 2 idle callbacks.
+      if (++g_au_idle_ticks >= 2) {
+        g_au_primed = 1;
+        g_au_idle_ticks = 0;
+      }
+    } else {
+      // Producer is actively streaming in: wait for full 64 ms pre-roll.
+      g_au_idle_ticks = 0;
     }
+    g_au_prev_count = g_au_count;
   } else if (g_au_count == 0) {
-    g_au_wait_ticks = 0;
+    g_au_idle_ticks = 0;
+    g_au_prev_count = 0;
   }
   uint32_t take = 0;
+  int do_fade_in = 0;
+  int hit_empty = 0;
   if (g_au_primed && g_au_count > 0) {
     take = (g_au_count < need) ? g_au_count : need;
-    if (g_au_frame_bytes > 0) {
-      take -= (take % g_au_frame_bytes);
-    }
+    take -= (take % fb);
     uint32_t first = VUI_AUDIO_RING_BYTES - g_au_r;
     if (first > take) first = take;
     memcpy(dst, g_au_ring + g_au_r, first);
@@ -483,21 +515,52 @@ static OSStatus vui_au_render_cb(void *inRefCon,
     }
     g_au_r = (g_au_r + take) & VUI_AUDIO_RING_MASK;
     g_au_count -= take;
+    do_fade_in = g_au_was_silent;
+    g_au_was_silent = 0;
     if (g_au_count == 0) {
       g_au_primed = 0;
-      g_au_wait_ticks = 0;
+      g_au_idle_ticks = 0;
+      g_au_prev_count = 0;
+      if (take < need) {
+        g_au_underruns++;
+        g_au_was_silent = 1;
+        hit_empty = 1;
+      }
     }
+  } else {
+    g_au_was_silent = 1;
   }
   pthread_mutex_unlock(&g_au_mu);
 
   if (take == 0) {
     memset(dst, 0, need);
     if (ioActionFlags) *ioActionFlags |= kAudioUnitRenderAction_OutputIsSilence;
-  } else if (take < need) {
-    memset(dst + take, 0, need - take);
+  } else {
+    uint32_t take_frames = take / fb;
+    if (do_fade_in && take_frames > 1) {
+      uint32_t rf = (take_frames < VUI_AUDIO_FADE_FRAMES) ? take_frames : VUI_AUDIO_FADE_FRAMES;
+      vui_au_fade_s16(dst, rf, channels, 1);
+    }
+    if (hit_empty && take_frames > 1) {
+      uint32_t rf = (take_frames < VUI_AUDIO_FADE_FRAMES) ? take_frames : VUI_AUDIO_FADE_FRAMES;
+      vui_au_fade_s16(dst + (take_frames - rf) * fb, rf, channels, 0);
+    }
+    if (take < need) {
+      memset(dst + take, 0, need - take);
+    }
   }
   ioData->mBuffers[0].mDataByteSize = need;
   return noErr;
+}
+
+int64_t vui_audio_stat(int64_t which) {
+  int64_t val = 0;
+  pthread_mutex_lock(&g_au_mu);
+  if (which == 0) val = (int64_t)g_au_count;
+  else if (which == 1) val = g_au_underruns;
+  else if (which == 2) val = g_au_drops;
+  pthread_mutex_unlock(&g_au_mu);
+  return val;
 }
 
 void vui_audio_close(void) {
@@ -509,7 +572,11 @@ void vui_audio_close(void) {
   g_au_w = 0;
   g_au_count = 0;
   g_au_primed = 0;
-  g_au_wait_ticks = 0;
+  g_au_idle_ticks = 0;
+  g_au_prev_count = 0;
+  g_au_was_silent = 1;
+  g_au_underruns = 0;
+  g_au_drops = 0;
   pthread_mutex_unlock(&g_au_mu);
   if (au) {
     AudioOutputUnitStop(au);
@@ -597,15 +664,19 @@ int64_t vui_audio_write(const unsigned char *pcm, int64_t n) {
     pthread_mutex_unlock(&g_au_mu);
     return 0;
   }
-  // Cap buffered backlog at ~200 ms (38400 B at 48 kHz stereo) so latency stays tight.
-  uint32_t max_buf = 38400u;
+  // Cap buffered backlog at ~320 ms; if long-term crystal drift ever fills it, trim cleanly to 128 ms.
+  uint32_t max_buf = VUI_AUDIO_MAX_BUF_BYTES;
   if (max_buf > VUI_AUDIO_RING_BYTES) max_buf = VUI_AUDIO_RING_BYTES;
   if (g_au_count + len > max_buf) {
-    uint32_t drop = (g_au_count + len) - max_buf;
+    uint32_t target = VUI_AUDIO_TRIM_TARGET_BYTES;
+    if (target + len > max_buf) target = (max_buf > len) ? (max_buf - len) : 0u;
+    uint32_t drop = (g_au_count > target) ? (g_au_count - target) : 0u;
     drop += (fb - (drop % fb)) % fb;
     if (drop > g_au_count) drop = g_au_count;
     g_au_r = (g_au_r + drop) & VUI_AUDIO_RING_MASK;
     g_au_count -= drop;
+    g_au_was_silent = 1; // apply smooth anti-click ramp after drift trim
+    g_au_drops++;
   }
   uint32_t first = VUI_AUDIO_RING_BYTES - g_au_w;
   if (first > len) first = len;

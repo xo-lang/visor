@@ -13,5 +13,5 @@ In Xo's SSA lowering (`compiler/ssa/call.xo`), a `Mutex.with(fn(var st) { ... })
 ## Fix / Workaround
 
 Never hold large monolithic mutable `Bytes` buffers (`> 16 KiB`) directly inside a `Mutex[T]`-guarded state struct if they are mutated in small increments:
-1. Partition large backing stores such as 64 MiB flash into sparse 4 KiB pages (`Map[Int, Bytes]`, missing page = `0xff`), capping any CoW mutation copy to 4 KiB (`board/pflash.xo`).
+1. Partition large backing stores such as 64 MiB flash into sparse 4 KiB pages (`Map[Int, Bytes]`, missing page = `0xff`), capping any CoW mutation copy to 4 KiB (`board/pflash.xo`), and partition large GPU framebuffers (`GpuResource.rows: List[Bytes]`, one scanline per entry) with `take_scanout_snapshot()` so cursor compositing and `ui.present` run lock-free outside `bus_mu` (`virtio/gpu.xo`, `vmm/machine.xo`).
 2. Back large DMA/framebuffer slabs via C/MMAP handles (`hv.MemRegion` / host slabs) outside CoW-tracked `Bytes` fields.

@@ -16,6 +16,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -126,6 +127,11 @@ static void apply_aspect_ratio(uint32_t w, uint32_t h, BOOL resize_to_exact) {
   }
   [g_window setContentSize:NSMakeSize(floor(target_w), floor(target_h))];
 }
+
+static pthread_mutex_t g_frame_mu = PTHREAD_MUTEX_INITIALIZER;
+static VuiFrameMsg g_pending_frame;
+static int g_has_pending_frame = 0;
+static int g_present_scheduled = 0;
 
 static void present_frame(VuiFrameMsg msg) {
   if (!g_layer || !g_device || !g_queue || !g_shm || g_closed) return;
@@ -545,10 +551,34 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
           if (g_window && nsTitle) g_window.title = nsTitle;
         });
       } else {
-        VuiFrameMsg copy = msg;
-        dispatch_async(dispatch_get_main_queue(), ^{
-          present_frame(copy);
-        });
+        // Coalesce incoming frames so at most one present_frame block is queued on the
+        // AppKit main thread, preventing [g_layer nextDrawable] from backlogging input events.
+        int need_schedule = 0;
+        pthread_mutex_lock(&g_frame_mu);
+        g_pending_frame = msg;
+        g_has_pending_frame = 1;
+        if (!g_present_scheduled) {
+          g_present_scheduled = 1;
+          need_schedule = 1;
+        }
+        pthread_mutex_unlock(&g_frame_mu);
+        if (need_schedule) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            VuiFrameMsg latest;
+            int have = 0;
+            pthread_mutex_lock(&g_frame_mu);
+            if (g_has_pending_frame) {
+              latest = g_pending_frame;
+              g_has_pending_frame = 0;
+              have = 1;
+            }
+            g_present_scheduled = 0;
+            pthread_mutex_unlock(&g_frame_mu);
+            if (have) {
+              present_frame(latest);
+            }
+          });
+        }
       }
     }
   });
