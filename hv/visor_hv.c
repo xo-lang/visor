@@ -545,8 +545,12 @@ int64_t vhv_gpa_write(uint64_t ipa, const unsigned char *data, int64_t n) {
 uint16_t vhv_gpa_read_u16(uint64_t ipa) {
   unsigned char *p = resolve_gpa(ipa, 2);
   if (!p) return 0;
+  if (((uintptr_t)p & 1u) == 0) {
+    return __atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE);
+  }
   uint16_t v = 0;
   memcpy(&v, p, 2);
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
   return v;
 }
 
@@ -576,7 +580,15 @@ int64_t vhv_gpa_write_u8(uint64_t ipa, uint8_t val) {
 int64_t vhv_gpa_write_u16(uint64_t ipa, uint16_t val) {
   unsigned char *p = resolve_gpa(ipa, 2);
   if (!p) return -1;
-  memcpy(p, &val, 2);
+  // SEQ_CST orders prior ring/payload stores before used->idx and orders used->idx
+  // before a subsequent avail->flags read (VirtIO 1.2 section 2.7.7.1).
+  if (((uintptr_t)p & 1u) == 0) {
+    __atomic_store_n((uint16_t *)p, val, __ATOMIC_SEQ_CST);
+  } else {
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memcpy(p, &val, 2);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  }
   return 0;
 }
 

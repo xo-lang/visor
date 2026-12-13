@@ -17,6 +17,9 @@ pub const VIRTIO_F_VERSION_1: UInt64 = UInt64(1) << 32
 pub const VRING_DESC_F_NEXT: UInt16 = 1
 pub const VRING_DESC_F_WRITE: UInt16 = 2
 
+// Available ring flags (VirtIO 1.2 section 2.7.6).
+pub const VRING_AVAIL_F_NO_INTERRUPT: UInt16 = 1
+
 // Memory interface for VirtIO DMA so queues & devices are 100% unit-testable
 // without Hypervisor.framework and bind directly to hv.gpa_* in the real VM.
 pub interface GuestMem {
@@ -102,6 +105,13 @@ pub fn (var q: VirtQueue) push_used(mem: GuestMem, head: UInt16, written: UInt32
   let _ = mem.write_u32(elem + 4, written)
   q.used_idx = UInt16((Int(q.used_idx) + 1) & 0xffff)
   let _ = mem.write_u16(q.used_addr + 2, q.used_idx)
+}
+
+// Returns true unless the guest set VRING_AVAIL_F_NO_INTERRUPT while draining the ring.
+// Must be called after push_used() has published used->idx (ordered via SEQ_CST).
+pub fn (q: VirtQueue) should_notify_guest(mem: GuestMem) -> Bool uses ffi {
+  if !q.ready || q.size == 0 { return false }
+  (mem.read_u16(q.avail_addr) & VRING_AVAIL_F_NO_INTERRUPT) == 0
 }
 
 // Common Modern VirtIO-PCI transport state (maps to BAR0 0x0000..0x2fff).

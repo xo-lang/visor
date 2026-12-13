@@ -1083,3 +1083,41 @@ test "virtio-net advertises CSUM/GUEST_CSUM/HOST_TSO4 and sets DATA_VALID on RX 
   // Packet 1 (ARP) must leave flags = 0.
   expect(mem.read_bytes(0x5000, 1)[0] == 0)
 }
+
+test "VRING_AVAIL_F_NO_INTERRUPT suppresses guest IRQ while still completing descriptors" {
+  let mem = fake_mem_new(0x10000)
+  var net = virtio_net_new(10, default_guest_mac(), true)
+  let _ = net.mmio_write(0x14, 4, mem)
+  let _ = net.mmio_write(0x16, 0, mem)
+  let _ = net.mmio_write(0x18, 16, mem)
+  let _ = net.mmio_write(0x20, 0x1000, mem)
+  let _ = net.mmio_write(0x28, 0x2000, mem)
+  let _ = net.mmio_write(0x30, 0x3000, mem)
+  let _ = net.mmio_write(0x1c, 1, mem)
+
+  // Post 1 RX buffer and set avail->flags = VRING_AVAIL_F_NO_INTERRUPT (1).
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 2048)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2000, VRING_AVAIL_F_NO_INTERRUPT)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+
+  var frame = BytesBuilder.with_capacity(42)
+  for _ in 0..42 { frame.write_byte(0x11) }
+  net.enqueue_rx(frame.freeze())
+  expect(net.flush_rx(mem))
+  expect(mem.read_u16(0x3002) == 1)
+  expect(!net.transport.irq_level())
+
+  // Clear VRING_AVAIL_F_NO_INTERRUPT and post a second RX buffer: IRQ must now fire.
+  let _ = mem.write_u16(0x2000, 0)
+  let _ = mem.write_u16(0x2006, 0)
+  let _ = mem.write_u16(0x2002, 2)
+  var frame2 = BytesBuilder.with_capacity(42)
+  for _ in 0..42 { frame2.write_byte(0x22) }
+  net.enqueue_rx(frame2.freeze())
+  expect(net.flush_rx(mem))
+  expect(mem.read_u16(0x3002) == 2)
+  expect(net.transport.irq_level())
+}

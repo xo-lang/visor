@@ -318,7 +318,9 @@ pub fn (var b: VirtioBlk) complete_reqs(mem: GuestMem, results: List[(UInt16, UI
     q.push_used(mem, head, written)
   }
   b.transport.queues[0] = q
-  b.transport.raise_irq()
+  if q.should_notify_guest(mem) {
+    b.transport.raise_irq()
+  }
   true
 }
 
@@ -402,7 +404,7 @@ fn (var b: VirtioBlk) process_queue(mem: GuestMem, disk: BlockBackend) -> Bool u
     }
   }
   b.transport.queues[0] = q
-  if completed {
+  if completed && q.should_notify_guest(mem) {
     b.transport.raise_irq()
   }
   completed
@@ -485,7 +487,7 @@ fn (var b: VirtioBlk) process_queue_direct(
     }
   }
   b.transport.queues[0] = q
-  if completed {
+  if completed && q.should_notify_guest(mem) {
     b.transport.raise_irq()
   }
   completed
