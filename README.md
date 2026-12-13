@@ -1,6 +1,6 @@
 # Visor (`xo-lang/visor`)
 
-A fast, memory-efficient **ARM64 virtual machine for macOS (Apple Silicon)** supporting **Windows 11 ARM64** and **Linux ARM64**, written primarily in **Xo** with minimal C and Objective-C shims only where Apple's native ABI requires them.
+A fast, memory-efficient **ARM64 virtual machine for macOS (Apple Silicon)** supporting **Windows 11 ARM64** and **Linux ARM64**, written primarily in [**Xo**](https://github.com/xo-lang/xo) with minimal C and Objective-C shims only where Apple's native ABI requires them.
 
 See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm` bundle format, and setup walkthroughs.
 
@@ -20,6 +20,8 @@ See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm
 - **Efficiency & storage:** Sparse APFS disk images, instant APFS `clonefile` Copy-on-Write VM cloning, sparse VM memory snapshots/restore, automatic balloon memory reclamation, and zero-CPU idle auto-freeze.
 
 ## Quick Start
+
+Requires an Apple Silicon Mac (`arm64` macOS), Xcode Command Line Tools (`clang`), and [**Xo**](https://github.com/xo-lang/xo) (`>= 0.60.0`).
 
 ```sh
 # Build bin/visor, bin/visor-ui, and bin/visor-agent.exe
@@ -68,4 +70,9 @@ visor/
 - [MANUAL.md](MANUAL.md) — Complete user manual: native UI, `.visorvm` bundles, CLI flags, GUI/headless mode, Windows 11 & Linux setup, and troubleshooting.
 - [DESIGN.md](DESIGN.md) — Architectural plan and device model.
 - [AGENTS.md](AGENTS.md) — Mandatory rules for agents working in this repository.
+- [SECURITY.md](SECURITY.md) — Security scope and vulnerability reporting policy.
 - [knowledgebase/README.md](knowledgebase/README.md) — Architecture Decision Records (ADRs), gotchas, and infrastructure notes.
+
+## License
+
+[MIT](LICENSE) © 2026 Joseph Spurrier
