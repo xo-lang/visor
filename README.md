@@ -2,7 +2,7 @@
 
 A fast, memory-efficient **ARM64 virtual machine and airgapped AI-agent sandbox for macOS (Apple Silicon)** supporting **Windows 11 ARM64**, **Linux ARM64**, and **hardware-isolated Linux microVM sandboxes (`visor sandbox`)**, written primarily in [**Xo**](https://github.com/xo-lang/xo) with minimal C and Objective-C shims only where Apple's native ABI requires them.
 
-See [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm` bundle format, sandbox workflows, and setup walkthroughs.
+See [WHY_VISOR.md](WHY_VISOR.md) for how Visor compares to Docker and other microVM/hypervisor tools, and [MANUAL.md](MANUAL.md) for the complete user guide, CLI reference, `.visorvm` bundle format, and sandbox workflows.
 
 ## Features
 
@@ -71,6 +71,7 @@ visor/
 
 ## Documentation
 
+- [WHY_VISOR.md](WHY_VISOR.md) — Why Visor vs. Docker, Firecracker/OrbStack/Lima, Parallels/Fusion, and UTM/QEMU.
 - [MANUAL.md](MANUAL.md) — Complete user manual: native UI, `.visorvm` bundles, CLI flags, GUI/headless mode, Windows 11 & Linux setup, and troubleshooting.
 - [DESIGN.md](DESIGN.md) — Architectural plan and device model.
 - [AGENTS.md](AGENTS.md) — Mandatory rules for agents working in this repository.
