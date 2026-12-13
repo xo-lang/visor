@@ -1173,12 +1173,65 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [self markDirty];
 }
 
+- (NSURL *)initialDirectoryForPath:(NSString *)raw isFolder:(BOOL)isFolder fallbackDir:(NSString *)fallbackDir {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  NSString *candidate = nil;
+
+  if (trimmed.length > 0) {
+    NSString *expanded = [trimmed stringByExpandingTildeInPath];
+    if (![expanded hasPrefix:@"/"]) {
+      NSString *base = (self.selectedBundleDir.length > 0) ? self.selectedBundleDir : self.libDir;
+      if (base.length > 0) {
+        expanded = [base stringByAppendingPathComponent:expanded];
+      }
+    }
+    BOOL isDir = NO;
+    if (isFolder && [fm fileExistsAtPath:expanded isDirectory:&isDir] && isDir) {
+      candidate = expanded;
+    } else {
+      candidate = [expanded stringByDeletingLastPathComponent];
+    }
+  } else if (fallbackDir.length > 0) {
+    candidate = fallbackDir;
+  }
+
+  while (candidate.length > 1) {
+    BOOL isDir = NO;
+    if ([fm fileExistsAtPath:candidate isDirectory:&isDir] && isDir) {
+      return [NSURL fileURLWithPath:candidate isDirectory:YES];
+    }
+    NSString *parent = [candidate stringByDeletingLastPathComponent];
+    if ([parent isEqualToString:candidate]) break;
+    candidate = parent;
+  }
+  return nil;
+}
+
 - (void)browseFile:(id)sender {
   NSButton *b = (NSButton *)sender;
+  NSString *curPath = @"";
+  NSString *fallbackDir = self.libDir;
+  switch (b.tag) {
+    case 1: curPath = self.fwField.stringValue; fallbackDir = self.libDir; break;
+    case 2: curPath = self.varsField.stringValue; fallbackDir = self.selectedBundleDir.length > 0 ? self.selectedBundleDir : self.libDir; break;
+    case 3: curPath = self.kernelField.stringValue; fallbackDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"]; break;
+    case 4: curPath = self.initrdField.stringValue; fallbackDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"]; break;
+    case 5: curPath = self.diskField.stringValue; fallbackDir = self.selectedBundleDir.length > 0 ? self.selectedBundleDir : self.libDir; break;
+    case 6: curPath = self.cdromField.stringValue; fallbackDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"]; break;
+    case 7: curPath = self.virtioIsoField.stringValue; fallbackDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"]; break;
+    default: break;
+  }
+
   NSOpenPanel *panel = [NSOpenPanel openPanel];
   panel.canChooseFiles = YES;
   panel.canChooseDirectories = NO;
   panel.allowsMultipleSelection = NO;
+  panel.treatsFilePackagesAsDirectories = YES;
+  NSURL *initDir = [self initialDirectoryForPath:curPath isFolder:NO fallbackDir:fallbackDir];
+  if (initDir) {
+    panel.directoryURL = initDir;
+  }
   if ([panel runModal] == NSModalResponseOK && panel.URL) {
     NSString *p = panel.URL.path;
     switch (b.tag) {
@@ -1201,6 +1254,10 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   panel.canChooseFiles = NO;
   panel.canChooseDirectories = YES;
   panel.allowsMultipleSelection = NO;
+  NSURL *initDir = [self initialDirectoryForPath:self.shareDirField.stringValue isFolder:YES fallbackDir:NSHomeDirectory()];
+  if (initDir) {
+    panel.directoryURL = initDir;
+  }
   if ([panel runModal] == NSModalResponseOK && panel.URL) {
     self.shareDirField.stringValue = panel.URL.path;
     [self markDirty];
