@@ -124,10 +124,7 @@ jobs:
           tag="${{ steps.meta.outputs.tag }}"
           dist="build/release-$tag"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" \
-              "$dist/Visor-${tag}-darwin-arm64.zip" \
-              "$dist/visor-${tag}-darwin-arm64.tar.gz" \
-              "$dist/SHA256SUMS" --clobber
+            echo "Release $tag already exists (e.g. published locally with Developer ID signing); skipping upload."
           else
             gh release create "$tag" \
               "$dist/Visor-${tag}-darwin-arm64.zip" \
