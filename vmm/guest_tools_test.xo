@@ -42,15 +42,17 @@ test "VmConfig ramfb field defaults to true and round-trips false through JSON" 
   }
 }
 
-test "Windows 11 preset omits PCI virtio-snd while keeping USB Audio enabled" {
+test "Windows 11 preset omits PCI virtio-snd and duplicate virtio-scsi CD-ROMs while keeping USB Audio" {
   let win_cfg = VmConfig{os_preset: "windows11", audio: true}
   let win_uefi = bundle_to_uefi_config("/tmp/Win11.visorvm", "/tmp", win_cfg)
   expect(win_uefi.enable_audio)
   expect(!win_uefi.enable_virtio_snd)
+  expect(!win_uefi.enable_virtio_scsi)
   expect(win_uefi.enable_ramfb)
 
   let lin_cfg = VmConfig{os_preset: "linux-uefi", audio: true}
   let lin_uefi = bundle_to_uefi_config("/tmp/Ubuntu.visorvm", "/tmp", lin_cfg)
   expect(lin_uefi.enable_audio)
   expect(lin_uefi.enable_virtio_snd)
+  expect(lin_uefi.enable_virtio_scsi)
 }

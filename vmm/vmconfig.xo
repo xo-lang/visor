@@ -250,9 +250,11 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     balloon_auto: cfg.balloon_auto,
     balloon_target_mb: if cfg.balloon_target_mb > 0 { cfg.balloon_target_mb } else { 0 },
     enable_audio: cfg.audio,
-    // Windows 11 ARM64 uses inbox-supported USB Audio 1.0 (xHCI Port 5); omit PCI virtio-snd
-    // since upstream virtio-win lacks a WHQL-signed ARM64 viosnd driver.
+    // Windows 11 ARM64 uses inbox-supported USB Audio 1.0 (xHCI Port 5) and hot-pluggable
+    // xHCI USB CD-ROMs (USBSTOR.SYS); omit PCI virtio-snd (no WHQL ARM64 driver) and
+    // duplicate VirtIO-SCSI CD-ROM targets so ISOs never show up twice in File Explorer.
     enable_virtio_snd: cfg.os_preset != "windows11",
+    enable_virtio_scsi: cfg.os_preset != "windows11",
   }
 }
 

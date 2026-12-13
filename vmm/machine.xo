@@ -131,6 +131,7 @@ pub struct UefiConfig {
   pub balloon_target_mb: Int = 0
   pub enable_audio: Bool = false
   pub enable_virtio_snd: Bool = true
+  pub enable_virtio_scsi: Bool = true
   pub save_snapshot_dir: Str = ""
   pub restore_snapshot_dir: Str = ""
   pub control_addr: Str = ""
@@ -1431,23 +1432,32 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     }
   }
 
-  let has_scsi = ucfg.cdrom_path != "" || ucfg.virtio_iso_path != ""
+  let has_media = ucfg.cdrom_path != "" || ucfg.virtio_iso_path != ""
+  let has_scsi = ucfg.enable_virtio_scsi && has_media
   var scsi = virtio.virtio_scsi_new(3)
   var cdrom_opt: hv.FileDisk? = None
   var viso_opt: hv.FileDisk? = None
   if has_scsi {
     pcie.add_virtio_pci(3, virtio.VIRTIO_ID_SCSI, 0x010000)
-    if ucfg.cdrom_path != "" {
-      let fd = hv.disk_open(ucfg.cdrom_path, true).map_err(fn(e) { VmErr.Hv(err: e) })?
+  }
+  if ucfg.cdrom_path != "" {
+    let fd = hv.disk_open(ucfg.cdrom_path, true).map_err(fn(e) { VmErr.Hv(err: e) })?
+    cdrom_opt = Some(fd)
+    if has_scsi {
       scsi.add_target(1, true, true, fd.size_bytes())
-      cdrom_opt = Some(fd)
-      os.stdio.eprintln("visor: attached virtio-scsi CD-ROM target 1 (${ucfg.cdrom_path}, ${fd.size_bytes()} B)")
+      os.stdio.eprintln("visor: attached virtio-scsi + USB CD-ROM 1 (${ucfg.cdrom_path}, ${fd.size_bytes()} B)")
+    } else {
+      os.stdio.eprintln("visor: attached USB CD-ROM 1 (${ucfg.cdrom_path}, ${fd.size_bytes()} B)")
     }
-    if ucfg.virtio_iso_path != "" {
-      let fd = hv.disk_open(ucfg.virtio_iso_path, true).map_err(fn(e) { VmErr.Hv(err: e) })?
+  }
+  if ucfg.virtio_iso_path != "" {
+    let fd = hv.disk_open(ucfg.virtio_iso_path, true).map_err(fn(e) { VmErr.Hv(err: e) })?
+    viso_opt = Some(fd)
+    if has_scsi {
       scsi.add_target(2, true, true, fd.size_bytes())
-      viso_opt = Some(fd)
-      os.stdio.eprintln("visor: attached virtio-scsi CD-ROM target 2 (${ucfg.virtio_iso_path}, ${fd.size_bytes()} B)")
+      os.stdio.eprintln("visor: attached virtio-scsi + USB CD-ROM 2 (${ucfg.virtio_iso_path}, ${fd.size_bytes()} B)")
+    } else {
+      os.stdio.eprintln("visor: attached USB CD-ROM 2 (${ucfg.virtio_iso_path}, ${fd.size_bytes()} B)")
     }
   }
   defer {
