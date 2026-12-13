@@ -34,9 +34,12 @@ Visor.app/
     │   ├── libvisorhv.dylib           # Hypervisor.framework shim
     │   └── libvisorui.dylib           # AppKit/Metal/CoreAudio shim
     └── Resources/
-        └── visor-agent.exe            # Cross-compiled windows/arm64 guest agent
+        ├── Visor.icns                 # Apple HIG app icon
+        ├── visor-agent.exe            # Cross-compiled windows/arm64 guest agent
+        └── visor-sandboxd             # Cross-compiled linux/arm64 static sandbox daemon
 ```
 
+- `scripts/build.sh` sets `MACOSX_DEPLOYMENT_TARGET=15.0` (`-mmacosx-version-min=15.0`) so all Mach-O binaries target **macOS 15.0+** (Sequoia, Tahoe, Golden Gate, etc.) regardless of the build host's macOS version, and `package-app.sh` aborts if any binary has `minos != 15.0`.
 - `install_name_tool` rewrites `visor`'s dylib references to `@executable_path/../Frameworks/libvisorhv.dylib` and `@executable_path/../Frameworks/libvisorui.dylib`, and `package-app.sh` verifies that `otool -L` contains zero references to the build workspace.
 - `scripts/release.sh` also emits `visor-<tag>-darwin-arm64.tar.gz` with `bin/visor`, `bin/visor-ui`, `bin/visor-agent.exe`, and `Frameworks/libvisor*.dylib`. Because `bin/visor` resolves `@executable_path/../Frameworks/` identically to `Visor.app/Contents/MacOS/visor`, **the exact same Developer ID signed binaries work in both archives without re-signing**.
 
@@ -54,30 +57,32 @@ Every artifact is verified immediately with `codesign --verify --strict --verbos
 
 > **Note:** `com.apple.security.hypervisor` is a standard Apple Silicon entitlement compatible with Hardened Runtime, Developer ID signing, and Apple Notarization without special entitlement approval (because Visor uses pure-Xo userspace NAT rather than `vmnet.framework`; see ADR 0006).
 
-## 4. Cutting a Local Signed (& Notarized) Release
+## 4. Cutting a Local Signed & Notarized Release
 
-This is the primary release workflow (matching `xo-lang/xo`), run on an Apple Silicon Mac with your **Developer ID Application** certificate installed in Keychain:
+This is the standard release workflow (matching `xo-lang/xo`), run on an Apple Silicon Mac with your **Developer ID Application** certificate and `notarytool` profile (`xo-notary`) installed in Keychain.
+
+> **Important:** Always include **`--notarize`** on the very first `--publish` of any public GitHub release. Publishing a Developer ID signed zip without notarization triggers macOS Gatekeeper (`"Apple could not verify 'Visor' is free of malware..."`), and replacing an already-published asset later can be shadowed by browser/CDN caching.
 
 ```sh
 # Find your installed Developer ID Application identity:
 security find-identity -v -p codesigning
 
-# Option A: Developer ID signed release (no notarization)
-XO_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
-  ./scripts/release.sh vX.Y.Z --sign --publish
-
-# Option B: Developer ID signed + Apple Notarized + stapled release
+# Standard public release: Developer ID signed + Apple Notarized + stapled + published
 # (One-time setup: xcrun notarytool store-credentials xo-notary)
 XO_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
 XO_NOTARY_PROFILE="xo-notary" \
   ./scripts/release.sh vX.Y.Z --sign --notarize --publish
+
+# Local-only test build (signed, not published):
+XO_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
+  ./scripts/release.sh vX.Y.Z --sign
 ```
 
 Alternatively, `--notarize` also accepts App Store Connect API credentials via environment variables (`APPLE_API_KEY` path to `.p8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`) instead of `XO_NOTARY_PROFILE`.
 
 ### Release Artifacts Produced (`build/release-<tag>/`)
 
-- `Visor-<tag>-darwin-arm64.zip` — Signed (and stapled, when `--notarize` is used) `Visor.app` bundle.
+- `Visor-<tag>-darwin-arm64.zip` — Signed, Apple-notarized, and stapled `Visor.app` bundle.
 - `visor-<tag>-darwin-arm64.tar.gz` — Relocatable CLI tarball with matching signed binaries.
 - `SHA256SUMS` — SHA-256 checksums for both archives.
 
@@ -86,9 +91,20 @@ Alternatively, `--notarize` also accepts App Store Connect API credentials via e
 Before or immediately after publishing:
 
 ```sh
-# Verify signatures, Hardened Runtime, timestamp, and hypervisor entitlement:
+# Verify signatures, Hardened Runtime, timestamp, notarization staple, and Gatekeeper:
 codesign --verify --deep --strict --verbose=2 build/release-vX.Y.Z/Visor.app
 codesign -dv --entitlements - build/release-vX.Y.Z/Visor.app/Contents/MacOS/visor
+xcrun stapler validate build/release-vX.Y.Z/Visor.app
+spctl --assess --type execute --verbose=4 build/release-vX.Y.Z/Visor.app
+syspolicy_check distribution build/release-vX.Y.Z/Visor.app
+
+# Verify macOS 15.0 deployment target across all Mach-O binaries:
+for b in build/release-vX.Y.Z/Visor.app/Contents/MacOS/visor \
+         build/release-vX.Y.Z/Visor.app/Contents/MacOS/visor-ui \
+         build/release-vX.Y.Z/Visor.app/Contents/Frameworks/libvisorhv.dylib \
+         build/release-vX.Y.Z/Visor.app/Contents/Frameworks/libvisorui.dylib; do
+  otool -l "$b" | awk '/LC_BUILD_VERSION/,/sdk/ {if ($1 == "minos") print FILENAME, $2}'
+done
 
 # Verify live Hypervisor.framework execution from the packaged bundle:
 build/release-vX.Y.Z/Visor.app/Contents/MacOS/visor probe

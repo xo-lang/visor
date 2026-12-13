@@ -234,6 +234,13 @@ For a graphical Linux desktop via direct kernel boot, omit `--no-gpu`, pass `--g
 
 ### UEFI ISO Installation (Ubuntu, Debian, Fedora, Alpine)
 
+Download an official ARM64 (`aarch64`) Linux ISO:
+- **Alpine Linux (Virtual ARM64):** [alpinelinux.org/downloads](https://alpinelinux.org/downloads/)
+- **Debian ARM64:** [debian.org/distrib](https://www.debian.org/distrib/)
+- **Ubuntu ARM64:** [ubuntu.com/download/server/arm](https://ubuntu.com/download/server/arm)
+
+*(For standard Linux UEFI firmware, install `brew install qemu`, which provides `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` and is auto-detected by Visor.)*
+
 ```sh
 ./bin/visor vm create "Ubuntu ARM64" \
   --preset linux-uefi \
@@ -260,9 +267,12 @@ sudo mount -t virtiofs visor /mnt/host
 
 ### Creating a Windows 11 ARM64 VM
 
-1. Download the official **Windows 11 ARM64 ISO** and the signed **`virtio-win.iso`** ARM64 driver ISO.
-2. Place `AAVMF_CODE.ms.fd` (Secure Boot UEFI) in `~/Visor/AAVMF_CODE.ms.fd` (or pick it via **Browse…** in the UI).
-3. In `./bin/visor`, click **`+ New VM ▾` → `Windows 11 ARM64 (UEFI)`**:
+1. Download the required official media:
+   - **Windows 11 ARM64 ISO:** [Microsoft Windows 11 Arm64 Download](https://www.microsoft.com/en-us/software-download/windows11arm64) (multi-edition ISO for Arm-based PCs).
+   - **Signed `virtio-win.iso` ARM64 drivers:** Direct stable ISO from Fedora/KVM ([virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso); source & release archive at [virtio-win/virtio-win-pkg-scripts](https://github.com/virtio-win/virtio-win-pkg-scripts)).
+   - **Secure Boot UEFI firmware (`AAVMF_CODE.ms.fd` & `AAVMF_VARS.ms.fd`):** From Debian's [`qemu-efi-aarch64`](https://packages.debian.org/stable/qemu-efi-aarch64) package (`usr/share/AAVMF/AAVMF_CODE.ms.fd` and `AAVMF_VARS.ms.fd`).
+2. Place `AAVMF_CODE.ms.fd` (and optionally `AAVMF_VARS.ms.fd`) in `~/Visor/` (or pick it via **Browse…** in the UI).
+3. In `Visor.app` (or `./bin/visor`), click **`+ New VM ▾` → `Windows 11 ARM64 (UEFI)`**:
    - Set vCPUs (`4`+) and RAM (`4096` or `8192` MiB).
    - Under **Boot & Storage**, click **`Create Sparse…`** (e.g. `64` GiB), browse to your Windows 11 ISO under **CD-ROM ISO**, and browse to `virtio-win.iso` under **VirtIO Driver ISO**.
    - Click **Create VM**, then **Start VM**.
@@ -413,12 +423,12 @@ Build a self-contained, relocatable `build/Visor.app` bundle (with `@executable_
 ./scripts/package-app.sh --version 0.1.0
 ```
 
-Sign, notarize, staple, and publish a release using the same macOS Developer ID & notary credentials as `xo-lang/xo`:
+Sign, **Apple-notarize**, staple, and publish a release on the first upload (always pass `--sign --notarize --publish` so downloaded `Visor.app` zips pass macOS Gatekeeper on Sequoia, Tahoe, and Golden Gate without warnings):
 
 ```sh
 XO_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
-XO_NOTARY_PROFILE="your-notary-profile" \
-  ./scripts/release.sh v0.1.0 --sign --notarize --publish
+XO_NOTARY_PROFILE="xo-notary" \
+  ./scripts/release.sh v0.3.2 --sign --notarize --publish
 ```
 
 Tagging `v*` on GitHub also triggers `.github/workflows/release.yml`, which automatically signs and notarizes when `XO_SIGN_IDENTITY`, `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` are set as repository/org secrets (and skips overwriting any release already published locally). See [knowledgebase/infrastructure/releases-and-signing.md](knowledgebase/infrastructure/releases-and-signing.md) for the complete pre-release checklist, signing order, and verification steps.
