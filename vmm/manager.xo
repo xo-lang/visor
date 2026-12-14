@@ -286,12 +286,29 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                         }
                       }
                     })
-                    os.clock.sleep(250ms)
-                    if !child_exited.get() {
-                      ui_mu.with(fn(var _) {
-                        push_manager_state(ui_child, os, lib_dir, defs, true, "Started VM (pid ${cpid})")
-                      })
-                    }
+                    ui_mu.with(fn(var _) {
+                      push_manager_state(ui_child, os, lib_dir, defs, true, "Starting VM…")
+                    })
+                    let _ = os.tasks.spawn_background(fn() uses (fs, proc, clock, sync) {
+                      for _ in 0..400 {
+                        os.clock.sleep(150ms)
+                        if child_exited.get() || ui_done.get() { return }
+                        let (is_run, rpid, rctl) = probe_bundle_running(os.fs, bdir)
+                        if is_run && (rpid == cpid || (rpid > 0 && rctl != "")) {
+                          let cur_defs = defs_mu.with_read(fn(d) { d })
+                          ui_mu.with(fn(var _) {
+                            push_manager_state(ui_child, os, lib_dir, cur_defs, true, "Started VM (pid ${cpid})")
+                          })
+                          return
+                        }
+                      }
+                      if !child_exited.get() && !ui_done.get() {
+                        let cur_defs = defs_mu.with_read(fn(d) { d })
+                        ui_mu.with(fn(var _) {
+                          push_manager_state(ui_child, os, lib_dir, cur_defs, true, "Started VM (pid ${cpid})")
+                        })
+                      }
+                    })
                   }
                   Err(e) => {
                     ui_mu.with(fn(var _) {

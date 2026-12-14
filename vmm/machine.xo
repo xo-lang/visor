@@ -2466,25 +2466,35 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             pending_keys.push((0x08, false))
             pending_keys.push((0x3b, false))
           } else if ev.code == ui.MENU_PASTE {
-            // Sync latest Mac clipboard immediately before sending Ctrl+V.
+            // Sync latest Mac clipboard when a guest agent is connected (Windows), or type
+            // clipboard text directly as keyboard events when no agent is present (Linux TTY,
+            // Alpine, UEFI Shell, Windows Setup) so Cmd+V works with zero guest drivers.
             let txt = ui.get_clipboard()
-            if txt != "" {
-              agent_host.last_clip_text = txt
-              agent_host.last_clip_change_count = ui.clipboard_change_count()
-              if agent_bridge.connected.get() {
-                let _ = agent_bridge.send_msg(proto.AgentMsg.SetClipboard(text: txt))
-              }
-              if agent_host.connected {
-                match agent_host.make_send_pkt(proto.AgentMsg.SetClipboard(text: txt)) {
-                  Some(pkt) => vsock_out_pkts.push(pkt)
-                  None => {}
+            let has_agent = agent_bridge.connected.get() || agent_host.connected
+            if has_agent {
+              if txt != "" {
+                agent_host.last_clip_text = txt
+                agent_host.last_clip_change_count = ui.clipboard_change_count()
+                if agent_bridge.connected.get() {
+                  let _ = agent_bridge.send_msg(proto.AgentMsg.SetClipboard(text: txt))
+                }
+                if agent_host.connected {
+                  match agent_host.make_send_pkt(proto.AgentMsg.SetClipboard(text: txt)) {
+                    Some(pkt) => vsock_out_pkts.push(pkt)
+                    None => {}
+                  }
                 }
               }
+              pending_keys.push((0x3b, true))
+              pending_keys.push((0x09, true))
+              pending_keys.push((0x09, false))
+              pending_keys.push((0x3b, false))
+            } else if txt != "" {
+              let clipped = if txt.len() > 4096 { txt[0..4096] } else { txt }
+              for k in expand_text_to_keys(clipped) {
+                pending_keys.push(k)
+              }
             }
-            pending_keys.push((0x3b, true))
-            pending_keys.push((0x09, true))
-            pending_keys.push((0x09, false))
-            pending_keys.push((0x3b, false))
           } else if ev.code == ui.MENU_SELECT_ALL {
             pending_keys.push((0x3b, true))
             pending_keys.push((0x00, true))

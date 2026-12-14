@@ -140,6 +140,7 @@ pub fn expand_text_to_keys(text: Str) -> List[(Int, Bool)] {
   var out: List[(Int, Bool)] = []
   let b = text.bytes()
   for i in 0..b.len() {
+    if b[i] == 0x0d && i + 1 < b.len() && b[i + 1] == 0x0a { continue }
     let (kc, shift) = ascii_to_mac_key(b[i])
     if kc >= 0 {
       if shift { out.push((MAC_KC_LSHIFT, true)) }

@@ -116,6 +116,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSTextField *libSubtitleLabel;
 @property (nonatomic, strong) NSTableView *tableView;
 @property (nonatomic, strong) NSTabView *tabView;
+@property (nonatomic, strong) NSProgressIndicator *statusSpinner;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSTextField *unsavedBadge;
 
@@ -213,6 +214,30 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     self.statusLabel.textColor = [NSColor systemRedColor];
   } else {
     self.statusLabel.textColor = [NSColor secondaryLabelColor];
+  }
+  BOOL busy = !isErr && (
+    [msg hasPrefix:@"Starting "] ||
+    [msg hasPrefix:@"Downloading "] ||
+    [msg hasPrefix:@"Checking "] ||
+    [msg hasPrefix:@"Loading "] ||
+    [msg hasPrefix:@"Cloning "] ||
+    [msg hasPrefix:@"Creating "]
+  );
+  if (self.statusSpinner) {
+    NSRect sf = self.statusLabel.frame;
+    CGFloat footerW = self.statusLabel.superview ? self.statusLabel.superview.bounds.size.width : 980.0;
+    if (busy) {
+      self.statusSpinner.hidden = NO;
+      [self.statusSpinner startAnimation:nil];
+      sf.origin.x = 38.0;
+      sf.size.width = MAX(120.0, footerW - 402.0);
+    } else {
+      [self.statusSpinner stopAnimation:nil];
+      self.statusSpinner.hidden = YES;
+      sf.origin.x = 16.0;
+      sf.size.width = MAX(120.0, footerW - 380.0);
+    }
+    self.statusLabel.frame = sf;
   }
 }
 
@@ -743,7 +768,16 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   footer.autoresizingMask = NSViewWidthSizable;
   [root addSubview:footer];
 
-  self.statusLabel = make_label(@"Loading library…", NSMakeRect(16, 14, W - 380, 20), NO, [NSColor secondaryLabelColor]);
+  self.statusSpinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(16, 16, 16, 16)];
+  self.statusSpinner.style = NSProgressIndicatorStyleSpinning;
+  self.statusSpinner.controlSize = NSControlSizeSmall;
+  self.statusSpinner.indeterminate = YES;
+  self.statusSpinner.displayedWhenStopped = NO;
+  self.statusSpinner.hidden = NO;
+  [self.statusSpinner startAnimation:nil];
+  [footer addSubview:self.statusSpinner];
+
+  self.statusLabel = make_label(@"Loading library…", NSMakeRect(38, 14, W - 402, 20), NO, [NSColor secondaryLabelColor]);
   self.statusLabel.autoresizingMask = NSViewWidthSizable;
   [footer addSubview:self.statusLabel];
 
@@ -1421,6 +1455,9 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       return;
     }
   }
+  if (!running) {
+    [self setStatus:@"Starting VM…" isError:NO];
+  }
   [self sendRequest:@{
     @"action": running ? @"stop" : @"start",
     @"bundle_dir": self.selectedBundleDir,
@@ -1432,6 +1469,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSDictionary *entry = [self selectedVmEntry];
   if (!entry) return;
   if (!json_bool(entry, @"running", NO)) {
+    [self setStatus:@"Starting VM…" isError:NO];
     [self sendRequest:@{
       @"action": @"start",
       @"bundle_dir": self.selectedBundleDir,
@@ -1763,6 +1801,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     }
     if (self.pendingStartAfterSave && self.selectedBundleDir.length > 0) {
       self.pendingStartAfterSave = NO;
+      [self setStatus:@"Starting VM…" isError:NO];
       [self sendRequest:@{
         @"action": @"start",
         @"bundle_dir": self.selectedBundleDir,
