@@ -58,10 +58,11 @@ pub fn gpu_resource_new(id: UInt32, format: UInt32, width: Int, height: Int, ini
     if init_pixels.len() >= stride * height {
       full = init_pixels[0..(stride * height)].clone()
       full_h = height
-      for y in 0..height {
-        let off = y * stride
-        rows.push(full[off..(off + stride)])
-      }
+    } else if width * height <= 4096 * 2160 {
+      // Pre-allocate contiguous full_frame so partial 2D transfers (EDK2 VirtioGpuDxe / GRUB
+      // gfxterm / Wayland EXT_buffer_age) patch in place without per-row CoW Bytes copies.
+      full = gpu_zero_bytes(stride * height)
+      full_h = height
     } else {
       let zrow = gpu_zero_bytes(stride)
       for _ in 0..height {
@@ -106,6 +107,7 @@ fn rows_from_full_frame(full: Bytes, width: Int, height: Int) -> List[Bytes] {
 pub interface ScanoutSink {
   fn write_row(self, fb_w: Int, fb_h: Int, rx: Int, ry: Int, data: Bytes) uses ffi
   fn write_rows(self, fb_w: Int, fb_h: Int, ry: Int, data: Bytes) uses ffi
+  fn write_rect(self, fb_w: Int, fb_h: Int, rx: Int, ry: Int, rw: Int, rh: Int, data: Bytes) uses ffi
 }
 
 struct NullScanoutSink {}
@@ -122,6 +124,16 @@ fn (s: NullScanoutSink) write_rows(fb_w: Int, fb_h: Int, ry: Int, data: Bytes) u
   let _ = fb_w
   let _ = fb_h
   let _ = ry
+  let _ = data
+}
+
+fn (s: NullScanoutSink) write_rect(fb_w: Int, fb_h: Int, rx: Int, ry: Int, rw: Int, rh: Int, data: Bytes) uses ffi {
+  let _ = fb_w
+  let _ = fb_h
+  let _ = rx
+  let _ = ry
+  let _ = rw
+  let _ = rh
   let _ = data
 }
 
@@ -712,11 +724,18 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
                 }
                 let use_full = valid_rect && nr.full_frame_h >= ry + rh && nr.full_frame.len() >= nr.full_frame_h * stride
                 if use_full {
-                  // Preserve contiguous full_frame across partial 2D damage (GNOME Wayland EXT_buffer_age).
+                  // Preserve contiguous full_frame across partial 2D damage (EDK2 GOP Blt / Wayland EXT_buffer_age).
                   var b_idx = 0
                   var b_pos: UInt64 = 0
                   let n_back = nr.backing.len()
                   let have_fast = rect_gathered.len() == rh * row_bytes
+                  let wrote_rect = have_fast && live_scanout && ry < sh
+                  if wrote_rect {
+                    let vis_rh = if ry + rh <= sh { rh } else { sh - ry }
+                    if vis_rh > 0 {
+                      sink.write_rect(sw, sh, rx, ry, rw, vis_rh, rect_gathered)
+                    }
+                  }
                   for row in 0..rh {
                     let y = ry + row
                     let data = if have_fast {
@@ -731,7 +750,7 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
                       read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
                     }
                     if data.len() == row_bytes {
-                      if live_scanout && y < sh {
+                      if !wrote_rect && live_scanout && y < sh {
                         sink.write_row(sw, sh, rx, y, data)
                       }
                       nr.full_frame.put(y * stride + rx * 4, data)

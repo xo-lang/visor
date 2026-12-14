@@ -434,6 +434,39 @@ int64_t vui_fb_write_rows(int64_t fb_w, int64_t fb_h, int64_t ry,
   return 0;
 }
 
+int64_t vui_fb_write_rect(int64_t fb_w, int64_t fb_h, int64_t rx, int64_t ry,
+                          int64_t rw, int64_t rh, const unsigned char *rect, int64_t n) {
+  if (!g_window_open || !rect || n <= 0) return 0;
+  if (fb_w <= 0 || fb_h <= 0 || fb_w > 8192 || fb_h > 8192) return -1;
+  if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx >= fb_w || ry >= fb_h) return 0;
+  int64_t vis_w = (rx + rw <= fb_w) ? rw : (fb_w - rx);
+  int64_t vis_h = (ry + rh <= fb_h) ? rh : (fb_h - ry);
+  uint64_t src_row_bytes = (uint64_t)rw * 4ull;
+  uint64_t copy_row_bytes = (uint64_t)vis_w * 4ull;
+  uint64_t fb_stride = (uint64_t)fb_w * 4ull;
+  if ((uint64_t)vis_h * src_row_bytes > (uint64_t)n) {
+    vis_h = (int64_t)((uint64_t)n / src_row_bytes);
+    if (vis_h <= 0) return 0;
+  }
+  uint64_t last_end = ((uint64_t)(ry + vis_h - 1) * fb_stride) + ((uint64_t)rx * 4ull) + copy_row_bytes;
+  if (last_end > VUI_SHM_SLOT_BYTES) return -1;
+  pthread_mutex_lock(&g_shm_mu);
+  if (!g_shm || !vui_ensure_stage_locked()) {
+    pthread_mutex_unlock(&g_shm_mu);
+    return 0;
+  }
+  unsigned char *dst = g_fb_stage + ((uint64_t)ry * fb_stride) + ((uint64_t)rx * 4ull);
+  const unsigned char *src = rect;
+  for (int64_t r = 0; r < vis_h; r++) {
+    memcpy(dst, src, (size_t)copy_row_bytes);
+    dst += fb_stride;
+    src += src_row_bytes;
+  }
+  g_fb_stage_valid = 1;
+  pthread_mutex_unlock(&g_shm_mu);
+  return 0;
+}
+
 int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra) {
   if (!g_window_open || g_sock_fd < 0) return -1;
   if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;

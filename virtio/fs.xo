@@ -23,6 +23,7 @@ const FUSE_OPENDIR: UInt32 = 27
 const FUSE_READDIR: UInt32 = 28
 const FUSE_RELEASEDIR: UInt32 = 29
 const FUSE_FSYNCDIR: UInt32 = 30
+const FUSE_ACCESS: UInt32 = 34
 const FUSE_CREATE: UInt32 = 35
 const FUSE_DESTROY: UInt32 = 38
 const FUSE_BATCH_FORGET: UInt32 = 42
@@ -610,9 +611,9 @@ fn write_fuse_attr(var b: BytesBuilder, ino: UInt64, st: FsNodeStat, read_only: 
   let blocks64 = (size64 + 511) / 512
   let mtime64 = UInt64(if st.mtime_sec > 0 { st.mtime_sec } else { 0 })
   let perms = if st.is_dir {
-    if read_only { 0x16d } else { 0x1ed } // 0555 vs 0755
+    if read_only { 0x16d } else { 0x1ff } // 0555 vs 0777 (writable by any guest UID)
   } else {
-    if read_only { 0x124 } else { 0x1a4 } // 0444 vs 0644
+    if read_only { 0x124 } else { 0x1b6 } // 0444 vs 0666 (writable by any guest UID)
   }
   let mode = (if st.is_dir { S_IFDIR } else { S_IFREG }) | perms
   let nlink = if st.is_dir { 2 } else { 1 }
@@ -825,7 +826,22 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     }
   }
 
+  if opcode == FUSE_ACCESS {
+    if req.len() < 44 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let mask = fs_u32(req, 40)
+    if ro && (mask & 2) != 0 {
+      return Some(fuse_error_reply(unique, LINUX_EROFS))
+    }
+    return Some(fuse_error_reply(unique, 0))
+  }
+
   if opcode == FUSE_OPEN || opcode == FUSE_OPENDIR {
+    if opcode == FUSE_OPEN && ro && req.len() >= 44 {
+      let open_flags = fs_u32(req, 40)
+      if (open_flags & 3) != 0 {
+        return Some(fuse_error_reply(unique, LINUX_EROFS))
+      }
+    }
     let fh = v.next_fh
     v.next_fh = v.next_fh + 1
     v.handles[fh] = nodeid

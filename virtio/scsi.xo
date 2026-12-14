@@ -21,6 +21,8 @@ const CDB_READ_10: UInt8 = 0x28
 const CDB_WRITE_10: UInt8 = 0x2a
 const CDB_SYNC_CACHE_10: UInt8 = 0x35
 const CDB_READ_TOC: UInt8 = 0x43
+const CDB_GET_CONFIGURATION: UInt8 = 0x46
+const CDB_GET_EVENT_STATUS: UInt8 = 0x4a
 const CDB_MODE_SENSE_10: UInt8 = 0x5a
 const CDB_READ_16: UInt8 = 0x88
 const CDB_WRITE_16: UInt8 = 0x8a
@@ -28,12 +30,19 @@ const CDB_SERVICE_ACTION_IN_16: UInt8 = 0x9e
 const CDB_REPORT_LUNS: UInt8 = 0xa0
 const CDB_READ_12: UInt8 = 0xa8
 
+const SCSI_MEDIA_EVENT_NONE: UInt8 = 0x00
+const SCSI_MEDIA_EVENT_NEW: UInt8 = 0x02
+const SCSI_MEDIA_EVENT_REMOVED: UInt8 = 0x03
+
 pub struct ScsiTargetInfo {
   pub target_id: Int
   pub is_cdrom: Bool
   pub read_only: Bool
   pub block_size: Int
   pub size_bytes: UInt64
+  pub unit_attention: Bool = false
+  pub media_event: UInt8 = 0
+  pub next_media_event: UInt8 = 0
 }
 
 pub struct VirtioScsi {
@@ -41,6 +50,7 @@ pub struct VirtioScsi {
   pub transport: VirtioTransport
   pub config: Bytes
   pub targets: List[ScsiTargetInfo]
+  ejected_targets: List[Int] = []
 }
 
 fn scsi_zero(n: Int) -> Bytes {
@@ -77,6 +87,7 @@ pub fn virtio_scsi_new(pci_slot: Int) -> VirtioScsi {
     transport: transport_new(0, 3, 256),
     config: cfg,
     targets: [],
+    ejected_targets: [],
   }
 }
 
@@ -91,9 +102,49 @@ pub fn (var s: VirtioScsi) add_target(target_id: Int, is_cdrom: Bool, read_only:
   })
 }
 
-fn (s: VirtioScsi) find_target(target_id: Int) -> ScsiTargetInfo? {
+pub fn (s: VirtioScsi) has_target(target_id: Int) -> Bool {
   for t in s.targets {
-    if t.target_id == target_id { return Some(t) }
+    if t.target_id == target_id { return true }
+  }
+  false
+}
+
+pub fn (var s: VirtioScsi) set_target_media(target_id: Int, size_bytes: UInt64) -> Bool {
+  for i in 0..s.targets.len() {
+    if s.targets[i].target_id == target_id {
+      var t = s.targets[i]
+      let had_media = t.size_bytes > 0
+      t.size_bytes = size_bytes
+      if had_media && size_bytes > 0 {
+        // Two-step MMC-3 swap (Removed -> New Media) so Linux/udev drops stale ISO metadata.
+        t.media_event = SCSI_MEDIA_EVENT_REMOVED
+        t.next_media_event = SCSI_MEDIA_EVENT_NEW
+        t.unit_attention = true
+      } else if !had_media && size_bytes > 0 {
+        t.media_event = SCSI_MEDIA_EVENT_NEW
+        t.next_media_event = SCSI_MEDIA_EVENT_NONE
+        t.unit_attention = true
+      } else if had_media && size_bytes == 0 {
+        t.media_event = SCSI_MEDIA_EVENT_REMOVED
+        t.next_media_event = SCSI_MEDIA_EVENT_NONE
+        t.unit_attention = true
+      }
+      s.targets[i] = t
+      return true
+    }
+  }
+  false
+}
+
+pub fn (var s: VirtioScsi) drain_ejected_targets() -> List[Int] {
+  let out = s.ejected_targets
+  s.ejected_targets = []
+  out
+}
+
+fn (s: VirtioScsi) find_target_idx(target_id: Int) -> Int? {
+  for i in 0..s.targets.len() {
+    if s.targets[i].target_id == target_id { return Some(i) }
   }
   None
 }
@@ -264,21 +315,20 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
         var resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_GOOD, 0, 0)
         var data_in = "".bytes()
 
-        match s.find_target(target_id) {
+        match s.find_target_idx(target_id) {
           None => {
             resp_hdr = build_scsi_resp(SCSI_S_BAD_TARGET, SAM_STAT_GOOD, 0, 0)
           }
-          Some(tgt) => {
+          Some(tidx) => {
             if lun_val != 0 {
               resp_hdr = build_scsi_resp(SCSI_S_BAD_TARGET, SAM_STAT_GOOD, 0, 0)
             } else {
+              var tgt = s.targets[tidx]
               let op = cdb[0]
               let bsz = UInt64(tgt.block_size)
               let num_blocks = if bsz > 0 { tgt.size_bytes / bsz } else { UInt64(0) }
 
-              if op == CDB_TEST_UNIT_READY || op == CDB_START_STOP_UNIT || op == CDB_PREVENT_ALLOW {
-                // Ready
-              } else if op == CDB_INQUIRY {
+              if op == CDB_INQUIRY {
                 let alloc_len = Int(scsi_be16(cdb, 3))
                 let inq = build_inquiry(tgt, cdb)
                 data_in = if alloc_len > 0 && alloc_len < inq.len() { inq[0..alloc_len] } else { inq }
@@ -288,6 +338,87 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
                 b.write_be(0, 4)
                 b.write_be(0, 8) // LUN 0
                 data_in = b.freeze()
+              } else if op == CDB_REQUEST_SENSE {
+                var b = scsi_zero(18)
+                b.put_le(0, 0x70, 1)
+                data_in = b
+              } else if op == CDB_PREVENT_ALLOW {
+                // Allow
+              } else if op == CDB_START_STOP_UNIT {
+                // START STOP UNIT: LoEj=1, Start=0 (cdb[4] & 0x03 == 0x02) is guest-initiated tray eject.
+                if tgt.is_cdrom && (cdb[4] & 0x03) == 0x02 {
+                  tgt.size_bytes = 0
+                  tgt.media_event = SCSI_MEDIA_EVENT_REMOVED
+                  tgt.next_media_event = SCSI_MEDIA_EVENT_NONE
+                  tgt.unit_attention = false
+                  s.ejected_targets.push(target_id)
+                }
+              } else if op == CDB_GET_EVENT_STATUS && tgt.is_cdrom {
+                let req_classes = cdb[4]
+                let alloc_len = Int(scsi_be16(cdb, 7))
+                if (req_classes & 0x10) != 0 {
+                  let ev = tgt.media_event
+                  let mstat: UInt8 = if ev == SCSI_MEDIA_EVENT_REMOVED { 0x00 } else if tgt.size_bytes > 0 { 0x02 } else { 0x00 }
+                  if alloc_len >= 8 {
+                    tgt.media_event = tgt.next_media_event
+                    tgt.next_media_event = SCSI_MEDIA_EVENT_NONE
+                  }
+                  var b = BytesBuilder.with_capacity(8)
+                  b.write_byte(0)
+                  b.write_byte(6)
+                  b.write_byte(0x04)  // Class 4: Media
+                  b.write_byte(0x10)  // Supported classes: Media (bit 4)
+                  b.write_byte(ev)    // Event: 0=No Change, 2=New Media, 3=Media Removal
+                  b.write_byte(mstat) // Media Status: bit 1 = Media Present
+                  b.write_byte(0)
+                  b.write_byte(0)
+                  let raw = b.freeze()
+                  data_in = if alloc_len > 0 && alloc_len < raw.len() { raw[0..alloc_len] } else { raw }
+                } else {
+                  var b = BytesBuilder.with_capacity(4)
+                  b.write_byte(0)
+                  b.write_byte(2)
+                  b.write_byte(0x80) // NEA=1
+                  b.write_byte(0x10) // Supported: Media
+                  let raw = b.freeze()
+                  data_in = if alloc_len > 0 && alloc_len < raw.len() { raw[0..alloc_len] } else { raw }
+                }
+              } else if op == CDB_GET_CONFIGURATION && tgt.is_cdrom {
+                let alloc_len = Int(scsi_be16(cdb, 7))
+                let prof = if tgt.size_bytes > 0 { 0x0008 } else { 0x0000 } // CD-ROM vs No Profile
+                var b = BytesBuilder.with_capacity(8)
+                b.write_be(4, 4)    // Data length
+                b.write_be(0, 2)    // Reserved
+                b.write_be(prof, 2) // Current profile
+                let raw = b.freeze()
+                data_in = if alloc_len > 0 && alloc_len < raw.len() { raw[0..alloc_len] } else { raw }
+              } else if op == CDB_MODE_SENSE_6 {
+                let med_type: UInt8 = if tgt.is_cdrom && tgt.size_bytes == 0 { 0x70 } else { 0x00 }
+                var b = BytesBuilder.with_capacity(4)
+                b.write_byte(3) // mode data length
+                b.write_byte(med_type)
+                b.write_byte(if tgt.read_only { 0x80 } else { 0x00 })
+                b.write_byte(0)
+                data_in = b.freeze()
+              } else if op == CDB_MODE_SENSE_10 {
+                let med_type: UInt8 = if tgt.is_cdrom && tgt.size_bytes == 0 { 0x70 } else { 0x00 }
+                var b = BytesBuilder.with_capacity(8)
+                b.write_be(6, 2)
+                b.write_byte(med_type)
+                b.write_byte(if tgt.read_only { 0x80 } else { 0x00 })
+                b.write_be(0, 4)
+                data_in = b.freeze()
+              } else if tgt.is_cdrom && tgt.unit_attention {
+                tgt.unit_attention = false
+                if tgt.size_bytes == 0 {
+                  resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x02, 0x3a) // NOT READY / MEDIUM NOT PRESENT
+                } else {
+                  resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x06, 0x28) // UNIT ATTENTION / MEDIUM MAY HAVE CHANGED
+                }
+              } else if tgt.is_cdrom && tgt.size_bytes == 0 {
+                resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x02, 0x3a) // NOT READY / MEDIUM NOT PRESENT
+              } else if op == CDB_TEST_UNIT_READY {
+                // Ready
               } else if op == CDB_READ_CAPACITY_10 {
                 let last_lba: UInt64 = if num_blocks > 0 { num_blocks - 1 } else { UInt64(0) }
                 let lba32: UInt32 = if last_lba > 0xffffffff { 0xffffffff } else { UInt32(last_lba) }
@@ -336,20 +467,6 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
                 }
               } else if op == CDB_SYNC_CACHE_10 {
                 let _ = backends.flush_target(target_id)
-              } else if op == CDB_MODE_SENSE_6 {
-                var b = BytesBuilder.with_capacity(4)
-                b.write_byte(3) // mode data length
-                b.write_byte(0)
-                b.write_byte(if tgt.read_only { 0x80 } else { 0x00 })
-                b.write_byte(0)
-                data_in = b.freeze()
-              } else if op == CDB_MODE_SENSE_10 {
-                var b = BytesBuilder.with_capacity(8)
-                b.write_be(6, 2)
-                b.write_byte(0)
-                b.write_byte(if tgt.read_only { 0x80 } else { 0x00 })
-                b.write_be(0, 4)
-                data_in = b.freeze()
               } else if op == CDB_READ_TOC && tgt.is_cdrom {
                 // Minimal 20-byte TOC: 1 data track starting at LBA 0 + lead-out
                 var b = BytesBuilder.with_capacity(20)
@@ -369,13 +486,10 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
                 b.write_byte(0)
                 b.write_be(Int(num_blocks & 0xffffffff), 4)
                 data_in = b.freeze()
-              } else if op == CDB_REQUEST_SENSE {
-                var b = scsi_zero(18)
-                b.put_le(0, 0x70, 1)
-                data_in = b
               } else {
                 resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x05, 0x20) // ILLEGAL REQUEST
               }
+              s.targets[tidx] = tgt
             }
           }
         }
