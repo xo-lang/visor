@@ -1484,6 +1484,11 @@ static void worker_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, in
 }
 
 static void worker_exec(virgl_req *req) {
+  static int trace_gpu = -1;
+  if (trace_gpu < 0) {
+    const char *e = getenv("VISOR_TRACE_GPU");
+    trace_gpu = (e && e[0] != '\0' && strcmp(e, "0") != 0) ? 1 : 0;
+  }
   req->rc = 0;
   req->u64_out = 0;
   req->out_ptr = NULL;
@@ -1823,6 +1828,18 @@ static void worker_exec(virgl_req *req) {
       break;
     default:
       break;
+  }
+  if (trace_gpu && req->op != VOP_POLL && req->op != VOP_CTX_POLL && req->op != VOP_PRESENT_IOSURFACE &&
+      req->op != VOP_CREATE_FENCE && req->op != VOP_CTX_CREATE_FENCE &&
+      !(req->op == VOP_SCANOUT_HAS_NONZERO && req->rc == 0) &&
+      !(req->op == VOP_BLOB_SCANOUT_HAS_NONZERO && req->rc == 0)) {
+    static int trace_count = 0;
+    if (trace_count < 300) {
+      trace_count++;
+      fprintf(stderr, "virgl_trace: op=%d u0=%u u1=%u u2=%u u3=%u u4=%u u5=%u u6=%u u8=%u u9=%u off=0x%llx len=%lld rc=%lld\n",
+              (int)req->op, req->u0, req->u1, req->u2, req->u3, req->u4, req->u5, req->u6, req->u8, req->u9,
+              (unsigned long long)req->off, (long long)req->in_len, (long long)req->rc);
+    }
   }
 }
 

@@ -171,105 +171,69 @@ if [ ! -d "$VIRGL_DIR/.git" ]; then
   git -C "$VIRGL_DIR" checkout "$VIRGL_COMMIT"
 fi
 
+# Reset any previously patched files so rerunning this script is always clean and idempotent.
+git -C "$VIRGL_DIR" checkout -- src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c
+
 # Patch virglrenderer so:
-#  (a) ANGLE Metal's GL_ANGLE_texture_multisample enables MSAA textures (OpenGL ES 3.0 / WebRender)
-#  (b) Venus vkr_library.c prefers bundled @loader_path/libMoltenVK.dylib on macOS
-python3 - "$VIRGL_DIR/src/vrend/vrend_renderer.c" "$VIRGL_DIR/src/vrend/vrend_formats.c" "$VIRGL_DIR/src/venus/vkr_library.c" <<'PY'
+#  (a) ANGLE Metal GLES 3.0 does not hit desktop-GL-only assumptions from utmapp/virglrenderer commit 83e9c58:
+#      - keep texture_multisample gated on ES 3.1 (ES 3.0 lacks sampler2DMS / #version 310 es; Mesa uses
+#        fake_sw_msaa via max_samples=1 to expose OpenGL 3.0 / ES 3.0 cleanly)
+#      - only rewrite GL_EXT_shader_texture_lod -> GL_ARB_shader_texture_lod on desktop GL, never GLES
+#      - keep host_feature_check_version=23 on ANGLE (downgrading to 4 caused Mesa to assume 64 KiB UBOs
+#        on ANGLE's 16 KiB limit, ignore supported_multisample_formats, and black out KDE Plasma 6 / Qt6)
+#      - report ANGLE's honest GL_MAX_VERTEX_UNIFORM_BLOCKS (12, not 14)
+#  (b) Venus vkr_library.c prefers bundled @rpath/libMoltenVK.dylib on macOS
+python3 - "$VIRGL_DIR/src/vrend/vrend_renderer.c" "$VIRGL_DIR/src/venus/vkr_library.c" <<'PY'
 import sys
 
-# Patch vrend_renderer.c
+# Patch vrend_renderer.c for ANGLE Metal GLES 3.0 compatibility
 r_path = sys.argv[1]
 with open(r_path, "r") as f:
     r = f.read()
 
-helper_r = '''#include <dlfcn.h>
-static void visor_glTexStorage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations)
-{
-   if (!epoxy_is_desktop_gl() && epoxy_gl_version() < 31 && epoxy_has_gl_extension("GL_ANGLE_texture_multisample")) {
-      static PFNGLTEXSTORAGE2DMULTISAMPLEPROC pfn = NULL;
-      if (!pfn) pfn = (PFNGLTEXSTORAGE2DMULTISAMPLEPROC)dlsym(RTLD_DEFAULT, "glTexStorage2DMultisampleANGLE");
-      if (pfn) { pfn(target, samples, internalformat, width, height, fixedsamplelocations); return; }
-   }
-   glTexStorage2DMultisample(target, samples, internalformat, width, height, fixedsamplelocations);
-}
-'''
-
-if "GL_ANGLE_texture_multisample" not in r:
-    r = r.replace(
-        'FEAT(storage_multisample, 43, 31,  "GL_ARB_texture_storage_multisample" ),',
-        'FEAT(storage_multisample, 43, 31,  "GL_ARB_texture_storage_multisample", "GL_ANGLE_texture_multisample" ),',
-        1,
-    )
-    r = r.replace(
+replacements = [
+    (
+        'FEAT(texture_multisample, 32, 30,  "GL_ARB_texture_multisample" ),',
         'FEAT(texture_multisample, 32, 31,  "GL_ARB_texture_multisample" ),',
-        'FEAT(texture_multisample, 32, 31,  "GL_ARB_texture_multisample", "GL_ANGLE_texture_multisample" ),',
-        1,
-    )
-    r = r.replace(
-        'static inline bool vrend_format_can_readback(',
-        helper_r + '\nstatic inline bool vrend_format_can_readback(',
-        1,
-    )
-    r = r.replace(
-        'glTexStorage2DMultisample(gr->target, pr->nr_samples,',
-        'visor_glTexStorage2DMultisample(gr->target, pr->nr_samples,',
-        1,
-    )
-    with open(r_path, "w") as f:
-        f.write(r)
-    print("patched virglrenderer vrend_renderer.c for GL_ANGLE_texture_multisample")
-else:
-    print("virglrenderer vrend_renderer.c already patched")
+        "texture_multisample ES 3.1 gate",
+    ),
+    (
+        'const char *ext_check = strstr(src, "GL_EXT_shader_texture_lod");',
+        'const char *ext_check = vrend_state.use_gles ? NULL : strstr(src, "GL_EXT_shader_texture_lod");',
+        "GL_EXT_shader_texture_lod GLES guard",
+    ),
+    (
+        '   if (gles_ver > 0 && angle_in_renderer)\n      caps->v2.host_feature_check_version = 4;',
+        '   (void)angle_in_renderer;',
+        "host_feature_check_version=23 on ANGLE",
+    ),
+    (
+        '''      if (is_angle_local && max <= 12) {
+         caps->v1.max_uniform_blocks = 14;  // ANGLE Metal internal limit
+         virgl_debug("[VREND CAPS] ANGLE backend with UBO limit %d (ES spec minimum), "
+                     "overriding to 14 for Mesa compatibility\\n", max);
+      } else {
+         caps->v1.max_uniform_blocks = max + 1;''',
+        '''      if (is_angle_local) {
+         caps->v1.max_uniform_blocks = max;
+      } else {
+         caps->v1.max_uniform_blocks = max + 1;''',
+        "honest ANGLE max_uniform_blocks",
+    ),
+]
 
-# Patch vrend_formats.c
-f_path = sys.argv[2]
-with open(f_path, "r") as f:
-    fc = f.read()
+for old, new, label in replacements:
+    if old not in r:
+        sys.stderr.write(f"error: expected pattern not found in vrend_renderer.c ({label})\n")
+        sys.exit(1)
+    r = r.replace(old, new, 1)
 
-helper_f = '''#include <dlfcn.h>
-static void visor_fmt_glTexStorage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations)
-{
-   if (!epoxy_is_desktop_gl() && epoxy_gl_version() < 31 && epoxy_has_gl_extension("GL_ANGLE_texture_multisample")) {
-      static PFNGLTEXSTORAGE2DMULTISAMPLEPROC pfn = NULL;
-      if (!pfn) pfn = (PFNGLTEXSTORAGE2DMULTISAMPLEPROC)dlsym(RTLD_DEFAULT, "glTexStorage2DMultisampleANGLE");
-      if (pfn) { pfn(target, samples, internalformat, width, height, fixedsamplelocations); return; }
-   }
-   glTexStorage2DMultisample(target, samples, internalformat, width, height, fixedsamplelocations);
-}
-
-static void visor_fmt_glGetMultisamplefv(GLenum pname, GLuint index, GLfloat *val)
-{
-   if (!epoxy_is_desktop_gl() && epoxy_gl_version() < 31 && epoxy_has_gl_extension("GL_ANGLE_texture_multisample")) {
-      static PFNGLGETMULTISAMPLEFVPROC pfn = NULL;
-      if (!pfn) pfn = (PFNGLGETMULTISAMPLEFVPROC)dlsym(RTLD_DEFAULT, "glGetMultisamplefvANGLE");
-      if (pfn) { pfn(pname, index, val); return; }
-   }
-   glGetMultisamplefv(pname, index, val);
-}
-'''
-
-if "GL_ANGLE_texture_multisample" not in fc:
-    fc = fc.replace(
-        'void vrend_check_texture_multisample(',
-        helper_f + '\nvoid vrend_check_texture_multisample(',
-        1,
-    )
-    fc = fc.replace(
-        'glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE,',
-        'visor_fmt_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE,',
-    )
-    fc = fc.replace(
-        'glGetMultisamplefv(GL_SAMPLE_POSITION,',
-        'visor_fmt_glGetMultisamplefv(GL_SAMPLE_POSITION,',
-    )
-    with open(f_path, "w") as f:
-        f.write(fc)
-    print("patched virglrenderer vrend_formats.c for GL_ANGLE_texture_multisample")
-else:
-    print("virglrenderer vrend_formats.c already patched")
+with open(r_path, "w") as f:
+    f.write(r)
+print("patched virglrenderer vrend_renderer.c for ANGLE Metal GLES 3.0")
 
 # Patch vkr_library.c so macOS loads bundled @rpath/libMoltenVK.dylib directly
-v_path = sys.argv[3]
+v_path = sys.argv[2]
 with open(v_path, "r") as f:
     vc = f.read()
 

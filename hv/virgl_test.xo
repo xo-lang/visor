@@ -1,6 +1,10 @@
 // Live smoke test for the runtime-loaded VirGL + ANGLE Metal renderer in libvisorhv.dylib.
 // Skips gracefully if work/virgl/lib/ dylibs have not been built yet.
 
+fn read_u32_le(b: Bytes, off: Int) -> UInt32 {
+  UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+}
+
 test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   if !virgl_available() {
     return
@@ -15,6 +19,23 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   expect(ver2 >= 2 && sz2 > 0)
   let caps2 = virgl_get_capset(2, ver2, sz2)
   expect(caps2.len() == Int(sz2))
+
+  // Regression guard for ANGLE Metal ES 3.0 caps (prevents KDE Plasma 6 / Qt6 black screen):
+  //   bset.texture_multisample (0x4000 @ 260) == 0 (ES 3.0 lacks sampler2DMS / #version 310 es)
+  //   glsl_level (@ 264) >= 130 (OpenGL ES 3.0)
+  //   max_samples (@ 284) == 1 (triggers Mesa fake_sw_msaa cleanly)
+  //   max_uniform_blocks (@ 296) <= 12 (honest ANGLE Metal UBO limit)
+  //   host_feature_check_version (@ 556) >= 23 (never downgraded to 4 on ANGLE)
+  let bset = read_u32_le(caps2, 260)
+  let glsl_level = read_u32_le(caps2, 264)
+  let max_samples = read_u32_le(caps2, 284)
+  let max_ubos = read_u32_le(caps2, 296)
+  let hfcv = read_u32_le(caps2, 556)
+  expect((bset & 0x4000) == 0)
+  expect(glsl_level >= 130)
+  expect(max_samples == 1)
+  expect(max_ubos > 0 && max_ubos <= 12)
+  expect(hfcv >= 23)
 
   // Verify Venus (Vulkan on MoltenVK) capset 4 and Venus context creation when MoltenVK is present.
   expect(virgl_venus_available())
