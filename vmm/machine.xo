@@ -2577,9 +2577,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           }
           match blob_opt {
             Some((rid, sx, sy, sw, sh, stride, off, is_bgra)) => {
-              let pix = deps.virgl.read_blob_scanout(rid, sx, sy, sw, sh, stride, off)
-              if pix.len() == sw * sh * 4 {
-                ui.present(pix, sw, sh, is_bgra).ignore_err("present blob")
+              // GL-textured 3D blobs (VirGL BLOB_MEM_HOST3D / HOST3D_GUEST) present zero-copy via IOSurface;
+              // pure SHM/guest blobs (Venus swapchain, fbcon dumb buffers) return sid == 0 and read linearly.
+              let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
+              if sid != 0 {
+                ui.present_iosurface(sid, sw, sh).ignore_err("present blob iosurface")
+              } else {
+                let pix = deps.virgl.read_blob_scanout(rid, sx, sy, sw, sh, stride, off)
+                if pix.len() == sw * sh * 4 {
+                  ui.present(pix, sw, sh, is_bgra).ignore_err("present blob")
+                }
               }
             }
             None => {

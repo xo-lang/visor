@@ -896,10 +896,11 @@ static bool iosurf_slot_ensure(iosurf_slot *s, int64_t w, int64_t h) {
   CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
       kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
   if (!dict) return false;
+  int32_t bpr = (int32_t)(((w * 4) + 15) & ~15);
   dict_set_i32(dict, kIOSurfaceWidth, (int32_t)w);
   dict_set_i32(dict, kIOSurfaceHeight, (int32_t)h);
   dict_set_i32(dict, kIOSurfaceBytesPerElement, 4);
-  dict_set_i32(dict, kIOSurfaceBytesPerRow, (int32_t)(w * 4));
+  dict_set_i32(dict, kIOSurfaceBytesPerRow, bpr);
   dict_set_i32(dict, kIOSurfacePixelFormat, (int32_t)'BGRA');
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -1017,19 +1018,24 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
 
   g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_v.scanout_fbo);
   g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
-  g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
-  g_v.glBlitFramebuffer((GLint)sx, src_y0, (GLint)(sx + sw), src_y1,
-                        0, dst_y0, (GLint)sw, dst_y1,
-                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  GLenum read_st = g_v.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+  uint32_t out_id = 0;
+  if (read_st == GL_FRAMEBUFFER_COMPLETE) {
+    g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
+    g_v.glBlitFramebuffer((GLint)sx, src_y0, (GLint)(sx + sw), src_y1,
+                          0, dst_y0, (GLint)sw, dst_y1,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    g_v.glFinish();
+    out_id = (uint32_t)slot->id;
+  }
   g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
   g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-  g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-  g_v.glFinish();
 
   if (prev && prev != g_v.root_ctx) {
     g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
   }
-  return (uint32_t)slot->id;
+  return out_id;
 }
 
 static void worker_read_tex_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
@@ -1156,7 +1162,31 @@ static void worker_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, in
   if (!g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return;
   if (stride <= 0) stride = sw * 4;
 
-  // 1. Already host-mapped SHM/Vulkan blob (fast path for RESOURCE_MAP_BLOB resources).
+  // 1. GL-textured blob (e.g. VirGL BLOB_MEM_HOST3D / BLOB_MEM_HOST3D_GUEST):
+  //    MUST check before guest RAM iovecs because GPU-rendered textures leave guest RAM untouched (zeros).
+  struct virgl_renderer_resource_info info;
+  memset(&info, 0, sizeof(info));
+  if (g_v.vr_res_get_info((int)res_id, &info) == 0 && info.tex_id != 0) {
+    worker_read_tex_rgba(res_id, sx, sy, sw, sh, false, req);
+    if (req->out_ptr && req->out_len >= sw * sh * 4) {
+      // worker_read_tex_rgba returns RGBA8; swap R/B in place when the blob's native format is BGRA/BGRX
+      // so callers interpreting the buffer using SET_SCANOUT_BLOB's format see true colors.
+      bool native_bgra = (info.virgl_format == 1 || info.virgl_format == 2 ||
+                          info.drm_fourcc == 0x34325241 || info.drm_fourcc == 0x34325258);
+      if (native_bgra) {
+        unsigned char *p = (unsigned char *)req->out_ptr;
+        int64_t nbytes = sw * sh * 4;
+        for (int64_t i = 0; i < nbytes; i += 4) {
+          unsigned char r = p[i];
+          p[i] = p[i + 2];
+          p[i + 2] = r;
+        }
+      }
+      return;
+    }
+  }
+
+  // 2. Already host-mapped SHM/Vulkan blob (fast path for RESOURCE_MAP_BLOB resources).
   blob_map_entry *bm = blob_track_find(res_id);
   if (bm && bm->host_ptr && bm->size > 0) {
     if (copy_linear_rect((const unsigned char *)bm->host_ptr, (size_t)bm->size,
@@ -1165,7 +1195,28 @@ static void worker_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, in
     }
   }
 
-  // 2. Guest-backed blob (BLOB_MEM_GUEST iovecs).
+  // 3. Exportable SHM blob (Venus VK_EXT_external_memory_host swapchain image not guest-mapped).
+  if (g_v.vr_res_export_blob) {
+    uint32_t fd_type = 0;
+    int fd = -1;
+    if (g_v.vr_res_export_blob(res_id, &fd_type, &fd) == 0 && fd >= 0) {
+      if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+          void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+          if (m && m != MAP_FAILED) {
+            (void)copy_linear_rect((const unsigned char *)m, (size_t)st.st_size,
+                                   sx, sy, sw, sh, stride, offset, req);
+            munmap(m, (size_t)st.st_size);
+          }
+        }
+      }
+      close(fd);
+      if (req->out_len > 0) return;
+    }
+  }
+
+  // 4. Guest-backed dumb blob (BLOB_MEM_GUEST iovecs, e.g. fbcon / Plymouth / KMS dumb buffers).
   iov_entry *ie = iov_track_find(res_id);
   if (ie && ie->iov && ie->count > 0) {
     size_t row_bytes = (size_t)sw * 4;
@@ -1200,30 +1251,6 @@ static void worker_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, in
       }
     }
   }
-
-  // 3. Exportable SHM blob (Venus VK_EXT_external_memory_host swapchain image not guest-mapped).
-  if (g_v.vr_res_export_blob) {
-    uint32_t fd_type = 0;
-    int fd = -1;
-    if (g_v.vr_res_export_blob(res_id, &fd_type, &fd) == 0 && fd >= 0) {
-      if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0) {
-          void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-          if (m && m != MAP_FAILED) {
-            (void)copy_linear_rect((const unsigned char *)m, (size_t)st.st_size,
-                                   sx, sy, sw, sh, stride, offset, req);
-            munmap(m, (size_t)st.st_size);
-          }
-        }
-      }
-      close(fd);
-      if (req->out_len > 0) return;
-    }
-  }
-
-  // 4. Fallback to GL texture readback if blob wraps a GL texture.
-  worker_read_tex_rgba(res_id, sx, sy, sw, sh, false, req);
 }
 
 static void worker_exec(virgl_req *req) {
@@ -1269,14 +1296,16 @@ static void worker_exec(virgl_req *req) {
       if (!g_virgl_ready) { req->rc = -1; break; }
       req->rc = g_v.vr_ctx_create(req->u0, (uint32_t)req->in_len, (const char *)req->in_ptr);
       break;
-    case VOP_CTX_CREATE_FLAGS:
+    case VOP_CTX_CREATE_FLAGS: {
       if (!g_virgl_ready) { req->rc = -1; break; }
-      if (g_v.vr_ctx_create_flags) {
-        req->rc = g_v.vr_ctx_create_flags(req->u0, req->u1, (uint32_t)req->in_len, (const char *)req->in_ptr);
+      uint32_t capset_id = req->u1 & 0xffu;
+      if (capset_id != 0 && g_v.vr_ctx_create_flags) {
+        req->rc = g_v.vr_ctx_create_flags(req->u0, capset_id, (uint32_t)req->in_len, (const char *)req->in_ptr);
       } else {
         req->rc = g_v.vr_ctx_create(req->u0, (uint32_t)req->in_len, (const char *)req->in_ptr);
       }
       break;
+    }
     case VOP_CTX_DESTROY:
       if (g_virgl_ready) g_v.vr_ctx_destroy(req->u0);
       break;

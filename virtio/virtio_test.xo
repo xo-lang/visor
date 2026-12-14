@@ -1945,10 +1945,46 @@ test "virtio-gpu Venus capset, context_init, blobs, SHM map/unmap, scanout_blob,
   let (_, resp7) = gpu_send_ctrl(gpu, mem, mock, seq, r7.freeze(), 24); seq = seq + 1
   expect(read_u32_le(resp7, 0) == 0x1100)
 
+  // 8. Regression: CTX_CREATE with context_init=0 under negotiated CONTEXT_INIT routes to
+  //    default VirGL ctx_create (Mesa/KWin VirGL), and upper num_rings bits are masked to 0xff.
+  var r8 = BytesBuilder.new()
+  r8.write_le(0x0200, 4); r8.write_le(0, 4); r8.write_le(0, 8); r8.write_le(10, 4); r8.write_le(0, 4)
+  r8.write_le(4, 4); r8.write_le(0, 4) // nlen=4, context_init=0
+  r8.write("kwin".bytes())
+  for _ in 0..60 { r8.write_byte(0) }
+  let (_, resp8) = gpu_send_ctrl(gpu, mem, mock, seq, r8.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp8, 0) == 0x1100)
+
+  var r9 = BytesBuilder.new()
+  r9.write_le(0x0200, 4); r9.write_le(0, 4); r9.write_le(0, 8); r9.write_le(11, 4); r9.write_le(0, 4)
+  r9.write_le(4, 4); r9.write_le(0x0204, 4) // nlen=4, context_init=(2<<8)|CAPSET_VENUS
+  r9.write("ring".bytes())
+  for _ in 0..60 { r9.write_byte(0) }
+  let (_, resp9) = gpu_send_ctrl(gpu, mem, mock, seq, r9.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp9, 0) == 0x1100)
+
+  // 9. Regression: TRANSFER_TO_HOST_2D on BLOB_MEM_GUEST succeeds cleanly without failing VirGL transfer.
+  var r10 = BytesBuilder.new()
+  r10.write_le(0x010b, 4); r10.write_le(0, 4); r10.write_le(0, 8); r10.write_le(0, 4); r10.write_le(0, 4)
+  r10.write_le(21, 4); r10.write_le(1, 4); r10.write_le(0, 4); r10.write_le(0, 4)
+  r10.write_le(0, 8); r10.write_le(4096, 8)
+  let (_, resp10) = gpu_send_ctrl(gpu, mem, mock, seq, r10.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp10, 0) == 0x1100)
+
+  var r11 = BytesBuilder.new()
+  r11.write_le(0x0105, 4); r11.write_le(0, 4); r11.write_le(0, 8); r11.write_le(0, 8)
+  r11.write_le(0, 4); r11.write_le(0, 4); r11.write_le(4, 4); r11.write_le(4, 4)
+  r11.write_le(0, 8); r11.write_le(21, 4); r11.write_le(0, 4)
+  let (_, resp11) = gpu_send_ctrl(gpu, mem, mock, seq, r11.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp11, 0) == 0x1100)
+
   let evs = mock.events.with(fn(xs) { xs })
   expect(evs[0] == "ctx_create_flags:9:4:venus")
   expect(evs[1] == "blob:20:ctx=9:mem=2:id=77:sz=65536")
   expect(evs[2] == "map_blob:20:51539673088") // 0x0c00010000
   expect(evs[3] == "ctx_fence:9:2:99")
   expect(evs[4] == "unmap_blob:20")
+  expect(evs[5] == "ctx_create:10:kwin")
+  expect(evs[6] == "ctx_create_flags:11:4:ring")
+  expect(evs[7] == "blob:21:ctx=0:mem=1:id=0:sz=4096")
 }
