@@ -2612,10 +2612,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           if stopped.get() { break }
           let now_ms = os.clock.now().unix_millis()
           let dt = now_ms - last_present_ms
-          // Only skip pacing for actual 3D/blob zero-copy IOSurface scanouts; keep 8 ms coalescing
-          // for 2D scanouts (including EDK2/GRUB per-glyph flushes) so vui_present_shm never
-          // contends with the vCPU copying 4 MB per character.
-          let min_frame_ms = if last_was_3d_scanout { 0 } else { 8 }
+          // Pace 3D/blob IOSurface presents at 4 ms (250 Hz): zero latency on 60/120 Hz guest
+          // frames (dt >= 8 ms) while preventing unsynced benchmarks (glxgears/vkcube) from
+          // flooding virgl_worker_main with back-to-back IOSurface blits. Keep 8 ms coalescing
+          // for 2D scanouts (including EDK2/GRUB per-glyph flushes).
+          let min_frame_ms = if last_was_3d_scanout { 4 } else { 8 }
           if last_present_ms > 0 && dt >= 0 && dt < min_frame_ms {
             let wait_ms = min_frame_ms - dt
             if wait_ms >= 6 {
