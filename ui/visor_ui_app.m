@@ -536,6 +536,9 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
 static uint16_t g_cmd_pending_kc = 0;      // 55 (Left Cmd) or 54 (Right Cmd) deferred while held
 static BOOL g_cmd_sent_to_guest = NO;      // YES once flushed to guest for a non-menu key/click
 static BOOL g_cmd_consumed_by_menu = NO;   // YES once a Visor Cmd shortcut (e.g. Cmd+V) fired
+static BOOL g_lshift_down = NO, g_rshift_down = NO;
+static BOOL g_lctrl_down = NO, g_rctrl_down = NO;
+static BOOL g_lopt_down = NO, g_ropt_down = NO;
 
 static void flush_pending_cmd_down(void) {
   if (g_cmd_pending_kc != 0 && !g_cmd_sent_to_guest && !g_cmd_consumed_by_menu) {
@@ -553,6 +556,34 @@ static void cancel_pending_cmd(void) {
   g_cmd_pending_kc = 0;
   g_cmd_sent_to_guest = NO;
   g_cmd_consumed_by_menu = NO;
+}
+
+static void release_all_modifiers(void) {
+  cancel_pending_cmd();
+  if (g_lshift_down) { vui_event e = {1, 56, 0, 0, 0}; send_ev(e); g_lshift_down = NO; }
+  if (g_rshift_down) { vui_event e = {1, 60, 0, 0, 0}; send_ev(e); g_rshift_down = NO; }
+  if (g_lctrl_down)  { vui_event e = {1, 59, 0, 0, 0}; send_ev(e); g_lctrl_down = NO; }
+  if (g_rctrl_down)  { vui_event e = {1, 62, 0, 0, 0}; send_ev(e); g_rctrl_down = NO; }
+  if (g_lopt_down)   { vui_event e = {1, 58, 0, 0, 0}; send_ev(e); g_lopt_down = NO; }
+  if (g_ropt_down)   { vui_event e = {1, 61, 0, 0, 0}; send_ev(e); g_ropt_down = NO; }
+}
+
+static void reconcile_modifiers(NSEventModifierFlags flags) {
+  if ((flags & NSEventModifierFlagShift) == 0) {
+    if (g_lshift_down) { vui_event e = {1, 56, 0, 0, 0}; send_ev(e); g_lshift_down = NO; }
+    if (g_rshift_down) { vui_event e = {1, 60, 0, 0, 0}; send_ev(e); g_rshift_down = NO; }
+  }
+  if ((flags & NSEventModifierFlagControl) == 0) {
+    if (g_lctrl_down) { vui_event e = {1, 59, 0, 0, 0}; send_ev(e); g_lctrl_down = NO; }
+    if (g_rctrl_down) { vui_event e = {1, 62, 0, 0, 0}; send_ev(e); g_rctrl_down = NO; }
+  }
+  if ((flags & NSEventModifierFlagOption) == 0) {
+    if (g_lopt_down) { vui_event e = {1, 58, 0, 0, 0}; send_ev(e); g_lopt_down = NO; }
+    if (g_ropt_down) { vui_event e = {1, 61, 0, 0, 0}; send_ev(e); g_ropt_down = NO; }
+  }
+  if ((flags & NSEventModifierFlagCommand) == 0 && g_cmd_pending_kc != 0) {
+    cancel_pending_cmd();
+  }
 }
 
 @interface VisorApplication : NSApplication
@@ -580,6 +611,7 @@ static void cancel_pending_cmd(void) {
       return;
     }
     if (t == NSEventTypeKeyDown) {
+      reconcile_modifiers(ev.modifierFlags);
       flush_pending_cmd_down();
     }
     vui_event e = {1, (int32_t)ev.keyCode, t == NSEventTypeKeyDown ? 1 : 0, 0, 0};
@@ -591,10 +623,13 @@ static void cancel_pending_cmd(void) {
     int32_t down = -1;
     if (kc == 56 || kc == 60) {
       down = (flags & NSEventModifierFlagShift) != 0 ? 1 : 0;
+      if (kc == 56) g_lshift_down = (down != 0); else g_rshift_down = (down != 0);
     } else if (kc == 59 || kc == 62) {
       down = (flags & NSEventModifierFlagControl) != 0 ? 1 : 0;
+      if (kc == 59) g_lctrl_down = (down != 0); else g_rctrl_down = (down != 0);
     } else if (kc == 58 || kc == 61) {
       down = (flags & NSEventModifierFlagOption) != 0 ? 1 : 0;
+      if (kc == 58) g_lopt_down = (down != 0); else g_ropt_down = (down != 0);
     } else if (kc == 55 || kc == 54) {
       // Defer Command (Super/Win) until we know it is not a Visor menu shortcut (Cmd+V/C/A/Q/...).
       // Prevents Cmd+V from holding Super while pasting text or popping open GNOME Activities / Windows Start.
@@ -683,12 +718,14 @@ static void cancel_pending_cmd(void) {
       int32_t btn = (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) ? 1 : 0;
       int32_t down = (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown) ? 1 : 0;
       if (down && in_content) {
+        reconcile_modifiers(ev.modifierFlags);
         flush_pending_cmd_down();
       }
       vui_event e = {3, btn, down, 0, 0};
       send_ev(e);
     }
   } else if (t == NSEventTypeScrollWheel && ev.window == g_window) {
+    reconcile_modifiers(ev.modifierFlags);
     static double scroll_acc = 0.0;
     double dy = ev.hasPreciseScrollingDeltas ? (ev.scrollingDeltaY / 10.0) : ev.scrollingDeltaY;
     scroll_acc += dy;
@@ -851,8 +888,8 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
 
 @implementation VisorAppDelegate
 
-- (void)windowDidResignKey:(NSNotification *)note { (void)note; cancel_pending_cmd(); }
-- (void)applicationDidResignActive:(NSNotification *)note { (void)note; cancel_pending_cmd(); }
+- (void)windowDidResignKey:(NSNotification *)note { (void)note; release_all_modifiers(); }
+- (void)applicationDidResignActive:(NSNotification *)note { (void)note; release_all_modifiers(); }
 
 - (void)onMenuCopy:(id)sender { (void)sender; send_menu(VUI_MENU_COPY, 0, 0, nil); }
 - (void)onMenuPaste:(id)sender { (void)sender; send_menu(VUI_MENU_PASTE, 0, 0, nil); }
