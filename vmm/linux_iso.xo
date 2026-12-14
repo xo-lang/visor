@@ -1,6 +1,14 @@
-// Automatic Linux ARM64 kernel, initrd, and GRUB cmdline extraction from installer/live ISOs.
-// Lets users run Linux (Direct Kernel) by simply attaching a CD-ROM ISO (Alpine, Ubuntu, Debian,
-// Fedora, etc.) with Kernel Image, Initrd, and Kernel Cmdline all left blank/optional.
+// Generic ARM64 Linux ISO bootloader resolver & kernel/initrd extractor in pure Xo.
+// Lets users run Linux (Direct Kernel) by attaching any ARM64 Linux ISO (Alpine, Ubuntu,
+// Debian, Fedora, Archboot, openSUSE, Rocky, Kali, NixOS, etc.) with Kernel Image, Initrd,
+// and Kernel Cmdline all left blank/optional.
+//
+// Resolution order (all case-insensitive against the ISO's archive index):
+//   1. GRUB2 configs (`grub.cfg` / `loopback.cfg`) with `set var=val` expansion and
+//      recursive `configfile` / `source` following (e.g. `EFI/BOOT/grub.cfg` -> `boot/grub2/grub.cfg`).
+//   2. Boot Loader Specification (BLS) `loader/entries/*.conf` (systemd-boot, Archboot, NixOS).
+//   3. Syslinux / Isolinux / Extlinux configs (`KERNEL`/`LINUX`, `INITRD`, `APPEND`).
+//   4. Generic kernel + matching initrd scan across the ISO archive tree.
 
 use std/json
 
@@ -8,6 +16,12 @@ pub struct IsoBootSpec {
   pub kernel_member: Str
   pub initrd_member: Str
   pub cmdline: Str
+}
+
+pub struct GrubParseResult {
+  pub spec: IsoBootSpec?
+  pub includes: List[Str]
+  pub vars: Map[Str, Str]
 }
 
 struct IsoBootCacheMeta {
@@ -19,10 +33,20 @@ struct IsoBootCacheMeta {
   cmdline: Str = ""
 } derive Json
 
-const ISO_BOOT_CACHE_VER: Int = 2
+const ISO_BOOT_CACHE_VER: Int = 3
+
+fn unquote(s: Str) -> Str {
+  var t = s.trim()
+  if t.len() >= 2 {
+    if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+      t = t[1..(t.len() - 1)]
+    }
+  }
+  t
+}
 
 fn strip_leading_slash(p: Str) -> Str {
-  var s = p.trim()
+  var s = unquote(p)
   // Strip GRUB device prefixes such as ($root)/... or (cd0)/...
   if s.starts_with("(") {
     match s.find(")") {
@@ -32,10 +56,45 @@ fn strip_leading_slash(p: Str) -> Str {
       None => {}
     }
   }
+  while s.starts_with("./") {
+    s = s[2..s.len()]
+  }
   while s.starts_with("/") {
     s = s[1..s.len()]
   }
   s
+}
+
+fn parent_dir(path: Str) -> Str {
+  let bs = path.bytes()
+  var last_slash = -1
+  for i in 0..bs.len() {
+    if bs[i] == 0x2f { last_slash = i }
+  }
+  if last_slash <= 0 { return "" }
+  path[0..last_slash]
+}
+
+fn base_name(path: Str) -> Str {
+  let bs = path.bytes()
+  var last_slash = -1
+  for i in 0..bs.len() {
+    if bs[i] == 0x2f { last_slash = i }
+  }
+  if last_slash < 0 { return path }
+  path[(last_slash + 1)..path.len()]
+}
+
+fn join_rel_path(base_dir: Str, raw_path: Str) -> Str {
+  let t = unquote(raw_path)
+  if t == "" { return "" }
+  if t.starts_with("/") || t.starts_with("(") {
+    return strip_leading_slash(t)
+  }
+  if base_dir == "" {
+    return strip_leading_slash(t)
+  }
+  strip_leading_slash("${base_dir}/${t}")
 }
 
 fn split_ws_tokens(line: Str) -> List[Str] {
@@ -59,8 +118,77 @@ fn split_ws_tokens(line: Str) -> List[Str] {
   out
 }
 
-// Parses the first ARM64 Linux kernel, initrd, and cmdline from a GRUB config (`boot/grub/grub.cfg`).
-pub fn parse_grub_cfg(text: Str) -> IsoBootSpec? {
+fn join_tokens(toks: List[Str]) -> Str {
+  var out = ""
+  for i in 0..toks.len() {
+    if i > 0 { out = "${out} " }
+    out = "${out}${toks[i]}"
+  }
+  out
+}
+
+fn is_var_char(c: UInt8) -> Bool {
+  (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c == 0x5f
+}
+
+// Expands simple GRUB `$var` / `${var}` references using known `set` assignments.
+// Leaves unknown variables intact so callers can skip unresolved `$vt_handoff` / `${basicgfx}` tokens.
+fn expand_grub_vars(s: Str, vars: Map[Str, Str]) -> Str {
+  if !s.contains("$") { return s }
+  let bs = s.bytes()
+  var out = BytesBuilder.with_capacity(bs.len())
+  var i = 0
+  while i < bs.len() {
+    if bs[i] == 0x24 {
+      if i + 1 < bs.len() && bs[i + 1] == 0x7b {
+        // ${name}
+        var j = i + 2
+        while j < bs.len() && bs[j] != 0x7d { j += 1 }
+        if j < bs.len() {
+          let name = s[(i + 2)..j]
+          match vars.get(name) {
+            Some(val) => {
+              out.write_str(val)
+              i = j + 1
+              continue
+            }
+            None => {}
+          }
+        }
+      } else if i + 1 < bs.len() && is_var_char(bs[i + 1]) {
+        // $name
+        var j = i + 1
+        while j < bs.len() && is_var_char(bs[j]) { j += 1 }
+        let name = s[(i + 1)..j]
+        match vars.get(name) {
+          Some(val) => {
+            out.write_str(val)
+            i = j
+            continue
+          }
+          None => {}
+        }
+      }
+    }
+    out.write_byte(bs[i])
+    i += 1
+  }
+  out.freeze().to_str_lossy()
+}
+
+fn is_microcode_initrd(path: Str) -> Bool {
+  let lo = base_name(path).to_lower()
+  lo.contains("ucode") || lo.contains("microcode")
+}
+
+// Parses a GRUB2 config, tracking `set key=val` variables, `configfile`/`source` includes,
+// and the first valid `linux`/`linuxefi` + `initrd`/`initrdefi` entry.
+pub fn parse_grub_cfg_ex(text: Str, init_vars: Map[Str, Str]) -> GrubParseResult {
+  var vars: Map[Str, Str] = {}
+  for (k, v) in init_vars {
+    vars[k] = v
+  }
+  var includes: List[Str] = []
   var kern = ""
   var initrd = ""
   var cmd_parts: List[Str] = []
@@ -72,34 +200,158 @@ pub fn parse_grub_cfg(text: Str) -> IsoBootSpec? {
     let toks = split_ws_tokens(line)
     if toks.len() < 2 { continue }
     let kw = toks[0]
-    if !found_kern && (kw == "linux" || kw == "linuxefi") {
-      let kp = strip_leading_slash(toks[1])
-      if kp == "" || kp.starts_with("$") { continue }
+
+    // Track `set key=val` assignments (used by distros to store kernel/initrd/prefix paths).
+    if kw == "set" {
+      let rest = line[3..line.len()].trim()
+      match rest.find("=") {
+        Some(eq) => {
+          let k = rest[0..eq].trim()
+          let v = expand_grub_vars(unquote(rest[(eq + 1)..rest.len()].trim()), vars)
+          if k != "" && k != "root" && k != "timeout" && k != "default" && k != "vt_handoff" && k != "gfxpayload" && k != "basicgfx" {
+            vars[k] = v
+          }
+        }
+        None => {}
+      }
+      continue
+    }
+
+    // Track `configfile <path>` and `source <path>` redirects (e.g. Fedora EFI/BOOT/grub.cfg).
+    if kw == "configfile" || kw == "source" {
+      let target = strip_leading_slash(expand_grub_vars(toks[1], vars))
+      if target != "" && !target.contains("$") {
+        includes.push(target)
+      }
+      continue
+    }
+
+    if !found_kern && (kw == "linux" || kw == "linuxefi" || kw == "linux16") {
+      let kp = strip_leading_slash(expand_grub_vars(toks[1], vars))
+      if kp == "" || kp.contains("$") { continue }
       kern = kp
       found_kern = true
       for i in 2..toks.len() {
-        let arg = toks[i]
-        if arg == "---" || arg == "quiet" || arg.starts_with("$") { continue }
+        let arg = expand_grub_vars(toks[i], vars)
+        if arg == "---" || arg == "quiet" || arg.contains("$") { continue }
         cmd_parts.push(arg)
       }
-    } else if found_kern && initrd == "" && (kw == "initrd" || kw == "initrdefi") {
-      let ip = strip_leading_slash(toks[1])
-      if ip != "" && !ip.starts_with("$") {
-        initrd = ip
+    } else if found_kern && initrd == "" && (kw == "initrd" || kw == "initrdefi" || kw == "initrd16") {
+      // Pick the first non-microcode initrd if multiple are listed on one line.
+      var fallback_ip = ""
+      for i in 1..toks.len() {
+        let ip = strip_leading_slash(expand_grub_vars(toks[i], vars))
+        if ip == "" || ip.contains("$") { continue }
+        if fallback_ip == "" { fallback_ip = ip }
+        if !is_microcode_initrd(ip) {
+          initrd = ip
+          break
+        }
       }
+      if initrd == "" { initrd = fallback_ip }
       break
     } else if found_kern && kw == "}" {
       break
     }
   }
 
-  if !found_kern || kern == "" { return None }
-  var cmd = ""
-  for i in 0..cmd_parts.len() {
-    if i > 0 { cmd = "${cmd} " }
-    cmd = "${cmd}${cmd_parts[i]}"
+  let spec = if found_kern && kern != "" {
+    Some(IsoBootSpec{kernel_member: kern, initrd_member: initrd, cmdline: join_tokens(cmd_parts)})
+  } else {
+    None
   }
-  Some(IsoBootSpec{kernel_member: kern, initrd_member: initrd, cmdline: cmd})
+  GrubParseResult{spec: spec, includes: includes, vars: vars}
+}
+
+// Parses the first ARM64 Linux kernel, initrd, and cmdline from a GRUB config (`boot/grub/grub.cfg`).
+pub fn parse_grub_cfg(text: Str) -> IsoBootSpec? {
+  let empty: Map[Str, Str] = {}
+  parse_grub_cfg_ex(text, empty).spec
+}
+
+// Parses a Boot Loader Specification (BLS) drop-in entry (`loader/entries/*.conf`),
+// used by systemd-boot, Archboot, NixOS, and newer Fedora/openSUSE ISOs.
+pub fn parse_bls_entry(text: Str) -> IsoBootSpec? {
+  var kern = ""
+  var initrd = ""
+  var cmd_parts: List[Str] = []
+
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line == "" || line.starts_with("#") { continue }
+    let toks = split_ws_tokens(line)
+    if toks.len() < 2 { continue }
+    let kw = toks[0].to_lower()
+    if (kw == "linux" || kw == "efi") && kern == "" {
+      let kp = strip_leading_slash(toks[1])
+      if kp != "" { kern = kp }
+    } else if kw == "initrd" {
+      let ip = strip_leading_slash(toks[1])
+      if ip != "" && (initrd == "" || is_microcode_initrd(initrd)) && !is_microcode_initrd(ip) {
+        initrd = ip
+      } else if ip != "" && initrd == "" {
+        initrd = ip
+      }
+    } else if kw == "options" {
+      for i in 1..toks.len() {
+        let arg = toks[i]
+        if arg == "quiet" || arg == "---" { continue }
+        cmd_parts.push(arg)
+      }
+    }
+  }
+
+  if kern == "" { return None }
+  Some(IsoBootSpec{kernel_member: kern, initrd_member: initrd, cmdline: join_tokens(cmd_parts)})
+}
+
+// Parses a Syslinux / Isolinux / Extlinux config (`KERNEL`/`LINUX`, `INITRD`, `APPEND`).
+pub fn parse_syslinux_cfg(text: Str, base_dir: Str) -> IsoBootSpec? {
+  var kern = ""
+  var initrd = ""
+  var cmd_parts: List[Str] = []
+  var found_kern = false
+
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line == "" || line.starts_with("#") { continue }
+    let toks = split_ws_tokens(line)
+    if toks.len() < 2 { continue }
+    let kw = toks[0].to_lower()
+    if kw == "label" && found_kern {
+      break
+    }
+    if !found_kern && (kw == "kernel" || kw == "linux") {
+      let cand = join_rel_path(base_dir, toks[1])
+      // Skip non-kernel COM32 menu modules (menu.c32, vesamenu.c32, chain.c32).
+      if cand == "" || cand.to_lower().ends_with(".c32") { continue }
+      kern = cand
+      found_kern = true
+    } else if found_kern && kw == "initrd" {
+      let ip = join_rel_path(base_dir, toks[1])
+      if ip != "" { initrd = ip }
+    } else if found_kern && kw == "append" {
+      for i in 1..toks.len() {
+        let arg = toks[i]
+        let arg_lo = arg.to_lower()
+        if arg_lo.starts_with("initrd=") {
+          let raw_ip = arg[7..arg.len()]
+          let first_ip = match raw_ip.find(",") {
+            Some(ci) => raw_ip[0..ci]
+            None => raw_ip
+          }
+          let ip = join_rel_path(base_dir, first_ip)
+          if ip != "" { initrd = ip }
+          continue
+        }
+        if arg == "---" || arg == "quiet" { continue }
+        cmd_parts.push(arg)
+      }
+    }
+  }
+
+  if !found_kern || kern == "" { return None }
+  Some(IsoBootSpec{kernel_member: kern, initrd_member: initrd, cmdline: join_tokens(cmd_parts)})
 }
 
 // Ensures both PL011 serial console (ttyAMA0) and VirtIO-GPU framebuffer console (tty0)
@@ -122,12 +374,260 @@ pub fn normalize_direct_cmdline(raw: Str) -> Str {
   if !has_earlycon {
     kept.push("earlycon=pl011,0x09000000")
   }
-  var out = ""
-  for i in 0..kept.len() {
-    if i > 0 { out = "${out} " }
-    out = "${out}${kept[i]}"
+  join_tokens(kept)
+}
+
+fn find_member_ci(ci_map: Map[Str, Str], path: Str) -> Str? {
+  let clean = strip_leading_slash(path)
+  if clean == "" { return None }
+  ci_map.get(clean.to_lower())
+}
+
+fn resolve_spec_members(ci_map: Map[Str, Str], spec: IsoBootSpec) -> IsoBootSpec? {
+  let km = match find_member_ci(ci_map, spec.kernel_member) {
+    Some(m) => m
+    None => return None
   }
-  out
+  let im = if spec.initrd_member != "" {
+    match find_member_ci(ci_map, spec.initrd_member) {
+      Some(m) => m
+      None => ""
+    }
+  } else {
+    ""
+  }
+  Some(IsoBootSpec{kernel_member: km, initrd_member: im, cmdline: spec.cmdline})
+}
+
+fn is_candidate_kernel_name(name_lo: Str) -> Bool {
+  if name_lo.ends_with(".sig") || name_lo.ends_with(".asc") || name_lo.ends_with(".sha256") || name_lo.ends_with(".txt") || name_lo.ends_with(".cfg") {
+    return false
+  }
+  name_lo == "vmlinuz" || name_lo.starts_with("vmlinuz-") || name_lo.starts_with("vmlinux") ||
+    name_lo == "image" || name_lo == "image.gz" || name_lo == "image.zst" ||
+    name_lo == "linux" || name_lo == "bzimage"
+}
+
+fn is_candidate_initrd_name(name_lo: Str) -> Bool {
+  if name_lo.ends_with(".sig") || name_lo.ends_with(".asc") || is_microcode_initrd(name_lo) {
+    return false
+  }
+  name_lo == "initrd" || name_lo.starts_with("initrd.") || name_lo.starts_with("initrd-") ||
+    name_lo == "initramfs" || name_lo.starts_with("initramfs-") || name_lo.starts_with("initramfs.")
+}
+
+// Generic 4-tier ISO bootloader resolver:
+//   1. GRUB2 (`grub.cfg` / `loopback.cfg`) with `set` vars & `configfile`/`source` recursion
+//   2. Boot Loader Spec (`loader/entries/*.conf`)
+//   3. Syslinux / Isolinux / Extlinux (`*.cfg` / `extlinux.conf`)
+//   4. Generic kernel + matching initrd scan
+pub fn resolve_iso_boot_spec(
+  members: List[Str],
+  read_text: fn(Str) -> Str?,
+) -> IsoBootSpec? {
+  var ci_map: Map[Str, Str] = {}
+  for raw_m in members {
+    let m = strip_leading_slash(raw_m)
+    if m == "" || m.ends_with("/") { continue }
+    let lo = m.to_lower()
+    if !ci_map.contains(lo) {
+      ci_map[lo] = m
+    }
+  }
+
+  // --- Tier 1: GRUB2 configs (prioritized well-known roots, then any `*/grub.cfg` in ISO) ---
+  var grub_queue: List[Str] = []
+  var grub_seen: Set[Str] = #{}
+  let preferred_grub = [
+    "boot/grub/grub.cfg",
+    "boot/grub2/grub.cfg",
+    "efi/boot/grub.cfg",
+    "efi/fedora/grub.cfg",
+    "grub/grub.cfg",
+    "grub2/grub.cfg",
+    "boot/grub/loopback.cfg",
+    "boot/grub2/loopback.cfg",
+  ]
+  for pg in preferred_grub {
+    match ci_map.get(pg) {
+      Some(actual) => {
+        if !grub_seen.contains(pg) {
+          grub_seen.add(pg)
+          grub_queue.push(actual)
+        }
+      }
+      None => {}
+    }
+  }
+  for raw_m in members {
+    let m = strip_leading_slash(raw_m)
+    let lo = m.to_lower()
+    let bn = base_name(lo)
+    if (bn == "grub.cfg" || bn == "loopback.cfg") && !grub_seen.contains(lo) {
+      grub_seen.add(lo)
+      grub_queue.push(m)
+    }
+  }
+
+  var vars: Map[Str, Str] = {}
+  var qi = 0
+  while qi < grub_queue.len() && qi < 16 {
+    let cfg_member = grub_queue[qi]
+    qi += 1
+    match read_text(cfg_member) {
+      Some(txt) => {
+        let parsed = parse_grub_cfg_ex(txt, vars)
+        vars = parsed.vars
+        match parsed.spec {
+          Some(sp) => {
+            match resolve_spec_members(ci_map, sp) {
+              Some(resolved) => return Some(resolved)
+              None => {}
+            }
+          }
+          None => {}
+        }
+        // Follow any `configfile` / `source` redirects discovered in this GRUB file.
+        for inc in parsed.includes {
+          match find_member_ci(ci_map, inc) {
+            Some(actual_inc) => {
+              let inc_lo = actual_inc.to_lower()
+              if !grub_seen.contains(inc_lo) {
+                grub_seen.add(inc_lo)
+                grub_queue.push(actual_inc)
+              }
+            }
+            None => {}
+          }
+        }
+      }
+      None => {}
+    }
+  }
+
+  // --- Tier 2: Boot Loader Specification (BLS) `loader/entries/*.conf` ---
+  var bls_entries: List[Str] = []
+  for raw_m in members {
+    let m = strip_leading_slash(raw_m)
+    let lo = m.to_lower()
+    if (lo.starts_with("loader/entries/") || lo.contains("/loader/entries/")) && lo.ends_with(".conf") {
+      bls_entries.push(m)
+    }
+  }
+  for entry in bls_entries {
+    match read_text(entry) {
+      Some(txt) => {
+        match parse_bls_entry(txt) {
+          Some(sp) => {
+            match resolve_spec_members(ci_map, sp) {
+              Some(resolved) => return Some(resolved)
+              None => {}
+            }
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+
+  // --- Tier 3: Syslinux / Isolinux / Extlinux configs ---
+  var syslinux_cfgs: List[Str] = []
+  var sl_seen: Set[Str] = #{}
+  let preferred_sl = [
+    "isolinux/isolinux.cfg",
+    "syslinux/syslinux.cfg",
+    "boot/syslinux/syslinux.cfg",
+    "boot/extlinux/extlinux.conf",
+    "extlinux/extlinux.conf",
+  ]
+  for ps in preferred_sl {
+    match ci_map.get(ps) {
+      Some(actual) => {
+        if !sl_seen.contains(ps) {
+          sl_seen.add(ps)
+          syslinux_cfgs.push(actual)
+        }
+      }
+      None => {}
+    }
+  }
+  for raw_m in members {
+    let m = strip_leading_slash(raw_m)
+    let lo = m.to_lower()
+    if (lo.starts_with("isolinux/") || lo.starts_with("syslinux/") || lo.starts_with("boot/syslinux/")) && lo.ends_with(".cfg") {
+      if !sl_seen.contains(lo) {
+        sl_seen.add(lo)
+        syslinux_cfgs.push(m)
+      }
+    }
+  }
+  for sc in syslinux_cfgs {
+    match read_text(sc) {
+      Some(txt) => {
+        match parse_syslinux_cfg(txt, parent_dir(sc)) {
+          Some(sp) => {
+            match resolve_spec_members(ci_map, sp) {
+              Some(resolved) => return Some(resolved)
+              None => {}
+            }
+          }
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+
+  // --- Tier 4: Generic kernel + matching initrd scan across the ISO ---
+  // Check well-known live/installer hints first for default cmdlines when no config existed.
+  match find_member_ci(ci_map, "boot/vmlinuz-virt") {
+    Some(km) => {
+      let im = find_member_ci(ci_map, "boot/initramfs-virt") ?? ""
+      return Some(IsoBootSpec{kernel_member: km, initrd_member: im, cmdline: "modules=loop,squashfs,sd-mod,usb-storage"})
+    }
+    None => {}
+  }
+  match find_member_ci(ci_map, "casper/vmlinuz") {
+    Some(km) => {
+      let im = find_member_ci(ci_map, "casper/initrd") ?? ""
+      return Some(IsoBootSpec{kernel_member: km, initrd_member: im, cmdline: "boot=casper"})
+    }
+    None => {}
+  }
+
+  // Generic scan: find any recognizable Linux kernel file and pair it with an initrd in the same dir.
+  var fallback_kern = ""
+  for raw_m in members {
+    let m = strip_leading_slash(raw_m)
+    if m == "" || m.ends_with("/") { continue }
+    let bn_lo = base_name(m).to_lower()
+    if is_candidate_kernel_name(bn_lo) {
+      fallback_kern = m
+      break
+    }
+  }
+  if fallback_kern != "" {
+    let kdir = parent_dir(fallback_kern).to_lower()
+    var matched_initrd = ""
+    var any_initrd = ""
+    for raw_m in members {
+      let m = strip_leading_slash(raw_m)
+      if m == "" || m.ends_with("/") { continue }
+      let bn_lo = base_name(m).to_lower()
+      if is_candidate_initrd_name(bn_lo) {
+        if any_initrd == "" { any_initrd = m }
+        if parent_dir(m).to_lower() == kdir {
+          matched_initrd = m
+          break
+        }
+      }
+    }
+    let im = if matched_initrd != "" { matched_initrd } else { any_initrd }
+    return Some(IsoBootSpec{kernel_member: fallback_kern, initrd_member: im, cmdline: ""})
+  }
+
+  None
 }
 
 fn bsdtar_read_member(os: Os, iso_path: Str, member: Str) -> Bytes? uses proc {
@@ -143,80 +643,43 @@ fn bsdtar_read_member(os: Os, iso_path: Str, member: Str) -> Bytes? uses proc {
   }
 }
 
-fn detect_iso_boot_spec(os: Os, iso_path: Str) -> IsoBootSpec? uses proc {
-  let grub_paths = [
-    "boot/grub/grub.cfg",
-    "boot/grub2/grub.cfg",
-    "EFI/BOOT/grub.cfg",
-    "EFI/boot/grub.cfg",
-    "EFI/fedora/grub.cfg",
-    "grub/grub.cfg",
-    "grub2/grub.cfg",
-  ]
-  for gp in grub_paths {
-    match bsdtar_read_member(os, iso_path, gp) {
-      Some(raw) => {
-        match parse_grub_cfg(raw.to_str_lossy()) {
-          Some(spec) => return Some(spec)
-          None => {}
-        }
-      }
-      None => {}
-    }
+fn is_boot_cfg_path(lo: Str) -> Bool {
+  if !lo.ends_with(".cfg") && !lo.ends_with(".conf") { return false }
+  if lo.starts_with("boot/") || lo.starts_with("efi/") || lo.starts_with("grub/") || lo.starts_with("grub2/") {
+    return true
   }
+  if lo.starts_with("loader/") || lo.contains("/loader/entries/") {
+    return true
+  }
+  lo.starts_with("isolinux/") || lo.starts_with("syslinux/") || lo.starts_with("extlinux/")
+}
 
-  // Fallback: inspect archive entries for well-known ARM64 Linux distro kernel/initrd layouts.
+fn detect_iso_boot_spec(os: Os, iso_path: Str) -> IsoBootSpec? uses proc {
   let list_out = match os.proc.cmd("bsdtar", ["-tf", iso_path]).output() {
     Ok(o) => if o.code == 0 { o.stdout.to_str_lossy() } else { return None }
     Err(_) => return None
   }
-  var members: Set[Str] = #{}
+  var members: List[Str] = []
   for ln in list_out.split("\n") {
     let m = strip_leading_slash(ln)
-    if m != "" { members.add(m) }
+    if m != "" { members.push(m) }
   }
 
-  if members.contains("boot/vmlinuz-virt") {
-    let initrd = if members.contains("boot/initramfs-virt") { "boot/initramfs-virt" } else { "" }
-    return Some(IsoBootSpec{
-      kernel_member: "boot/vmlinuz-virt",
-      initrd_member: initrd,
-      cmdline: "modules=loop,squashfs,sd-mod,usb-storage",
-    })
+  // Read small text bootloader configs lazily on demand while resolving.
+  // Because `resolve_iso_boot_spec` is pure, pre-read only candidate config files (tiny < 64 KiB each).
+  var cfg_texts: Map[Str, Str] = {}
+  for m in members {
+    if is_boot_cfg_path(m.to_lower()) {
+      match bsdtar_read_member(os, iso_path, m) {
+        Some(raw) => {
+          cfg_texts[m] = raw.to_str_lossy()
+        }
+        None => {}
+      }
+    }
   }
-  if members.contains("casper/vmlinuz") {
-    let initrd = if members.contains("casper/initrd") { "casper/initrd" } else { "" }
-    return Some(IsoBootSpec{
-      kernel_member: "casper/vmlinuz",
-      initrd_member: initrd,
-      cmdline: "boot=casper",
-    })
-  }
-  if members.contains("boot/aarch64/loader/linux") {
-    let initrd = if members.contains("boot/aarch64/loader/initrd") { "boot/aarch64/loader/initrd" } else { "" }
-    return Some(IsoBootSpec{
-      kernel_member: "boot/aarch64/loader/linux",
-      initrd_member: initrd,
-      cmdline: "rd.live.image",
-    })
-  }
-  if members.contains("install.a64/vmlinuz") {
-    let initrd = if members.contains("install.a64/initrd.gz") { "install.a64/initrd.gz" } else { "" }
-    return Some(IsoBootSpec{
-      kernel_member: "install.a64/vmlinuz",
-      initrd_member: initrd,
-      cmdline: "",
-    })
-  }
-  if members.contains("images/pxeboot/vmlinuz") {
-    let initrd = if members.contains("images/pxeboot/initrd.img") { "images/pxeboot/initrd.img" } else { "" }
-    return Some(IsoBootSpec{
-      kernel_member: "images/pxeboot/vmlinuz",
-      initrd_member: initrd,
-      cmdline: "",
-    })
-  }
-  None
+
+  resolve_iso_boot_spec(members, fn(member: Str) -> Str? { cfg_texts.get(member) })
 }
 
 // Extracts (or reuses cached) ARM64 kernel, initrd, and normalized cmdline from a Linux ISO.

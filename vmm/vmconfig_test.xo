@@ -227,6 +227,93 @@ test "parse_grub_cfg and normalize_direct_cmdline handle Alpine, Ubuntu, and Fed
   }
 }
 
+test "resolve_iso_boot_spec handles GRUB configfile/set, BLS entries, syslinux, and generic fallback" {
+  // 1. GRUB configfile redirect + `set` variable expansion + case-insensitive matching
+  let grub_members = [
+    "EFI/BOOT/grub.cfg",
+    "boot/custom/live.cfg",
+    "boot/aarch64/vmlinuz-custom",
+    "boot/aarch64/initrd-custom.img",
+  ]
+  var grub_files: Map[Str, Str] = {}
+  grub_files["EFI/BOOT/grub.cfg"] =
+    "set kdir=/boot/aarch64\n" +
+    "configfile ($root)/boot/custom/live.cfg\n"
+  grub_files["boot/custom/live.cfg"] =
+    "menuentry \"Live\" {\n" +
+    "  linux $" + "{kdir}/vmlinuz-custom rd.live.image quiet\n" +
+    "  initrd $" + "{kdir}/initrd-custom.img\n" +
+    "}\n"
+  match resolve_iso_boot_spec(grub_members, fn(p: Str) -> Str? { grub_files.get(p) }) {
+    Some(sp) => {
+      expect(sp.kernel_member == "boot/aarch64/vmlinuz-custom")
+      expect(sp.initrd_member == "boot/aarch64/initrd-custom.img")
+      expect(sp.cmdline == "rd.live.image")
+    }
+    None => expect(false)
+  }
+
+  // 2. Boot Loader Specification (BLS) `loader/entries/*.conf` (systemd-boot / Archboot / NixOS)
+  let bls_members = [
+    "loader/entries/01-archboot.conf",
+    "boot/vmlinuz-linux",
+    "boot/amd-ucode.img",
+    "boot/initramfs-linux.img",
+  ]
+  var bls_files: Map[Str, Str] = {}
+  bls_files["loader/entries/01-archboot.conf"] =
+    "title Archboot ARM64\n" +
+    "linux /boot/vmlinuz-linux\n" +
+    "initrd /boot/amd-ucode.img\n" +
+    "initrd /boot/initramfs-linux.img\n" +
+    "options archisobasedir=arch quiet\n"
+  match resolve_iso_boot_spec(bls_members, fn(p: Str) -> Str? { bls_files.get(p) }) {
+    Some(sp) => {
+      expect(sp.kernel_member == "boot/vmlinuz-linux")
+      expect(sp.initrd_member == "boot/initramfs-linux.img")
+      expect(sp.cmdline == "archisobasedir=arch")
+    }
+    None => expect(false)
+  }
+
+  // 3. Syslinux / Isolinux config (skipping COM32 modules + relative initrd= in APPEND)
+  let sl_members = [
+    "isolinux/isolinux.cfg",
+    "isolinux/vmlinuz",
+    "isolinux/initrd.gz",
+  ]
+  var sl_files: Map[Str, Str] = {}
+  sl_files["isolinux/isolinux.cfg"] =
+    "UI vesamenu.c32\n" +
+    "LABEL menu\n" +
+    "  KERNEL menu.c32\n" +
+    "LABEL live\n" +
+    "  KERNEL vmlinuz\n" +
+    "  APPEND initrd=initrd.gz boot=live components quiet\n"
+  match resolve_iso_boot_spec(sl_members, fn(p: Str) -> Str? { sl_files.get(p) }) {
+    Some(sp) => {
+      expect(sp.kernel_member == "isolinux/vmlinuz")
+      expect(sp.initrd_member == "isolinux/initrd.gz")
+      expect(sp.cmdline == "boot=live components")
+    }
+    None => expect(false)
+  }
+
+  // 4. Generic fallback scan with zero bootloader config files
+  let gen_members = [
+    "README.txt",
+    "live/vmlinuz-6.14-arm64",
+    "live/initramfs-6.14.img",
+  ]
+  match resolve_iso_boot_spec(gen_members, fn(_: Str) -> Str? { None }) {
+    Some(sp) => {
+      expect(sp.kernel_member == "live/vmlinuz-6.14-arm64")
+      expect(sp.initrd_member == "live/initramfs-6.14.img")
+    }
+    None => expect(false)
+  }
+}
+
 fn bytes_from_ints(xs: List[Int]) -> Bytes {
   var b = BytesBuilder.with_capacity(xs.len())
   for i in 0..xs.len() {

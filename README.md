@@ -10,7 +10,7 @@ See [WHY_VISOR.md](WHY_VISOR.md) for how Visor compares to Docker and other micr
 - **Native Apple Silicon virtualization:** Built directly on macOS `Hypervisor.framework` with hardware-backed in-kernel GICv3 (`hv_gic_create`), multi-core SMP (PSCI `CPU_ON` / `SYSTEM_OFF` / `SYSTEM_RESET`), ACPI 2.0, and Flattened Device Tree (FDT).
 - **Windows 11 ARM64 & Linux ARM64 guests:**
   - **Windows 11 Pro ARM64** with UEFI Secure Boot (`AAVMF_CODE.ms.fd` + CFI PFlash NVRAM), pure-Xo vTPM 2.0 CRB, and Microsoft-signed `virtio-win` drivers — zero hardware-check bypasses.
-  - **Linux ARM64** via standard EDK2 UEFI or **Direct Kernel Boot** (`visor linux`) supporting raw ARM64 `Image`, `Image.gz`, and Linux EFI `zboot` (`MZ..zimg`) with optional initrd and custom cmdline.
+  - **Linux ARM64** via standard EDK2 UEFI or **Direct Kernel Boot** (`visor linux`) supporting raw ARM64 `Image`, `Image.gz`, `Image.zst` (pure-Xo Zstandard), Linux EFI `zboot` (`gzip`/`zstd`), and PE32+ UKI `.linux` containers—plus automatic 4-tier ISO bootloader resolution (GRUB2 with `configfile` & `set` vars, UAPI.1 BLS `loader/entries/*.conf`, Syslinux/Extlinux, and generic kernel/initrd fallback).
 - **Native macOS VM Library UI & `.visorvm` bundles:** Create, configure, save, clone, reveal, start, and stop portable `~/Visor/<Name>.visorvm` bundles with presets for *Windows 11 ARM64*, *Linux (UEFI)*, and *Linux (Direct Kernel)*.
 - **Concurrent multi-VM execution:** Run multiple Windows and Linux VMs (and sandboxes) simultaneously from the same `bin/visor` binary with isolated per-VM processes, `vm.lock` duplicate-run protection, and ephemeral control ports.
 - **GUI or headless operation:**

@@ -264,16 +264,26 @@ Use **Linux (UEFI)** to install and run standard ARM64 Linux distributions from 
 
 ### Linux Direct Kernel Setup
 
-Use **Linux (Direct Kernel)** to skip UEFI completely and boot an ARM64 Linux ISO or custom kernel in ~2 seconds. Visor natively unpacks raw ARM64 `Image`, `Image.gz`, `Image.zst`, Linux EFI `zboot` (`gzip` and `zstd`), and PE32+ UKI / Ubuntu Stubble `.linux` containers (`vmlinuz` / `vmlinuz-virt` shipped by Alpine, Ubuntu 24.04/26.04, Debian, and Fedora)—and **automatically extracts the kernel, initrd, and GRUB cmdline from your CD-ROM ISO** when those fields are left blank!
+Use **Linux (Direct Kernel)** to skip UEFI completely and boot an ARM64 Linux ISO or custom kernel in ~2 seconds.
+
+**Generic kernel & bootloader support (no distro-specific setup needed):**
+- **Kernel formats:** Raw ARM64 `Image`, `Image.gz`, `Image.zst` (pure-Xo RFC 8878 Zstandard), Linux EFI `zboot` (`gzip` and `zstd`), and **PE32+ UKI / Ubuntu Stubble / systemd-stub** `.linux` containers.
+- **Automatic ISO bootloader resolution:** When **Kernel Image**, **Initrd / Initramfs**, and **Kernel Cmdline** are left blank, Visor inspects the attached CD-ROM ISO automatically using a 4-tier resolver:
+  1. **GRUB2** (`grub.cfg` / `loopback.cfg`, including `set` variable expansion and recursive `configfile` / `source` redirects like `EFI/BOOT/grub.cfg` → `boot/grub2/grub.cfg`).
+  2. **Boot Loader Specification (UAPI.1 BLS)** (`loader/entries/*.conf`, used by systemd-boot, Archboot, NixOS, and newer Fedora/openSUSE ISOs).
+  3. **Syslinux / Isolinux / Extlinux** (`KERNEL`/`LINUX`, `INITRD`, `APPEND`).
+  4. **Generic fallback scan** pairing any ARM64 kernel and matching initrd inside the ISO.
+
+*(Tip: For a standard full boot menu with **Try**, **Install**, **Safe Graphics**, or **Rescue** choices—or to install any OS permanently onto `disk.img`—use **Linux (UEFI)** above.)*
 
 #### Required Before First Boot
 
 | Item | Required? | How to Get / Create It |
 | --- | --- | --- |
-| **1. ARM64 Linux Live ISO** (**CD-ROM ISO**) | **Required** *(unless providing a custom kernel)* | For an instant live boot (no install), download a **Live** `aarch64` / `arm64` ISO: [Alpine Linux Virtual ARM64](https://alpinelinux.org/downloads/) (**VIRTUAL → `aarch64`**, e.g. `alpine-virt-…-aarch64.iso`), **Ubuntu Live/Desktop ARM64** (`ubuntu-…-desktop-arm64.iso` or `ubuntu-…-live-server-arm64.iso`, found under **Alternative and previous releases** on [Ubuntu's ARM64 download page](https://ubuntu.com/download/server/arm)—skip `+largemem`), or **Fedora Workstation Live** (`Fedora-Workstation-Live-aarch64-…iso`). *(Installer-only ISOs like Debian `DVD-1` or Fedora Server `DVD` will boot into their installer; use **Linux (UEFI)** above if you want to install an OS permanently onto `disk.img`.)* Attach under **CD-ROM ISO**—no manual extraction needed. |
-| **2. Kernel Image** | **Optional** | Leave blank to auto-extract from **CD-ROM ISO** (cached in the `.visorvm` bundle). Only fill in if booting a custom-built `arch/arm64/boot/Image`, `Image.gz`, or `vmlinuz`. |
+| **1. ARM64 Linux Live ISO** (**CD-ROM ISO**) | **Required** *(unless providing a custom kernel)* | For an instant live boot (no install), download a **Live** `aarch64` / `arm64` ISO: [Alpine Linux Virtual ARM64](https://alpinelinux.org/downloads/) (**VIRTUAL → `aarch64`**, e.g. `alpine-virt-…-aarch64.iso`), **Ubuntu Desktop / Live Server ARM64** (`ubuntu-…-desktop-arm64.iso` or `ubuntu-…-live-server-arm64.iso`, found under **Alternative and previous releases** on [Ubuntu's ARM64 download page](https://ubuntu.com/download/server/arm)—skip `+largemem`), or **Fedora Workstation Live** (`Fedora-Workstation-Live-aarch64-…iso`, give it `4 GiB` RAM for GNOME). *(Installer-only ISOs like Debian `DVD-1` or Fedora Server `DVD` will boot into their installer; use **Linux (UEFI)** above if you want to install an OS permanently onto `disk.img`.)* Attach under **CD-ROM ISO**—no manual extraction needed. |
+| **2. Kernel Image** | **Optional** | Leave blank to auto-extract from **CD-ROM ISO** (cached in the `.visorvm` bundle). Only fill in if booting a custom-built `arch/arm64/boot/Image`, `Image.gz`, `Image.zst`, or `vmlinuz`. |
 | **3. Initrd / Initramfs** | **Optional** | Leave blank to auto-extract from **CD-ROM ISO**. Only fill in when providing a custom initramfs. |
-| **4. Kernel Cmdline** | **Optional** | Leave blank to auto-detect from the ISO's `boot/grub/grub.cfg` (with `console=tty0 console=ttyAMA0` merged automatically). Override only for custom boot flags (e.g. `root=/dev/vda1`). |
+| **4. Kernel Cmdline** | **Optional** | Leave blank to auto-detect from the ISO's GRUB2 / BLS / Syslinux config (with `console=ttyAMA0 console=tty0` merged automatically). Override only for custom boot flags (e.g. `root=/dev/vda1`). |
 
 #### Step-by-Step in the Manager UI
 
