@@ -249,7 +249,7 @@ int64_t vui_init_with_badge(const char *title, int64_t width, int64_t height, co
       // Prevent macOS App Nap / runningboardd from demoting the windowless `visor run`
       // hypervisor process (whose AppKit window lives in the separate `visor-ui` PID).
       g_vm_activity = [[NSProcessInfo processInfo]
-          beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+          beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                             reason:@"Running Visor ARM64 virtual machine"];
     }
   }

@@ -8,7 +8,6 @@
 #include <os/object.h>
 #include <poll.h>
 #include <pthread.h>
-#include <pthread/qos.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -25,13 +24,6 @@
 #define MAX_MEM_REGIONS 64
 #define MAX_SHM_MAPS 4096
 #define MAX_VCPUS 64
-
-// Clear any inherited Darwin background throttling (PRIO_DARWIN_BG) and promote the calling
-// thread to USER_INTERACTIVE QoS so vCPUs and VM workers stay on Apple Silicon Performance cores.
-static void vhv_promote_interactive_qos(void) {
-  (void)setpriority(PRIO_DARWIN_PROCESS, 0, 0);
-  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-}
 
 // macOS LaunchServices launches .app bundles with RLIMIT_NOFILE=256, which Neptune (shared D3D11
 // SHM textures + event pipes/kqueues), virtio-fs, and NAT sockets exhaust quickly. Raise the soft
@@ -166,7 +158,6 @@ int64_t vhv_vm_max_vcpus(void) {
 
 int64_t vhv_vm_create_ex(int64_t ipa_4kb) {
   g_err[0] = '\0';
-  vhv_promote_interactive_qos();
   hv_vm_config_t cfg = NULL;
   if (ipa_4kb) {
     // Only request 4 KiB IPA granule when VirtIO-GPU 3D blobs need 4 KiB-aligned SHM mappings
@@ -1025,7 +1016,6 @@ static hv_return_t exec_step_on_thread(vcpu_slot *s, uint32_t set_pc, uint64_t n
 
 static void *pinned_vcpu_thread(void *arg) {
   vcpu_slot *s = (vcpu_slot *)arg;
-  vhv_promote_interactive_qos();
   hv_return_t rc = hv_vcpu_create(&s->vcpu, &s->exit, NULL);
 
   pthread_mutex_lock(&s->mu);
@@ -1324,11 +1314,6 @@ vhv_exit vhv_vcpu_run(int64_t handle) {
 
 vhv_step_out vhv_vcpu_step(int64_t handle, uint32_t set_pc, uint64_t next_pc,
                            uint32_t wr_reg, uint64_t wr_val, int64_t unmask_vtimer) {
-  static _Thread_local int tls_vcpu_caller_qos = 0;
-  if (!tls_vcpu_caller_qos) {
-    tls_vcpu_caller_qos = 1;
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-  }
   vhv_step_out out;
   memset(&out, 0, sizeof(out));
   vcpu_slot *s = get_vcpu(handle);

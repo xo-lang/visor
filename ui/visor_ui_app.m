@@ -589,7 +589,20 @@ static void present_frame(VuiFrameMsg msg) {
     }
 
     id<CAMetalDrawable> drawable = [g_layer nextDrawable];
-    if (!drawable) return;
+    if (!drawable) {
+      if (g_window && g_window.visible && !g_window.miniaturized) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+          pthread_mutex_lock(&g_frame_mu);
+          if (!g_has_pending_frame && (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC)) {
+            g_pending_frame = g_last_frame;
+            g_has_pending_frame = 1;
+            schedule_coalesced_present_locked();
+          }
+          pthread_mutex_unlock(&g_frame_mu);
+        });
+      }
+      return;
+    }
 
     id<MTLCommandBuffer> cb = [g_queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -1536,7 +1549,7 @@ static void visor_apply_app_icon(NSString *badgeKind) {
   (void)notification;
   if (!g_ui_activity) {
     g_ui_activity = [[NSProcessInfo processInfo]
-        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                           reason:@"Rendering interactive Visor VM display"];
   }
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -1575,7 +1588,7 @@ static void visor_apply_app_icon(NSString *badgeKind) {
   g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   g_layer.framebufferOnly = NO;
   g_layer.maximumDrawableCount = 3;
-  g_layer.displaySyncEnabled = NO;
+  g_layer.displaySyncEnabled = YES;
   g_layer.presentsWithTransaction = NO;
   g_layer.contentsScale = 1.0;
   g_layer.contentsGravity = kCAGravityResizeAspect;
