@@ -481,8 +481,30 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   NSSize sz = g_window.contentView.bounds.size;
   if (sz.width <= 0 || sz.height <= 0) return NO;
   if (p.x < 0 || p.y < 0 || p.x > sz.width || p.y > sz.height) return NO;
-  int32_t nx = (int32_t)((p.x / sz.width) * 32767.0);
-  int32_t ny = (int32_t)(((sz.height - p.y) / sz.height) * 32767.0);
+
+  // Map pointer into the exact kCAGravityResizeAspect framebuffer sub-rect so letterbox
+  // bars (e.g. 16:9 guest in a 16:10 window or fullscreen) never offset the cursor.
+  CGFloat rx = 0.0, ry = 0.0, rw = sz.width, rh = sz.height;
+  uint32_t fw = g_last_frame.width;
+  uint32_t fh = g_last_frame.height;
+  if (fw > 0 && fh > 0) {
+    CGFloat viewAspect = sz.width / sz.height;
+    CGFloat fbAspect = (CGFloat)fw / (CGFloat)fh;
+    if (viewAspect > fbAspect + 0.001) {
+      rw = sz.height * fbAspect;
+      rx = (sz.width - rw) * 0.5;
+    } else if (viewAspect + 0.001 < fbAspect) {
+      rh = sz.width / fbAspect;
+      ry = (sz.height - rh) * 0.5;
+    }
+  }
+  CGFloat u = (p.x - rx) / rw;
+  CGFloat v = (ry + rh - p.y) / rh;
+  if (u < 0.0) u = 0.0; if (u > 1.0) u = 1.0;
+  if (v < 0.0) v = 0.0; if (v > 1.0) v = 1.0;
+
+  int32_t nx = (int32_t)(u * 32767.0 + 0.5);
+  int32_t ny = (int32_t)(v * 32767.0 + 0.5);
   if (nx < 0) nx = 0; if (nx > 32767) nx = 32767;
   if (ny < 0) ny = 0; if (ny > 32767) ny = 32767;
   vui_event e = {2, 0, 0, nx, ny};

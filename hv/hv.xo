@@ -256,6 +256,10 @@ pub fn gpa_read(ipa: UInt64, n: Int) -> Bytes uses ffi {
   raw.vhv_gpa_read(ipa, n)
 }
 
+pub fn gpa_gather(entries_raw: Bytes, src_off: UInt64, total_len: Int) -> Bytes uses ffi {
+  raw.vhv_gpa_gather(entries_raw, src_off, total_len)
+}
+
 pub fn gpa_mut_bytes(ipa: UInt64, n: Int) -> MutBytes uses ffi {
   raw.vhv_gpa_mut_bytes(ipa, n)
 }

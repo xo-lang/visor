@@ -24,6 +24,7 @@ pub const VRING_AVAIL_F_NO_INTERRUPT: UInt16 = 1
 // without Hypervisor.framework and bind directly to hv.gpa_* in the real VM.
 pub interface GuestMem {
   fn read_bytes(self, ipa: UInt64, n: Int) -> Bytes uses ffi
+  fn gather_bytes(self, entries_raw: Bytes, src_off: UInt64, total_len: Int) -> Bytes uses ffi
   fn write_bytes(self, ipa: UInt64, data: Bytes) -> Bool uses ffi
   fn read_u16(self, ipa: UInt64) -> UInt16 uses ffi
   fn read_u32(self, ipa: UInt64) -> UInt32 uses ffi

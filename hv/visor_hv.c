@@ -520,6 +520,57 @@ static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
   return NULL;
 }
 
+#define GPA_GATHER_BUF_CAP (36 * 1024 * 1024)
+static _Thread_local unsigned char *tls_gather_buf = NULL;
+
+vhv_bytes vhv_gpa_gather(const unsigned char *entries, int64_t entries_len,
+                         uint64_t src_off, int64_t total_len) {
+  vhv_bytes out = {NULL, 0};
+  if (!entries || entries_len < 16 || total_len <= 0 || (uint64_t)total_len > GPA_GATHER_BUF_CAP) {
+    return out;
+  }
+  if (!tls_gather_buf) {
+    unsigned char *b = mmap(NULL, GPA_GATHER_BUF_CAP, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (b == MAP_FAILED) return out;
+    tls_gather_buf = b;
+  }
+  int64_t count = entries_len / 16;
+  uint64_t pos = 0;
+  uint64_t need_off = src_off;
+  int64_t written = 0;
+  int64_t remaining = total_len;
+  for (int64_t i = 0; i < count && remaining > 0; i++) {
+    uint64_t eaddr = 0;
+    uint32_t elen32 = 0;
+    memcpy(&eaddr, entries + i * 16, 8);
+    memcpy(&elen32, entries + i * 16 + 8, 4);
+    uint64_t elen = (uint64_t)elen32;
+    if (elen == 0) continue;
+    if (need_off < pos + elen) {
+      uint64_t in_e = need_off - pos;
+      uint64_t avail = elen - in_e;
+      int64_t take = ((uint64_t)remaining < avail) ? remaining : (int64_t)avail;
+      unsigned char *p = resolve_gpa(eaddr + in_e, (uint64_t)take);
+      if (p) {
+        memcpy(tls_gather_buf + written, p, (size_t)take);
+      } else {
+        memset(tls_gather_buf + written, 0, (size_t)take);
+      }
+      written += take;
+      need_off += (uint64_t)take;
+      remaining -= take;
+    }
+    pos += elen;
+  }
+  if (written < total_len) {
+    memset(tls_gather_buf + written, 0, (size_t)(total_len - written));
+  }
+  out.p = tls_gather_buf;
+  out.n = total_len;
+  return out;
+}
+
 vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n) {
   vhv_bytes out = {NULL, 0};
   if (n <= 0) return out;

@@ -15,6 +15,13 @@ fn (m: UsbTestMem) read_bytes(ipa: UInt64, n: Int) -> Bytes uses ffi {
   m.buf.with_read(fn(b) { b[off..(off + n)].clone() })
 }
 
+fn (m: UsbTestMem) gather_bytes(entries_raw: Bytes, src_off: UInt64, total_len: Int) -> Bytes uses ffi {
+  let _ = entries_raw
+  let _ = src_off
+  let _ = total_len
+  "".bytes()
+}
+
 fn (m: UsbTestMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   let off = Int(ipa)
   m.buf.with(fn(var b) { b.put(off, data) })
