@@ -851,10 +851,16 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, 
     let pctx = hv.virgl_diag_count(2)
     let cf = hv.virgl_diag_count(3)
     let shm = hv.virgl_diag_count(4)
-    "res=${gpu_res} blobs=${b} iovs=${iov} pctx=${pctx} cfence=${cf} shm=${shm}"
+    let rpcs = hv.virgl_diag_count(5)
+    let max_us = hv.virgl_diag_count(6)
+    "res=${gpu_res} blobs=${b} iovs=${iov} pctx=${pctx} cfence=${cf} shm=${shm} rpc=${rpcs} max_us=${max_us}"
   } else {
     "res=${gpu_res}"
   }
+  let ui_presents = ui.stat(0)
+  let ui_dropped = ui.stat(1)
+  let ui_coalesced = ui.stat(2)
+  let ui_sent = ui.stat(3)
   let (net_tx, net_rx) = deps.net_mu.with_read(fn(n) { (n.tx_packets, n.rx_packets) })
   let blk_zc = deps.blk_mu.with_read(fn(b) { b.zero_copy_reads })
   let (rfb, tab_rdy, kbd_rdy, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
@@ -866,7 +872,7 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, 
   let au_buf = ui.audio_stat(0)
   let au_ur = ui.audio_stat(1)
   let au_dr = ui.audio_stat(2)
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"gpu_3d\":${gpu_3d},\"pending_gpu_fences\":${pend_fences},\"gpu_diag\":\"${gpu_diag}\",\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"gpu_3d\":${gpu_3d},\"pending_gpu_fences\":${pend_fences},\"gpu_diag\":\"${gpu_diag}\",\"ui_presents\":${ui_presents},\"ui_dropped_drawables\":${ui_dropped},\"ui_coalesced_drops\":${ui_coalesced},\"ui_sent_frames\":${ui_sent},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {

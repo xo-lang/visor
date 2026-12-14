@@ -5,6 +5,18 @@ fn read_u32_le(b: Bytes, off: Int) -> UInt32 {
   UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
 }
 
+fn push_u32_le(var b: BytesBuilder, v: UInt32) {
+  b.write_byte(UInt8(v & 0xff))
+  b.write_byte(UInt8((v >> 8) & 0xff))
+  b.write_byte(UInt8((v >> 16) & 0xff))
+  b.write_byte(UInt8((v >> 24) & 0xff))
+}
+
+fn near_u8(got: UInt8, want: Int, tol: Int) -> Bool {
+  let d = Int(got) - want
+  d >= -tol && d <= tol
+}
+
 test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   if !virgl_available() {
     return
@@ -105,6 +117,103 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   let scan = virgl_read_scanout_rgba(1, 0, 0, 64, 64)
   expect(scan.len() == 64 * 64 * 4)
   virgl_res_unref(1)
+
+  // Real GPU render verification: submit a VirGL CLEAR command on ANGLE Metal to fill a 64x64
+  // RGBA8 render target with (0.25, 0.50, 0.75, 1.0), then verify non-zero detection,
+  // triple-buffered IOSurface presentation, and exact pixel readback.
+  expect(virgl_ctx_create_with_flags(10, 0, "virgl-clear".bytes()) == 0)
+  // target=2 (PIPE_TEXTURE_2D), format=67 (R8G8B8A8_UNORM), bind=0x1a (RENDER|SAMPLER|SCANOUT)
+  expect(virgl_res_create_3d(10, 2, 67, 0x1a, 64, 64, 1, 1, 0, 0, 0) == 0)
+  virgl_ctx_attach_resource(10, 10)
+  var cmd = BytesBuilder.with_capacity(80)
+  // VIRGL_CCMD_CREATE_OBJECT(1), VIRGL_OBJECT_SURFACE(8), len=5
+  push_u32_le(cmd, UInt32(1 | (8 << 8) | (5 << 16)))
+  push_u32_le(cmd, 1)   // surface handle
+  push_u32_le(cmd, 10)  // resource handle
+  push_u32_le(cmd, 67)  // VIRGL_FORMAT_R8G8B8A8_UNORM
+  push_u32_le(cmd, 0)   // level
+  push_u32_le(cmd, 0)   // first_layer | (last_layer << 16)
+  // VIRGL_CCMD_SET_FRAMEBUFFER_STATE(5), obj=0, len=3
+  push_u32_le(cmd, UInt32(5 | (3 << 16)))
+  push_u32_le(cmd, 1)   // nr_cbufs
+  push_u32_le(cmd, 0)   // zsurf handle
+  push_u32_le(cmd, 1)   // cbuf[0] handle
+  // VIRGL_CCMD_CLEAR(7), obj=0, len=8
+  push_u32_le(cmd, UInt32(7 | (8 << 16)))
+  push_u32_le(cmd, 4)          // PIPE_CLEAR_COLOR0
+  push_u32_le(cmd, 0x3e800000) // R = 0.25f (~64)
+  push_u32_le(cmd, 0x3f000000) // G = 0.50f (~128)
+  push_u32_le(cmd, 0x3f400000) // B = 0.75f (~191)
+  push_u32_le(cmd, 0x3f800000) // A = 1.00f (255)
+  push_u32_le(cmd, 0)          // depth lo
+  push_u32_le(cmd, 0)          // depth hi
+  push_u32_le(cmd, 0)          // stencil
+  expect(virgl_submit_3d(10, cmd.freeze()) == 0)
+  virgl_create_fence(100, 10)
+  expect(virgl_scanout_has_nonzero(10, 0, 0, 64, 64))
+  let px = virgl_read_scanout_rgba(10, 0, 0, 64, 64)
+  expect(px.len() == 64 * 64 * 4)
+  expect(near_u8(px[0], 64, 2) && near_u8(px[1], 128, 2) && near_u8(px[2], 191, 2) && px[3] == 255)
+  let mid = (32 * 64 + 32) * 4
+  expect(near_u8(px[mid], 64, 2) && near_u8(px[mid + 1], 128, 2) && near_u8(px[mid + 2], 191, 2) && px[mid + 3] == 255)
+
+  // Verify triple-buffered IOSurface rotation and legacy VirGL fence throughput without leaks.
+  let sid1 = virgl_present_iosurface(10, 0, 0, 64, 64)
+  let sid2 = virgl_present_iosurface(10, 0, 0, 64, 64)
+  let sid3 = virgl_present_iosurface(10, 0, 0, 64, 64)
+  expect(sid1 != 0 && sid2 != 0 && sid3 != 0)
+  expect(sid1 != sid2 && sid2 != sid3 && sid1 != sid3)
+  for fi in 1..201 {
+    virgl_create_fence(UInt32(100 + fi), 10)
+  }
+  virgl_ctx_detach_resource(10, 10)
+  virgl_res_unref(10)
+  virgl_ctx_destroy(10)
+
+  // Multi-round Venus and Neptune context lifecycle & leak regression test (catches orphaned
+  // proxy contexts, fence records, or SHM mappings across repeated guest app exits).
+  var round_seq: UInt64 = 0
+  for r in 0..6 {
+    let vctx = UInt32(20 + r)
+    let fid = UInt64(1000 + r)
+    expect(virgl_ctx_create_with_flags(vctx, 4, "venus-stress".bytes()) == 0)
+    expect(virgl_ctx_create_fence(vctx, 0, fid) == 0)
+    var v_ok = false
+    for _ in 0..20 {
+      if virgl_is_ctx_fence_done(vctx, 0, fid) {
+        v_ok = true
+        break
+      }
+      round_seq = virgl_wait_fence_event(round_seq, 50)
+    }
+    expect(v_ok)
+    virgl_ctx_destroy(vctx)
+  }
+  for r in 0..6 {
+    let nctx = UInt32(40 + r)
+    let fid = UInt64(2000 + r)
+    expect(virgl_ctx_create_with_flags(nctx, 7, "neptune-stress".bytes()) == 0)
+    expect(virgl_ctx_create_fence(nctx, 0, fid) == 0)
+    var n_ok = false
+    for _ in 0..20 {
+      if virgl_is_ctx_fence_done(nctx, 0, fid) {
+        n_ok = true
+        break
+      }
+      round_seq = virgl_wait_fence_event(round_seq, 50)
+    }
+    expect(n_ok)
+    virgl_ctx_destroy(nctx)
+  }
+
+  // Assert zero leaked blobs, IOVs, proxy contexts, ctx fences, or SHM mappings, and non-zero RPC telemetry.
+  expect(virgl_diag_count(0) == 0)
+  expect(virgl_diag_count(1) == 0)
+  expect(virgl_diag_count(2) == 0)
+  expect(virgl_diag_count(3) == 0)
+  expect(virgl_diag_count(4) == 0)
+  expect(virgl_diag_count(5) > 200)
+
   virgl_reset()
   virgl_destroy()
 }

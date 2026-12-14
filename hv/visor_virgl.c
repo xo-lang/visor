@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 extern unsigned char *vhv_resolve_gpa_ptr(uint64_t ipa, uint64_t len);
@@ -267,7 +269,7 @@ typedef struct iosurf_slot {
   int64_t h;
 } iosurf_slot;
 
-#define IOSURF_SLOTS 2
+#define IOSURF_SLOTS 3
 
 typedef struct cpu_iosurf_slot {
   IOSurfaceRef surf;
@@ -2156,7 +2158,11 @@ static void ensure_worker_started(void) {
   }
 }
 
+static _Atomic uint64_t g_virgl_rpc_count = 0;
+static _Atomic uint64_t g_virgl_rpc_max_us = 0;
+
 static void run_rpc(virgl_req *req, vhv_bytes *out_tls) {
+  uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   pthread_mutex_lock(&g_call_mu);
   ensure_worker_started();
 
@@ -2175,6 +2181,13 @@ static void run_rpc(virgl_req *req, vhv_bytes *out_tls) {
     *out_tls = copy_to_tls(req->out_ptr, req->out_len);
   }
   pthread_mutex_unlock(&g_call_mu);
+
+  uint64_t dt_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
+  atomic_fetch_add_explicit(&g_virgl_rpc_count, 1, memory_order_relaxed);
+  uint64_t prev_max = atomic_load_explicit(&g_virgl_rpc_max_us, memory_order_relaxed);
+  while (dt_us > prev_max &&
+         !atomic_compare_exchange_weak_explicit(&g_virgl_rpc_max_us, &prev_max, dt_us,
+                                                memory_order_relaxed, memory_order_relaxed)) {}
 }
 
 // ---- Public flat C API (declared in hv/visor_hv.h) ----
@@ -2628,6 +2641,8 @@ const char *vhv_virgl_renderer_name(void) {
 
 int64_t vhv_virgl_diag_count(int64_t which) {
   if (which == 4) return vhv_shm_map_active_count();
+  if (which == 5) return (int64_t)atomic_load_explicit(&g_virgl_rpc_count, memory_order_relaxed);
+  if (which == 6) return (int64_t)atomic_load_explicit(&g_virgl_rpc_max_us, memory_order_relaxed);
   if (which == 2 || which == 3) {
     int64_t cnt = 0;
     pthread_mutex_lock(&g_fence_mu);

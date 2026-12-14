@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,9 +33,18 @@ extern char **environ;
 #define VUI_DRAG_READY_MAGIC 0x56445247u /* 'VDRG' */
 #define VUI_DRAG_DONE_MAGIC 0x5644444Eu /* 'VDDN' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
-#define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
+#define VUI_SHM_FB_BYTES (2u * VUI_SHM_SLOT_BYTES)
+#define VUI_SHM_STATS_OFFSET VUI_SHM_FB_BYTES
+#define VUI_SHM_STATS_BYTES 16384u
+#define VUI_SHM_TOTAL_BYTES (VUI_SHM_FB_BYTES + VUI_SHM_STATS_BYTES)
 #define VUI_EV_MENU 7
 #define VUI_EV_CLOSED 99
+
+typedef struct {
+  _Atomic uint64_t presents;
+  _Atomic uint64_t dropped_drawables;
+  _Atomic uint64_t coalesced_drops;
+} VuiShmStats;
 
 typedef struct {
   uint32_t magic;
@@ -58,6 +68,7 @@ static char g_shm_name[64] = {0};
 static uint32_t g_frame_seq = 0;
 static uint32_t g_shm_seq = 0;
 static int g_window_open = 0;
+static _Atomic uint64_t g_sent_frames = 0;
 static id<NSObject> g_vm_activity = nil;
 
 #define VUI_EV_CAP 256
@@ -182,6 +193,8 @@ int64_t vui_init_with_badge(const char *title, int64_t width, int64_t height, co
     return -1;
   }
   g_shm = (unsigned char *)addr;
+  memset(g_shm + VUI_SHM_STATS_OFFSET, 0, sizeof(VuiShmStats));
+  atomic_store_explicit(&g_sent_frames, 0, memory_order_relaxed);
 
   int fds[2] = {-1, -1};
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
@@ -515,6 +528,7 @@ int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra) {
   msg.slot = slot;
   msg.bytes = (uint32_t)need;
   int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
+  if (rc == 0) atomic_fetch_add_explicit(&g_sent_frames, 1, memory_order_relaxed);
   pthread_mutex_unlock(&g_sock_w_mu);
   return rc;
 }
@@ -537,6 +551,7 @@ int64_t vui_present_iosurface(uint32_t iosurface_id, int64_t width, int64_t heig
   msg.slot = iosurface_id;
   msg.bytes = (uint32_t)need;
   int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
+  if (rc == 0) atomic_fetch_add_explicit(&g_sent_frames, 1, memory_order_relaxed);
   pthread_mutex_unlock(&g_sock_w_mu);
   return rc;
 }
@@ -620,8 +635,25 @@ int64_t vui_present(const unsigned char *pixels, int64_t n,
   msg.slot = slot;
   msg.bytes = (uint32_t)need;
   int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
+  if (rc == 0) atomic_fetch_add_explicit(&g_sent_frames, 1, memory_order_relaxed);
   pthread_mutex_unlock(&g_sock_w_mu);
   return rc;
+}
+
+int64_t vui_stat(int64_t which) {
+  if (which == 3) {
+    return (int64_t)atomic_load_explicit(&g_sent_frames, memory_order_relaxed);
+  }
+  pthread_mutex_lock(&g_shm_mu);
+  int64_t val = 0;
+  if (g_shm) {
+    VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+    if (which == 0) val = (int64_t)atomic_load_explicit(&st->presents, memory_order_relaxed);
+    else if (which == 1) val = (int64_t)atomic_load_explicit(&st->dropped_drawables, memory_order_relaxed);
+    else if (which == 2) val = (int64_t)atomic_load_explicit(&st->coalesced_drops, memory_order_relaxed);
+  }
+  pthread_mutex_unlock(&g_shm_mu);
+  return val;
 }
 
 int64_t vui_wait_events(int64_t timeout_ms) {

@@ -1,0 +1,231 @@
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 1c460fdd..4d593c84 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -306,14 +306,40 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
++   VkImportMemoryHostPointerInfoEXT res_host_import = { 0 };
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
++      struct vkr_resource *import_res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (physical_dev->is_dma_buf_emulated && import_res &&
++          import_res->fd_type == VIRGL_RESOURCE_FD_SHM && import_res->u.data) {
++         VkMemoryHostPointerPropertiesEXT hp = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++         };
++         if (dev->GetMemoryHostPointerPropertiesEXT(
++                dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++                import_res->u.data, &hp) == VK_SUCCESS &&
++             !(hp.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
++            for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
++               if (hp.memoryTypeBits & (1u << i)) {
++                  alloc_info->memoryTypeIndex = i;
++                  break;
++               }
++            }
++         }
++         res_host_import = (VkImportMemoryHostPointerInfoEXT){
++            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++            .pNext = res_info->pNext,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            .pHostPointer = import_res->u.data,
++         };
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&res_host_import;
++         alloc_info->allocationSize = import_res->size;
++      } else if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          return;
++      } else {
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
+       }
+-
+-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
+    }
+ 
+    VkExportMemoryAllocateInfo *export_info =
+@@ -380,9 +406,23 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       args->ret = dev->GetMemoryHostPointerPropertiesEXT(
+          dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+          shm->ptr, &host_props);
+-      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << mem_type_index))) {
+-         vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
++         uint32_t promoted = UINT32_MAX;
++         for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
++            if (!(host_props.memoryTypeBits & (1u << i)))
++               continue;
++            const uint32_t cand_flags = physical_dev->memory_properties.memoryTypes[i].propertyFlags;
++            if ((cand_flags & property_flags) == property_flags) {
++               promoted = i;
++               break;
++            }
++         }
++         if (promoted != UINT32_MAX) {
++            alloc_info->memoryTypeIndex = promoted;
++         } else {
++            vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         }
+       }
+       if (args->ret != VK_SUCCESS) {
+          vkr_shm_free(shm);
+@@ -495,13 +535,13 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    mem->device = dev;
+    mem->might_export = might_export;
+-   mem->property_flags = property_flags;
++   mem->property_flags = physical_dev->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
+    mem->valid_fd_types = valid_fd_types;
+    mem->udmabuf_fd = udmabuf_fd;
+    mem->gbm_bo = gbm_bo;
+    mem->shm = shm;
+    mem->allocation_size = alloc_info->allocationSize;
+-   mem->memory_type_index = mem_type_index;
++   mem->memory_type_index = alloc_info->memoryTypeIndex;
+ }
+ 
+ static void
+@@ -564,6 +604,24 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
+       return;
+    }
+ 
++   if (dev->physical_device->is_dma_buf_emulated &&
++       res->fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data) {
++      VkMemoryHostPointerPropertiesEXT host_props = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++      };
++      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
++         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         res->u.data, &host_props);
++      if (args->ret != VK_SUCCESS)
++         return;
++      args->pMemoryResourceProperties->memoryTypeBits = host_props.memoryTypeBits;
++      VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
++         vkr_find_struct(args->pMemoryResourceProperties->pNext,
++                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
++      if (alloc_size_props)
++         alloc_size_props->allocationSize = res->size;
++      return;
++   }
+    if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+       args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+       return;
+diff --git a/src/venus/vkr_library.c b/src/venus/vkr_library.c
+index dc1f42c4..78b9770d 100644
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -43,11 +43,24 @@ vkr_library_load(struct vulkan_library *lib)
+       return true;
+ 
+ #ifdef __APPLE__
+-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
++   const char *visor_icd = getenv("VISOR_VENUS_ICD");
++   bool try_kk = (!visor_icd || strcmp(visor_icd, "moltenvk") != 0);
++   if (try_kk) {
++      (void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
++      typedef void *(*pfn_objc_getClass)(const char *);
++      pfn_objc_getClass get_cls = (pfn_objc_getClass)dlsym(RTLD_DEFAULT, "objc_getClass");
++      if (get_cls && get_cls("MTL4CompilerDescriptor") != NULL) {
++         lib->handle = dlopen("@rpath/libvulkan_kosmickrisp.dylib", RTLD_NOW | RTLD_LOCAL);
++         if (lib->handle == NULL)
++            lib->handle = dlopen("libvulkan_kosmickrisp.dylib", RTLD_NOW | RTLD_LOCAL);
++      }
++   }
+    if (lib->handle == NULL)
+-      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
++      lib->handle = dlopen("@rpath/libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+       lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
++   if (lib->handle == NULL)
++      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+ #else
+    lib->handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+@@ -66,10 +79,15 @@ vkr_library_load(struct vulkan_library *lib)
+    /* ISO C forbids conversion of object pointer to function pointer type */
+    lib->GetInstanceProcAddr =
+       (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vkGetInstanceProcAddr");
++   if (lib->GetInstanceProcAddr == NULL) {
++      (void)dlerror();
++      lib->GetInstanceProcAddr =
++         (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vk_icdGetInstanceProcAddr");
++   }
+ #pragma GCC diagnostic pop
+ 
+    char *error = dlerror();
+-   if (error != NULL) {
++   if (error != NULL && lib->GetInstanceProcAddr == NULL) {
+       vkr_log("dlerror: %s", error);
+       goto fail;
+    }
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 7ea111b6..b787bf05 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -326,7 +326,7 @@ static const  struct {
+    FEAT(texture_mirror_clamp_to_edge, UNAVAIL, UNAVAIL, "GL_ATI_texture_mirror_once", "GL_EXT_texture_mirror_clamp", "GL_ARB_texture_mirror_clamp_to_edge", "GL_EXT_texture_mirror_clamp_to_edge"),
+    FEAT(texture_mirror_clamp, UNAVAIL, UNAVAIL, "GL_ATI_texture_mirror_once", "GL_EXT_texture_mirror_clamp"),
+    FEAT(texture_mirror_clamp_to_border, UNAVAIL, UNAVAIL, "GL_EXT_texture_mirror_clamp"),
+-   FEAT(texture_multisample, 32, 30,  "GL_ARB_texture_multisample" ),
++   FEAT(texture_multisample, 32, 31,  "GL_ARB_texture_multisample" ),
+    FEAT(texture_query_lod, 40, UNAVAIL, "GL_ARB_texture_query_lod", "GL_EXT_texture_query_lod"),
+    FEAT(texture_shadow_lod, UNAVAIL, UNAVAIL, "GL_EXT_texture_shadow_lod"),
+    FEAT(texture_srgb_decode, UNAVAIL, UNAVAIL,  "GL_EXT_texture_sRGB_decode" ),
+@@ -1455,7 +1455,7 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+     * Rewrite extension directives to use the ARB version. */
+    for (int i = 0; i < shader->glsl_strings.num_strings; i++) {
+       const char *src = shader->glsl_strings.strings[i].buf;
+-      const char *ext_check = strstr(src, "GL_EXT_shader_texture_lod");
++      const char *ext_check = vrend_state.use_gles ? NULL : strstr(src, "GL_EXT_shader_texture_lod");
+       
+       if (ext_check) {
+          /* Found GL_EXT_shader_texture_lod - replace with GL_ARB_shader_texture_lod */
+@@ -11930,7 +11930,12 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
+    GLuint passed;
+    GLuint64 pass64;
+ 
++   ready = 0;
+    glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
++   if (!ready) {
++      glFlush();
++      glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
++   }
+ 
+    if (!ready)
+       return false;
+@@ -12704,10 +12709,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+        * Special handling for ANGLE/Metal: ANGLE clamps reported values to ES spec minimums
+        * (12 for UBOs) even though Metal backend supports 14. Detect ANGLE and report a
+        * higher value to ensure Mesa gets enough after its adjustments. */
+-      if (is_angle_local && max <= 12) {
+-         caps->v1.max_uniform_blocks = 14;  // ANGLE Metal internal limit
+-         virgl_debug("[VREND CAPS] ANGLE backend with UBO limit %d (ES spec minimum), "
+-                     "overriding to 14 for Mesa compatibility\n", max);
++      if (is_angle_local) {
++         caps->v1.max_uniform_blocks = max + 1;
+       } else {
+          caps->v1.max_uniform_blocks = max + 1;
+          virgl_debug("[VREND CAPS] feat_ubo=YES, GL_MAX_VERTEX_UNIFORM_BLOCKS=%d, reporting max_uniform_blocks=%d\n", 
+@@ -12848,7 +12851,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+       caps->v1.max_viewports = 1;
+    }
+ 
+-   if (has_feature(feat_timer_query)) {
++   if (has_feature(feat_timer_query) && !is_angle) {
+       caps->v1.bset.timer_query = 1;
+    }
+ 
+@@ -12893,8 +12896,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+     * run on an old virgl host. Use it also to indicate non-cap fixes on the
+     * host that help enable features in the guest. */
+    caps->v2.host_feature_check_version = 23;
+-   if (gles_ver > 0 && angle_in_renderer)
+-      caps->v2.host_feature_check_version = 4;
++   (void)angle_in_renderer;
+ 
+    /* Forward host GL_RENDERER to the guest.
+     *

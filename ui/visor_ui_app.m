@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,9 +39,18 @@
 #define VUI_DRAG_READY_MAGIC 0x56445247u /* 'VDRG' */
 #define VUI_DRAG_DONE_MAGIC 0x5644444Eu /* 'VDDN' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
-#define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
+#define VUI_SHM_FB_BYTES (2u * VUI_SHM_SLOT_BYTES)
+#define VUI_SHM_STATS_OFFSET VUI_SHM_FB_BYTES
+#define VUI_SHM_STATS_BYTES 16384u
+#define VUI_SHM_TOTAL_BYTES (VUI_SHM_FB_BYTES + VUI_SHM_STATS_BYTES)
 #define VUI_EV_MENU 7
 #define VUI_EV_CLOSED 99
+
+typedef struct {
+  _Atomic uint64_t presents;
+  _Atomic uint64_t dropped_drawables;
+  _Atomic uint64_t coalesced_drops;
+} VuiShmStats;
 
 #define VUI_MENU_COPY 1
 #define VUI_MENU_PASTE 2
@@ -590,6 +600,10 @@ static void present_frame(VuiFrameMsg msg) {
 
     id<CAMetalDrawable> drawable = [g_layer nextDrawable];
     if (!drawable) {
+      if (g_shm) {
+        VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+        atomic_fetch_add_explicit(&st->dropped_drawables, 1, memory_order_relaxed);
+      }
       if (g_window && g_window.visible && !g_window.miniaturized) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
           pthread_mutex_lock(&g_frame_mu);
@@ -682,6 +696,10 @@ static void present_frame(VuiFrameMsg msg) {
 
     [cb presentDrawable:drawable];
     [cb commit];
+    if (g_shm) {
+      VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+      atomic_fetch_add_explicit(&st->presents, 1, memory_order_relaxed);
+    }
   }
 }
 
@@ -1596,7 +1614,7 @@ static void visor_apply_app_icon(NSString *badgeKind) {
 
   if (g_device && g_shm) {
     g_shm_buf = [g_device newBufferWithBytesNoCopy:g_shm
-                                            length:VUI_SHM_TOTAL_BYTES
+                                            length:VUI_SHM_FB_BYTES
                                            options:MTLResourceStorageModeShared
                                        deallocator:nil];
   }
@@ -1769,6 +1787,10 @@ static void visor_apply_app_icon(NSString *badgeKind) {
         // Coalesce incoming frames so at most one present_frame block is queued on the
         // AppKit main thread, preventing [g_layer nextDrawable] from backlogging input events.
         pthread_mutex_lock(&g_frame_mu);
+        if (g_has_pending_frame && g_shm) {
+          VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+          atomic_fetch_add_explicit(&st->coalesced_drops, 1, memory_order_relaxed);
+        }
         g_last_frame = msg;
         g_pending_frame = msg;
         g_has_pending_frame = 1;
@@ -1892,12 +1914,12 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  int shm_fd = shm_open(shm_name, O_RDONLY, 0);
+  int shm_fd = shm_open(shm_name, O_RDWR, 0);
   if (shm_fd < 0) {
     perror("visor-ui: shm_open");
     return 1;
   }
-  void *addr = mmap(NULL, VUI_SHM_TOTAL_BYTES, PROT_READ, MAP_SHARED, shm_fd, 0);
+  void *addr = mmap(NULL, VUI_SHM_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
   close(shm_fd);
   if (addr == MAP_FAILED) {
     perror("visor-ui: mmap");

@@ -15,6 +15,11 @@ echo "==> Unit tests (board, vmm, mcp, virtio, tpm, usb, net, storage, guest/age
 xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/sandboxproto
 xo test ./mcp
 
+if [ -f "$root/work/virgl/lib/libvirglrenderer.1.dylib" ]; then
+  echo "==> 3D renderer tests (VirGL ANGLE Metal, Venus KosmicKrisp, Neptune DXMT, pixel verify, leak check)"
+  VISOR_VIRGL_DIR="$root/work/virgl/lib" xo test -v ./hv/...
+fi
+
 echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON + live VM snapshot/restore + HostNat probes"
 ./bin/visor probe
 ./bin/visor smp-probe

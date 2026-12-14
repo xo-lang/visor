@@ -104,6 +104,9 @@ int64_t vui_audio_write(const unsigned char *pcm, int64_t n);
 int64_t vui_audio_stat(int64_t which);
 void vui_audio_close(void);
 
+// Lock-free Metal display telemetry (0=presents, 1=dropped_drawables, 2=coalesced_drops, 3=sent_frames).
+int64_t vui_stat(int64_t which);
+
 // Closes the window and releases resources.
 void vui_close(void);
 
