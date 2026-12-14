@@ -53,6 +53,7 @@ const GPU_RESP_ERR_INVALID_PARAMETER: UInt32 = 0x1205
 const GPU_CAPSET_VIRGL: UInt32 = 1
 const GPU_CAPSET_VIRGL2: UInt32 = 2
 const GPU_CAPSET_VENUS: UInt32 = 4
+const GPU_CAPSET_NEPTUNE: UInt32 = 7
 const GPU_BLOB_MEM_GUEST: UInt32 = 1
 const GPU_BLOB_MEM_HOST3D: UInt32 = 2
 
@@ -339,6 +340,7 @@ pub struct VirtioGpu {
   pub cursor_pos_seq: Int = 0
   pub virgl_enabled: Bool = false
   pub venus_enabled: Bool = false
+  pub neptune_enabled: Bool = false
   pub shm_bar_base: UInt64 = 0
   pub shm_bar_size: UInt64 = 0
   pub pending_fences: List[PendingGpuFence] = []
@@ -380,18 +382,23 @@ pub fn virtio_gpu_new(pci_slot: Int, width: Int, height: Int) -> VirtioGpu {
 }
 
 pub fn virtio_gpu_new_3d(pci_slot: Int, width: Int, height: Int, enable_3d: Bool) -> VirtioGpu {
-  virtio_gpu_new_3d_venus(pci_slot, width, height, enable_3d, false)
+  virtio_gpu_new_3d_caps(pci_slot, width, height, enable_3d, false, false)
 }
 
 pub fn virtio_gpu_new_3d_venus(pci_slot: Int, width: Int, height: Int, enable_3d: Bool, enable_venus: Bool) -> VirtioGpu {
+  virtio_gpu_new_3d_caps(pci_slot, width, height, enable_3d, enable_venus, false)
+}
+
+pub fn virtio_gpu_new_3d_caps(pci_slot: Int, width: Int, height: Int, enable_3d: Bool, enable_venus: Bool, enable_neptune: Bool) -> VirtioGpu {
   if !enable_3d {
     return virtio_gpu_new(pci_slot, width, height)
   }
   var cfg = gpu_zero_bytes(16)
   cfg.put_le(0x08, 1, 4) // 1 scanout
-  cfg.put_le(0x0c, if enable_venus { 3 } else { 2 }, 4) // VIRGL (1), VIRGL2 (2), [VENUS (4)]
+  let capsets = 2 + (if enable_venus { 1 } else { 0 }) + (if enable_neptune { 1 } else { 0 })
+  cfg.put_le(0x0c, capsets, 4) // VIRGL (1), VIRGL2 (2), [VENUS (4)], [NEPTUNE (7)]
   var feats = VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_EDID
-  if enable_venus {
+  if enable_venus || enable_neptune {
     feats = feats | VIRTIO_GPU_F_RESOURCE_BLOB | VIRTIO_GPU_F_CONTEXT_INIT
   }
   VirtioGpu{
@@ -405,6 +412,7 @@ pub fn virtio_gpu_new_3d_venus(pci_slot: Int, width: Int, height: Int, enable_3d
     flush_count: 0,
     virgl_enabled: true,
     venus_enabled: enable_venus,
+    neptune_enabled: enable_neptune,
   }
 }
 
@@ -418,11 +426,11 @@ pub fn (g: VirtioGpu) is_virgl_active() -> Bool {
 }
 
 pub fn (g: VirtioGpu) is_context_init_active() -> Bool {
-  g.venus_enabled && (g.transport.driver_features & VIRTIO_GPU_F_CONTEXT_INIT) != 0
+  (g.venus_enabled || g.neptune_enabled) && (g.transport.driver_features & VIRTIO_GPU_F_CONTEXT_INIT) != 0
 }
 
 pub fn (g: VirtioGpu) is_blob_active() -> Bool {
-  g.venus_enabled && (g.transport.driver_features & VIRTIO_GPU_F_RESOURCE_BLOB) != 0
+  (g.venus_enabled || g.neptune_enabled) && (g.transport.driver_features & VIRTIO_GPU_F_RESOURCE_BLOB) != 0
 }
 
 pub const GPU_EVENT_DISPLAY: Int = 1
@@ -832,21 +840,29 @@ pub fn build_edid_128(raw_w: Int, raw_h: Int) -> Bytes {
   e
 }
 
-// Handles VirGL + Venus 3D control commands (0x0108, 0x0109, 0x010b, 0x0200..0x0209).
+// Returns the enabled capset ID at enumeration index `idx`, or 0 if out of range.
+fn (g: VirtioGpu) capset_id_for_index(idx: UInt32) -> UInt32 {
+  if idx == 0 { return GPU_CAPSET_VIRGL }
+  if idx == 1 { return GPU_CAPSET_VIRGL2 }
+  var next: UInt32 = 2
+  if g.venus_enabled {
+    if idx == next { return GPU_CAPSET_VENUS }
+    next = next + 1
+  }
+  if g.neptune_enabled {
+    if idx == next { return GPU_CAPSET_NEPTUNE }
+  }
+  0
+}
+
+// Handles VirGL + Venus + Neptune 3D control commands (0x0108, 0x0109, 0x010c, 0x010d, 0x0200..0x0209).
 // Returns Some(resp) if handled, or None if `cmd_type` is a 2D/common command.
 fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: UInt32, fence_id: UInt64, ctx_id: UInt32, ring_idx: UInt32, use_3d: Bool, virgl: VirglBackend) -> Bytes? uses ffi {
   if cmd_type == GPU_CMD_GET_CAPSET_INFO {
     let capset_index = read_u32_le(req, 24)
-    let max_idx: UInt32 = if g.venus_enabled { 2 } else { 1 }
-    if !g.virgl_enabled || !virgl.is_active() || capset_index > max_idx {
+    let capset_id = g.capset_id_for_index(capset_index)
+    if !g.virgl_enabled || !virgl.is_active() || capset_id == 0 {
       return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
-    }
-    let capset_id = if capset_index == 0 {
-      GPU_CAPSET_VIRGL
-    } else if capset_index == 1 {
-      GPU_CAPSET_VIRGL2
-    } else {
-      GPU_CAPSET_VENUS
     }
     let (max_ver, max_size) = virgl.get_capset_info(capset_id)
     var b = BytesBuilder.with_capacity(40)

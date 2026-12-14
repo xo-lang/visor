@@ -99,8 +99,10 @@ typedef unsigned char GLubyte;
 #define VIRGL_RENDERER_VENUS (1 << 6)
 #define VIRGL_RENDERER_ASYNC_FENCE_CB (1 << 8)
 #define VIRGL_RENDERER_RENDER_SERVER (1 << 9)
+#define VIRGL_RENDERER_NEPTUNE (1 << 15)
 #define VIRGL_RENDERER_FENCE_FLAG_MERGEABLE (1 << 0)
 #define VIRGL_CAPSET_VENUS 4
+#define VIRGL_CAPSET_NEPTUNE 7
 #define VIRGL_RENDERER_BLOB_FD_TYPE_SHM 3
 #define VIRGL_RESOURCE_Y_0_TOP (1 << 0)
 #define VIRGL_RES_BIND_RENDER_TARGET (1 << 1)
@@ -252,7 +254,7 @@ typedef struct ctx_fence_entry {
   uint64_t last_fence;
 } ctx_fence_entry;
 
-#define MAX_CTX_FENCES 256
+#define MAX_CTX_FENCES 1024
 
 typedef struct iosurf_slot {
   IOSurfaceRef surf;
@@ -283,6 +285,9 @@ static struct {
   void *h_moltenvk;
   void *h_virgl;
   bool venus_ready;
+  bool neptune_ready;
+  bool has_dxmt;
+  char dxmt_path[PATH_MAX];
 
   pfn_eglGetPlatformDisplay eglGetPlatformDisplay;
   pfn_eglInitialize eglInitialize;
@@ -359,7 +364,7 @@ static struct {
 
   iov_entry iovs[MAX_IOV_ENTRIES];
   blob_map_entry blobs[MAX_BLOB_MAPS];
-  uint32_t venus_ctxs[MAX_CTX_FENCES];
+  uint32_t proxy_ctxs[MAX_CTX_FENCES];
   unsigned char *cmd_scratch;
   size_t cmd_scratch_cap;
   unsigned char *worker_buf;
@@ -372,32 +377,32 @@ static pthread_cond_t g_fence_cv = PTHREAD_COND_INITIALIZER;
 static ctx_fence_entry g_ctx_fences[MAX_CTX_FENCES];
 static uint64_t g_fence_seq = 0;
 
-static void venus_ctx_reset_all(void) {
-  memset(g_v.venus_ctxs, 0, sizeof(g_v.venus_ctxs));
+static void proxy_ctx_reset_all(void) {
+  memset(g_v.proxy_ctxs, 0, sizeof(g_v.proxy_ctxs));
 }
 
-static bool venus_ctx_contains(uint32_t ctx_id) {
+static bool proxy_ctx_contains(uint32_t ctx_id) {
   if (ctx_id == 0) return false;
   for (int i = 0; i < MAX_CTX_FENCES; i++) {
-    if (g_v.venus_ctxs[i] == ctx_id) return true;
+    if (g_v.proxy_ctxs[i] == ctx_id) return true;
   }
   return false;
 }
 
-static void venus_ctx_add(uint32_t ctx_id) {
-  if (ctx_id == 0 || venus_ctx_contains(ctx_id)) return;
+static void proxy_ctx_add(uint32_t ctx_id) {
+  if (ctx_id == 0 || proxy_ctx_contains(ctx_id)) return;
   for (int i = 0; i < MAX_CTX_FENCES; i++) {
-    if (g_v.venus_ctxs[i] == 0) {
-      g_v.venus_ctxs[i] = ctx_id;
+    if (g_v.proxy_ctxs[i] == 0) {
+      g_v.proxy_ctxs[i] = ctx_id;
       return;
     }
   }
 }
 
-static void venus_ctx_remove(uint32_t ctx_id) {
+static void proxy_ctx_remove(uint32_t ctx_id) {
   if (ctx_id == 0) return;
   for (int i = 0; i < MAX_CTX_FENCES; i++) {
-    if (g_v.venus_ctxs[i] == ctx_id) g_v.venus_ctxs[i] = 0;
+    if (g_v.proxy_ctxs[i] == ctx_id) g_v.proxy_ctxs[i] = 0;
   }
 }
 
@@ -449,19 +454,31 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
 // ---- Library discovery & dynamic loading ----
 
 static bool try_load_from_dir(const char *dir) {
-  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_mvk[PATH_MAX], p_virgl[PATH_MAX];
+  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_mvk[PATH_MAX], p_dxmt[PATH_MAX], p_virgl[PATH_MAX];
+  char resolved_dxmt[PATH_MAX];
+  resolved_dxmt[0] = '\0';
+  bool found_dxmt = false;
+
   if (dir && dir[0] != '\0') {
     snprintf(p_gles, sizeof(p_gles), "%s/libGLESv2.dylib", dir);
     snprintf(p_egl, sizeof(p_egl), "%s/libEGL.dylib", dir);
     snprintf(p_epoxy, sizeof(p_epoxy), "%s/libepoxy.0.dylib", dir);
     snprintf(p_mvk, sizeof(p_mvk), "%s/libMoltenVK.dylib", dir);
+    snprintf(p_dxmt, sizeof(p_dxmt), "%s/libdxmt-native.dylib", dir);
     snprintf(p_virgl, sizeof(p_virgl), "%s/libvirglrenderer.1.dylib", dir);
     if (access(p_virgl, R_OK) != 0 || access(p_egl, R_OK) != 0) return false;
+    if (access(p_dxmt, R_OK) == 0) {
+      found_dxmt = true;
+      if (realpath(p_dxmt, resolved_dxmt) == NULL) {
+        snprintf(resolved_dxmt, sizeof(resolved_dxmt), "%s", p_dxmt);
+      }
+    }
   } else {
     snprintf(p_gles, sizeof(p_gles), "@rpath/libGLESv2.dylib");
     snprintf(p_egl, sizeof(p_egl), "@rpath/libEGL.dylib");
     snprintf(p_epoxy, sizeof(p_epoxy), "@rpath/libepoxy.0.dylib");
     snprintf(p_mvk, sizeof(p_mvk), "@rpath/libMoltenVK.dylib");
+    snprintf(p_dxmt, sizeof(p_dxmt), "@rpath/libdxmt-native.dylib");
     snprintf(p_virgl, sizeof(p_virgl), "@rpath/libvirglrenderer.1.dylib");
   }
 
@@ -475,11 +492,28 @@ static bool try_load_from_dir(const char *dir) {
   void *hv = dlopen(p_virgl, RTLD_LAZY | RTLD_LOCAL);
   if (!hv) return false;
 
+  if (!found_dxmt && (!dir || dir[0] == '\0')) {
+    void *hdx = dlopen(p_dxmt, RTLD_LAZY | RTLD_LOCAL);
+    if (hdx) {
+      void *sym = dlsym(hdx, "D3D11CreateDevice");
+      Dl_info dli;
+      if (sym && dladdr(sym, &dli) != 0 && dli.dli_fname) {
+        found_dxmt = true;
+        if (realpath(dli.dli_fname, resolved_dxmt) == NULL) {
+          snprintf(resolved_dxmt, sizeof(resolved_dxmt), "%s", dli.dli_fname);
+        }
+      }
+      dlclose(hdx);
+    }
+  }
+
   g_v.h_gles = hg;
   g_v.h_egl = he;
   g_v.h_epoxy = hep;
   g_v.h_moltenvk = hmvk;
   g_v.h_virgl = hv;
+  g_v.has_dxmt = found_dxmt;
+  snprintf(g_v.dxmt_path, sizeof(g_v.dxmt_path), "%s", resolved_dxmt);
   return true;
 }
 
@@ -882,23 +916,56 @@ static int64_t worker_do_init(void) {
   cbs.write_context_fence = cb_write_context_fence;
   cbs.get_egl_display = cb_get_egl_display;
 
-  venus_ctx_reset_all();
+  proxy_ctx_reset_all();
   ctx_fence_reset_all();
   g_v.venus_ready = false;
+  g_v.neptune_ready = false;
 
   int init_rc = -1;
   const char *no_venus_env = getenv("VISOR_NO_VENUS");
   bool venus_disabled = (no_venus_env && no_venus_env[0] != '\0' && strcmp(no_venus_env, "0") != 0);
+  const char *no_neptune_env = getenv("VISOR_NO_NEPTUNE");
+  bool neptune_disabled = (no_neptune_env && no_neptune_env[0] != '\0' && strcmp(no_neptune_env, "0") != 0);
+
   bool try_venus = (!venus_disabled && g_v.h_moltenvk != NULL && g_v.vr_res_create_blob != NULL && g_v.vr_ctx_create_flags != NULL);
-  if (try_venus) {
+  bool try_neptune = (!neptune_disabled && g_v.has_dxmt && g_v.vr_res_create_blob != NULL && g_v.vr_ctx_create_flags != NULL);
+
+  if (try_neptune) {
+    // utmapp/virglrenderer defaults on macOS to D3DMetal unless NPT_BACKEND=dxmt is explicit,
+    // and DXMT writes `<exe>_dxmt.log` into CWD unless DXMT_LOG_PATH=none.
+    setenv("NPT_BACKEND", "dxmt", 0);
+    setenv("DXMT_LOG_PATH", "none", 0);
+    setenv("DXMT_LOG_LEVEL", "error", 0);
+    if (g_v.dxmt_path[0] != '\0') {
+      setenv("NPT_D3D11_LIBRARY_PATH", g_v.dxmt_path, 0);
+      setenv("NPT_DXGI_LIBRARY_PATH", g_v.dxmt_path, 0);
+      setenv("NPT_D3D12_LIBRARY_PATH", g_v.dxmt_path, 0);
+    }
+  }
+
+  if (try_venus || try_neptune) {
     cbs.version = 4;
-    int vflags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER |
-                 VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB;
-    init_rc = g_v.vr_init(&g_v, vflags, &cbs);
+    int base_flags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_RENDER_SERVER |
+                     VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB;
+    if (try_venus) base_flags |= VIRGL_RENDERER_VENUS;
+    if (try_neptune) {
+      init_rc = g_v.vr_init(&g_v, base_flags | VIRGL_RENDERER_NEPTUNE, &cbs);
+    }
+    if (init_rc != 0 && try_venus) {
+      // Fall back without Neptune if an older virglrenderer lacks -Dneptune=true.
+      init_rc = g_v.vr_init(&g_v, base_flags, &cbs);
+    }
     if (init_rc == 0) {
-      uint32_t vver = 0, vsz = 0;
-      g_v.vr_get_cap_set(VIRGL_CAPSET_VENUS, &vver, &vsz);
-      g_v.venus_ready = (vsz > 0);
+      if (try_venus) {
+        uint32_t vver = 0, vsz = 0;
+        g_v.vr_get_cap_set(VIRGL_CAPSET_VENUS, &vver, &vsz);
+        g_v.venus_ready = (vsz > 0);
+      }
+      if (try_neptune) {
+        uint32_t nver = 0, nsz = 0;
+        g_v.vr_get_cap_set(VIRGL_CAPSET_NEPTUNE, &nver, &nsz);
+        g_v.neptune_ready = (nsz > 0);
+      }
     }
   }
   if (init_rc != 0) {
@@ -1025,7 +1092,7 @@ static bool iosurf_slot_ensure(iosurf_slot *s, int64_t w, int64_t h) {
 static void worker_do_destroy(void) {
   if (!g_virgl_ready) return;
   blob_track_unmap_all();
-  venus_ctx_reset_all();
+  proxy_ctx_reset_all();
   ctx_fence_reset_all();
   EGLContext prev = g_v.eglGetCurrentContext();
   if (g_v.root_ctx != EGL_NO_CONTEXT) {
@@ -1512,7 +1579,7 @@ static void worker_exec(virgl_req *req) {
     case VOP_RESET:
       if (g_virgl_ready) {
         blob_track_unmap_all();
-        venus_ctx_reset_all();
+        proxy_ctx_reset_all();
         ctx_fence_reset_all();
         g_v.vr_reset();
         iov_track_free_all();
@@ -1545,8 +1612,8 @@ static void worker_exec(virgl_req *req) {
       uint32_t capset_id = req->u1 & 0xffu;
       if (capset_id != 0 && g_v.vr_ctx_create_flags) {
         req->rc = g_v.vr_ctx_create_flags(req->u0, capset_id, (uint32_t)req->in_len, (const char *)req->in_ptr);
-        if (req->rc == 0 && capset_id == VIRGL_CAPSET_VENUS) {
-          venus_ctx_add(req->u0);
+        if (req->rc == 0 && (capset_id == VIRGL_CAPSET_VENUS || capset_id == VIRGL_CAPSET_NEPTUNE)) {
+          proxy_ctx_add(req->u0);
         }
       } else {
         req->rc = g_v.vr_ctx_create(req->u0, (uint32_t)req->in_len, (const char *)req->in_ptr);
@@ -1556,7 +1623,7 @@ static void worker_exec(virgl_req *req) {
     case VOP_CTX_DESTROY:
       if (g_virgl_ready) {
         g_v.vr_ctx_destroy(req->u0);
-        venus_ctx_remove(req->u0);
+        proxy_ctx_remove(req->u0);
         ctx_fence_clear_ctx(req->u0);
       }
       break;
@@ -1804,10 +1871,10 @@ static void worker_exec(virgl_req *req) {
       }
       break;
     case VOP_CTX_POLL:
-      // Venus (proxy_context) with VIRGL_RENDERER_ASYNC_FENCE_CB retires fences asynchronously on
-      // its own sync thread; calling virgl_renderer_context_poll on it violates proxy_context's
-      // assertion and races unlocked on timeline->fences. Only poll non-Venus (vrend) contexts.
-      if (g_virgl_ready && g_v.vr_ctx_poll && !venus_ctx_contains(req->u0)) {
+      // Proxy contexts (Venus and Neptune) with VIRGL_RENDERER_ASYNC_FENCE_CB retire fences
+      // asynchronously on their own sync threads; calling virgl_renderer_context_poll violates
+      // proxy_context's assertion and races unlocked on timeline->fences. Only poll vrend contexts.
+      if (g_virgl_ready && g_v.vr_ctx_poll && !proxy_ctx_contains(req->u0)) {
         g_v.vr_ctx_poll(req->u0);
       }
       break;
@@ -1915,6 +1982,10 @@ int64_t vhv_virgl_init(void) {
 
 int64_t vhv_virgl_venus_available(void) {
   return (g_virgl_ready && g_v.venus_ready) ? 1 : 0;
+}
+
+int64_t vhv_virgl_neptune_available(void) {
+  return (g_virgl_ready && g_v.neptune_ready) ? 1 : 0;
 }
 
 void vhv_virgl_destroy(void) {

@@ -30,7 +30,7 @@ cp -p "$root/bin/visor" "$app/Contents/MacOS/visor"
 cp -p "$root/bin/visor-ui" "$app/Contents/MacOS/visor-ui"
 cp -p "$root/hv/libvisorhv.dylib" "$app/Contents/Frameworks/libvisorhv.dylib"
 cp -p "$root/ui/libvisorui.dylib" "$app/Contents/Frameworks/libvisorui.dylib"
-for vlib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for vlib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   if [ -f "$root/work/virgl/lib/$vlib" ]; then
     cp -p "$root/work/virgl/lib/$vlib" "$app/Contents/Frameworks/$vlib"
   fi

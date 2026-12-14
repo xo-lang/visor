@@ -70,6 +70,31 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   expect(virgl_ctx_create_with_flags(4, 0x0204, "venus-rings".bytes()) == 0)
   virgl_ctx_destroy(4)
 
+  // Verify Neptune (D3D11/DXGI on DXMT Metal) capset 7, context creation, and async fences on CPU rings 0 & 1
+  // (event rings >= 32 intentionally park until paired with ARM_EVENT_FENCE).
+  expect(virgl_neptune_available())
+  let (ver7, sz7) = virgl_get_capset_info(7)
+  expect(sz7 > 0)
+  let caps7 = virgl_get_capset(7, ver7, sz7)
+  expect(caps7.len() == Int(sz7))
+  expect(virgl_ctx_create_with_flags(5, 7, "dwm.exe".bytes()) == 0)
+  expect(virgl_ctx_create_fence(5, 0, 77) == 0)
+  expect(virgl_ctx_create_fence(5, 1, 88) == 0)
+  virgl_ctx_poll(5)
+  var nseq: UInt64 = 0
+  var n0 = false
+  var n1 = false
+  for _ in 0..20 {
+    if virgl_is_ctx_fence_done(5, 0, 77) { n0 = true }
+    if virgl_is_ctx_fence_done(5, 1, 88) { n1 = true }
+    if n0 && n1 { break }
+    nseq = virgl_wait_fence_event(nseq, 50)
+  }
+  expect(n0 && n1)
+  virgl_ctx_destroy(5)
+  expect(!virgl_is_ctx_fence_done(5, 0, 77))
+  expect(!virgl_is_ctx_fence_done(5, 1, 88))
+
   // Create a 2D scanout resource and verify zero-copy IOSurface blit + pixel probe + readback + cleanup.
   expect(virgl_res_create_2d(1, 67, 64, 64) == 0)
   expect(!virgl_scanout_has_nonzero(1, 0, 0, 64, 64))

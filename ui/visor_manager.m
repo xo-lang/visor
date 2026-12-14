@@ -405,8 +405,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.gpuCheck = make_checkbox(@"Enable VirtIO-GPU display (--gpu)", NSMakeRect(fx, ly, 380, 22));
   [lower addSubview:self.gpuCheck];
   ly += 28;
-  self.gpu3dCheck = make_checkbox(@"Enable 3D Acceleration (VirGL + Venus Vulkan on Metal)", NSMakeRect(fx, ly, 400, 22));
-  self.gpu3dCheck.toolTip = @"Enables VirtIO-GPU VirGL (OpenGL ES 3.0) + Venus (Vulkan 1.4 on MoltenVK) + 1 GiB host-visible SHM BAR. Works out of the box on Linux; Windows 11 requires viogpu3d.sys (UTM/virtio-win 3D WDDM driver).";
+  self.gpu3dCheck = make_checkbox(@"Enable 3D Acceleration (VirGL + Venus + Neptune on Metal)", NSMakeRect(fx, ly, 480, 22));
+  self.gpu3dCheck.toolTip = @"Enables VirtIO-GPU VirGL (OpenGL ES 3.0) + Venus (Vulkan 1.4 on MoltenVK) + Neptune (Direct3D 11/DXGI on Metal) + 1 GiB host-visible SHM BAR. Works out of the box on Linux; Windows 11 requires viogpu3d.sys + Neptune UMD.";
   [lower addSubview:self.gpu3dCheck];
   ly += 28;
   self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, ly, 380, 22));

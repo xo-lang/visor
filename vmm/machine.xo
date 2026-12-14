@@ -1885,20 +1885,25 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
   var virgl_active = false
   var venus_active = false
+  var neptune_active = false
   if has_gpu && ucfg.enable_gpu_3d {
     if hv.virgl_available() && hv.virgl_init() {
       virgl_active = true
       venus_active = hv.virgl_venus_available()
+      neptune_active = hv.virgl_neptune_available()
     } else {
       os.stdio.eprintln("visor: 3D VirGL libraries unavailable; falling back to virtio-gpu 2D")
     }
   }
   let virgl_backend = HvVirglBackend{active: virgl_active}
-  let gpu = virtio.virtio_gpu_new_3d_venus(2, gw, gh, virgl_active, venus_active)
+  let gpu = virtio.virtio_gpu_new_3d_caps(2, gw, gh, virgl_active, venus_active, neptune_active)
   if has_gpu {
-    if venus_active {
+    if venus_active || neptune_active {
       pcie.add_virtio_pci_shm(2, virtio.VIRTIO_ID_GPU, 0x038000, board.VIRTIO_GPU_SHM_SIZE, board.VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
-      os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + Venus Vulkan on Metal, 1 GiB SHM BAR, ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
+      var apis = "VirGL"
+      if venus_active { apis = apis + " + Venus Vulkan" }
+      if neptune_active { apis = apis + " + Neptune D3D11" }
+      os.stdio.eprintln("visor: attached virtio-gpu 3D (${apis} on Metal, 1 GiB SHM BAR, ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
     } else {
       pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
       if virgl_active {

@@ -1,15 +1,17 @@
 #!/bin/sh
-# Builds lean, zero-LLVM arm64 macOS dylibs for VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal):
+# Builds lean arm64 macOS dylibs for VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal + Neptune D3D11/DXGI on Metal):
 #   work/virgl/lib/libEGL.dylib
 #   work/virgl/lib/libGLESv2.dylib
-#   work/virgl/lib/libepoxy.0.dylib
 #   work/virgl/lib/libMoltenVK.dylib
+#   work/virgl/lib/libdxmt-native.dylib
+#   work/virgl/lib/libepoxy.0.dylib
 #   work/virgl/lib/libvirglrenderer.1.dylib
 #
 # All outputs stay inside gitignored work/virgl/ and are bundled into
 # Visor.app/Contents/Frameworks/ by scripts/package-app.sh.
 #
-# Prerequisites: Xcode Command Line Tools (or Xcode), meson, ninja, python3, curl, git, lipo.
+# Prerequisites: Full Xcode (for Metal shader compiler), cmake (for cached LLVM 15 static libs),
+# meson, ninja, python3, curl, git, lipo.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,6 +24,12 @@ ANGLE_URL="https://github.com/kivy/angle-builder/releases/download/${ANGLE_TAG}/
 MOLTENVK_TAG="v1.4.2"
 MOLTENVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
 EPOXY_TAG="1.5.10"
+LLVM15_VER="15.0.7"
+LLVM15_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM15_VER}/llvm-project-${LLVM15_VER}.src.tar.xz"
+DXMT_REPO="https://github.com/utmapp/dxmt.git"
+DXMT_COMMIT="1fe2e752c98207518a99c9322482f63ebb9f0232"
+DIRECTX_NATIVE_REPO="https://github.com/osy/directx-native.git"
+DIRECTX_NATIVE_COMMIT="942bd55dc51c06ec6b905bbf64ebab8e913aed43"
 VIRGL_REPO="https://github.com/utmapp/virglrenderer.git"
 VIRGL_COMMIT="dd0652b13e589c4c124ea79123a3adcd85173f4f"
 
@@ -163,12 +171,91 @@ PKG_CONFIG_PATH="$deps/pkgconfig" \
 ninja -C "$deps/build-epoxy"
 ninja -C "$deps/build-epoxy" install
 
-# 5. Clone & build macOS-enabled virglrenderer (VirGL on ANGLE Metal + in-process Venus on MoltenVK).
+# 4b. Build cached LLVM 15 static libs + utmapp/dxmt (libdxmt-native.dylib for Neptune D3D11/DXGI on Metal).
+if [ ! -f "$deps/llvm15-install/lib/libLLVMCore.a" ]; then
+  if ! command -v cmake >/dev/null 2>&1; then
+    echo "error: required tool 'cmake' not found on PATH (needed to build cached LLVM ${LLVM15_VER})" >&2
+    exit 1
+  fi
+  if [ ! -f "$deps/llvm-project-${LLVM15_VER}.src.tar.xz" ]; then
+    echo "==> Downloading LLVM ${LLVM15_VER} source..."
+    curl -fL -o "$deps/llvm-project-${LLVM15_VER}.src.tar.xz" "$LLVM15_URL"
+  fi
+  if [ ! -d "$deps/llvm-project-${LLVM15_VER}.src/llvm" ]; then
+    echo "==> Extracting LLVM ${LLVM15_VER}..."
+    tar -xf "$deps/llvm-project-${LLVM15_VER}.src.tar.xz" -C "$deps"
+  fi
+  echo "==> Building cached LLVM ${LLVM15_VER} static libraries (host-agnostic IR only)..."
+  rm -rf "$deps/build-llvm15"
+  cmake -S "$deps/llvm-project-${LLVM15_VER}.src/llvm" -B "$deps/build-llvm15" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$deps/llvm15-install" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+    -DLLVM_TARGETS_TO_BUILD= \
+    -DLLVM_ENABLE_PROJECTS= \
+    -DLLVM_INCLUDE_TOOLS=OFF \
+    -DLLVM_BUILD_TOOLS=OFF \
+    -DLLVM_ENABLE_TERMINFO=OFF \
+    -DLLVM_ENABLE_ZLIB=OFF \
+    -DLLVM_ENABLE_ZSTD=OFF \
+    -DLLVM_ENABLE_LIBXML2=OFF
+  cmake --build "$deps/build-llvm15"
+  cmake --install "$deps/build-llvm15"
+fi
+
+if [ ! -d "$deps/dxmt/.git" ]; then
+  echo "==> Cloning dxmt (${DXMT_COMMIT})..."
+  git clone --filter=blob:none "$DXMT_REPO" "$deps/dxmt"
+fi
+if [ "$(git -C "$deps/dxmt" rev-parse HEAD)" != "$DXMT_COMMIT" ]; then
+  git -C "$deps/dxmt" fetch --depth 1 origin "$DXMT_COMMIT" || true
+  git -C "$deps/dxmt" checkout "$DXMT_COMMIT"
+fi
+
+if [ ! -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" ] || [ "${VISOR_REBUILD_DXMT:-0}" = "1" ]; then
+  DXMT_DEV_DIR="${DEVELOPER_DIR:-}"
+  if ! xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+    if [ -d "/Applications/Xcode.app/Contents/Developer" ] && \
+       DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer" xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+      DXMT_DEV_DIR="/Applications/Xcode.app/Contents/Developer"
+    else
+      echo "error: Metal shader compiler ('xcrun -sdk macosx -f metal') requires full Xcode" >&2
+      exit 1
+    fi
+  fi
+  echo "==> Building libdxmt-native.dylib (Neptune D3D11/DXGI on Metal)..."
+  rm -rf "$deps/build-dxmt" "$deps/dxmt-stage"
+  if [ -n "$DXMT_DEV_DIR" ]; then
+    export DEVELOPER_DIR="$DXMT_DEV_DIR"
+  fi
+  PATH="$deps/.venv/bin:$PATH" \
+    meson setup "$deps/build-dxmt" "$deps/dxmt" \
+      --prefix="$deps/dxmt-stage" \
+      --buildtype=release \
+      -Dnative_llvm_path="$deps/llvm15-install" \
+      -Denable_tests=false \
+      -Dc_args="-mmacosx-version-min=15.0" \
+      -Dcpp_args="-mmacosx-version-min=15.0" \
+      -Dobjc_args="-mmacosx-version-min=15.0" \
+      -Dobjcpp_args="-mmacosx-version-min=15.0" \
+      -Dc_link_args="-mmacosx-version-min=15.0 -Wl,-headerpad_max_install_names" \
+      -Dcpp_link_args="-mmacosx-version-min=15.0 -Wl,-headerpad_max_install_names"
+  ninja -C "$deps/build-dxmt"
+  ninja -C "$deps/build-dxmt" install
+  unset DEVELOPER_DIR DXMT_DEV_DIR
+fi
+
+# 5. Clone & build macOS-enabled virglrenderer (VirGL on ANGLE Metal + in-process Venus on MoltenVK + Neptune on DXMT).
 VIRGL_DIR="$deps/virglrenderer-venus"
 if [ ! -d "$VIRGL_DIR/.git" ]; then
   echo "==> Cloning virglrenderer (${VIRGL_COMMIT})..."
   git clone --filter=blob:none "$VIRGL_REPO" "$VIRGL_DIR"
   git -C "$VIRGL_DIR" checkout "$VIRGL_COMMIT"
+fi
+if [ ! -d "$VIRGL_DIR/subprojects/directx-native/.git" ] && [ ! -d "$VIRGL_DIR/subprojects/directx-native/include" ]; then
+  echo "==> Cloning directx-native (${DIRECTX_NATIVE_COMMIT})..."
+  git clone --filter=blob:none "$DIRECTX_NATIVE_REPO" "$VIRGL_DIR/subprojects/directx-native"
+  git -C "$VIRGL_DIR/subprojects/directx-native" checkout "$DIRECTX_NATIVE_COMMIT"
 fi
 
 # Reset any previously patched files so rerunning this script is always clean and idempotent.
@@ -407,7 +494,7 @@ with open(m_path, "w") as f:
 print("patched virglrenderer vkr_device_memory.c for MoltenVK SHM WSI blobs")
 PY
 
-echo "==> Building virglrenderer (VirGL + Venus in-process thread server + external EGL/Metal)..."
+echo "==> Building virglrenderer (VirGL + Venus + Neptune in-process thread server + external EGL/Metal)..."
 rm -rf "$deps/build-virgl"
 PATH="$deps/.venv/bin:$PATH" \
 PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
@@ -416,7 +503,7 @@ PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
     --buildtype=release \
     -Dplatforms=egl \
     -Dvenus=true \
-    -Dneptune=false \
+    -Dneptune=true \
     -Dvulkan-dload=true \
     -Drender-server-mode=thread \
     -Drender-server-worker=thread \
@@ -424,34 +511,37 @@ PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
     -Dvalgrind=false \
     -Dcheck-gl-errors=false \
     -Dc_args="-mmacosx-version-min=15.0 -I$deps/angle/include" \
+    -Dcpp_args="-mmacosx-version-min=15.0" \
     -Dc_link_args="-mmacosx-version-min=15.0 -Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path"
 ninja -C "$deps/build-virgl"
 ninja -C "$deps/build-virgl" install
 
-# 6. Copy ANGLE + MoltenVK dylibs and headers into work/virgl/.
+# 6. Copy ANGLE + MoltenVK + DXMT dylibs and headers into work/virgl/.
 cp -f "$deps/angle/libEGL.dylib" "$out/lib/libEGL.dylib"
 cp -f "$deps/angle/libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
 cp -f "$deps/moltenvk/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
+cp -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" "$out/lib/libdxmt-native.dylib"
 cp -R "$deps/angle/include/EGL" "$out/include/"
 cp -R "$deps/angle/include/GLES2" "$out/include/"
 cp -R "$deps/angle/include/GLES3" "$out/include/"
 cp -R "$deps/angle/include/KHR" "$out/include/"
 
-# 7. Normalize install names & rpaths so all 5 dylibs are relocatable (@rpath + @loader_path).
+# 7. Normalize install names & rpaths so all 6 dylibs are relocatable (@rpath + @loader_path).
 echo "==> Normalizing Mach-O install names..."
 chmod u+w "$out/lib/libEGL.dylib" "$out/lib/libGLESv2.dylib" \
-          "$out/lib/libMoltenVK.dylib" \
+          "$out/lib/libMoltenVK.dylib" "$out/lib/libdxmt-native.dylib" \
           "$out/lib/libepoxy.0.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
 # Prebuilt ANGLE dylibs have tight Mach-O header pads; keep their short IDs (they are dlopen'd).
 install_name_tool -id "libEGL.dylib" "$out/lib/libEGL.dylib"
 install_name_tool -id "libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
 install_name_tool -id "@rpath/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
+install_name_tool -id "@rpath/libdxmt-native.dylib" "$out/lib/libdxmt-native.dylib"
 install_name_tool -id "@rpath/libepoxy.0.dylib" "$out/lib/libepoxy.0.dylib"
 install_name_tool -id "@rpath/libvirglrenderer.1.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
 # Rewrite any non-@rpath references between our built libraries.
-for lib in libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   path="$out/lib/$lib"
   for dep in $(otool -L "$path" | tail -n +2 | awk '{print $1}'); do
     case "$dep" in
@@ -474,14 +564,14 @@ for lib in libepoxy.0.dylib libvirglrenderer.1.dylib; do
   fi
 done
 
-for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   codesign --force --sign - "$out/lib/$lib" >/dev/null 2>&1
 done
 
 # 8. Verify zero Homebrew or absolute workspace dependencies remain.
 echo "==> Verifying dependencies:"
 bad=0
-for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   echo "  $lib ($(du -h "$out/lib/$lib" | awk '{print $1}')):"
   otool -L "$out/lib/$lib" | tail -n +2 | sed 's/^/    /'
   if otool -L "$out/lib/$lib" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|work/virgl' >/dev/null; then
@@ -491,4 +581,4 @@ for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libepoxy.0.dylib libvi
 done
 [ "$bad" -eq 0 ]
 
-echo "OK: VirGL + Venus (ANGLE + MoltenVK) dylibs ready in $out/lib/"
+echo "OK: VirGL + Venus + Neptune (ANGLE + MoltenVK + DXMT) dylibs ready in $out/lib/"

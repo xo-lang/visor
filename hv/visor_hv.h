@@ -165,11 +165,12 @@ vhv_bytes vhv_surf_transfer_2d(int64_t surf_id, const unsigned char *entries, in
 vhv_bytes vhv_surf_read_rect(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 int64_t vhv_surf_has_nonzero(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 
-// VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal) runtime-loaded backend.
+// VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal + Neptune D3D11/DXGI on Metal) runtime-loaded backend.
 // All GL/EGL/virglrenderer calls execute on a dedicated renderer pthread.
 int64_t vhv_virgl_available(void);
 int64_t vhv_virgl_init(void);
 int64_t vhv_virgl_venus_available(void);
+int64_t vhv_virgl_neptune_available(void);
 void vhv_virgl_destroy(void);
 void vhv_virgl_reset(void);
 // Returns ((max_ver << 32) | max_size), or 0 if unavailable.

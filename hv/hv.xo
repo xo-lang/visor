@@ -688,6 +688,10 @@ pub fn virgl_venus_available() -> Bool uses ffi {
   raw.vhv_virgl_venus_available() != 0
 }
 
+pub fn virgl_neptune_available() -> Bool uses ffi {
+  raw.vhv_virgl_neptune_available() != 0
+}
+
 pub fn virgl_destroy() uses ffi {
   raw.vhv_virgl_destroy()
 }

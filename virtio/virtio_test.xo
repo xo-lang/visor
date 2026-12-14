@@ -1589,7 +1589,7 @@ fn mock_virgl_new() -> MockVirglBackend {
 
 fn (m: MockVirglBackend) is_active() -> Bool { true }
 fn (m: MockVirglBackend) get_capset_info(capset_id: UInt32) -> (UInt32, UInt32) uses ffi {
-  if capset_id == 1 { (1, 308) } else if capset_id == 2 { (2, 1408) } else if capset_id == 4 { (0, 160) } else { (0, 0) }
+  if capset_id == 1 { (1, 308) } else if capset_id == 2 { (2, 1408) } else if capset_id == 4 { (0, 160) } else if capset_id == 7 { (0, 128) } else { (0, 0) }
 }
 fn (m: MockVirglBackend) get_capset(capset_id: UInt32, version: UInt32, max_size: UInt32) -> Bytes uses ffi {
   let _ = version
@@ -2036,4 +2036,78 @@ test "virtio-gpu Venus capset, context_init, blobs, SHM map/unmap, scanout_blob,
   expect(read_u32_le(resp12, 0) == 0x1203)
   expect(gpu.pending_fences.len() == 0)
   expect(mock.events.with(fn(xs) { xs.len() }) == ev_cnt_before)
+}
+
+test "virtio-gpu Neptune capset 7 enumeration (with Venus and Neptune-only)" {
+  let mem = fake_mem_new(0x10000)
+  let mock = mock_virgl_new()
+  var gpu = virtio_gpu_new_3d_caps(2, 1280, 800, true, true, true)
+  expect((gpu.transport.device_features & UInt64(0x1b)) == UInt64(0x1b))
+  expect(gpu.mmio_read(0x300c, 4) == 4)
+
+  let _ = gpu.mmio_write_3d(0x08, 0, mem, mock)
+  let _ = gpu.mmio_write_3d(0x0c, 0x1b, mem, mock)
+  expect(gpu.is_virgl_active() && gpu.is_blob_active() && gpu.is_context_init_active())
+  let _ = gpu.mmio_write_3d(0x16, 0, mem, mock)
+  let _ = gpu.mmio_write_3d(0x18, 256, mem, mock)
+  let _ = gpu.mmio_write_3d(0x20, 0x1000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x28, 0x2000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x30, 0x3000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x1c, 1, mem, mock)
+
+  var seq: UInt16 = 0
+  // Index 2 -> VENUS (4), index 3 -> NEPTUNE (7), index 4 -> ERR_INVALID_PARAMETER (0x1205)
+  let expected = [UInt32(1), UInt32(2), UInt32(4), UInt32(7)]
+  for idx in 0..4 {
+    var req = BytesBuilder.new()
+    req.write_le(0x0108, 4); req.write_le(0, 4); req.write_le(0, 8); req.write_le(0, 8)
+    req.write_le(idx, 4); req.write_le(0, 4)
+    let (_, resp) = gpu_send_ctrl(gpu, mem, mock, seq, req.freeze(), 40); seq = seq + 1
+    expect(read_u32_le(resp, 0) == 0x1102)
+    expect(read_u32_le(resp, 24) == expected[idx])
+  }
+  var oob = BytesBuilder.new()
+  oob.write_le(0x0108, 4); oob.write_le(0, 4); oob.write_le(0, 8); oob.write_le(0, 8)
+  oob.write_le(4, 4); oob.write_le(0, 4)
+  let (_, oob_resp) = gpu_send_ctrl(gpu, mem, mock, seq, oob.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(oob_resp, 0) == 0x1205)
+
+  // GET_CAPSET(id=7) -> 128-byte capset blob with capset_id header
+  var gc = BytesBuilder.new()
+  gc.write_le(0x0109, 4); gc.write_le(0, 4); gc.write_le(0, 8); gc.write_le(0, 8)
+  gc.write_le(7, 4); gc.write_le(0, 4)
+  let (_, gc_resp) = gpu_send_ctrl(gpu, mem, mock, seq, gc.freeze(), 152); seq = seq + 1
+  expect(read_u32_le(gc_resp, 0) == 0x1103)
+  expect(gc_resp.len() == 152)
+  expect(read_u32_le(gc_resp, 24) == 7)
+
+  // CTX_CREATE with context_init = 7 (NEPTUNE)
+  var cc = BytesBuilder.new()
+  cc.write_le(0x0200, 4); cc.write_le(0, 4); cc.write_le(0, 8); cc.write_le(15, 4); cc.write_le(0, 4)
+  cc.write_le(7, 4); cc.write_le(7, 4)
+  cc.write("dwm.exe".bytes())
+  for _ in 0..57 { cc.write_byte(0) }
+  let (_, cc_resp) = gpu_send_ctrl(gpu, mem, mock, seq, cc.freeze(), 24)
+  expect(read_u32_le(cc_resp, 0) == 0x1100)
+  let evs = mock.events.with(fn(xs) { xs })
+  expect(evs[evs.len() - 1] == "ctx_create_flags:15:7:dwm.exe")
+
+  // Neptune-only (Venus disabled): num_capsets == 3, index 2 -> NEPTUNE (7), blob/context_init still active.
+  var n_only = virtio_gpu_new_3d_caps(2, 1280, 800, true, false, true)
+  expect(n_only.mmio_read(0x300c, 4) == 3)
+  let _ = n_only.mmio_write_3d(0x08, 0, mem, mock)
+  let _ = n_only.mmio_write_3d(0x0c, 0x1b, mem, mock)
+  expect(n_only.is_blob_active() && n_only.is_context_init_active())
+  let _ = n_only.mmio_write_3d(0x16, 0, mem, mock)
+  let _ = n_only.mmio_write_3d(0x18, 256, mem, mock)
+  let _ = n_only.mmio_write_3d(0x20, 0x1000, mem, mock)
+  let _ = n_only.mmio_write_3d(0x28, 0x2000, mem, mock)
+  let _ = n_only.mmio_write_3d(0x30, 0x3000, mem, mock)
+  let _ = n_only.mmio_write_3d(0x1c, 1, mem, mock)
+  var idx2 = BytesBuilder.new()
+  idx2.write_le(0x0108, 4); idx2.write_le(0, 4); idx2.write_le(0, 8); idx2.write_le(0, 8)
+  idx2.write_le(2, 4); idx2.write_le(0, 4)
+  let (_, idx2_resp) = gpu_send_ctrl(n_only, mem, mock, 0, idx2.freeze(), 40)
+  expect(read_u32_le(idx2_resp, 0) == 0x1102)
+  expect(read_u32_le(idx2_resp, 24) == 7)
 }
