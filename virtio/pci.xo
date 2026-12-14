@@ -26,6 +26,11 @@ pub interface GuestMem {
   fn read_bytes(self, ipa: UInt64, n: Int) -> Bytes uses ffi
   fn gather_bytes(self, entries_raw: Bytes, src_off: UInt64, total_len: Int) -> Bytes uses ffi
   fn gather_rect_bytes(self, entries_raw: Bytes, src_off: UInt64, stride: Int, row_bytes: Int, rows: Int) -> Bytes uses ffi
+  fn surf_create(self, width: Int, height: Int) -> Int uses ffi
+  fn surf_destroy(self, surf_id: Int) uses ffi
+  fn surf_transfer_2d(self, surf_id: Int, entries_raw: Bytes, src_off: UInt64, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, return_rect: Bool) -> Bytes uses ffi
+  fn surf_read_rect(self, surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi
+  fn surf_has_nonzero(self, surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi
   fn write_bytes(self, ipa: UInt64, data: Bytes) -> Bool uses ffi
   fn read_u16(self, ipa: UInt64) -> UInt16 uses ffi
   fn read_u32(self, ipa: UInt64) -> UInt32 uses ffi

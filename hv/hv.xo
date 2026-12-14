@@ -264,6 +264,36 @@ pub fn gpa_gather_rect(entries_raw: Bytes, src_off: UInt64, stride: Int, row_byt
   raw.vhv_gpa_gather_rect(entries_raw, src_off, stride, row_bytes, rows)
 }
 
+pub fn surf_create(width: Int, height: Int) -> Int uses ffi {
+  Int(raw.vhv_surf_create(width, height))
+}
+
+pub fn surf_destroy(surf_id: Int) uses ffi {
+  raw.vhv_surf_destroy(surf_id)
+}
+
+pub fn surf_transfer_2d(
+  surf_id: Int,
+  entries_raw: Bytes,
+  src_off: UInt64,
+  stride: Int,
+  rx: Int,
+  ry: Int,
+  rw: Int,
+  rh: Int,
+  return_rect: Bool,
+) -> Bytes uses ffi {
+  raw.vhv_surf_transfer_2d(surf_id, entries_raw, src_off, stride, rx, ry, rw, rh, if return_rect { 1 } else { 0 })
+}
+
+pub fn surf_read_rect(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
+  raw.vhv_surf_read_rect(surf_id, sx, sy, sw, sh)
+}
+
+pub fn surf_has_nonzero(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
+  raw.vhv_surf_has_nonzero(surf_id, sx, sy, sw, sh) != 0
+}
+
 pub fn gpa_mut_bytes(ipa: UInt64, n: Int) -> MutBytes uses ffi {
   raw.vhv_gpa_mut_bytes(ipa, n)
 }

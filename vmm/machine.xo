@@ -99,6 +99,17 @@ struct HvGuestMem {}
 fn (m: HvGuestMem) read_bytes(ipa: UInt64, n: Int) -> Bytes uses ffi { hv.gpa_read(ipa, n) }
 fn (m: HvGuestMem) gather_bytes(entries_raw: Bytes, src_off: UInt64, total_len: Int) -> Bytes uses ffi { hv.gpa_gather(entries_raw, src_off, total_len) }
 fn (m: HvGuestMem) gather_rect_bytes(entries_raw: Bytes, src_off: UInt64, stride: Int, row_bytes: Int, rows: Int) -> Bytes uses ffi { hv.gpa_gather_rect(entries_raw, src_off, stride, row_bytes, rows) }
+fn (m: HvGuestMem) surf_create(width: Int, height: Int) -> Int uses ffi { hv.surf_create(width, height) }
+fn (m: HvGuestMem) surf_destroy(surf_id: Int) uses ffi { hv.surf_destroy(surf_id) }
+fn (m: HvGuestMem) surf_transfer_2d(surf_id: Int, entries_raw: Bytes, src_off: UInt64, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, return_rect: Bool) -> Bytes uses ffi {
+  hv.surf_transfer_2d(surf_id, entries_raw, src_off, stride, rx, ry, rw, rh, return_rect)
+}
+fn (m: HvGuestMem) surf_read_rect(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
+  hv.surf_read_rect(surf_id, sx, sy, sw, sh)
+}
+fn (m: HvGuestMem) surf_has_nonzero(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
+  hv.surf_has_nonzero(surf_id, sx, sy, sw, sh)
+}
 fn (m: HvGuestMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   match hv.gpa_write(ipa, data) {
     Ok(_) => true
@@ -674,7 +685,7 @@ fn poll_ramfb_present(bus_mu: Mutex[MachineBus]) uses (ffi, sync) {
 }
 
 fn capture_active_rgba(bus_mu: Mutex[MachineBus], deps: MachineDeps) -> (Int, Int, Bytes)? uses (sync, ffi) {
-  let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba(), g.has_visible_os_scanout()) })
+  let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba_mem(deps.gmem), g.has_visible_os_scanout_mem(deps.gmem)) })
   let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
   // Prefer VirtIO-GPU once the OS driver draws visible content (or has latched os_display_active) or when ramfb is inactive.
   // Keep ramfb visible during boot if Windows is drawing to BasicDisplay while leaving a secondary VirtIO-GPU scanout black.
@@ -816,9 +827,9 @@ fn dispatch_mmio_write(
             let pos_before = g.cursor_pos_seq
             let d = g.mmio_write_sink(hit.offset, wval, deps.gmem, deps.scanout_sink)
             set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
-            let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat() } else { None }
+            let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat_mem(deps.gmem) } else { None }
             let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
-            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout())
+            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout_mem(deps.gmem))
           })
           // Latch os_display_active once VirtIO-GPU renders real OS content so screensavers /
           // display blanking never flash the stale UEFI ramfb boot screen.
@@ -1885,6 +1896,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
 
   let pcie_mu = Mutex.new(pcie)
   let gpu_mu = Mutex.new(gpu)
+  defer {
+    gpu_mu.with(fn(var g) { g.destroy_surfaces(gmem) })
+  }
   let blk_mu = Mutex.new(blk)
   let net_mu = Mutex.new(net_dev)
   let xhci_mu = Mutex.new(xhci)
@@ -2354,7 +2368,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           let rfb_active = deps.ramfb_active.get()
           let os_active = deps.os_display_active.get()
           let (sync_rid, meta_opt, fast_opt, snap_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
-            if rfb_active && !os_active && !g.has_visible_os_scanout() {
+            if rfb_active && !os_active && !g.has_visible_os_scanout_mem(deps.gmem) {
               return (UInt32(0), None, None, None, None)
             }
             match g.scanout_meta() {
@@ -2366,10 +2380,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 } else {
                   // New scanout resource (e.g. Wayland/DRM double-buffer page flip):
                   // prefer O(1) pre-gathered full_frame and avoid re-uploading unchanged cursor.
-                  let cur_opt = if !cursor_seeded { g.cursor_image_flat() } else { None }
-                  match g.take_scanout_fast_frame() {
+                  let cur_opt = if !cursor_seeded { g.cursor_image_flat_mem(deps.gmem) } else { None }
+                  match g.take_scanout_fast_frame_mem(deps.gmem) {
                     Some(ff) => (rid, Some((w, h, is_bgra)), Some(ff), None, cur_opt)
-                    None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot(), cur_opt)
+                    None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot_mem(deps.gmem), cur_opt)
                   }
                 }
               }

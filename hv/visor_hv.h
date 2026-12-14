@@ -161,4 +161,14 @@ int64_t vhv_tty_poll_stdin(int64_t timeout_ms);
 // Host CPU brand string (e.g. "Apple M5 Ultra") from sysctlbyname("machdep.cpu.brand_string").
 const char *vhv_host_cpu_brand(void);
 
+// Mutable host-side VirtIO-GPU 2D surfaces (avoids 4 MiB Xo Bytes CoW clones on partial blits).
+int64_t vhv_surf_create(int64_t width, int64_t height);
+void vhv_surf_destroy(int64_t surf_id);
+vhv_bytes vhv_surf_transfer_2d(int64_t surf_id, const unsigned char *entries, int64_t entries_len,
+                               uint64_t src_off, int64_t stride,
+                               int64_t rx, int64_t ry, int64_t rw, int64_t rh,
+                               int64_t return_rect);
+vhv_bytes vhv_surf_read_rect(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+int64_t vhv_surf_has_nonzero(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+
 #endif

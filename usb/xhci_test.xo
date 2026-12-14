@@ -30,6 +30,40 @@ fn (m: UsbTestMem) gather_rect_bytes(entries_raw: Bytes, src_off: UInt64, stride
   let _ = rows
   "".bytes()
 }
+fn (m: UsbTestMem) surf_create(width: Int, height: Int) -> Int uses ffi {
+  let _ = width
+  let _ = height
+  -1
+}
+fn (m: UsbTestMem) surf_destroy(surf_id: Int) uses ffi { let _ = surf_id }
+fn (m: UsbTestMem) surf_transfer_2d(surf_id: Int, entries_raw: Bytes, src_off: UInt64, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, return_rect: Bool) -> Bytes uses ffi {
+  let _ = surf_id
+  let _ = entries_raw
+  let _ = src_off
+  let _ = stride
+  let _ = rx
+  let _ = ry
+  let _ = rw
+  let _ = rh
+  let _ = return_rect
+  "".bytes()
+}
+fn (m: UsbTestMem) surf_read_rect(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
+  let _ = surf_id
+  let _ = sx
+  let _ = sy
+  let _ = sw
+  let _ = sh
+  "".bytes()
+}
+fn (m: UsbTestMem) surf_has_nonzero(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
+  let _ = surf_id
+  let _ = sx
+  let _ = sy
+  let _ = sw
+  let _ = sh
+  false
+}
 
 fn (m: UsbTestMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   let off = Int(ipa)

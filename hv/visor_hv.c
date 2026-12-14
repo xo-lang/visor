@@ -1517,3 +1517,211 @@ const char *vhv_host_cpu_brand(void) {
   }
   return brand;
 }
+
+#define MAX_GPU_SURFACES 256
+
+typedef struct {
+  int used;
+  int64_t width;
+  int64_t height;
+  unsigned char *pixels;
+} gpu_surface;
+
+static gpu_surface g_surfaces[MAX_GPU_SURFACES];
+static pthread_mutex_t g_surf_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int64_t vhv_surf_create(int64_t width, int64_t height) {
+  if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;
+  uint64_t total = (uint64_t)width * (uint64_t)height * 4ull;
+  if (total == 0 || total > GPA_GATHER_BUF_CAP) return -1;
+  unsigned char *buf = (unsigned char *)calloc(1, (size_t)total);
+  if (!buf) return -1;
+  pthread_mutex_lock(&g_surf_mu);
+  int64_t slot = -1;
+  for (int i = 0; i < MAX_GPU_SURFACES; i++) {
+    if (!g_surfaces[i].used) {
+      g_surfaces[i].used = 1;
+      g_surfaces[i].width = width;
+      g_surfaces[i].height = height;
+      g_surfaces[i].pixels = buf;
+      slot = i;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_surf_mu);
+  if (slot < 0) {
+    free(buf);
+  }
+  return slot;
+}
+
+void vhv_surf_destroy(int64_t surf_id) {
+  if (surf_id < 0 || surf_id >= MAX_GPU_SURFACES) return;
+  unsigned char *buf = NULL;
+  pthread_mutex_lock(&g_surf_mu);
+  if (g_surfaces[surf_id].used) {
+    buf = g_surfaces[surf_id].pixels;
+    g_surfaces[surf_id].used = 0;
+    g_surfaces[surf_id].width = 0;
+    g_surfaces[surf_id].height = 0;
+    g_surfaces[surf_id].pixels = NULL;
+  }
+  pthread_mutex_unlock(&g_surf_mu);
+  if (buf) free(buf);
+}
+
+vhv_bytes vhv_surf_transfer_2d(int64_t surf_id, const unsigned char *entries, int64_t entries_len,
+                               uint64_t src_off, int64_t stride,
+                               int64_t rx, int64_t ry, int64_t rw, int64_t rh,
+                               int64_t return_rect) {
+  vhv_bytes out = {NULL, 0};
+  if (surf_id < 0 || surf_id >= MAX_GPU_SURFACES) return out;
+  if (!entries || entries_len < 16 || stride <= 0 || rx < 0 || ry < 0 || rw <= 0 || rh <= 0) {
+    return out;
+  }
+  pthread_mutex_lock(&g_surf_mu);
+  gpu_surface *sf = &g_surfaces[surf_id];
+  if (!sf->used || !sf->pixels || rx + rw > sf->width || ry + rh > sf->height) {
+    pthread_mutex_unlock(&g_surf_mu);
+    return out;
+  }
+  int64_t row_bytes = rw * 4;
+  int64_t surf_stride = sf->width * 4;
+  uint64_t total_u64 = (uint64_t)row_bytes * (uint64_t)rh;
+  unsigned char *ret_buf = NULL;
+  if (return_rect && total_u64 > 0 && total_u64 <= GPA_GATHER_BUF_CAP) {
+    if (!tls_gather_buf) {
+      unsigned char *b = mmap(NULL, GPA_GATHER_BUF_CAP, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+      if (b != MAP_FAILED) tls_gather_buf = b;
+    }
+    ret_buf = tls_gather_buf;
+  }
+  int64_t count = entries_len / 16;
+  int64_t e_idx = 0;
+  uint64_t e_pos = 0;
+  int64_t ret_off = 0;
+  for (int64_t r = 0; r < rh; r++) {
+    uint64_t need_off = src_off + (uint64_t)r * (uint64_t)stride;
+    int64_t rem = row_bytes;
+    unsigned char *dst = sf->pixels + ((uint64_t)(ry + r) * (uint64_t)surf_stride) + ((uint64_t)rx * 4ull);
+    while (e_idx < count) {
+      uint32_t elen32 = 0;
+      memcpy(&elen32, entries + e_idx * 16 + 8, 4);
+      uint64_t elen = (uint64_t)elen32;
+      if (e_pos + elen > need_off) break;
+      e_pos += elen;
+      e_idx++;
+    }
+    int64_t cur_i = e_idx;
+    uint64_t cur_pos = e_pos;
+    unsigned char *row_dst = dst;
+    while (cur_i < count && rem > 0) {
+      uint64_t eaddr = 0;
+      uint32_t elen32 = 0;
+      memcpy(&eaddr, entries + cur_i * 16, 8);
+      memcpy(&elen32, entries + cur_i * 16 + 8, 4);
+      uint64_t elen = (uint64_t)elen32;
+      if (elen > 0 && need_off < cur_pos + elen) {
+        uint64_t in_e = need_off - cur_pos;
+        uint64_t avail = elen - in_e;
+        int64_t take = ((uint64_t)rem < avail) ? rem : (int64_t)avail;
+        unsigned char *p = resolve_gpa(eaddr + in_e, (uint64_t)take);
+        if (p) {
+          memcpy(row_dst, p, (size_t)take);
+        } else {
+          memset(row_dst, 0, (size_t)take);
+        }
+        row_dst += take;
+        need_off += (uint64_t)take;
+        rem -= take;
+      }
+      cur_pos += elen;
+      cur_i++;
+    }
+    if (rem > 0) {
+      memset(row_dst, 0, (size_t)rem);
+    }
+    if (ret_buf) {
+      memcpy(ret_buf + ret_off, dst, (size_t)row_bytes);
+      ret_off += row_bytes;
+    }
+  }
+  pthread_mutex_unlock(&g_surf_mu);
+  if (ret_buf) {
+    out.p = ret_buf;
+    out.n = (int64_t)total_u64;
+  }
+  return out;
+}
+
+vhv_bytes vhv_surf_read_rect(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
+  vhv_bytes out = {NULL, 0};
+  if (surf_id < 0 || surf_id >= MAX_GPU_SURFACES) return out;
+  if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0) return out;
+  pthread_mutex_lock(&g_surf_mu);
+  gpu_surface *sf = &g_surfaces[surf_id];
+  if (!sf->used || !sf->pixels || sx + sw > sf->width || sy + sh > sf->height) {
+    pthread_mutex_unlock(&g_surf_mu);
+    return out;
+  }
+  uint64_t total = (uint64_t)sw * (uint64_t)sh * 4ull;
+  if (total == 0 || total > GPA_GATHER_BUF_CAP) {
+    pthread_mutex_unlock(&g_surf_mu);
+    return out;
+  }
+  if (!tls_gather_buf) {
+    unsigned char *b = mmap(NULL, GPA_GATHER_BUF_CAP, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (b == MAP_FAILED) {
+      pthread_mutex_unlock(&g_surf_mu);
+      return out;
+    }
+    tls_gather_buf = b;
+  }
+  if (sx == 0 && sw == sf->width) {
+    uint64_t off = (uint64_t)sy * (uint64_t)sf->width * 4ull;
+    memcpy(tls_gather_buf, sf->pixels + off, (size_t)total);
+  } else {
+    uint64_t src_stride = (uint64_t)sf->width * 4ull;
+    uint64_t row_bytes = (uint64_t)sw * 4ull;
+    const unsigned char *src = sf->pixels + (uint64_t)sy * src_stride + (uint64_t)sx * 4ull;
+    unsigned char *dst = tls_gather_buf;
+    for (int64_t r = 0; r < sh; r++) {
+      memcpy(dst, src, (size_t)row_bytes);
+      src += src_stride;
+      dst += row_bytes;
+    }
+  }
+  pthread_mutex_unlock(&g_surf_mu);
+  out.p = tls_gather_buf;
+  out.n = (int64_t)total;
+  return out;
+}
+
+int64_t vhv_surf_has_nonzero(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
+  if (surf_id < 0 || surf_id >= MAX_GPU_SURFACES) return 0;
+  if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0) return 0;
+  pthread_mutex_lock(&g_surf_mu);
+  gpu_surface *sf = &g_surfaces[surf_id];
+  if (!sf->used || !sf->pixels || sx + sw > sf->width || sy + sh > sf->height) {
+    pthread_mutex_unlock(&g_surf_mu);
+    return 0;
+  }
+  int64_t step_y = (sh >= 16) ? (sh / 16) : 1;
+  int64_t step_x = (sw >= 16) ? (sw / 16) : 1;
+  uint64_t stride = (uint64_t)sf->width * 4ull;
+  int64_t found = 0;
+  for (int64_t dy = 0; dy < sh && !found; dy += step_y) {
+    const unsigned char *row = sf->pixels + (uint64_t)(sy + dy) * stride;
+    for (int64_t dx = 0; dx < sw; dx += step_x) {
+      const unsigned char *px = row + (uint64_t)(sx + dx) * 4ull;
+      if (px[0] != 0 || px[1] != 0 || px[2] != 0) {
+        found = 1;
+        break;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_surf_mu);
+  return found;
+}

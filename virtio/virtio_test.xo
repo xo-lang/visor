@@ -30,6 +30,40 @@ fn (m: FakeMem) gather_rect_bytes(entries_raw: Bytes, src_off: UInt64, stride: I
   let _ = rows
   "".bytes()
 }
+fn (m: FakeMem) surf_create(width: Int, height: Int) -> Int uses ffi {
+  let _ = width
+  let _ = height
+  -1
+}
+fn (m: FakeMem) surf_destroy(surf_id: Int) uses ffi { let _ = surf_id }
+fn (m: FakeMem) surf_transfer_2d(surf_id: Int, entries_raw: Bytes, src_off: UInt64, stride: Int, rx: Int, ry: Int, rw: Int, rh: Int, return_rect: Bool) -> Bytes uses ffi {
+  let _ = surf_id
+  let _ = entries_raw
+  let _ = src_off
+  let _ = stride
+  let _ = rx
+  let _ = ry
+  let _ = rw
+  let _ = rh
+  let _ = return_rect
+  "".bytes()
+}
+fn (m: FakeMem) surf_read_rect(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
+  let _ = surf_id
+  let _ = sx
+  let _ = sy
+  let _ = sw
+  let _ = sh
+  "".bytes()
+}
+fn (m: FakeMem) surf_has_nonzero(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
+  let _ = surf_id
+  let _ = sx
+  let _ = sy
+  let _ = sw
+  let _ = sh
+  false
+}
 
 fn (m: FakeMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   let off = Int(ipa)
@@ -998,7 +1032,10 @@ test "virtio-gpu scanout sink streams dirty rows and cursor moves skip full scan
   let _ = mem.write_u16(0x2004, 0)
   let _ = mem.write_u16(0x2002, 1)
   let _ = gpu.mmio_write_sink(0x1000, 0, mem, sink)
-  let attached = gpu.resources.get_or_fault(1, "res 1").backing
+  let attached = match gpu.get_resource(1) {
+    Some(r) => r.backing
+    None => []
+  }
   expect(attached.len() == 1)
   expect(attached[0].addr == 0x8000 && attached[0].len == 64)
 
@@ -1025,7 +1062,10 @@ test "virtio-gpu scanout sink streams dirty rows and cursor moves skip full scan
   expect(written_rows.len() == 2)
   expect(written_rows[0] == (1, 1, 8))
   expect(written_rows[1] == (1, 2, 8))
-  let ff1 = gpu.resources.get_or_fault(1, "res 1").full_frame
+  let ff1 = match gpu.get_resource(1) {
+    Some(r) => r.full_frame
+    None => "".bytes()
+  }
   expect(ff1[20] == 0x44 && ff1[23] == 0x11)
 
   // Full-width multi-row TRANSFER_TO_HOST_2D (rx=0, ry=0, rw=4, rh=4) -> single batched write_rows(0, 64) call!

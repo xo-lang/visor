@@ -41,6 +41,7 @@ pub struct GpuResource {
   pub format: UInt32
   pub width: Int
   pub height: Int
+  pub surf_id: Int = -1
   pub backing: List[GpuMemEntry]
   pub backing_raw: Bytes
   pub full_frame: Bytes // contiguous W*full_frame_h*4 frame (O(1) Wayland page flip)
@@ -137,6 +138,20 @@ fn (s: NullScanoutSink) write_rect(fb_w: Int, fb_h: Int, rx: Int, ry: Int, rw: I
   let _ = data
 }
 
+fn gpu_resource_empty() -> GpuResource {
+  GpuResource{
+    id: 0,
+    format: 0,
+    width: 0,
+    height: 0,
+    backing: [],
+    backing_raw: "".bytes(),
+    full_frame: "".bytes(),
+    full_frame_h: 0,
+    rows: [],
+  }
+}
+
 pub struct VirtioGpu {
   pub pci_slot: Int
   pub display_width: Int
@@ -144,6 +159,8 @@ pub struct VirtioGpu {
   pub transport: VirtioTransport
   pub config: Bytes
   pub resources: Map[UInt32, GpuResource]
+  active_res_id: UInt32 = 0
+  active_res: GpuResource = gpu_resource_empty()
   pub scanout_res_id: UInt32
   pub scanout_x: Int = 0
   pub scanout_y: Int = 0
@@ -200,9 +217,30 @@ pub fn virtio_gpu_new(pci_slot: Int, width: Int, height: Int) -> VirtioGpu {
 
 pub const GPU_EVENT_DISPLAY: Int = 1
 
+pub fn (g: VirtioGpu) get_resource(res_id: UInt32) -> GpuResource? {
+  if res_id == 0 { return None }
+  if g.active_res_id == res_id { return Some(g.active_res) }
+  g.resources.get(res_id)
+}
+
+fn (var g: VirtioGpu) activate_resource(res_id: UInt32) -> Bool {
+  if res_id == 0 { return false }
+  if g.active_res_id == res_id { return true }
+  match g.resources.remove(res_id) {
+    Some(r) => {
+      if g.active_res_id != 0 {
+        g.resources.put(g.active_res_id, g.active_res)
+      }
+      g.active_res = r
+      g.active_res_id = res_id
+      true
+    }
+    None => false
+  }
+}
+
 pub fn (g: VirtioGpu) scanout_resource() -> GpuResource? {
-  if g.scanout_res_id == 0 { return None }
-  g.resources.get(g.scanout_res_id)
+  g.get_resource(g.scanout_res_id)
 }
 
 // Computes the effective scanout viewport (x, y, w, h) clamped to `r`'s bounds.
@@ -220,6 +258,44 @@ fn (g: VirtioGpu) effective_scanout_rect(r: GpuResource) -> (Int, Int, Int, Int)
 // that contains visible non-black content (or a hardware cursor). Prevents Visor from hiding
 // UEFI ramfb if Windows boots onto BasicDisplay while leaving a secondary VirtIO-GPU scanout
 // solid black (e.g., on the Windows Lock Screen in dual-display mode).
+pub fn (var g: VirtioGpu) has_visible_os_scanout_mem(mem: GuestMem) -> Bool uses ffi {
+  if g.reset_count < 2 || g.scanout_res_id == 0 { return false }
+  if g.os_content_seen { return true }
+  if g.cursor_res_id != 0 {
+    g.os_content_seen = true
+    return true
+  }
+  match g.scanout_resource() {
+    None => false
+    Some(r) => {
+      if r.surf_id >= 0 {
+        let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+        if sw <= 0 || sh <= 0 { return false }
+        if mem.surf_has_nonzero(r.surf_id, sx, sy, sw, sh) {
+          g.os_content_seen = true
+          return true
+        }
+        return false
+      }
+      g.has_visible_os_scanout()
+    }
+  }
+}
+
+pub fn (var g: VirtioGpu) destroy_surfaces(mem: GuestMem) uses ffi {
+  if g.active_res_id != 0 && g.active_res.surf_id >= 0 {
+    mem.surf_destroy(g.active_res.surf_id)
+  }
+  for (_, r) in g.resources {
+    if r.surf_id >= 0 {
+      mem.surf_destroy(r.surf_id)
+    }
+  }
+  g.resources = {}
+  g.active_res_id = 0
+  g.active_res = gpu_resource_empty()
+}
+
 pub fn (var g: VirtioGpu) has_visible_os_scanout() -> Bool {
   if g.reset_count < 2 || g.scanout_res_id == 0 { return false }
   if g.os_content_seen { return true }
@@ -336,7 +412,7 @@ pub fn (var g: VirtioGpu) mmio_write_sink(bar_off: UInt64, val: UInt64, mem: Gue
     g.scanout_synced_res = 0
     g.cursor_res_id = 0
     g.cursor_pos_seq = g.cursor_pos_seq + 1
-    g.resources = {}
+    g.destroy_surfaces(mem)
   }
   match g.transport.write_common_or_notify(bar_off, val) {
     Some(qidx) => {
@@ -564,7 +640,35 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
           if res_id == 0 || w <= 0 || h <= 0 || w > 8192 || h > 8192 {
             resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id)
           } else {
-            g.resources.put(res_id, gpu_resource_new(res_id, fmt, w, h, "".bytes()))
+            if g.active_res_id == res_id {
+              if g.active_res.surf_id >= 0 { mem.surf_destroy(g.active_res.surf_id) }
+              g.active_res_id = 0
+              g.active_res = gpu_resource_empty()
+            } else {
+              match g.resources.remove(res_id) {
+                Some(old_r) => {
+                  if old_r.surf_id >= 0 { mem.surf_destroy(old_r.surf_id) }
+                }
+                None => {}
+              }
+            }
+            let sid = mem.surf_create(w, h)
+            if sid >= 0 {
+              g.resources.put(res_id, GpuResource{
+                id: res_id,
+                format: fmt,
+                width: w,
+                height: h,
+                surf_id: sid,
+                backing: [],
+                backing_raw: "".bytes(),
+                full_frame: "".bytes(),
+                full_frame_h: 0,
+                rows: [],
+              })
+            } else {
+              g.resources.put(res_id, gpu_resource_new(res_id, fmt, w, h, "".bytes()))
+            }
           }
         } else if cmd_type == GPU_CMD_RESOURCE_UNREF {
           let res_id = read_u32_le(req, 24)
@@ -581,7 +685,17 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
             g.cursor_res_id = 0
             g.cursor_pos_seq = g.cursor_pos_seq + 1
           }
-          g.resources.remove(res_id)
+          if g.active_res_id == res_id {
+            if g.active_res.surf_id >= 0 { mem.surf_destroy(g.active_res.surf_id) }
+            g.active_res_id = 0
+            g.active_res = gpu_resource_empty()
+          }
+          match g.resources.remove(res_id) {
+            Some(old_r) => {
+              if old_r.surf_id >= 0 { mem.surf_destroy(old_r.surf_id) }
+            }
+            None => {}
+          }
         } else if cmd_type == GPU_CMD_SET_SCANOUT {
           let sx = Int(read_u32_le(req, 24))
           let sy = Int(read_u32_le(req, 28))
@@ -605,48 +719,38 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
         } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
           let res_id = read_u32_le(req, 24)
           let nr_entries = Int(read_u32_le(req, 28))
-          match g.resources.get(res_id) {
-            Some(r) => {
-              var entries: List[GpuMemEntry] = []
-              for i in 0..nr_entries {
-                let eo = 32 + i * 16
-                if eo + 12 <= req.len() {
-                  let eaddr = read_u64_le(req, eo)
-                  let elen = read_u32_le(req, eo + 8)
-                  // Coalesce adjacent physically contiguous scatter-gather pages into single spans.
-                  let ecnt = entries.len()
-                  if ecnt > 0 && elen > 0 {
-                    var prev = entries[ecnt - 1]
-                    if prev.addr + UInt64(prev.len) == eaddr && UInt64(prev.len) + UInt64(elen) <= 0x40000000 {
-                      prev.len = prev.len + elen
-                      entries[ecnt - 1] = prev
-                      continue
-                    }
+          if g.activate_resource(res_id) {
+            var entries: List[GpuMemEntry] = []
+            for i in 0..nr_entries {
+              let eo = 32 + i * 16
+              if eo + 12 <= req.len() {
+                let eaddr = read_u64_le(req, eo)
+                let elen = read_u32_le(req, eo + 8)
+                // Coalesce adjacent physically contiguous scatter-gather pages into single spans.
+                let ecnt = entries.len()
+                if ecnt > 0 && elen > 0 {
+                  var prev = entries[ecnt - 1]
+                  if prev.addr + UInt64(prev.len) == eaddr && UInt64(prev.len) + UInt64(elen) <= 0x40000000 {
+                    prev.len = prev.len + elen
+                    entries[ecnt - 1] = prev
+                    continue
                   }
-                  entries.push(GpuMemEntry{addr: eaddr, len: elen})
                 }
+                entries.push(GpuMemEntry{addr: eaddr, len: elen})
               }
-              var nr = r
-              nr.backing = entries
-              nr.backing_raw = pack_backing_entries(entries)
-              g.resources.put(res_id, nr)
             }
-            None => {
-              resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
-            }
+            g.active_res.backing = entries
+            g.active_res.backing_raw = pack_backing_entries(entries)
+          } else {
+            resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
           }
         } else if cmd_type == GPU_CMD_RESOURCE_DETACH_BACKING {
           let res_id = read_u32_le(req, 24)
-          match g.resources.get(res_id) {
-            Some(r) => {
-              var nr = r
-              nr.backing = []
-              nr.backing_raw = "".bytes()
-              g.resources.put(res_id, nr)
-            }
-            None => {
-              resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
-            }
+          if g.activate_resource(res_id) {
+            g.active_res.backing = []
+            g.active_res.backing_raw = "".bytes()
+          } else {
+            resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
           }
         } else if cmd_type == GPU_CMD_TRANSFER_TO_HOST_2D {
           let rx = Int(read_u32_le(req, 24))
@@ -655,168 +759,172 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
           let rh = Int(read_u32_le(req, 36))
           let offset = read_u64_le(req, 40)
           let res_id = read_u32_le(req, 48)
-          // Remove from Map before mutating rows so rows keeps refcount==1 (avoids List CoW clone).
-          match g.resources.remove(res_id) {
-            Some(r) => {
-              var nr = r
-              let stride = nr.width * 4
-              let (sx, sy, sw, sh) = g.effective_scanout_rect(nr)
-              let live_scanout = res_id == g.scanout_res_id && res_id != 0 && g.scanout_synced_res == res_id && sx == 0 && sy == 0 && sw == nr.width
-              // Fast path: full-width transfer gathered in ONE C FFI call across scattered 4 KiB pages.
-              if rx == 0 && rw == nr.width && ry >= 0 && rh > 0 && ry + rh <= nr.height && stride > 0 {
-                let total_b = rh * stride
-                let gathered = if nr.backing_raw.len() >= 16 {
-                  mem.gather_bytes(nr.backing_raw, offset, total_b)
-                } else {
-                  "".bytes()
+          // Mutate g.active_res in place so full_frame keeps refcount == 1 (zero 4 MiB CoW copies!).
+          if g.activate_resource(res_id) {
+            let res_w = g.active_res.width
+            let res_h = g.active_res.height
+            let stride = res_w * 4
+            let sx = if g.scanout_w > 0 && g.scanout_h > 0 && g.scanout_x >= 0 && g.scanout_y >= 0 && g.scanout_x + g.scanout_w <= res_w && g.scanout_y + g.scanout_h <= res_h { g.scanout_x } else { 0 }
+            let sy = if g.scanout_w > 0 && g.scanout_h > 0 && g.scanout_x >= 0 && g.scanout_y >= 0 && g.scanout_x + g.scanout_w <= res_w && g.scanout_y + g.scanout_h <= res_h { g.scanout_y } else { 0 }
+            let sw = if g.scanout_w > 0 && g.scanout_h > 0 && g.scanout_x >= 0 && g.scanout_y >= 0 && g.scanout_x + g.scanout_w <= res_w && g.scanout_y + g.scanout_h <= res_h { g.scanout_w } else { res_w }
+            let sh = if g.scanout_w > 0 && g.scanout_h > 0 && g.scanout_x >= 0 && g.scanout_y >= 0 && g.scanout_x + g.scanout_w <= res_w && g.scanout_y + g.scanout_h <= res_h { g.scanout_h } else { res_h }
+            let live_scanout = res_id == g.scanout_res_id && res_id != 0 && g.scanout_synced_res == res_id && sx == 0 && sy == 0 && sw == res_w
+            // Zero-CoW C surface fast path (used by all real Hypervisor.framework VMs):
+            // copies dirty rect directly from guest GPA backing into the mutable C surface
+            // without allocating or CoW-cloning a 4 MiB Xo Bytes buffer.
+            if g.active_res.surf_id >= 0 && g.active_res.backing_raw.len() >= 16 && rx >= 0 && ry >= 0 && rw > 0 && rh > 0 && rx + rw <= res_w && ry + rh <= res_h && stride > 0 {
+              let want_rect = live_scanout && ry < sh
+              let rect = mem.surf_transfer_2d(g.active_res.surf_id, g.active_res.backing_raw, offset, stride, rx, ry, rw, rh, want_rect)
+              if want_rect && rect.len() > 0 {
+                let vis_rh = if ry + rh <= sh { rh } else { sh - ry }
+                if vis_rh > 0 {
+                  if rx == 0 && rw == res_w {
+                    let vis_chunk = if vis_rh == rh { rect } else { rect[0..(vis_rh * stride)] }
+                    sink.write_rows(sw, sh, ry, vis_chunk)
+                  } else {
+                    sink.write_rect(sw, sh, rx, ry, rw, vis_rh, rect)
+                  }
                 }
-                let chunk = if gathered.len() == total_b {
-                  gathered
-                } else {
-                  read_backing_span(nr.backing, 0, 0, offset, total_b, mem)
+              }
+            } else if rx == 0 && rw == res_w && ry >= 0 && rh > 0 && ry + rh <= res_h && stride > 0 {
+              let total_b = rh * stride
+              let gathered = if g.active_res.backing_raw.len() >= 16 {
+                mem.gather_bytes(g.active_res.backing_raw, offset, total_b)
+              } else {
+                "".bytes()
+              }
+              let chunk = if gathered.len() == total_b {
+                gathered
+              } else {
+                read_backing_span(g.active_res.backing, 0, 0, offset, total_b, mem)
+              }
+              if chunk.len() == total_b {
+                if live_scanout && ry < sh {
+                  let vis_rh = if ry + rh <= sh { rh } else { sh - ry }
+                  if vis_rh > 0 {
+                    let vis_chunk = if vis_rh == rh { chunk } else { chunk[0..(vis_rh * stride)] }
+                    sink.write_rows(sw, sh, ry, vis_chunk)
+                  }
                 }
-                if chunk.len() == total_b {
-                  if live_scanout && ry < sh {
-                    let vis_rh = if ry + rh <= sh { rh } else { sh - ry }
-                    if vis_rh > 0 {
-                      let vis_chunk = if vis_rh == rh { chunk } else { chunk[0..(vis_rh * stride)] }
-                      sink.write_rows(sw, sh, ry, vis_chunk)
+                if ry == 0 && (rh == res_h || (g.scanout_h > 0 && rh >= g.scanout_h) || (res_w == g.display_width && rh >= g.display_height)) {
+                  // Full-frame (or full scanout-height) transfer: store contiguous buffer directly (O(1) Wayland page flip).
+                  g.active_res.full_frame = chunk
+                  g.active_res.full_frame_h = rh
+                } else if g.active_res.full_frame_h >= ry + rh && g.active_res.full_frame.len() >= g.active_res.full_frame_h * stride {
+                  // Partial full-width strip on an existing full_frame: patch in-place (refcount == 1).
+                  g.active_res.full_frame.put(ry * stride, chunk)
+                } else {
+                  if g.active_res.full_frame_h > 0 && g.active_res.full_frame.len() >= stride * g.active_res.full_frame_h {
+                    let copy_h = if g.active_res.full_frame_h < g.active_res.rows.len() { g.active_res.full_frame_h } else { g.active_res.rows.len() }
+                    for fy in 0..copy_h {
+                      let fo = fy * stride
+                      g.active_res.rows[fy] = g.active_res.full_frame[fo..(fo + stride)]
                     }
                   }
-                  if ry == 0 && (rh == nr.height || (g.scanout_h > 0 && rh >= g.scanout_h) || (nr.width == g.display_width && rh >= g.display_height)) {
-                    // Full-frame (or full scanout-height) transfer: store contiguous buffer directly (O(1) Wayland page flip).
-                    nr.full_frame = chunk
-                    nr.full_frame_h = rh
-                  } else if nr.full_frame_h >= ry + rh && nr.full_frame.len() >= nr.full_frame_h * stride {
-                    // Partial full-width strip on an existing full_frame: patch in-place to preserve O(1) Wayland flips.
-                    nr.full_frame.put(ry * stride, chunk)
+                  g.active_res.full_frame = "".bytes()
+                  g.active_res.full_frame_h = 0
+                  for bi in 0..rh {
+                    let cy = ry + bi
+                    if cy < g.active_res.rows.len() {
+                      let boff = bi * stride
+                      g.active_res.rows[cy] = chunk[boff..(boff + stride)]
+                    }
+                  }
+                }
+              }
+            } else {
+              let row_bytes = rw * 4
+              let valid_rect = rx >= 0 && ry >= 0 && rw > 0 && rh > 0 && rx + rw <= res_w && ry + rh <= res_h && row_bytes > 0
+              let rect_gathered = if valid_rect && g.active_res.backing_raw.len() >= 16 {
+                mem.gather_rect_bytes(g.active_res.backing_raw, offset, stride, row_bytes, rh)
+              } else {
+                "".bytes()
+              }
+              let use_full = valid_rect && g.active_res.full_frame_h >= ry + rh && g.active_res.full_frame.len() >= g.active_res.full_frame_h * stride
+              if use_full {
+                // Preserve contiguous full_frame across partial 2D damage (EDK2 GOP Blt / Wayland EXT_buffer_age).
+                var b_idx = 0
+                var b_pos: UInt64 = 0
+                let n_back = g.active_res.backing.len()
+                let have_fast = rect_gathered.len() == rh * row_bytes
+                let wrote_rect = have_fast && live_scanout && ry < sh
+                if wrote_rect {
+                  let vis_rh = if ry + rh <= sh { rh } else { sh - ry }
+                  if vis_rh > 0 {
+                    sink.write_rect(sw, sh, rx, ry, rw, vis_rh, rect_gathered)
+                  }
+                }
+                for row in 0..rh {
+                  let y = ry + row
+                  let data = if have_fast {
+                    let ro = row * row_bytes
+                    rect_gathered[ro..(ro + row_bytes)]
                   } else {
-                    var rows = if nr.full_frame_h > 0 && nr.full_frame.len() >= stride * nr.full_frame_h {
-                      var mr = nr.rows
-                      let copy_h = if nr.full_frame_h < mr.len() { nr.full_frame_h } else { mr.len() }
-                      for fy in 0..copy_h {
-                        let fo = fy * stride
-                        mr[fy] = nr.full_frame[fo..(fo + stride)]
-                      }
-                      mr
-                    } else {
-                      nr.rows
+                    let row_off = offset + UInt64(row * stride)
+                    while b_idx < n_back && b_pos + UInt64(g.active_res.backing[b_idx].len) <= row_off {
+                      b_pos = b_pos + UInt64(g.active_res.backing[b_idx].len)
+                      b_idx = b_idx + 1
                     }
-                    nr.full_frame = "".bytes()
-                    nr.full_frame_h = 0
-                    for bi in 0..rh {
-                      let cy = ry + bi
-                      if cy < rows.len() {
-                        let boff = bi * stride
-                        rows[cy] = chunk[boff..(boff + stride)]
-                      }
+                    read_backing_span(g.active_res.backing, b_idx, b_pos, row_off, row_bytes, mem)
+                  }
+                  if data.len() == row_bytes {
+                    if !wrote_rect && live_scanout && y < sh {
+                      sink.write_row(sw, sh, rx, y, data)
                     }
-                    nr.rows = rows
+                    g.active_res.full_frame.put(y * stride + rx * 4, data)
                   }
                 }
               } else {
-                let row_bytes = rw * 4
-                let valid_rect = rx >= 0 && ry >= 0 && rw > 0 && rh > 0 && rx + rw <= nr.width && ry + rh <= nr.height && row_bytes > 0
-                let rect_gathered = if valid_rect && nr.backing_raw.len() >= 16 {
-                  mem.gather_rect_bytes(nr.backing_raw, offset, stride, row_bytes, rh)
-                } else {
-                  "".bytes()
+                if g.active_res.full_frame_h > 0 && g.active_res.full_frame.len() >= stride * g.active_res.full_frame_h {
+                  let copy_h = if g.active_res.full_frame_h < g.active_res.rows.len() { g.active_res.full_frame_h } else { g.active_res.rows.len() }
+                  for fy in 0..copy_h {
+                    let fo = fy * stride
+                    g.active_res.rows[fy] = g.active_res.full_frame[fo..(fo + stride)]
+                  }
                 }
-                let use_full = valid_rect && nr.full_frame_h >= ry + rh && nr.full_frame.len() >= nr.full_frame_h * stride
-                if use_full {
-                  // Preserve contiguous full_frame across partial 2D damage (EDK2 GOP Blt / Wayland EXT_buffer_age).
-                  var b_idx = 0
-                  var b_pos: UInt64 = 0
-                  let n_back = nr.backing.len()
-                  let have_fast = rect_gathered.len() == rh * row_bytes
-                  let wrote_rect = have_fast && live_scanout && ry < sh
-                  if wrote_rect {
-                    let vis_rh = if ry + rh <= sh { rh } else { sh - ry }
-                    if vis_rh > 0 {
-                      sink.write_rect(sw, sh, rx, ry, rw, vis_rh, rect_gathered)
-                    }
-                  }
-                  for row in 0..rh {
-                    let y = ry + row
-                    let data = if have_fast {
-                      let ro = row * row_bytes
-                      rect_gathered[ro..(ro + row_bytes)]
-                    } else {
-                      let row_off = offset + UInt64(row * stride)
-                      while b_idx < n_back && b_pos + UInt64(nr.backing[b_idx].len) <= row_off {
-                        b_pos = b_pos + UInt64(nr.backing[b_idx].len)
-                        b_idx = b_idx + 1
-                      }
-                      read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
-                    }
-                    if data.len() == row_bytes {
-                      if !wrote_rect && live_scanout && y < sh {
-                        sink.write_row(sw, sh, rx, y, data)
-                      }
-                      nr.full_frame.put(y * stride + rx * 4, data)
-                    }
-                  }
-                } else {
-                  var rows = if nr.full_frame_h > 0 && nr.full_frame.len() >= stride * nr.full_frame_h {
-                    var mr = nr.rows
-                    let copy_h = if nr.full_frame_h < mr.len() { nr.full_frame_h } else { mr.len() }
-                    for fy in 0..copy_h {
-                      let fo = fy * stride
-                      mr[fy] = nr.full_frame[fo..(fo + stride)]
-                    }
-                    mr
-                  } else {
-                    nr.rows
-                  }
-                  nr.full_frame = "".bytes()
-                  nr.full_frame_h = 0
-                  var b_idx = 0
-                  var b_pos: UInt64 = 0
-                  let n_back = nr.backing.len()
-                  let have_fast = valid_rect && rect_gathered.len() == rh * row_bytes
-                  var row = 0
-                  while row < rh {
-                    let y = ry + row
-                    if y < 0 || y >= nr.height || rx < 0 || rx + rw > nr.width || row_bytes <= 0 {
-                      row = row + 1
-                      continue
-                    }
-                    let data = if have_fast {
-                      let ro = row * row_bytes
-                      rect_gathered[ro..(ro + row_bytes)]
-                    } else {
-                      let row_off = offset + UInt64(row * stride)
-                      while b_idx < n_back && b_pos + UInt64(nr.backing[b_idx].len) <= row_off {
-                        b_pos = b_pos + UInt64(nr.backing[b_idx].len)
-                        b_idx = b_idx + 1
-                      }
-                      read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
-                    }
-                    if data.len() == row_bytes && y < rows.len() {
-                      if live_scanout && y < sh {
-                        sink.write_row(sw, sh, rx, y, data)
-                      }
-                      if rx == 0 && rw == nr.width {
-                        rows[y] = data
-                      } else {
-                        var rb = rows[y]
-                        rb.put(rx * 4, data)
-                        rows[y] = rb
-                      }
-                    }
+                g.active_res.full_frame = "".bytes()
+                g.active_res.full_frame_h = 0
+                var b_idx = 0
+                var b_pos: UInt64 = 0
+                let n_back = g.active_res.backing.len()
+                let have_fast = valid_rect && rect_gathered.len() == rh * row_bytes
+                var row = 0
+                while row < rh {
+                  let y = ry + row
+                  if y < 0 || y >= res_h || rx < 0 || rx + rw > res_w || row_bytes <= 0 {
                     row = row + 1
+                    continue
                   }
-                  nr.rows = rows
+                  let data = if have_fast {
+                    let ro = row * row_bytes
+                    rect_gathered[ro..(ro + row_bytes)]
+                  } else {
+                    let row_off = offset + UInt64(row * stride)
+                    while b_idx < n_back && b_pos + UInt64(g.active_res.backing[b_idx].len) <= row_off {
+                      b_pos = b_pos + UInt64(g.active_res.backing[b_idx].len)
+                      b_idx = b_idx + 1
+                    }
+                    read_backing_span(g.active_res.backing, b_idx, b_pos, row_off, row_bytes, mem)
+                  }
+                  if data.len() == row_bytes && y < g.active_res.rows.len() {
+                    if live_scanout && y < sh {
+                      sink.write_row(sw, sh, rx, y, data)
+                    }
+                    if rx == 0 && rw == res_w {
+                      g.active_res.rows[y] = data
+                    } else {
+                      g.active_res.rows[y].put(rx * 4, data)
+                    }
+                  }
+                  row = row + 1
                 }
               }
-              g.resources.put(res_id, nr)
-              if res_id == g.cursor_res_id && res_id != 0 {
-                g.cursor_img_seq = g.cursor_img_seq + 1
-              }
             }
-            None => {
-              resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
+            if res_id == g.cursor_res_id && res_id != 0 {
+              g.cursor_img_seq = g.cursor_img_seq + 1
             }
+          } else {
+            resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id)
           }
         } else if cmd_type == GPU_CMD_RESOURCE_FLUSH {
           let res_id = read_u32_le(req, 40)
@@ -972,7 +1080,7 @@ pub fn (g: VirtioGpu) take_scanout_snapshot() -> ScanoutSnapshot? {
         }
       }
       if g.cursor_res_id != 0 {
-        match g.resources.get(g.cursor_res_id) {
+        match g.get_resource(g.cursor_res_id) {
           Some(cur) => {
             let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
             let c_rows = if cur.full_frame_h >= cur.height && cur.full_frame.len() >= cur.width * cur.height * 4 {
@@ -1052,7 +1160,7 @@ pub fn snapshot_flat_nocursor(snap: ScanoutSnapshot) -> Bytes {
 // Returns the active cursor resource flattened into a tight BGRA8/RGBA8 buffer for GPU upload.
 pub fn (g: VirtioGpu) cursor_image_flat() -> (Int, Int, Bool, Bytes)? {
   if g.cursor_res_id == 0 { return None }
-  match g.resources.get(g.cursor_res_id) {
+  match g.get_resource(g.cursor_res_id) {
     None => None
     Some(cur) => {
       let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
@@ -1179,6 +1287,128 @@ pub fn (g: VirtioGpu) scanout_rgba() -> (Int, Int, Bytes)? {
           out.write_byte(pixels[o + 1]) // G
           out.write_byte(pixels[o + 0]) // B
           out.write_byte(255)           // A
+        } else {
+          out.write_byte(pixels[o + 0])
+          out.write_byte(pixels[o + 1])
+          out.write_byte(pixels[o + 2])
+          out.write_byte(255)
+        }
+      }
+      Some((w, h, out.freeze()))
+    }
+  }
+}
+
+pub fn (g: VirtioGpu) take_scanout_fast_frame_mem(mem: GuestMem) -> (Int, Int, Bool, Bytes)? uses ffi {
+  match g.scanout_resource() {
+    None => None
+    Some(r) => {
+      if r.surf_id >= 0 {
+        let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+        if sw <= 0 || sh <= 0 { return None }
+        let pix = mem.surf_read_rect(r.surf_id, sx, sy, sw, sh)
+        if pix.len() == sw * sh * 4 {
+          let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
+          return Some((sw, sh, is_bgra, pix))
+        }
+        return None
+      }
+      g.take_scanout_fast_frame()
+    }
+  }
+}
+
+pub fn (g: VirtioGpu) cursor_image_flat_mem(mem: GuestMem) -> (Int, Int, Bool, Bytes)? uses ffi {
+  if g.cursor_res_id == 0 { return None }
+  match g.get_resource(g.cursor_res_id) {
+    None => None
+    Some(cur) => {
+      if cur.surf_id >= 0 {
+        if cur.width <= 0 || cur.height <= 0 { return None }
+        let pix = mem.surf_read_rect(cur.surf_id, 0, 0, cur.width, cur.height)
+        if pix.len() == cur.width * cur.height * 4 {
+          let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
+          return Some((cur.width, cur.height, cur_bgra, pix))
+        }
+        return None
+      }
+      g.cursor_image_flat()
+    }
+  }
+}
+
+pub fn (g: VirtioGpu) take_scanout_snapshot_mem(mem: GuestMem) -> ScanoutSnapshot? uses ffi {
+  match g.scanout_resource() {
+    None => None
+    Some(r) => {
+      if r.surf_id < 0 { return g.take_scanout_snapshot() }
+      let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
+      let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+      let pix = mem.surf_read_rect(r.surf_id, sx, sy, sw, sh)
+      if pix.len() < sw * sh * 4 { return None }
+      let scan_rows = rows_from_full_frame(pix, sw, sh)
+      if g.cursor_res_id != 0 {
+        match g.get_resource(g.cursor_res_id) {
+          Some(cur) => {
+            let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
+            let c_rows = if cur.surf_id >= 0 {
+              let cpix = mem.surf_read_rect(cur.surf_id, 0, 0, cur.width, cur.height)
+              if cpix.len() == cur.width * cur.height * 4 { rows_from_full_frame(cpix, cur.width, cur.height) } else { [] }
+            } else if cur.full_frame_h >= cur.height && cur.full_frame.len() >= cur.width * cur.height * 4 {
+              rows_from_full_frame(cur.full_frame, cur.width, cur.height)
+            } else {
+              cur.rows
+            }
+            return Some(ScanoutSnapshot{
+              width: sw,
+              height: sh,
+              is_bgra: is_bgra,
+              rows: scan_rows,
+              has_cursor: true,
+              cur_w: cur.width,
+              cur_h: cur.height,
+              cur_x: g.cursor_x,
+              cur_y: g.cursor_y,
+              cur_bgra: cur_bgra,
+              cur_rows: c_rows,
+            })
+          }
+          None => {}
+        }
+      }
+      Some(ScanoutSnapshot{
+        width: sw,
+        height: sh,
+        is_bgra: is_bgra,
+        rows: scan_rows,
+        has_cursor: false,
+        cur_w: 0,
+        cur_h: 0,
+        cur_x: 0,
+        cur_y: 0,
+        cur_bgra: false,
+        cur_rows: [],
+      })
+    }
+  }
+}
+
+pub fn (g: VirtioGpu) scanout_rgba_mem(mem: GuestMem) -> (Int, Int, Bytes)? uses ffi {
+  match g.take_scanout_snapshot_mem(mem) {
+    None => None
+    Some(snap) => {
+      let pixels = snapshot_blend_cursor(snap)
+      let w = snap.width
+      let h = snap.height
+      let npx = w * h
+      var out = BytesBuilder.with_capacity(npx * 4)
+      for i in 0..npx {
+        let o = i * 4
+        if snap.is_bgra {
+          out.write_byte(pixels[o + 2])
+          out.write_byte(pixels[o + 1])
+          out.write_byte(pixels[o + 0])
+          out.write_byte(255)
         } else {
           out.write_byte(pixels[o + 0])
           out.write_byte(pixels[o + 1])
