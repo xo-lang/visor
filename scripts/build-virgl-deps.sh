@@ -172,7 +172,7 @@ if [ ! -d "$VIRGL_DIR/.git" ]; then
 fi
 
 # Reset any previously patched files so rerunning this script is always clean and idempotent.
-git -C "$VIRGL_DIR" checkout -- src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c
+git -C "$VIRGL_DIR" checkout -- src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c
 
 # Patch virglrenderer so:
 #  (a) ANGLE Metal GLES 3.0 does not hit desktop-GL-only assumptions from utmapp/virglrenderer commit 83e9c58:
@@ -181,9 +181,13 @@ git -C "$VIRGL_DIR" checkout -- src/vrend/vrend_renderer.c src/vrend/vrend_forma
 #      - only rewrite GL_EXT_shader_texture_lod -> GL_ARB_shader_texture_lod on desktop GL, never GLES
 #      - keep host_feature_check_version=23 on ANGLE (downgrading to 4 caused Mesa to assume 64 KiB UBOs
 #        on ANGLE's 16 KiB limit, ignore supported_multisample_formats, and black out KDE Plasma 6 / Qt6)
-#      - report ANGLE's honest GL_MAX_VERTEX_UNIFORM_BLOCKS (12, not 14)
-#  (b) Venus vkr_library.c prefers bundled @rpath/libMoltenVK.dylib on macOS
-python3 - "$VIRGL_DIR/src/vrend/vrend_renderer.c" "$VIRGL_DIR/src/venus/vkr_library.c" <<'PY'
+#      - report ANGLE's honest GL_MAX_VERTEX_UNIFORM_BLOCKS (12, not 14; reporting 13 unlocks
+#        Mesa OpenGL ES 3.0 which currently black-screens KDE Plasma 6 / Qt6 on ANGLE Metal)
+#  (b) Venus vkr_device_memory.c handles MoltenVK / Apple Silicon unified memory for WSI swapchain
+#      exports (promote DEVICE_LOCAL-only memType 0 -> host-importable memType 1 for SHM import, and
+#      support SHM-backed resource import/query under emulated dma_buf)
+#  (c) Venus vkr_library.c prefers bundled @rpath/libMoltenVK.dylib on macOS
+python3 - "$VIRGL_DIR/src/vrend/vrend_renderer.c" "$VIRGL_DIR/src/venus/vkr_library.c" "$VIRGL_DIR/src/venus/vkr_device_memory.c" <<'PY'
 import sys
 
 # Patch vrend_renderer.c for ANGLE Metal GLES 3.0 compatibility
@@ -261,16 +265,156 @@ elif v_old in vc:
 else:
     sys.stderr.write("error: unexpected __APPLE__ block in vkr_library.c\n")
     sys.exit(1)
+
+# Patch vkr_device_memory.c for MoltenVK / Apple Silicon SHM-backed WSI swapchain export & import
+m_path = sys.argv[3]
+with open(m_path, "r") as f:
+    mc = f.read()
+
+m_old_promote = '''      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
+         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+         shm->ptr, &host_props);
+      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << mem_type_index))) {
+         vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
+         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      }'''
+
+m_new_promote = '''      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
+         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+         shm->ptr, &host_props);
+      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
+         uint32_t promoted = UINT32_MAX;
+         for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
+            if (!(host_props.memoryTypeBits & (1u << i)))
+               continue;
+            const uint32_t cand_flags = physical_dev->memory_properties.memoryTypes[i].propertyFlags;
+            if ((cand_flags & property_flags) == property_flags) {
+               promoted = i;
+               break;
+            }
+         }
+         if (promoted != UINT32_MAX) {
+            alloc_info->memoryTypeIndex = promoted;
+         } else {
+            vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         }
+      }'''
+
+m_old_store = '''   mem->property_flags = property_flags;
+   mem->valid_fd_types = valid_fd_types;
+   mem->udmabuf_fd = udmabuf_fd;
+   mem->gbm_bo = gbm_bo;
+   mem->shm = shm;
+   mem->allocation_size = alloc_info->allocationSize;
+   mem->memory_type_index = mem_type_index;'''
+
+m_new_store = '''   mem->property_flags = physical_dev->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags;
+   mem->valid_fd_types = valid_fd_types;
+   mem->udmabuf_fd = udmabuf_fd;
+   mem->gbm_bo = gbm_bo;
+   mem->shm = shm;
+   mem->allocation_size = alloc_info->allocationSize;
+   mem->memory_type_index = alloc_info->memoryTypeIndex;'''
+
+m_old_import = '''   if (prev_of_res_info) {
+      res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         return;
+      }
+
+      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
+   }'''
+
+m_new_import = '''   VkImportMemoryHostPointerInfoEXT res_host_import = { 0 };
+   if (prev_of_res_info) {
+      res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+      struct vkr_resource *import_res = vkr_context_get_resource(ctx, res_info->resourceId);
+      if (physical_dev->is_dma_buf_emulated && import_res &&
+          import_res->fd_type == VIRGL_RESOURCE_FD_SHM && import_res->u.data) {
+         VkMemoryHostPointerPropertiesEXT hp = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+         };
+         if (dev->GetMemoryHostPointerPropertiesEXT(
+                dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                import_res->u.data, &hp) == VK_SUCCESS &&
+             !(hp.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
+            for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
+               if (hp.memoryTypeBits & (1u << i)) {
+                  alloc_info->memoryTypeIndex = i;
+                  break;
+               }
+            }
+         }
+         res_host_import = (VkImportMemoryHostPointerInfoEXT){
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            .pNext = res_info->pNext,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            .pHostPointer = import_res->u.data,
+         };
+         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&res_host_import;
+         alloc_info->allocationSize = import_res->size;
+      } else if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         return;
+      } else {
+         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
+      }
+   }'''
+
+m_old_props = '''   if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      return;
+   }'''
+
+m_new_props = '''   if (dev->physical_device->is_dma_buf_emulated &&
+       res->fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data) {
+      VkMemoryHostPointerPropertiesEXT host_props = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+      };
+      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
+         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+         res->u.data, &host_props);
+      if (args->ret != VK_SUCCESS)
+         return;
+      args->pMemoryResourceProperties->memoryTypeBits = host_props.memoryTypeBits;
+      VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
+         vkr_find_struct(args->pMemoryResourceProperties->pNext,
+                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
+      if (alloc_size_props)
+         alloc_size_props->allocationSize = res->size;
+      return;
+   }
+   if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+      args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      return;
+   }'''
+
+for old, new, label in [
+    (m_old_promote, m_new_promote, "host pointer memType promotion"),
+    (m_old_store, m_new_store, "promoted mem property_flags"),
+    (m_old_import, m_new_import, "SHM resource import"),
+    (m_old_props, m_new_props, "SHM resource properties"),
+]:
+    if old not in mc:
+        sys.stderr.write(f"error: expected pattern not found in vkr_device_memory.c ({label})\n")
+        sys.exit(1)
+    mc = mc.replace(old, new, 1)
+
+with open(m_path, "w") as f:
+    f.write(mc)
+print("patched virglrenderer vkr_device_memory.c for MoltenVK SHM WSI blobs")
 PY
 
-echo "==> Building virglrenderer (VirGL + Venus in-process thread server)..."
+echo "==> Building virglrenderer (VirGL + Venus in-process thread server + external EGL/Metal)..."
 rm -rf "$deps/build-virgl"
 PATH="$deps/.venv/bin:$PATH" \
 PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
   meson setup "$deps/build-virgl" "$VIRGL_DIR" \
     --prefix="$out" \
     --buildtype=release \
-    -Dplatforms= \
+    -Dplatforms=egl \
     -Dvenus=true \
     -Dneptune=false \
     -Dvulkan-dload=true \

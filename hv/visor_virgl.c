@@ -131,6 +131,7 @@ struct virgl_renderer_callbacks {
   int (*get_drm_fd)(void *cookie);
   void (*write_context_fence)(void *cookie, uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id);
   int (*get_server_fd)(void *cookie, uint32_t version);
+  void *(*get_egl_display)(void *cookie);
 };
 
 struct virgl_renderer_resource_create_blob_args {
@@ -650,6 +651,11 @@ static int cb_make_current(void *cookie, int scanout_idx, virgl_renderer_gl_cont
   return ok ? 0 : -1;
 }
 
+static void *cb_get_egl_display(void *cookie) {
+  (void)cookie;
+  return g_v.dpy;
+}
+
 // ---- Resource backing iovec ownership table ----
 
 static void iov_track_free(uint32_t res_id) {
@@ -874,6 +880,7 @@ static int64_t worker_do_init(void) {
   cbs.destroy_gl_context = cb_destroy_ctx;
   cbs.make_current = cb_make_current;
   cbs.write_context_fence = cb_write_context_fence;
+  cbs.get_egl_display = cb_get_egl_display;
 
   venus_ctx_reset_all();
   ctx_fence_reset_all();
@@ -884,7 +891,7 @@ static int64_t worker_do_init(void) {
   bool venus_disabled = (no_venus_env && no_venus_env[0] != '\0' && strcmp(no_venus_env, "0") != 0);
   bool try_venus = (!venus_disabled && g_v.h_moltenvk != NULL && g_v.vr_res_create_blob != NULL && g_v.vr_ctx_create_flags != NULL);
   if (try_venus) {
-    cbs.version = 3;
+    cbs.version = 4;
     int vflags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER |
                  VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB;
     init_rc = g_v.vr_init(&g_v, vflags, &cbs);
@@ -897,6 +904,7 @@ static int64_t worker_do_init(void) {
   if (init_rc != 0) {
     cbs.version = 1;
     cbs.write_context_fence = NULL;
+    cbs.get_egl_display = NULL;
     init_rc = g_v.vr_init(&g_v, VIRGL_RENDERER_USE_GLES, &cbs);
   }
   if (init_rc != 0) {
