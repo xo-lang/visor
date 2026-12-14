@@ -5,6 +5,8 @@
 
 #include "visor_hv.h"
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurface.h>
 #include <dlfcn.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
@@ -25,12 +27,14 @@ typedef void *EGLDisplay;
 typedef void *EGLConfig;
 typedef void *EGLContext;
 typedef void *EGLSurface;
+typedef void *EGLClientBuffer;
 typedef unsigned int EGLBoolean;
 typedef unsigned int EGLenum;
 typedef int32_t EGLint;
 typedef intptr_t EGLAttrib;
 
 typedef unsigned int GLenum;
+typedef unsigned int GLbitfield;
 typedef unsigned int GLuint;
 typedef int GLint;
 typedef int GLsizei;
@@ -51,6 +55,11 @@ typedef unsigned char GLubyte;
 #define EGL_ALPHA_SIZE 0x3021
 #define EGL_WIDTH 0x3057
 #define EGL_HEIGHT 0x3056
+#define EGL_TEXTURE_FORMAT 0x3080
+#define EGL_TEXTURE_TARGET 0x3081
+#define EGL_TEXTURE_RGBA 0x305E
+#define EGL_TEXTURE_2D 0x305F
+#define EGL_BACK_BUFFER 0x3084
 #define EGL_OPENGL_ES_API 0x30A0
 #define EGL_CONTEXT_MAJOR_VERSION 0x3098
 #define EGL_CONTEXT_MINOR_VERSION 0x30FB
@@ -58,13 +67,23 @@ typedef unsigned char GLubyte;
 #define EGL_PLATFORM_ANGLE_ANGLE 0x3202
 #define EGL_PLATFORM_ANGLE_TYPE_ANGLE 0x3203
 #define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
+#define EGL_IOSURFACE_ANGLE 0x3454
+#define EGL_IOSURFACE_PLANE_ANGLE 0x345A
+#define EGL_TEXTURE_TYPE_ANGLE 0x345C
+#define EGL_TEXTURE_INTERNAL_FORMAT_ANGLE 0x345D
 
 #define GL_RENDERER 0x1F01
 #define GL_VERSION 0x1F02
 #define GL_TEXTURE_2D 0x0DE1
 #define GL_FRAMEBUFFER 0x8D40
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_COLOR_BUFFER_BIT 0x00004000
+#define GL_NEAREST 0x2600
 #define GL_RGBA 0x1908
+#define GL_BGRA_EXT 0x80E1
 #define GL_UNSIGNED_BYTE 0x1401
 #define GL_PACK_ALIGNMENT 0x0D05
 
@@ -136,15 +155,24 @@ typedef EGLBoolean (*pfn_eglDestroyContext)(EGLDisplay, EGLContext);
 typedef EGLBoolean (*pfn_eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
 typedef EGLContext (*pfn_eglGetCurrentContext)(void);
 typedef EGLSurface (*pfn_eglCreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint *);
+typedef EGLSurface (*pfn_eglCreatePbufferFromClientBuffer)(EGLDisplay, EGLenum, EGLClientBuffer, EGLConfig, const EGLint *);
+typedef EGLBoolean (*pfn_eglBindTexImage)(EGLDisplay, EGLSurface, EGLint);
+typedef EGLBoolean (*pfn_eglReleaseTexImage)(EGLDisplay, EGLSurface, EGLint);
 typedef EGLBoolean (*pfn_eglDestroySurface)(EGLDisplay, EGLSurface);
 
 typedef const GLubyte *(*pfn_glGetString)(GLenum);
+typedef void (*pfn_glGenTextures)(GLsizei, GLuint *);
+typedef void (*pfn_glDeleteTextures)(GLsizei, const GLuint *);
+typedef void (*pfn_glBindTexture)(GLenum, GLuint);
 typedef void (*pfn_glGenFramebuffers)(GLsizei, GLuint *);
 typedef void (*pfn_glBindFramebuffer)(GLenum, GLuint);
 typedef void (*pfn_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef GLenum (*pfn_glCheckFramebufferStatus)(GLenum);
+typedef void (*pfn_glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 typedef void (*pfn_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 typedef void (*pfn_glDeleteFramebuffers)(GLsizei, const GLuint *);
 typedef void (*pfn_glPixelStorei)(GLenum, GLint);
+typedef void (*pfn_glFlush)(void);
 typedef void (*pfn_glFinish)(void);
 
 typedef int (*pfn_vr_init)(void *, int, struct virgl_renderer_callbacks *);
@@ -167,6 +195,18 @@ typedef int (*pfn_vr_submit_cmd)(void *, int, int);
 typedef int (*pfn_vr_create_fence)(int, uint32_t);
 typedef int (*pfn_vr_res_get_info)(int, struct virgl_renderer_resource_info *);
 typedef void *(*pfn_vr_get_cursor_data)(uint32_t, uint32_t *, uint32_t *);
+
+typedef struct iosurf_slot {
+  IOSurfaceRef surf;
+  IOSurfaceID id;
+  EGLSurface pbuf;
+  GLuint tex;
+  GLuint fbo;
+  int64_t w;
+  int64_t h;
+} iosurf_slot;
+
+#define IOSURF_SLOTS 2
 
 typedef struct iov_entry {
   uint32_t res_id;
@@ -194,15 +234,24 @@ static struct {
   pfn_eglMakeCurrent eglMakeCurrent;
   pfn_eglGetCurrentContext eglGetCurrentContext;
   pfn_eglCreatePbufferSurface eglCreatePbufferSurface;
+  pfn_eglCreatePbufferFromClientBuffer eglCreatePbufferFromClientBuffer;
+  pfn_eglBindTexImage eglBindTexImage;
+  pfn_eglReleaseTexImage eglReleaseTexImage;
   pfn_eglDestroySurface eglDestroySurface;
 
   pfn_glGetString glGetString;
+  pfn_glGenTextures glGenTextures;
+  pfn_glDeleteTextures glDeleteTextures;
+  pfn_glBindTexture glBindTexture;
   pfn_glGenFramebuffers glGenFramebuffers;
   pfn_glBindFramebuffer glBindFramebuffer;
   pfn_glFramebufferTexture2D glFramebufferTexture2D;
+  pfn_glCheckFramebufferStatus glCheckFramebufferStatus;
+  pfn_glBlitFramebuffer glBlitFramebuffer;
   pfn_glReadPixels glReadPixels;
   pfn_glDeleteFramebuffers glDeleteFramebuffers;
   pfn_glPixelStorei glPixelStorei;
+  pfn_glFlush glFlush;
   pfn_glFinish glFinish;
 
   pfn_vr_init vr_init;
@@ -231,6 +280,8 @@ static struct {
   EGLContext root_ctx;
   EGLSurface pbuf;
   GLuint scanout_fbo;
+  iosurf_slot iosurfs[IOSURF_SLOTS];
+  int iosurf_next;
   char renderer_name[256];
 
   iov_entry iovs[MAX_IOV_ENTRIES];
@@ -346,15 +397,24 @@ static bool load_virgl_libs(void) {
   LOAD_SYM(g_v.h_egl, eglMakeCurrent, "eglMakeCurrent");
   LOAD_SYM(g_v.h_egl, eglGetCurrentContext, "eglGetCurrentContext");
   LOAD_SYM(g_v.h_egl, eglCreatePbufferSurface, "eglCreatePbufferSurface");
+  LOAD_SYM(g_v.h_egl, eglCreatePbufferFromClientBuffer, "eglCreatePbufferFromClientBuffer");
+  LOAD_SYM(g_v.h_egl, eglBindTexImage, "eglBindTexImage");
+  LOAD_SYM(g_v.h_egl, eglReleaseTexImage, "eglReleaseTexImage");
   LOAD_SYM(g_v.h_egl, eglDestroySurface, "eglDestroySurface");
 
   LOAD_SYM(g_v.h_gles, glGetString, "glGetString");
+  LOAD_SYM(g_v.h_gles, glGenTextures, "glGenTextures");
+  LOAD_SYM(g_v.h_gles, glDeleteTextures, "glDeleteTextures");
+  LOAD_SYM(g_v.h_gles, glBindTexture, "glBindTexture");
   LOAD_SYM(g_v.h_gles, glGenFramebuffers, "glGenFramebuffers");
   LOAD_SYM(g_v.h_gles, glBindFramebuffer, "glBindFramebuffer");
   LOAD_SYM(g_v.h_gles, glFramebufferTexture2D, "glFramebufferTexture2D");
+  LOAD_SYM(g_v.h_gles, glCheckFramebufferStatus, "glCheckFramebufferStatus");
+  LOAD_SYM(g_v.h_gles, glBlitFramebuffer, "glBlitFramebuffer");
   LOAD_SYM(g_v.h_gles, glReadPixels, "glReadPixels");
   LOAD_SYM(g_v.h_gles, glDeleteFramebuffers, "glDeleteFramebuffers");
   LOAD_SYM(g_v.h_gles, glPixelStorei, "glPixelStorei");
+  LOAD_SYM(g_v.h_gles, glFlush, "glFlush");
   LOAD_SYM(g_v.h_gles, glFinish, "glFinish");
 
   LOAD_SYM(g_v.h_virgl, vr_init, "virgl_renderer_init");
@@ -489,6 +549,7 @@ typedef enum virgl_op {
   VOP_CREATE_FENCE,
   VOP_POLL,
   VOP_READ_SCANOUT,
+  VOP_PRESENT_IOSURFACE,
   VOP_READ_CURSOR,
 } virgl_op;
 
@@ -581,7 +642,7 @@ static int64_t worker_do_init(void) {
   }
   g_v.glGenFramebuffers(1, &g_v.scanout_fbo);
 
-  struct virgl_renderer_callbacks cbs;
+  static struct virgl_renderer_callbacks cbs;
   memset(&cbs, 0, sizeof(cbs));
   cbs.version = 1;
   cbs.write_fence = cb_write_fence;
@@ -606,17 +667,121 @@ static int64_t worker_do_init(void) {
   return 0;
 }
 
+static void dict_set_i32(CFMutableDictionaryRef d, CFStringRef k, int32_t v) {
+  CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &v);
+  CFDictionarySetValue(d, k, n);
+  CFRelease(n);
+}
+
+static void iosurf_slot_destroy(iosurf_slot *s) {
+  if (s->fbo != 0) {
+    g_v.glDeleteFramebuffers(1, &s->fbo);
+    s->fbo = 0;
+  }
+  if (s->pbuf != EGL_NO_SURFACE) {
+    g_v.eglReleaseTexImage(g_v.dpy, s->pbuf, EGL_BACK_BUFFER);
+    g_v.eglDestroySurface(g_v.dpy, s->pbuf);
+    s->pbuf = EGL_NO_SURFACE;
+  }
+  if (s->tex != 0) {
+    g_v.glDeleteTextures(1, &s->tex);
+    s->tex = 0;
+  }
+  if (s->surf != NULL) {
+    CFRelease(s->surf);
+    s->surf = NULL;
+  }
+  s->id = 0;
+  s->w = 0;
+  s->h = 0;
+}
+
+static bool iosurf_slot_ensure(iosurf_slot *s, int64_t w, int64_t h) {
+  if (s->surf != NULL && s->w == w && s->h == h && s->fbo != 0 && s->id != 0) {
+    return true;
+  }
+  iosurf_slot_destroy(s);
+
+  CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (!dict) return false;
+  dict_set_i32(dict, kIOSurfaceWidth, (int32_t)w);
+  dict_set_i32(dict, kIOSurfaceHeight, (int32_t)h);
+  dict_set_i32(dict, kIOSurfaceBytesPerElement, 4);
+  dict_set_i32(dict, kIOSurfaceBytesPerRow, (int32_t)(w * 4));
+  dict_set_i32(dict, kIOSurfacePixelFormat, (int32_t)'BGRA');
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  CFDictionarySetValue(dict, kIOSurfaceIsGlobal, kCFBooleanTrue);
+#pragma clang diagnostic pop
+  s->surf = IOSurfaceCreate(dict);
+  CFRelease(dict);
+  if (!s->surf) return false;
+  s->id = IOSurfaceGetID(s->surf);
+  if (s->id == 0) {
+    iosurf_slot_destroy(s);
+    return false;
+  }
+
+  EGLint attrs[] = {
+      EGL_WIDTH, (EGLint)w,
+      EGL_HEIGHT, (EGLint)h,
+      EGL_IOSURFACE_PLANE_ANGLE, 0,
+      EGL_TEXTURE_TARGET, EGL_TEXTURE_2D,
+      EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, GL_BGRA_EXT,
+      EGL_TEXTURE_FORMAT, EGL_TEXTURE_RGBA,
+      EGL_TEXTURE_TYPE_ANGLE, GL_UNSIGNED_BYTE,
+      EGL_NONE,
+  };
+  s->pbuf = g_v.eglCreatePbufferFromClientBuffer(g_v.dpy, EGL_IOSURFACE_ANGLE,
+                                                 (EGLClientBuffer)s->surf, g_v.cfg, attrs);
+  if (s->pbuf == EGL_NO_SURFACE) {
+    iosurf_slot_destroy(s);
+    return false;
+  }
+
+  g_v.glGenTextures(1, &s->tex);
+  g_v.glBindTexture(GL_TEXTURE_2D, s->tex);
+  if (!g_v.eglBindTexImage(g_v.dpy, s->pbuf, EGL_BACK_BUFFER)) {
+    g_v.glBindTexture(GL_TEXTURE_2D, 0);
+    iosurf_slot_destroy(s);
+    return false;
+  }
+  g_v.glBindTexture(GL_TEXTURE_2D, 0);
+
+  g_v.glGenFramebuffers(1, &s->fbo);
+  g_v.glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+  g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+  GLenum st = g_v.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  g_v.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (st != GL_FRAMEBUFFER_COMPLETE) {
+    iosurf_slot_destroy(s);
+    return false;
+  }
+
+  s->w = w;
+  s->h = h;
+  return true;
+}
+
 static void worker_do_destroy(void) {
   if (!g_virgl_ready) return;
-  g_v.vr_cleanup(&g_v);
-  iov_track_free_all();
+  EGLContext prev = g_v.eglGetCurrentContext();
   if (g_v.root_ctx != EGL_NO_CONTEXT) {
     g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
+    for (int i = 0; i < IOSURF_SLOTS; i++) {
+      iosurf_slot_destroy(&g_v.iosurfs[i]);
+    }
     if (g_v.scanout_fbo != 0) {
       g_v.glDeleteFramebuffers(1, &g_v.scanout_fbo);
       g_v.scanout_fbo = 0;
     }
   }
+  if (prev && prev != g_v.root_ctx) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
+  }
+  g_v.vr_cleanup(&g_v);
+  iov_track_free_all();
   g_v.eglMakeCurrent(g_v.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   if (g_v.root_ctx != EGL_NO_CONTEXT) g_v.eglDestroyContext(g_v.dpy, g_v.root_ctx);
   if (g_v.pbuf != EGL_NO_SURFACE) g_v.eglDestroySurface(g_v.dpy, g_v.pbuf);
@@ -625,6 +790,52 @@ static void worker_do_destroy(void) {
   g_v.pbuf = EGL_NO_SURFACE;
   g_v.dpy = EGL_NO_DISPLAY;
   g_virgl_ready = false;
+}
+
+static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
+  if (!g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
+
+  struct virgl_renderer_resource_info info;
+  memset(&info, 0, sizeof(info));
+  if (g_v.vr_res_get_info((int)res_id, &info) != 0 || info.tex_id == 0) return 0;
+  if (sx < 0 || sy < 0 || sx + sw > (int64_t)info.width || sy + sh > (int64_t)info.height) return 0;
+
+  EGLContext prev = g_v.eglGetCurrentContext();
+  if (prev != g_v.root_ctx) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
+  }
+
+  int idx = g_v.iosurf_next;
+  g_v.iosurf_next = (g_v.iosurf_next + 1) % IOSURF_SLOTS;
+  iosurf_slot *slot = &g_v.iosurfs[idx];
+  if (!iosurf_slot_ensure(slot, sw, sh)) {
+    if (prev && prev != g_v.root_ctx) {
+      g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
+    }
+    return 0;
+  }
+
+  bool y_0_top = (info.flags & VIRGL_RESOURCE_Y_0_TOP) != 0;
+  GLint src_y0 = y_0_top ? (GLint)((int64_t)info.height - sy - sh) : (GLint)sy;
+  GLint src_y1 = src_y0 + (GLint)sh;
+  GLint dst_y0 = y_0_top ? (GLint)sh : 0;
+  GLint dst_y1 = y_0_top ? 0 : (GLint)sh;
+
+  g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_v.scanout_fbo);
+  g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
+  g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
+  g_v.glBlitFramebuffer((GLint)sx, src_y0, (GLint)(sx + sw), src_y1,
+                        0, dst_y0, (GLint)sw, dst_y1,
+                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+  g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+  g_v.glFinish();
+
+  if (prev && prev != g_v.root_ctx) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
+  }
+  return (uint32_t)slot->id;
 }
 
 static void worker_read_tex_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
@@ -912,6 +1123,9 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_READ_SCANOUT:
       worker_read_tex_rgba(req->u0, req->i0, req->i1, req->i2, req->i3, false, req);
+      break;
+    case VOP_PRESENT_IOSURFACE:
+      req->u64_out = (uint64_t)worker_present_iosurface(req->u0, req->i0, req->i1, req->i2, req->i3);
       break;
     case VOP_READ_CURSOR:
       worker_read_tex_rgba(req->u0, 0, 0, 0, 0, true, req);
@@ -1216,6 +1430,19 @@ vhv_bytes vhv_virgl_read_scanout_rgba(uint32_t res_id, int64_t sx, int64_t sy, i
   vhv_bytes out = {NULL, 0};
   run_rpc(&req, &out);
   return out;
+}
+
+uint32_t vhv_virgl_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_PRESENT_IOSURFACE;
+  req.u0 = res_id;
+  req.i0 = sx;
+  req.i1 = sy;
+  req.i2 = sw;
+  req.i3 = sh;
+  run_rpc(&req, NULL);
+  return (uint32_t)req.u64_out;
 }
 
 vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id) {

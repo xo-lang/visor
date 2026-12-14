@@ -2450,7 +2450,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   })
 
   // Event-driven zero-copy GPU present fiber: wakes in <0.1 ms on RESOURCE_FLUSH / SET_SCANOUT,
-  // paces bursts at <=120 Hz (8 ms floor) without dropping the latest frame, and sleeps at 0% CPU when idle.
+  // paces bursts without dropping the latest frame, presents 3D scanouts via zero-copy GPU-to-GPU
+  // IOSurface blits completely outside gpu_mu, and sleeps at 0% CPU when idle.
   let gpu_present_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock) {
     if !ucfg.gui || !has_gpu { return }
     var last_present_ms = 0
@@ -2462,11 +2463,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           if stopped.get() { break }
           let now_ms = os.clock.now().unix_millis()
           let dt = now_ms - last_present_ms
-          if last_present_ms > 0 && dt >= 0 && dt < 8 {
-            let wait_ms = 8 - dt
-            if wait_ms >= 6 {
-              os.clock.sleep(6ms)
-            } else if wait_ms >= 3 {
+          if last_present_ms > 0 && dt >= 0 && dt < 4 {
+            let wait_ms = 4 - dt
+            if wait_ms >= 3 {
               os.clock.sleep(3ms)
             } else {
               os.clock.sleep(1ms)
@@ -2478,23 +2477,33 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           last_present_ms = os.clock.now().unix_millis()
           let rfb_active = deps.ramfb_active.get()
           let os_active = deps.os_display_active.get()
-          let (sync_rid, meta_opt, fast_opt, snap_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
+          let (sync_rid, meta_opt, fast_opt, snap_opt, rect_3d_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
             if rfb_active && !os_active && !g.has_visible_os_scanout_mem(deps.gmem) {
-              return (UInt32(0), None, None, None, None)
+              return (UInt32(0), None, None, None, None, None)
             }
-            match g.scanout_meta() {
-              None => (UInt32(0), None, None, None, None)
-              Some((rid, w, h, is_bgra, synced)) => {
-                if synced {
-                  // Fast path: dirty rows already written straight into staged framebuffer!
-                  (UInt32(0), Some((w, h, is_bgra)), None, None, None)
-                } else {
-                  // New scanout resource (e.g. Wayland/DRM double-buffer page flip or 3D VirGL frame):
-                  // prefer O(1) pre-gathered full_frame and avoid re-uploading unchanged cursor.
-                  let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
-                  match g.take_scanout_fast_frame_3d(deps.gmem, deps.virgl) {
-                    Some(ff) => (rid, Some((w, h, is_bgra)), Some(ff), None, cur_opt)
-                    None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot_3d(deps.gmem, deps.virgl), cur_opt)
+            match g.scanout_3d_rect() {
+              Some(r3d) => {
+                // 3D scanout: capture rect under gpu_mu in <1 us, then release gpu_mu before
+                // running GPU-to-GPU IOSurface presentation so vCPUs never stall on display work.
+                let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
+                (UInt32(0), None, None, None, Some(r3d), cur_opt)
+              }
+              None => {
+                match g.scanout_meta() {
+                  None => (UInt32(0), None, None, None, None, None)
+                  Some((rid, w, h, is_bgra, synced)) => {
+                    if synced {
+                      // Fast path: dirty rows already written straight into staged framebuffer!
+                      (UInt32(0), Some((w, h, is_bgra)), None, None, None, None)
+                    } else {
+                      // New scanout resource (e.g. Wayland/DRM double-buffer page flip):
+                      // prefer O(1) pre-gathered full_frame and avoid re-uploading unchanged cursor.
+                      let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
+                      match g.take_scanout_fast_frame_3d(deps.gmem, deps.virgl) {
+                        Some(ff) => (rid, Some((w, h, is_bgra)), Some(ff), None, None, cur_opt)
+                        None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot_3d(deps.gmem, deps.virgl), None, cur_opt)
+                      }
+                    }
                   }
                 }
               }
@@ -2509,22 +2518,37 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             }
             None => {}
           }
-          match fast_opt {
-            Some((fw, fh, fbgra, fpix)) => {
-              ui.present(fpix, fw, fh, fbgra).ignore_err("present fast flip")
+          match rect_3d_opt {
+            Some((rid, sx, sy, sw, sh)) => {
+              let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
+              if sid != 0 {
+                ui.present_iosurface(sid, sw, sh).ignore_err("present iosurface")
+              } else {
+                let pix = deps.virgl.read_scanout_rgba(rid, sx, sy, sw, sh)
+                if pix.len() == sw * sh * 4 {
+                  ui.present(pix, sw, sh, false).ignore_err("present 3d fallback")
+                }
+              }
             }
             None => {
-              match snap_opt {
-                Some(snap) => {
-                  let pix = virtio.snapshot_flat_nocursor(snap)
-                  ui.present(pix, snap.width, snap.height, snap.is_bgra).ignore_err("present seed")
+              match fast_opt {
+                Some((fw, fh, fbgra, fpix)) => {
+                  ui.present(fpix, fw, fh, fbgra).ignore_err("present fast flip")
                 }
                 None => {
-                  match meta_opt {
-                    Some((w, h, is_bgra)) => {
-                      ui.present_shm(w, h, is_bgra).ignore_err("present shm")
+                  match snap_opt {
+                    Some(snap) => {
+                      let pix = virtio.snapshot_flat_nocursor(snap)
+                      ui.present(pix, snap.width, snap.height, snap.is_bgra).ignore_err("present seed")
                     }
-                    None => {}
+                    None => {
+                      match meta_opt {
+                        Some((w, h, is_bgra)) => {
+                          ui.present_shm(w, h, is_bgra).ignore_err("present shm")
+                        }
+                        None => {}
+                      }
+                    }
                   }
                 }
               }

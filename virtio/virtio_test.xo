@@ -1764,6 +1764,13 @@ test "virtio-gpu 3D (VirGL) capsets, contexts, resources, submit_3d, fences, sca
   r7.write_le(0, 4); r7.write_le(10, 4)
   let (_, _) = gpu_send_ctrl(gpu, mem, mock, seq, r7.freeze(), 24); seq = seq + 1
 
+  match gpu.scanout_3d_rect() {
+    Some((rid, sx, sy, sw, sh)) => {
+      expect(rid == 10 && sx == 0 && sy == 0 && sw == 4 && sh == 4)
+    }
+    None => expect(false)
+  }
+
   match gpu.take_scanout_fast_frame_3d(mem, mock) {
     Some((w, h, is_bgra, pix)) => {
       expect(w == 4 && h == 4 && !is_bgra && pix.len() == 64)

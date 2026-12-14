@@ -5,7 +5,8 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 export MACOSX_DEPLOYMENT_TARGET=15.0
 
-clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fPIC -shared -framework Hypervisor \
+clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fPIC -shared \
+  -framework Hypervisor -framework IOSurface -framework CoreFoundation \
   -install_name "$root/hv/libvisorhv.dylib" \
   -o "$root/hv/libvisorhv.dylib.tmp" \
   "$root/hv/visor_hv.c" "$root/hv/visor_virgl.c"
@@ -20,7 +21,7 @@ mv -f "$root/ui/libvisorui.dylib.tmp" "$root/ui/libvisorui.dylib"
 
 mkdir -p "$root/bin"
 clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fobjc-arc \
-  -framework Cocoa -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers \
+  -framework Cocoa -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers -framework IOSurface \
   -o "$root/bin/visor-ui.tmp" \
   "$root/ui/visor_ui_app.m" "$root/ui/visor_manager.m"
 mv -f "$root/bin/visor-ui.tmp" "$root/bin/visor-ui"

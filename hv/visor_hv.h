@@ -206,6 +206,9 @@ int64_t vhv_virgl_submit_3d(uint32_t ctx_id, const unsigned char *cmd_buf, int64
 void vhv_virgl_create_fence(uint32_t fence_id, uint32_t ctx_id);
 void vhv_virgl_poll(void);
 vhv_bytes vhv_virgl_read_scanout_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+// Zero-copy GPU-to-GPU blit from VirGL scanout texture into a double-buffered IOSurface.
+// Returns non-zero IOSurfaceID on success, or 0 on failure (caller falls back to read_scanout_rgba).
+uint32_t vhv_virgl_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 // Returns RGBA8 cursor pixels prefixed by 8-byte little-endian (u32 width, u32 height).
 vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id);
 const char *vhv_virgl_renderer_name(void);

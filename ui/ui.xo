@@ -46,6 +46,13 @@ pub fn present_shm(width: Int, height: Int, is_bgra: Bool) -> () ! UiErr uses ff
   Ok(())
 }
 
+pub fn present_iosurface(iosurface_id: UInt32, width: Int, height: Int) -> () ! UiErr uses ffi {
+  if raw.vui_present_iosurface(iosurface_id, width, height) != 0 {
+    return Err(UiErr.Failed(msg: "vui_present_iosurface failed"))
+  }
+  Ok(())
+}
+
 pub fn set_cursor_image(width: Int, height: Int, is_bgra: Bool, pixels: Bytes) uses ffi {
   let flag = if is_bgra { 1 } else { 0 }
   let _ = raw.vui_set_cursor_image(width, height, flag, pixels)

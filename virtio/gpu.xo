@@ -1538,6 +1538,20 @@ pub fn (g: VirtioGpu) scanout_meta() -> (UInt32, Int, Int, Bool, Bool)? {
   }
 }
 
+// Returns (res_id, sx, sy, sw, sh) when the active scanout is a 3D resource so the
+// display fiber can release gpu_mu before invoking GPU-to-GPU IOSurface presentation.
+pub fn (g: VirtioGpu) scanout_3d_rect() -> (UInt32, Int, Int, Int, Int)? {
+  match g.scanout_resource() {
+    None => None
+    Some(r) => {
+      if !r.is_3d { return None }
+      let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+      if sw <= 0 || sh <= 0 { return None }
+      Some((r.id, sx, sy, sw, sh))
+    }
+  }
+}
+
 // Blends the hardware cursor into intersecting scanline rows (only touching <= cur_h rows)
 // and flattens the scanout into a contiguous pixel buffer completely outside bus_mu.
 pub fn snapshot_blend_cursor(snap: ScanoutSnapshot) -> Bytes {

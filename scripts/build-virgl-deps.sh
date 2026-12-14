@@ -152,6 +152,104 @@ if [ ! -d "$deps/virglrenderer/.git" ]; then
   git clone --depth 1 --branch "$VIRGL_TAG" https://gitlab.freedesktop.org/virgl/virglrenderer.git "$deps/virglrenderer"
 fi
 
+# Patch virglrenderer so ANGLE Metal's GL_ANGLE_texture_multisample enables MSAA textures
+# (supported_multisample_formats + MaxSamples >= 4), allowing Linux Mesa guests to expose
+# OpenGL ES 3.0 (required for Firefox WebRender and modern Wayland apps) instead of ES 2.0.
+python3 - "$deps/virglrenderer/src/vrend/vrend_renderer.c" "$deps/virglrenderer/src/vrend/vrend_formats.c" <<'PY'
+import sys
+
+# Patch vrend_renderer.c
+r_path = sys.argv[1]
+with open(r_path, "r") as f:
+    r = f.read()
+
+helper_r = '''#include <dlfcn.h>
+static void visor_glTexStorage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations)
+{
+   if (!epoxy_is_desktop_gl() && epoxy_gl_version() < 31 && epoxy_has_gl_extension("GL_ANGLE_texture_multisample")) {
+      static PFNGLTEXSTORAGE2DMULTISAMPLEPROC pfn = NULL;
+      if (!pfn) pfn = (PFNGLTEXSTORAGE2DMULTISAMPLEPROC)dlsym(RTLD_DEFAULT, "glTexStorage2DMultisampleANGLE");
+      if (pfn) { pfn(target, samples, internalformat, width, height, fixedsamplelocations); return; }
+   }
+   glTexStorage2DMultisample(target, samples, internalformat, width, height, fixedsamplelocations);
+}
+'''
+
+if "GL_ANGLE_texture_multisample" not in r:
+    r = r.replace(
+        'FEAT(storage_multisample, 43, 31,  "GL_ARB_texture_storage_multisample" ),',
+        'FEAT(storage_multisample, 43, 31,  "GL_ARB_texture_storage_multisample", "GL_ANGLE_texture_multisample" ),',
+        1,
+    )
+    r = r.replace(
+        'FEAT(texture_multisample, 32, 31,  "GL_ARB_texture_multisample" ),',
+        'FEAT(texture_multisample, 32, 31,  "GL_ARB_texture_multisample", "GL_ANGLE_texture_multisample" ),',
+        1,
+    )
+    r = r.replace(
+        'static inline bool vrend_format_can_readback(',
+        helper_r + '\nstatic inline bool vrend_format_can_readback(',
+        1,
+    )
+    r = r.replace(
+        'glTexStorage2DMultisample(gr->target, pr->nr_samples,',
+        'visor_glTexStorage2DMultisample(gr->target, pr->nr_samples,',
+        1,
+    )
+    with open(r_path, "w") as f:
+        f.write(r)
+    print("patched virglrenderer vrend_renderer.c for GL_ANGLE_texture_multisample")
+else:
+    print("virglrenderer vrend_renderer.c already patched")
+
+# Patch vrend_formats.c
+f_path = sys.argv[2]
+with open(f_path, "r") as f:
+    fc = f.read()
+
+helper_f = '''#include <dlfcn.h>
+static void visor_fmt_glTexStorage2DMultisample(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations)
+{
+   if (!epoxy_is_desktop_gl() && epoxy_gl_version() < 31 && epoxy_has_gl_extension("GL_ANGLE_texture_multisample")) {
+      static PFNGLTEXSTORAGE2DMULTISAMPLEPROC pfn = NULL;
+      if (!pfn) pfn = (PFNGLTEXSTORAGE2DMULTISAMPLEPROC)dlsym(RTLD_DEFAULT, "glTexStorage2DMultisampleANGLE");
+      if (pfn) { pfn(target, samples, internalformat, width, height, fixedsamplelocations); return; }
+   }
+   glTexStorage2DMultisample(target, samples, internalformat, width, height, fixedsamplelocations);
+}
+
+static void visor_fmt_glGetMultisamplefv(GLenum pname, GLuint index, GLfloat *val)
+{
+   if (!epoxy_is_desktop_gl() && epoxy_gl_version() < 31 && epoxy_has_gl_extension("GL_ANGLE_texture_multisample")) {
+      static PFNGLGETMULTISAMPLEFVPROC pfn = NULL;
+      if (!pfn) pfn = (PFNGLGETMULTISAMPLEFVPROC)dlsym(RTLD_DEFAULT, "glGetMultisamplefvANGLE");
+      if (pfn) { pfn(pname, index, val); return; }
+   }
+   glGetMultisamplefv(pname, index, val);
+}
+'''
+
+if "GL_ANGLE_texture_multisample" not in fc:
+    fc = fc.replace(
+        'void vrend_check_texture_multisample(',
+        helper_f + '\nvoid vrend_check_texture_multisample(',
+        1,
+    )
+    fc = fc.replace(
+        'glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE,',
+        'visor_fmt_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE,',
+    )
+    fc = fc.replace(
+        'glGetMultisamplefv(GL_SAMPLE_POSITION,',
+        'visor_fmt_glGetMultisamplefv(GL_SAMPLE_POSITION,',
+    )
+    with open(f_path, "w") as f:
+        f.write(fc)
+    print("patched virglrenderer vrend_formats.c for GL_ANGLE_texture_multisample")
+else:
+    print("virglrenderer vrend_formats.c already patched")
+PY
+
 echo "==> Building virglrenderer ${VIRGL_TAG}..."
 rm -rf "$deps/build-virgl"
 PATH="$deps/.venv/bin:$PATH" \

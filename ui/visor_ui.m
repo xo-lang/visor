@@ -23,6 +23,7 @@
 extern char **environ;
 
 #define VUI_FRAME_MAGIC 0x56554946u /* 'VUIF' */
+#define VUI_IOSURF_MAGIC 0x56494F53u /* 'VIOS' */
 #define VUI_TITLE_MAGIC 0x56554954u /* 'VUIT' */
 #define VUI_CURSOR_IMG_MAGIC 0x56554349u /* 'VUCI' */
 #define VUI_CURSOR_POS_MAGIC 0x56554350u /* 'VUCP' */
@@ -502,6 +503,28 @@ int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra) {
   msg.height = (uint32_t)height;
   msg.is_bgra = is_bgra ? 1u : 0u;
   msg.slot = slot;
+  msg.bytes = (uint32_t)need;
+  int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc;
+}
+
+int64_t vui_present_iosurface(uint32_t iosurface_id, int64_t width, int64_t height) {
+  if (!g_window_open || g_sock_fd < 0 || iosurface_id == 0) return -1;
+  if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;
+  uint64_t need = (uint64_t)width * (uint64_t)height * 4ull;
+
+  pthread_mutex_lock(&g_sock_w_mu);
+  if (!g_window_open || g_sock_fd < 0) {
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
+  VuiFrameMsg msg;
+  msg.magic = VUI_IOSURF_MAGIC;
+  msg.width = (uint32_t)width;
+  msg.height = (uint32_t)height;
+  msg.is_bgra = 1u;
+  msg.slot = iosurface_id;
   msg.bytes = (uint32_t)need;
   int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
   pthread_mutex_unlock(&g_sock_w_mu);

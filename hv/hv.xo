@@ -643,6 +643,10 @@ pub fn virgl_read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: In
   raw.vhv_virgl_read_scanout_rgba(res_id, sx, sy, sw, sh)
 }
 
+pub fn virgl_present_iosurface(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> UInt32 uses ffi {
+  raw.vhv_virgl_present_iosurface(res_id, sx, sy, sw, sh)
+}
+
 pub fn virgl_read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
   let raw_b = raw.vhv_virgl_read_cursor_rgba(res_id)
   if raw_b.len() < 8 { return (0, 0, "".bytes()) }

@@ -16,8 +16,10 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   let caps2 = virgl_get_capset(2, ver2, sz2)
   expect(caps2.len() == Int(sz2))
 
-  // Create a 2D scanout resource and verify reset + cleanup succeed cleanly.
+  // Create a 2D scanout resource and verify zero-copy IOSurface blit + readback + cleanup.
   expect(virgl_res_create_2d(1, 67, 64, 64) == 0)
+  let iosurf_id = virgl_present_iosurface(1, 0, 0, 64, 64)
+  expect(iosurf_id != 0)
   let scan = virgl_read_scanout_rgba(1, 0, 0, 64, 64)
   expect(scan.len() == 64 * 64 * 4)
   virgl_res_unref(1)

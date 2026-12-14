@@ -11,6 +11,7 @@
 //     - kind == 99 signals window closed; EOF on socket exits visor-ui.
 
 #import <Cocoa/Cocoa.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -28,6 +29,7 @@
 #import "visor_ui.h"
 
 #define VUI_FRAME_MAGIC 0x56554946u /* 'VUIF' */
+#define VUI_IOSURF_MAGIC 0x56494F53u /* 'VIOS' */
 #define VUI_TITLE_MAGIC 0x56554954u /* 'VUIT' */
 #define VUI_CURSOR_IMG_MAGIC 0x56554349u /* 'VUCI' */
 #define VUI_CURSOR_POS_MAGIC 0x56554350u /* 'VUCP' */
@@ -351,19 +353,78 @@ static VuiFrameMsg g_pending_frame;
 static int g_has_pending_frame = 0;
 static int g_present_scheduled = 0;
 
+#define VUI_IOSURF_CACHE_CAP 4
+static uint32_t g_iosurf_sid[VUI_IOSURF_CACHE_CAP] = {0};
+static uint32_t g_iosurf_w[VUI_IOSURF_CACHE_CAP] = {0};
+static uint32_t g_iosurf_h[VUI_IOSURF_CACHE_CAP] = {0};
+static IOSurfaceRef g_iosurf_ref[VUI_IOSURF_CACHE_CAP] = {NULL};
+static id<MTLTexture> g_iosurf_tex[VUI_IOSURF_CACHE_CAP] = {nil};
+static int g_iosurf_next = 0;
+
+static id<MTLTexture> lookup_iosurface_tex(uint32_t sid, uint32_t w, uint32_t h) {
+  if (!g_device || sid == 0 || w == 0 || h == 0) return nil;
+  for (int i = 0; i < VUI_IOSURF_CACHE_CAP; i++) {
+    if (g_iosurf_sid[i] == sid && g_iosurf_w[i] == w && g_iosurf_h[i] == h && g_iosurf_tex[i] != nil) {
+      return g_iosurf_tex[i];
+    }
+  }
+  IOSurfaceRef surf = IOSurfaceLookup((IOSurfaceID)sid);
+  if (!surf) return nil;
+  uint32_t sw = (uint32_t)IOSurfaceGetWidth(surf);
+  uint32_t sh = (uint32_t)IOSurfaceGetHeight(surf);
+  if (sw < w || sh < h) {
+    CFRelease(surf);
+    return nil;
+  }
+  MTLTextureDescriptor *desc =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                         width:(NSUInteger)sw
+                                                        height:(NSUInteger)sh
+                                                     mipmapped:NO];
+  desc.usage = MTLTextureUsageShaderRead;
+  desc.storageMode = MTLStorageModeShared;
+  id<MTLTexture> tex = [g_device newTextureWithDescriptor:desc iosurface:surf plane:0];
+  if (!tex) {
+    CFRelease(surf);
+    return nil;
+  }
+  int idx = g_iosurf_next % VUI_IOSURF_CACHE_CAP;
+  g_iosurf_next++;
+  if (g_iosurf_ref[idx]) {
+    CFRelease(g_iosurf_ref[idx]);
+  }
+  g_iosurf_sid[idx] = sid;
+  g_iosurf_w[idx] = w;
+  g_iosurf_h[idx] = h;
+  g_iosurf_ref[idx] = surf;
+  g_iosurf_tex[idx] = tex;
+  return tex;
+}
+
 static void present_frame(VuiFrameMsg msg) {
-  if (!g_layer || !g_device || !g_queue || !g_shm || g_closed) return;
-  if (msg.magic != VUI_FRAME_MAGIC || msg.slot > 1) return;
+  if (!g_layer || !g_device || !g_queue || g_closed) return;
+  BOOL is_iosurf = (msg.magic == VUI_IOSURF_MAGIC);
   if (msg.width == 0 || msg.height == 0 || msg.width > 8192 || msg.height > 8192) return;
-  uint64_t need = (uint64_t)msg.width * (uint64_t)msg.height * 4ull;
-  if (need > VUI_SHM_SLOT_BYTES || msg.bytes < need) return;
+  if (!is_iosurf) {
+    if (!g_shm || msg.magic != VUI_FRAME_MAGIC || msg.slot > 1) return;
+    uint64_t need = (uint64_t)msg.width * (uint64_t)msg.height * 4ull;
+    if (need > VUI_SHM_SLOT_BYTES || msg.bytes < need) return;
+  } else if (msg.slot == 0) {
+    return;
+  }
 
   @autoreleasepool {
-    const unsigned char *pixels = g_shm + ((size_t)msg.slot * VUI_SHM_SLOT_BYTES);
-    MTLPixelFormat fmt = msg.is_bgra ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+    id<MTLTexture> ioTex = nil;
+    if (is_iosurf) {
+      ioTex = lookup_iosurface_tex(msg.slot, msg.width, msg.height);
+      if (!ioTex) return;
+    }
+    const unsigned char *pixels = is_iosurf ? NULL : (g_shm + ((size_t)msg.slot * VUI_SHM_SLOT_BYTES));
+    MTLPixelFormat fmt = (is_iosurf || msg.is_bgra) ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+    uint32_t bgra_flag = (is_iosurf || msg.is_bgra) ? 1u : 0u;
     BOOL size_changed = (g_tex_w != msg.width || g_tex_h != msg.height);
-    if (size_changed || g_tex_bgra != msg.is_bgra || (!g_shm_buf && !g_staging)) {
-      if (!g_shm_buf) {
+    if (size_changed || g_tex_bgra != bgra_flag || (!is_iosurf && !g_shm_buf && !g_staging)) {
+      if (!is_iosurf && !g_shm_buf) {
         MTLTextureDescriptor *desc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
                                                                width:(NSUInteger)msg.width
@@ -375,7 +436,7 @@ static void present_frame(VuiFrameMsg msg) {
       }
       g_tex_w = msg.width;
       g_tex_h = msg.height;
-      g_tex_bgra = msg.is_bgra;
+      g_tex_bgra = bgra_flag;
       g_layer.pixelFormat = fmt;
       g_layer.contentsScale = 1.0;
       g_layer.drawableSize = CGSizeMake((CGFloat)msg.width, (CGFloat)msg.height);
@@ -391,7 +452,18 @@ static void present_frame(VuiFrameMsg msg) {
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     NSUInteger cw = MIN((NSUInteger)msg.width, drawable.texture.width);
     NSUInteger ch = MIN((NSUInteger)msg.height, drawable.texture.height);
-    if (g_shm_buf) {
+    if (ioTex) {
+      // Zero-copy GPU-to-GPU blit from ANGLE Metal IOSurface directly to CAMetalDrawable!
+      [blit copyFromTexture:ioTex
+                sourceSlice:0
+                sourceLevel:0
+               sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(cw, ch, 1)
+                  toTexture:drawable.texture
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    } else if (g_shm_buf) {
       // Zero-copy Apple Silicon unified-memory GPU blit straight from POSIX SHM!
       [blit copyFromBuffer:g_shm_buf
               sourceOffset:(NSUInteger)msg.slot * (NSUInteger)VUI_SHM_SLOT_BYTES
@@ -429,7 +501,7 @@ static void present_frame(VuiFrameMsg msg) {
     cy = g_cur_y;
     pthread_mutex_unlock(&g_frame_mu);
 
-    id<MTLRenderPipelineState> pso = msg.is_bgra ? g_cur_pso_bgra : g_cur_pso_rgba;
+    id<MTLRenderPipelineState> pso = bgra_flag ? g_cur_pso_bgra : g_cur_pso_rgba;
     if (cur_vis && g_cursor_tex && g_cur_w > 0 && g_cur_h > 0 && pso && cw > 0 && ch > 0) {
       MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
       rpd.colorAttachments[0].texture = drawable.texture;
@@ -1463,7 +1535,7 @@ static void visor_apply_app_icon(NSString *badgeKind) {
           update_cursor_texture(cw, ch, cbgra, cbuf);
           free(cbuf);
           pthread_mutex_lock(&g_frame_mu);
-          if (g_last_frame.magic == VUI_FRAME_MAGIC) {
+          if (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC) {
             g_pending_frame = g_last_frame;
             g_has_pending_frame = 1;
             schedule_coalesced_present_locked();
@@ -1475,7 +1547,7 @@ static void visor_apply_app_icon(NSString *badgeKind) {
         g_cur_x = (int32_t)msg.width;
         g_cur_y = (int32_t)msg.height;
         g_cur_visible = msg.is_bgra ? 1 : 0;
-        if (g_last_frame.magic == VUI_FRAME_MAGIC) {
+        if (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC) {
           g_pending_frame = g_last_frame;
           g_has_pending_frame = 1;
           schedule_coalesced_present_locked();
