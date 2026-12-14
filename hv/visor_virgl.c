@@ -348,6 +348,7 @@ static struct {
 
   iov_entry iovs[MAX_IOV_ENTRIES];
   blob_map_entry blobs[MAX_BLOB_MAPS];
+  uint32_t venus_ctxs[MAX_CTX_FENCES];
   unsigned char *cmd_scratch;
   size_t cmd_scratch_cap;
   unsigned char *worker_buf;
@@ -360,11 +361,50 @@ static pthread_cond_t g_fence_cv = PTHREAD_COND_INITIALIZER;
 static ctx_fence_entry g_ctx_fences[MAX_CTX_FENCES];
 static uint64_t g_fence_seq = 0;
 
+static void venus_ctx_reset_all(void) {
+  memset(g_v.venus_ctxs, 0, sizeof(g_v.venus_ctxs));
+}
+
+static bool venus_ctx_contains(uint32_t ctx_id) {
+  if (ctx_id == 0) return false;
+  for (int i = 0; i < MAX_CTX_FENCES; i++) {
+    if (g_v.venus_ctxs[i] == ctx_id) return true;
+  }
+  return false;
+}
+
+static void venus_ctx_add(uint32_t ctx_id) {
+  if (ctx_id == 0 || venus_ctx_contains(ctx_id)) return;
+  for (int i = 0; i < MAX_CTX_FENCES; i++) {
+    if (g_v.venus_ctxs[i] == 0) {
+      g_v.venus_ctxs[i] = ctx_id;
+      return;
+    }
+  }
+}
+
+static void venus_ctx_remove(uint32_t ctx_id) {
+  if (ctx_id == 0) return;
+  for (int i = 0; i < MAX_CTX_FENCES; i++) {
+    if (g_v.venus_ctxs[i] == ctx_id) g_v.venus_ctxs[i] = 0;
+  }
+}
+
 static void ctx_fence_reset_all(void) {
   pthread_mutex_lock(&g_fence_mu);
   memset(g_ctx_fences, 0, sizeof(g_ctx_fences));
   g_fence_seq++;
   pthread_cond_broadcast(&g_fence_cv);
+  pthread_mutex_unlock(&g_fence_mu);
+}
+
+static void ctx_fence_clear_ctx(uint32_t ctx_id) {
+  pthread_mutex_lock(&g_fence_mu);
+  for (int i = 0; i < MAX_CTX_FENCES; i++) {
+    if (g_ctx_fences[i].used && g_ctx_fences[i].ctx_id == ctx_id) {
+      memset(&g_ctx_fences[i], 0, sizeof(g_ctx_fences[i]));
+    }
+  }
   pthread_mutex_unlock(&g_fence_mu);
 }
 
@@ -820,6 +860,7 @@ static int64_t worker_do_init(void) {
   cbs.make_current = cb_make_current;
   cbs.write_context_fence = cb_write_context_fence;
 
+  venus_ctx_reset_all();
   ctx_fence_reset_all();
   g_v.venus_ready = false;
 
@@ -959,6 +1000,7 @@ static bool iosurf_slot_ensure(iosurf_slot *s, int64_t w, int64_t h) {
 static void worker_do_destroy(void) {
   if (!g_virgl_ready) return;
   blob_track_unmap_all();
+  venus_ctx_reset_all();
   ctx_fence_reset_all();
   EGLContext prev = g_v.eglGetCurrentContext();
   if (g_v.root_ctx != EGL_NO_CONTEXT) {
@@ -1269,6 +1311,7 @@ static void worker_exec(virgl_req *req) {
     case VOP_RESET:
       if (g_virgl_ready) {
         blob_track_unmap_all();
+        venus_ctx_reset_all();
         ctx_fence_reset_all();
         g_v.vr_reset();
         iov_track_free_all();
@@ -1301,13 +1344,20 @@ static void worker_exec(virgl_req *req) {
       uint32_t capset_id = req->u1 & 0xffu;
       if (capset_id != 0 && g_v.vr_ctx_create_flags) {
         req->rc = g_v.vr_ctx_create_flags(req->u0, capset_id, (uint32_t)req->in_len, (const char *)req->in_ptr);
+        if (req->rc == 0 && capset_id == VIRGL_CAPSET_VENUS) {
+          venus_ctx_add(req->u0);
+        }
       } else {
         req->rc = g_v.vr_ctx_create(req->u0, (uint32_t)req->in_len, (const char *)req->in_ptr);
       }
       break;
     }
     case VOP_CTX_DESTROY:
-      if (g_virgl_ready) g_v.vr_ctx_destroy(req->u0);
+      if (g_virgl_ready) {
+        g_v.vr_ctx_destroy(req->u0);
+        venus_ctx_remove(req->u0);
+        ctx_fence_clear_ctx(req->u0);
+      }
       break;
     case VOP_CTX_ATTACH:
       if (g_virgl_ready) g_v.vr_ctx_attach((int)req->u0, (int)req->u1);
@@ -1413,7 +1463,8 @@ static void worker_exec(virgl_req *req) {
           map_info = mi & 0x0f;
         }
       }
-      if (vhv_shm_map_ptr(req->off, host_ptr, map_size, 1) != 0) {
+      uint64_t map_aligned = (map_size + 4095ULL) & ~4095ULL;
+      if (vhv_shm_map_ptr(req->off, host_ptr, map_aligned, 1) != 0) {
         if (g_v.vr_res_unmap) (void)g_v.vr_res_unmap(req->u0);
         req->rc = -2;
         break;
@@ -1423,7 +1474,7 @@ static void worker_exec(virgl_req *req) {
         if (g_v.blobs[i].res_id == 0) { slot = i; break; }
       }
       if (slot < 0) {
-        (void)vhv_shm_unmap_ipa(req->off, map_size);
+        (void)vhv_shm_unmap_ipa(req->off, map_aligned);
         if (g_v.vr_res_unmap) (void)g_v.vr_res_unmap(req->u0);
         req->rc = -3;
         break;
@@ -1431,7 +1482,7 @@ static void worker_exec(virgl_req *req) {
       g_v.blobs[slot].res_id = req->u0;
       g_v.blobs[slot].ipa = req->off;
       g_v.blobs[slot].host_ptr = host_ptr;
-      g_v.blobs[slot].size = map_size;
+      g_v.blobs[slot].size = map_aligned;
       req->rc = (int64_t)map_info;
       break;
     }
@@ -1546,7 +1597,10 @@ static void worker_exec(virgl_req *req) {
       }
       break;
     case VOP_CTX_POLL:
-      if (g_virgl_ready && g_v.vr_ctx_poll) {
+      // Venus (proxy_context) with VIRGL_RENDERER_ASYNC_FENCE_CB retires fences asynchronously on
+      // its own sync thread; calling virgl_renderer_context_poll on it violates proxy_context's
+      // assertion and races unlocked on timeline->fences. Only poll non-Venus (vrend) contexts.
+      if (g_virgl_ready && g_v.vr_ctx_poll && !venus_ctx_contains(req->u0)) {
         g_v.vr_ctx_poll(req->u0);
       }
       break;

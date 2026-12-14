@@ -23,7 +23,22 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   let caps4 = virgl_get_capset(4, 0, sz4)
   expect(caps4.len() == Int(sz4))
   expect(virgl_ctx_create_with_flags(2, 4, "venus".bytes()) == 0)
+  // Verify async Venus ring-0 fence retires via proxy_context's sync thread even if ctx_poll is called,
+  // and that ctx_destroy clears per-context fence state for reused IDs.
+  expect(virgl_ctx_create_fence(2, 0, 42) == 0)
+  virgl_ctx_poll(2)
+  var fseq: UInt64 = 0
+  var fdone = false
+  for _ in 0..20 {
+    if virgl_is_ctx_fence_done(2, 0, 42) {
+      fdone = true
+      break
+    }
+    fseq = virgl_wait_fence_event(fseq, 50)
+  }
+  expect(fdone)
   virgl_ctx_destroy(2)
+  expect(!virgl_is_ctx_fence_done(2, 0, 42))
   // Regression: context_init=0 (default VirGL) and upper num_rings bits (0x0204) must succeed cleanly.
   expect(virgl_ctx_create_with_flags(3, 0, "kwin-virgl".bytes()) == 0)
   virgl_ctx_destroy(3)

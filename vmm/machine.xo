@@ -497,6 +497,7 @@ struct MachineDeps {
   cdrom_mu: Mutex[hv.FileDisk?]
   cdrom2_mu: Mutex[hv.FileDisk?]
   blk_kick_ch: Chan[Int]
+  fence_kick_ch: Chan[Int]
   ramfb_active: Atomic[Bool]
   os_display_active: Atomic[Bool]
   total_exits: Atomic[Int]
@@ -935,15 +936,18 @@ fn dispatch_mmio_write(
           return (false, "".bytes())
         }
         if deps.has_gpu && hit.slot == 2 {
-          let (dirty_gpu, cur_img_opt, send_cur_pos, cx, cy, cvis, os_disp) = deps.gpu_mu.with(fn(var g) {
+          let (dirty_gpu, cur_img_opt, send_cur_pos, cx, cy, cvis, os_disp, has_fences) = deps.gpu_mu.with(fn(var g) {
             let img_before = g.cursor_img_seq
             let pos_before = g.cursor_pos_seq
             let d = g.mmio_write_sink_3d(hit.offset, wval, deps.gmem, deps.scanout_sink, deps.virgl)
             set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
             let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
             let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
-            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout_mem(deps.gmem))
+            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout_mem(deps.gmem), g.pending_fences.len() > 0)
           })
+          if has_fences {
+            let _ = deps.fence_kick_ch.try_send(1)
+          }
           // Latch os_display_active once VirtIO-GPU renders real OS content so screensavers /
           // display blanking never flash the stale UEFI ramfb boot screen.
           if os_disp && !deps.os_display_active.get() {
@@ -2219,6 +2223,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     cdrom_mu: cdrom_mu,
     cdrom2_mu: cdrom2_mu,
     blk_kick_ch: blk_kick_ch,
+    fence_kick_ch: Chan.new(1),
     ramfb_active: ramfb_active,
     os_display_active: os_display_active,
     total_exits: total_exits,
@@ -2684,23 +2689,33 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     }
   })
 
-  // Async Venus per-context ring fence completion fiber: sleeps at 0% CPU on g_fence_cv
-  // and drains retired Vulkan context fences back into ctrlq without ever stalling gpu_mu.
-  let gpu_fence_task = os.tasks.spawn(fn() -> () uses (ffi, sync) {
+  // Event-driven Venus per-context ring fence completion fiber:
+  // parks on fence_kick_ch.recv() at 0% CPU and 0 blocked OS threads while idle (UEFI/GRUB/2D/VirGL),
+  // and drains retired Vulkan context fences back into ctrlq whenever pending_fences is non-empty.
+  let gpu_fence_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !venus_active { return }
     var last_seq: UInt64 = 0
     while !stopped.get() {
-      let next_seq = hv.virgl_wait_fence_event(last_seq, 25)
-      if stopped.get() { break }
-      last_seq = next_seq
-      let _ = deps.gpu_mu.with(fn(var g) {
-        if g.pending_fences.len() == 0 { return false }
-        let done = g.drain_completed_fences(deps.gmem, deps.virgl)
-        if done {
-          set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+      match deps.fence_kick_ch.recv() {
+        None => break
+        Some(_) => {
+          while !stopped.get() {
+            let (done, more) = deps.gpu_mu.with(fn(var g) {
+              if g.pending_fences.len() == 0 { return (false, false) }
+              let d = g.drain_completed_fences(deps.gmem, deps.virgl)
+              if d {
+                set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+              }
+              (d, g.pending_fences.len() > 0)
+            })
+            if done {
+              wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-fence", os)
+            }
+            if !more { break }
+            last_seq = hv.virgl_wait_fence_event(last_seq, 10)
+          }
         }
-        done
-      })
+      }
     }
   })
 
@@ -3341,6 +3356,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   }
 
   deps.blk_kick_ch.close()
+  deps.fence_kick_ch.close()
   gpu_kick_ch.close()
   nat_router.close()
   blk_task.await
