@@ -561,10 +561,12 @@ test "xhci UAC1 volume scaling, IDT SET_CUR, and FrameID-gated Isoch OUT" {
   expect(x.audio_tx_frames == f0 + 3)
   expect(x.audio_sia_frames == 3)
   expect(x.audio_underruns == ur_before)
-  // Next ESIT (+2 ms) with ring still dry -> CC_RING_UNDERRUN posts once!
+  // Next ESIT (+2 ms) with ring still dry -> CC_RING_UNDERRUN posts once with TRB Pointer=0 (xHCI §6.4.2.1)!
+  let ur_ev_idx = x.ev_idx
   x.tick_mfindex(3004)
   expect(x.pump_audio_isoch(mem, 8))
   expect(x.audio_underruns == ur_before + 1)
+  expect(mem.read_u64(ev_ring + UInt64(ur_ev_idx) * 16) == 0)
 
   // Verify TRB_EVENT_DATA honors IOC=0 vs IOC=1 on Isoch OUT!
   let ed_ev_before = x.ev_idx

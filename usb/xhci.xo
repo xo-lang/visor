@@ -44,6 +44,7 @@ const TRB_STATUS: UInt32 = 4
 const TRB_ISOCH: UInt32 = 5
 const TRB_LINK: UInt32 = 6
 const TRB_EVENT_DATA: UInt32 = 7
+const TRB_NOOP_XFER: UInt32 = 8
 const TRB_ENABLE_SLOT: UInt32 = 9
 const TRB_DISABLE_SLOT: UInt32 = 10
 const TRB_ADDRESS_DEVICE: UInt32 = 11
@@ -735,6 +736,14 @@ fn (var x: XhciController) try_complete_intr_in(si: Int, slot_id: Int, report: B
       ptr = param & 0xfffffffffffffff0
       continue
     }
+    if trb_type == TRB_NOOP_XFER {
+      if (ctrl & (1 << 5)) != 0 {
+        let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (UInt32(3) << 16) | (UInt32(slot_id) << 24)
+        x.post_event(mem, ptr, CC_SUCCESS << 24, ev_ctrl)
+      }
+      ptr = ptr + 16
+      continue
+    }
     let req_len = Int(status & 0x1ffff)
     let n = if report.len() < req_len { report.len() } else { req_len }
     if n > 0 && param != 0 {
@@ -1242,6 +1251,7 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
         var sl = x.slots[si]
         if ep_id == 2 {
           sl.ep1_out_stopped = true
+          sl.ep1_out_underrun = true
           sl.ep1_out_mfindex_last = 0
           x.slots[si] = sl
         }
@@ -1262,6 +1272,7 @@ fn (var x: XhciController) process_cmd_ring(mem: virtio.GuestMem) uses ffi {
         } else if ep_id == 2 {
           sl.ep1_out = next
           sl.ep1_out_stopped = false
+          sl.ep1_out_underrun = true
           sl.ep1_out_mfindex_last = 0
         } else if ep_id == 3 {
           sl.ep1_in = next
@@ -1538,6 +1549,14 @@ fn (var x: XhciController) process_msc_bulk_in(si: Int, slot_id: Int, mem: virti
         ptr = p_param & 0xfffffffffffffff0
         continue
       }
+      if p_type == TRB_NOOP_XFER {
+        if (p_ctrl & (1 << 5)) != 0 {
+          let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (3 << 16) | (UInt32(slot_id) << 24)
+          x.post_event(mem, ptr, CC_SUCCESS << 24, ev_ctrl)
+        }
+        ptr = ptr + 16
+        continue
+      }
       have_trb = true
       break
     }
@@ -1632,6 +1651,14 @@ fn (var x: XhciController) process_msc_bulk_out(si: Int, slot_id: Int, mem: virt
         let p_param = mem.read_u64(ptr)
         if (p_ctrl & 2) != 0 { cyc = cyc ^ 1 }
         ptr = p_param & 0xfffffffffffffff0
+        continue
+      }
+      if p_type == TRB_NOOP_XFER {
+        if (p_ctrl & (1 << 5)) != 0 {
+          let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (2 << 16) | (UInt32(slot_id) << 24)
+          x.post_event(mem, ptr, CC_SUCCESS << 24, ev_ctrl)
+        }
+        ptr = ptr + 16
         continue
       }
       have_trb = true
@@ -1733,6 +1760,15 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
         let p_param = mem.read_u64(ptr)
         if (p_ctrl & 2) != 0 { cyc = cyc ^ 1 }
         ptr = p_param & 0xfffffffffffffff0
+        continue
+      }
+      if p_type == TRB_NOOP_XFER {
+        if (p_ctrl & (1 << 5)) != 0 {
+          let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (2 << 16) | (UInt32(slot_id) << 24)
+          x.post_event(mem, ptr, CC_SUCCESS << 24, ev_ctrl)
+        }
+        ptr = ptr + 16
+        any_done = true
         continue
       }
       // Pace Isochronous OUT TDs against MFINDEX (matching QEMU xhci_calc_iso_kick / xHCI §4.11.2.3).
@@ -1867,16 +1903,16 @@ fn (var x: XhciController) process_audio_isoch_out(si: Int, slot_id: Int, mem: v
     write_u64_mem(mem, sl.out_ctx_ptr + 2 * 32 + 8, (ptr & 0xfffffffffffffff0) | UInt64(cyc & 1))
   }
 
-  // xHCI §4.10.3.1: post CC_RING_UNDERRUN once only when an active Isoch OUT ring is still empty
-  // at the NEXT ESIT (>= 1 ms after the last completed Isoch TD), never in the same batch right as
-  // the last TD completes before the guest ISR/DPC has had a chance to queue follow-on TDs.
-  if ring_empty && !sl.ep1_out_underrun && ptr != 0 {
-    let next_esit_due = sl.ep1_out_mfindex_last == 0 || x.mfindex_abs >= sl.ep1_out_mfindex_last + 8
+  // xHCI §4.10.3.1 & §6.4.2.1: post CC_RING_UNDERRUN with TRB Pointer=0 only when an active
+  // Isochronous OUT stream (at least one Isoch TD already ran) drains past the next ESIT (>= 1 ms).
+  // Never emit on idle/stopped/newly-configured endpoints.
+  if ring_empty && !sl.ep1_out_underrun && ptr != 0 && sl.ep1_out_mfindex_last != 0 {
+    let next_esit_due = x.mfindex_abs >= sl.ep1_out_mfindex_last + 8
     if !any_done && next_esit_due {
       sl.ep1_out_underrun = true
       x.audio_underruns = x.audio_underruns + 1
       let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (2 << 16) | (UInt32(slot_id) << 24)
-      x.post_event(mem, ptr, CC_RING_UNDERRUN << 24, ev_ctrl)
+      x.post_event(mem, 0, CC_RING_UNDERRUN << 24, ev_ctrl)
       any_done = true
     }
   }
@@ -1958,6 +1994,14 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
     if trb_type == TRB_LINK {
       if (ctrl & 2) != 0 { cyc = cyc ^ 1 }
       ptr = param & 0xfffffffffffffff0
+      continue
+    }
+    if trb_type == TRB_NOOP_XFER {
+      if (ctrl & (1 << 5)) != 0 {
+        let ev_ctrl = (TRB_TRANSFER_EVENT << 10) | (1 << 16) | (UInt32(slot_id) << 24)
+        x.post_event(mem, cur_trb, CC_SUCCESS << 24, ev_ctrl)
+      }
+      ptr = ptr + 16
       continue
     }
 
