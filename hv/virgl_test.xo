@@ -45,8 +45,9 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   expect(virgl_ctx_create_with_flags(4, 0x0204, "venus-rings".bytes()) == 0)
   virgl_ctx_destroy(4)
 
-  // Create a 2D scanout resource and verify zero-copy IOSurface blit + readback + cleanup.
+  // Create a 2D scanout resource and verify zero-copy IOSurface blit + pixel probe + readback + cleanup.
   expect(virgl_res_create_2d(1, 67, 64, 64) == 0)
+  expect(!virgl_scanout_has_nonzero(1, 0, 0, 64, 64))
   let iosurf_id = virgl_present_iosurface(1, 0, 0, 64, 64)
   expect(iosurf_id != 0)
   let scan = virgl_read_scanout_rgba(1, 0, 0, 64, 64)

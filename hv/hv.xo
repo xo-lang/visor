@@ -133,6 +133,11 @@ pub fn vm_create() -> () ! HvErr uses ffi {
   Ok(())
 }
 
+pub fn vm_create_ipa4k(ipa_4kb: Bool) -> () ! HvErr uses ffi {
+  if raw.vhv_vm_create_ex(if ipa_4kb { 1 } else { 0 }) != 0 { return Err(last_err("hv_vm_create failed")) }
+  Ok(())
+}
+
 pub fn vm_destroy() -> () ! HvErr uses ffi {
   if raw.vhv_vm_destroy() != 0 { return Err(last_err("hv_vm_destroy failed")) }
   Ok(())
@@ -706,6 +711,14 @@ pub fn virgl_read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: In
 
 pub fn virgl_present_iosurface(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> UInt32 uses ffi {
   raw.vhv_virgl_present_iosurface(res_id, sx, sy, sw, sh)
+}
+
+pub fn virgl_scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
+  raw.vhv_virgl_scanout_has_nonzero(res_id, sx, sy, sw, sh) != 0
+}
+
+pub fn virgl_blob_scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bool uses ffi {
+  raw.vhv_virgl_blob_scanout_has_nonzero(res_id, sx, sy, sw, sh, stride, offset) != 0
 }
 
 pub fn virgl_read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {

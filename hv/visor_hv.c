@@ -89,6 +89,7 @@ static size_t g_gic_state_cap = 0;
 static mem_region g_mem[MAX_MEM_REGIONS];
 static shm_map_entry g_shm_maps[MAX_SHM_MAPS];
 static pthread_mutex_t g_shm_map_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_shm_map_count = 0;
 static vcpu_slot g_vcpu[MAX_VCPUS];
 static pthread_mutex_t g_vcpu_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local char g_err[256];
@@ -128,16 +129,20 @@ int64_t vhv_vm_max_vcpus(void) {
   return (int64_t)n;
 }
 
-int64_t vhv_vm_create(void) {
+int64_t vhv_vm_create_ex(int64_t ipa_4kb) {
   g_err[0] = '\0';
-  hv_vm_config_t cfg = hv_vm_config_create();
-  if (cfg) {
-    // Request 4 KiB IPA granule when supported (macOS 26+) so 4 KiB-aligned
-    // VirtIO-GPU blob offsets map into Apple Silicon stage-2 tables cleanly.
-    typedef hv_return_t (*set_granule_fn)(hv_vm_config_t, uint32_t);
-    set_granule_fn p_set_granule = (set_granule_fn)dlsym(RTLD_DEFAULT, "hv_vm_config_set_ipa_granule");
-    if (p_set_granule) {
-      (void)p_set_granule(cfg, 0 /* HV_IPA_GRANULE_4KB */);
+  hv_vm_config_t cfg = NULL;
+  if (ipa_4kb) {
+    // Only request 4 KiB IPA granule when VirtIO-GPU 3D blobs need 4 KiB-aligned SHM mappings
+    // (matching QEMU/UTM's opt-in ipa-granule=4k). Keep Apple Silicon's native 16 KiB stage-2
+    // granule for 2D VMs and sandboxes to preserve 4x larger stage-2 TLB coverage.
+    cfg = hv_vm_config_create();
+    if (cfg) {
+      typedef hv_return_t (*set_granule_fn)(hv_vm_config_t, uint32_t);
+      set_granule_fn p_set_granule = (set_granule_fn)dlsym(RTLD_DEFAULT, "hv_vm_config_set_ipa_granule");
+      if (p_set_granule) {
+        (void)p_set_granule(cfg, 0 /* HV_IPA_GRANULE_4KB */);
+      }
     }
   }
   hv_return_t rc = hv_vm_create(cfg);
@@ -151,6 +156,10 @@ int64_t vhv_vm_create(void) {
   return 0;
 }
 
+int64_t vhv_vm_create(void) {
+  return vhv_vm_create_ex(0);
+}
+
 void vhv_shm_unmap_all(void) {
   pthread_mutex_lock(&g_shm_map_mu);
   for (int i = 0; i < MAX_SHM_MAPS; i++) {
@@ -159,6 +168,7 @@ void vhv_shm_unmap_all(void) {
       memset(&g_shm_maps[i], 0, sizeof(g_shm_maps[i]));
     }
   }
+  atomic_store_explicit(&g_shm_map_count, 0, memory_order_release);
   pthread_mutex_unlock(&g_shm_map_mu);
 }
 
@@ -188,6 +198,7 @@ int64_t vhv_shm_map_ptr(uint64_t ipa, void *host_ptr, uint64_t size, int read_wr
   g_shm_maps[slot].host = host_ptr;
   g_shm_maps[slot].ipa = ipa;
   g_shm_maps[slot].size = size;
+  atomic_fetch_add_explicit(&g_shm_map_count, 1, memory_order_release);
   pthread_mutex_unlock(&g_shm_map_mu);
   return 0;
 }
@@ -199,6 +210,7 @@ int64_t vhv_shm_unmap_ipa(uint64_t ipa, uint64_t size) {
   for (int i = 0; i < MAX_SHM_MAPS; i++) {
     if (g_shm_maps[i].used && g_shm_maps[i].ipa == ipa && g_shm_maps[i].size == size) {
       memset(&g_shm_maps[i], 0, sizeof(g_shm_maps[i]));
+      atomic_fetch_sub_explicit(&g_shm_map_count, 1, memory_order_release);
       break;
     }
   }
@@ -604,6 +616,9 @@ static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
     if (ipa >= r->ipa && len <= r->size && (ipa - r->ipa) <= r->size - len) {
       return (unsigned char *)r->host + (ipa - r->ipa);
     }
+  }
+  if (atomic_load_explicit(&g_shm_map_count, memory_order_acquire) == 0) {
+    return NULL;
   }
   pthread_mutex_lock(&g_shm_map_mu);
   for (int i = 0; i < MAX_SHM_MAPS; i++) {

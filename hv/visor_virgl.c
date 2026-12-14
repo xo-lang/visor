@@ -98,6 +98,7 @@ typedef unsigned char GLubyte;
 #define VIRGL_RENDERER_VENUS (1 << 6)
 #define VIRGL_RENDERER_ASYNC_FENCE_CB (1 << 8)
 #define VIRGL_RENDERER_RENDER_SERVER (1 << 9)
+#define VIRGL_RENDERER_FENCE_FLAG_MERGEABLE (1 << 0)
 #define VIRGL_CAPSET_VENUS 4
 #define VIRGL_RENDERER_BLOB_FD_TYPE_SHM 3
 #define VIRGL_RESOURCE_Y_0_TOP (1 << 0)
@@ -198,6 +199,7 @@ typedef void (*pfn_glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, 
 typedef void (*pfn_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 typedef void (*pfn_glDeleteFramebuffers)(GLsizei, const GLuint *);
 typedef void (*pfn_glPixelStorei)(GLenum, GLint);
+typedef GLenum (*pfn_glGetError)(void);
 typedef void (*pfn_glFlush)(void);
 typedef void (*pfn_glFinish)(void);
 
@@ -227,6 +229,7 @@ typedef int (*pfn_vr_submit_cmd)(void *, int, int);
 typedef int (*pfn_vr_create_fence)(int, uint32_t);
 typedef int (*pfn_vr_ctx_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t);
 typedef void (*pfn_vr_ctx_poll)(uint32_t);
+typedef void (*pfn_vr_force_ctx_0)(void);
 typedef int (*pfn_vr_res_get_info)(int, struct virgl_renderer_resource_info *);
 typedef void *(*pfn_vr_get_cursor_data)(uint32_t, uint32_t *, uint32_t *);
 
@@ -305,6 +308,7 @@ static struct {
   pfn_glReadPixels glReadPixels;
   pfn_glDeleteFramebuffers glDeleteFramebuffers;
   pfn_glPixelStorei glPixelStorei;
+  pfn_glGetError glGetError;
   pfn_glFlush glFlush;
   pfn_glFinish glFinish;
 
@@ -334,6 +338,7 @@ static struct {
   pfn_vr_create_fence vr_create_fence;
   pfn_vr_ctx_create_fence vr_ctx_create_fence;
   pfn_vr_ctx_poll vr_ctx_poll;
+  pfn_vr_force_ctx_0 vr_force_ctx_0;
   pfn_vr_res_get_info vr_res_get_info;
   pfn_vr_get_cursor_data vr_get_cursor_data;
 
@@ -562,6 +567,7 @@ static bool load_virgl_libs(void) {
   LOAD_SYM(g_v.h_gles, glReadPixels, "glReadPixels");
   LOAD_SYM(g_v.h_gles, glDeleteFramebuffers, "glDeleteFramebuffers");
   LOAD_SYM(g_v.h_gles, glPixelStorei, "glPixelStorei");
+  LOAD_SYM(g_v.h_gles, glGetError, "glGetError");
   LOAD_SYM(g_v.h_gles, glFlush, "glFlush");
   LOAD_SYM(g_v.h_gles, glFinish, "glFinish");
 
@@ -596,6 +602,7 @@ static bool load_virgl_libs(void) {
   g_v.vr_res_export_blob = (pfn_vr_res_export_blob)dlsym(g_v.h_virgl, "virgl_renderer_resource_export_blob");
   g_v.vr_ctx_create_fence = (pfn_vr_ctx_create_fence)dlsym(g_v.h_virgl, "virgl_renderer_context_create_fence");
   g_v.vr_ctx_poll = (pfn_vr_ctx_poll)dlsym(g_v.h_virgl, "virgl_renderer_context_poll");
+  g_v.vr_force_ctx_0 = (pfn_vr_force_ctx_0)dlsym(g_v.h_virgl, "virgl_renderer_force_ctx_0");
 
   g_v.libs_loaded = true;
   return true;
@@ -759,6 +766,8 @@ typedef enum virgl_op {
   VOP_READ_SCANOUT,
   VOP_READ_BLOB_SCANOUT,
   VOP_PRESENT_IOSURFACE,
+  VOP_SCANOUT_HAS_NONZERO,
+  VOP_BLOB_SCANOUT_HAS_NONZERO,
   VOP_READ_CURSOR,
 } virgl_op;
 
@@ -865,7 +874,9 @@ static int64_t worker_do_init(void) {
   g_v.venus_ready = false;
 
   int init_rc = -1;
-  bool try_venus = (g_v.h_moltenvk != NULL && g_v.vr_res_create_blob != NULL && g_v.vr_ctx_create_flags != NULL);
+  const char *no_venus_env = getenv("VISOR_NO_VENUS");
+  bool venus_disabled = (no_venus_env && no_venus_env[0] != '\0' && strcmp(no_venus_env, "0") != 0);
+  bool try_venus = (!venus_disabled && g_v.h_moltenvk != NULL && g_v.vr_res_create_blob != NULL && g_v.vr_ctx_create_flags != NULL);
   if (try_venus) {
     cbs.version = 3;
     int vflags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER |
@@ -1037,6 +1048,9 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   if (g_v.vr_res_get_info((int)res_id, &info) != 0 || info.tex_id == 0) return 0;
   if (sx < 0 || sy < 0 || sx + sw > (int64_t)info.width || sy + sh > (int64_t)info.height) return 0;
 
+  if (g_v.vr_force_ctx_0) {
+    g_v.vr_force_ctx_0();
+  }
   EGLContext prev = g_v.eglGetCurrentContext();
   if (prev != g_v.root_ctx) {
     g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
@@ -1058,6 +1072,7 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   GLint dst_y0 = y_0_top ? (GLint)sh : 0;
   GLint dst_y1 = y_0_top ? 0 : (GLint)sh;
 
+  while (g_v.glGetError() != 0) {}
   g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_v.scanout_fbo);
   g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
   GLenum read_st = g_v.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
@@ -1067,9 +1082,19 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
     g_v.glBlitFramebuffer((GLint)sx, src_y0, (GLint)(sx + sw), src_y1,
                           0, dst_y0, (GLint)sw, dst_y1,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    GLenum blit_err = g_v.glGetError();
     g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    g_v.glFinish();
-    out_id = (uint32_t)slot->id;
+    if (blit_err == 0) {
+      g_v.glFinish();
+      out_id = (uint32_t)slot->id;
+    } else {
+      static bool logged_blit_err = false;
+      if (!logged_blit_err) {
+        logged_blit_err = true;
+        fprintf(stderr, "visor: 3d iosurface glBlitFramebuffer error 0x%x (res=%u fmt=%u %lldx%lld); falling back to readback\n",
+                (unsigned)blit_err, res_id, info.virgl_format, (long long)sw, (long long)sh);
+      }
+    }
   }
   g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
   g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
@@ -1078,6 +1103,126 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
     g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
   }
   return out_id;
+}
+
+static int64_t worker_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
+  if (!g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
+
+  struct virgl_renderer_resource_info info;
+  memset(&info, 0, sizeof(info));
+  if (g_v.vr_res_get_info((int)res_id, &info) != 0 || info.tex_id == 0) return 0;
+  if (sx < 0 || sy < 0 || sx + sw > (int64_t)info.width || sy + sh > (int64_t)info.height) return 0;
+
+  if (g_v.vr_force_ctx_0) {
+    g_v.vr_force_ctx_0();
+  }
+  EGLContext prev = g_v.eglGetCurrentContext();
+  if (prev != g_v.root_ctx) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
+  }
+
+  bool y_0_top = (info.flags & VIRGL_RESOURCE_Y_0_TOP) != 0;
+  int64_t found = 0;
+  g_v.glBindFramebuffer(GL_FRAMEBUFFER, g_v.scanout_fbo);
+  g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
+  if (g_v.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+    g_v.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    int64_t step_y = (sh >= 16) ? (sh / 16) : 1;
+    int64_t step_x = (sw >= 16) ? (sw / 16) : 1;
+    for (int64_t dy = 0; dy < sh && !found; dy += step_y) {
+      int64_t gy = y_0_top ? ((int64_t)info.height - 1 - (sy + dy)) : (sy + dy);
+      for (int64_t dx = 0; dx < sw && !found; dx += step_x) {
+        unsigned char px[4] = {0, 0, 0, 0};
+        g_v.glReadPixels((GLint)(sx + dx), (GLint)gy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        if (px[0] != 0 || px[1] != 0 || px[2] != 0) {
+          found = 1;
+        }
+      }
+    }
+  }
+  g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+  g_v.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+  if (prev && prev != g_v.root_ctx) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
+  }
+  return found;
+}
+
+static int64_t linear_grid_has_nonzero(const unsigned char *base, size_t total_size,
+                                       int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                       int64_t stride, int64_t offset) {
+  if (!base || sw <= 0 || sh <= 0 || sx < 0 || sy < 0 || stride <= 0 || offset < 0) return 0;
+  int64_t step_y = (sh >= 16) ? (sh / 16) : 1;
+  int64_t step_x = (sw >= 16) ? (sw / 16) : 1;
+  for (int64_t dy = 0; dy < sh; dy += step_y) {
+    uint64_t row_off = (uint64_t)offset + (uint64_t)(sy + dy) * (uint64_t)stride;
+    for (int64_t dx = 0; dx < sw; dx += step_x) {
+      uint64_t o = row_off + (uint64_t)(sx + dx) * 4ull;
+      if (o + 3ull <= (uint64_t)total_size) {
+        if (base[o] != 0 || base[o + 1] != 0 || base[o + 2] != 0) return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static int64_t worker_blob_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                               int64_t stride, int64_t offset) {
+  if (!g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
+  if (stride <= 0) stride = sw * 4;
+
+  struct virgl_renderer_resource_info info;
+  memset(&info, 0, sizeof(info));
+  if (g_v.vr_res_get_info((int)res_id, &info) == 0 && info.tex_id != 0) {
+    return worker_scanout_has_nonzero(res_id, sx, sy, sw, sh);
+  }
+  blob_map_entry *bm = blob_track_find(res_id);
+  if (bm && bm->host_ptr && bm->size > 0) {
+    return linear_grid_has_nonzero((const unsigned char *)bm->host_ptr, (size_t)bm->size,
+                                   sx, sy, sw, sh, stride, offset);
+  }
+  if (g_v.vr_res_export_blob) {
+    uint32_t fd_type = 0;
+    int fd = -1;
+    if (g_v.vr_res_export_blob(res_id, &fd_type, &fd) == 0 && fd >= 0) {
+      int64_t found = 0;
+      if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+          void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+          if (m && m != MAP_FAILED) {
+            found = linear_grid_has_nonzero((const unsigned char *)m, (size_t)st.st_size,
+                                            sx, sy, sw, sh, stride, offset);
+            munmap(m, (size_t)st.st_size);
+          }
+        }
+      }
+      close(fd);
+      if (found) return 1;
+    }
+  }
+  iov_entry *ie = iov_track_find(res_id);
+  if (ie && ie->iov && ie->count > 0) {
+    int64_t step_y = (sh >= 16) ? (sh / 16) : 1;
+    int64_t step_x = (sw >= 16) ? (sw / 16) : 1;
+    for (int64_t dy = 0; dy < sh; dy += step_y) {
+      for (int64_t dx = 0; dx < sw; dx += step_x) {
+        uint64_t target = (uint64_t)offset + (uint64_t)(sy + dy) * (uint64_t)stride + (uint64_t)(sx + dx) * 4ull;
+        uint64_t pos = 0;
+        for (int i = 0; i < ie->count; i++) {
+          uint64_t elen = (uint64_t)ie->iov[i].iov_len;
+          if (target + 3ull <= pos + elen && target >= pos) {
+            const unsigned char *p = (const unsigned char *)ie->iov[i].iov_base + (target - pos);
+            if (p[0] != 0 || p[1] != 0 || p[2] != 0) return 1;
+            break;
+          }
+          pos += elen;
+        }
+      }
+    }
+  }
+  return 0;
 }
 
 static void worker_read_tex_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
@@ -1138,6 +1283,9 @@ static void worker_read_tex_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_
   }
   unsigned char *pix = dst + hdr_bytes;
 
+  if (g_v.vr_force_ctx_0) {
+    g_v.vr_force_ctx_0();
+  }
   EGLContext prev = g_v.eglGetCurrentContext();
   if (prev != g_v.root_ctx) {
     g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
@@ -1465,6 +1613,12 @@ static void worker_exec(virgl_req *req) {
       }
       uint64_t map_aligned = (map_size + 4095ULL) & ~4095ULL;
       if (vhv_shm_map_ptr(req->off, host_ptr, map_aligned, 1) != 0) {
+        static bool logged_map_err = false;
+        if (!logged_map_err) {
+          logged_map_err = true;
+          fprintf(stderr, "visor: 3d map_blob failed (res=%u ipa=0x%llx host=%p size=%llu): %s\n",
+                  req->u0, (unsigned long long)req->off, host_ptr, (unsigned long long)map_aligned, vhv_last_error());
+        }
         if (g_v.vr_res_unmap) (void)g_v.vr_res_unmap(req->u0);
         req->rc = -2;
         break;
@@ -1591,7 +1745,7 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_CTX_CREATE_FENCE:
       if (g_virgl_ready && g_v.vr_ctx_create_fence) {
-        req->rc = g_v.vr_ctx_create_fence(req->u0, 0, req->u1, req->off);
+        req->rc = g_v.vr_ctx_create_fence(req->u0, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE, req->u1, req->off);
       } else {
         req->rc = -1;
       }
@@ -1617,6 +1771,12 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_PRESENT_IOSURFACE:
       req->u64_out = (uint64_t)worker_present_iosurface(req->u0, req->i0, req->i1, req->i2, req->i3);
+      break;
+    case VOP_SCANOUT_HAS_NONZERO:
+      req->rc = worker_scanout_has_nonzero(req->u0, req->i0, req->i1, req->i2, req->i3);
+      break;
+    case VOP_BLOB_SCANOUT_HAS_NONZERO:
+      req->rc = worker_blob_scanout_has_nonzero(req->u0, req->i0, req->i1, req->i2, req->i3, req->i4, req->i5);
       break;
     case VOP_READ_CURSOR:
       worker_read_tex_rgba(req->u0, 0, 0, 0, 0, true, req);
@@ -2051,6 +2211,35 @@ uint32_t vhv_virgl_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, in
   req.i3 = sh;
   run_rpc(&req, NULL);
   return (uint32_t)req.u64_out;
+}
+
+int64_t vhv_virgl_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_SCANOUT_HAS_NONZERO;
+  req.u0 = res_id;
+  req.i0 = sx;
+  req.i1 = sy;
+  req.i2 = sw;
+  req.i3 = sh;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_blob_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                           int64_t stride, int64_t offset) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_BLOB_SCANOUT_HAS_NONZERO;
+  req.u0 = res_id;
+  req.i0 = sx;
+  req.i1 = sy;
+  req.i2 = sw;
+  req.i3 = sh;
+  req.i4 = stride;
+  req.i5 = offset;
+  run_rpc(&req, NULL);
+  return req.rc;
 }
 
 vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id) {

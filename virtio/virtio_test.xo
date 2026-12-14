@@ -1557,6 +1557,7 @@ struct MockVirglBackend {
   polls: Mutex[Int]
   resets: Mutex[Int]
   fence_done_flag: Mutex[Bool]
+  scanout_nonzero_flag: Mutex[Bool]
 }
 
 fn mock_virgl_new() -> MockVirglBackend {
@@ -1566,6 +1567,7 @@ fn mock_virgl_new() -> MockVirglBackend {
     polls: Mutex.new(0),
     resets: Mutex.new(0),
     fence_done_flag: Mutex.new(true),
+    scanout_nonzero_flag: Mutex.new(true),
   }
 }
 
@@ -1689,6 +1691,14 @@ fn (m: MockVirglBackend) read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw:
     b.write_byte(0xff)
   }
   b.freeze()
+}
+fn (m: MockVirglBackend) scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
+  let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh
+  m.scanout_nonzero_flag.with(fn(v) { v })
+}
+fn (m: MockVirglBackend) blob_scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bool uses ffi {
+  let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh; let _ = stride; let _ = offset
+  m.scanout_nonzero_flag.with(fn(v) { v })
 }
 fn (m: MockVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
   let _ = res_id
@@ -1987,4 +1997,27 @@ test "virtio-gpu Venus capset, context_init, blobs, SHM map/unmap, scanout_blob,
   expect(evs[5] == "ctx_create:10:kwin")
   expect(evs[6] == "ctx_create_flags:11:4:ring")
   expect(evs[7] == "blob:21:ctx=0:mem=1:id=0:sz=4096")
+
+  // 10. Regression: solid-black 3D scanout must NOT latch os_content_seen (keeps Windows ramfb visible
+  //     in dual-display mode until the 3D display actually draws non-black pixels), and failed fenced
+  //     commands must NOT emit a VirGL/Venus fence (matching QEMU virtio-gpu-virgl.c).
+  gpu.reset_count = 2
+  gpu.os_content_seen = false
+  mock.scanout_nonzero_flag.with(fn(var v) { v = false })
+  expect(!gpu.has_visible_os_scanout_3d(mem, mock))
+  expect(!gpu.os_content_seen)
+  mock.scanout_nonzero_flag.with(fn(var v) { v = true })
+  expect(gpu.has_visible_os_scanout_3d(mem, mock))
+  expect(gpu.os_content_seen)
+
+  let ev_cnt_before = mock.events.with(fn(xs) { xs.len() })
+  var r12 = BytesBuilder.new()
+  // Invalid resource id=9999 with FENCE|INFO_RING_IDX flags -> ERR_INVALID_RESOURCE_ID, no fence emitted.
+  r12.write_le(0x0208, 4); r12.write_le(3, 4); r12.write_le(123, 8); r12.write_le(9, 4)
+  r12.write_byte(0); r12.write_byte(0); r12.write_byte(0); r12.write_byte(0)
+  r12.write_le(9999, 4); r12.write_le(0, 4); r12.write_le(0, 8)
+  let (_, resp12) = gpu_send_ctrl(gpu, mem, mock, seq, r12.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp12, 0) == 0x1203)
+  expect(gpu.pending_fences.len() == 0)
+  expect(mock.events.with(fn(xs) { xs.len() }) == ev_cnt_before)
 }

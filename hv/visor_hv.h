@@ -67,6 +67,7 @@ int64_t vhv_page_size(void);
 // VM lifecycle (0 = success, negative = error).
 int64_t vhv_vm_max_vcpus(void);
 int64_t vhv_vm_create(void);
+int64_t vhv_vm_create_ex(int64_t ipa_4kb);
 int64_t vhv_vm_destroy(void);
 
 // Hardware GICv3 (macOS 15+). Call vhv_gic_create after vhv_vm_create and
@@ -227,6 +228,10 @@ vhv_bytes vhv_virgl_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, i
 // Zero-copy GPU-to-GPU blit from VirGL scanout texture into a double-buffered IOSurface.
 // Returns non-zero IOSurfaceID on success, or 0 on failure (caller falls back to read_scanout_rgba).
 uint32_t vhv_virgl_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+// Samples a 16x16 grid of the active 3D/blob scanout to check for any non-black RGB pixel.
+int64_t vhv_virgl_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+int64_t vhv_virgl_blob_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                           int64_t stride, int64_t offset);
 // Returns RGBA8 cursor pixels prefixed by 8-byte little-endian (u32 width, u32 height).
 vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id);
 const char *vhv_virgl_renderer_name(void);

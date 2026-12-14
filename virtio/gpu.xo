@@ -54,6 +54,7 @@ const GPU_CAPSET_VIRGL: UInt32 = 1
 const GPU_CAPSET_VIRGL2: UInt32 = 2
 const GPU_CAPSET_VENUS: UInt32 = 4
 const GPU_BLOB_MEM_GUEST: UInt32 = 1
+const GPU_BLOB_MEM_HOST3D: UInt32 = 2
 
 // VirtIO-GPU 2D formats.
 pub const GPU_FMT_B8G8R8A8: UInt32 = 1
@@ -133,6 +134,8 @@ pub interface VirglBackend {
   fn reset(self) uses ffi
   fn read_scanout_rgba(self, res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi
   fn read_blob_scanout(self, res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bytes uses ffi
+  fn scanout_has_nonzero(self, res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi
+  fn blob_scanout_has_nonzero(self, res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bool uses ffi
   fn read_cursor_rgba(self, res_id: UInt32) -> (Int, Int, Bytes) uses ffi
 }
 
@@ -166,6 +169,8 @@ fn (b: NullVirglBackend) poll() uses ffi {}
 fn (b: NullVirglBackend) reset() uses ffi {}
 fn (b: NullVirglBackend) read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi { let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh; "".bytes() }
 fn (b: NullVirglBackend) read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bytes uses ffi { let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh; let _ = stride; let _ = offset; "".bytes() }
+fn (b: NullVirglBackend) scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi { let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh; false }
+fn (b: NullVirglBackend) blob_scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bool uses ffi { let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh; let _ = stride; let _ = offset; false }
 fn (b: NullVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi { let _ = res_id; (0, 0, "".bytes()) }
 
 pub struct GpuMemEntry {
@@ -464,6 +469,10 @@ fn (g: VirtioGpu) effective_scanout_rect(r: GpuResource) -> (Int, Int, Int, Int)
 // UEFI ramfb if Windows boots onto BasicDisplay while leaving a secondary VirtIO-GPU scanout
 // solid black (e.g., on the Windows Lock Screen in dual-display mode).
 pub fn (var g: VirtioGpu) has_visible_os_scanout_mem(mem: GuestMem) -> Bool uses ffi {
+  g.has_visible_os_scanout_3d(mem, NullVirglBackend{})
+}
+
+pub fn (var g: VirtioGpu) has_visible_os_scanout_3d(mem: GuestMem, virgl: VirglBackend) -> Bool uses ffi {
   if g.reset_count < 2 || g.scanout_res_id == 0 { return false }
   if g.os_content_seen { return true }
   if g.cursor_res_id != 0 {
@@ -474,8 +483,21 @@ pub fn (var g: VirtioGpu) has_visible_os_scanout_mem(mem: GuestMem) -> Bool uses
     None => false
     Some(r) => {
       if r.is_3d {
-        g.os_content_seen = true
-        return true
+        let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+        if sw <= 0 || sh <= 0 { return false }
+        let has_px = if !virgl.is_active() {
+          true
+        } else if r.is_blob {
+          let stride = if r.blob_stride > 0 { r.blob_stride } else { r.width * 4 }
+          virgl.blob_scanout_has_nonzero(r.id, sx, sy, sw, sh, stride, r.blob_offset)
+        } else {
+          virgl.scanout_has_nonzero(r.id, sx, sy, sw, sh)
+        }
+        if has_px {
+          g.os_content_seen = true
+          return true
+        }
+        return false
       }
       if r.surf_id >= 0 {
         let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
@@ -897,21 +919,23 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
     }
     var entries: List[GpuMemEntry] = []
-    for i in 0..nr_entries {
-      let eo = 56 + i * 16
-      if eo + 12 <= req.len() {
-        let eaddr = read_u64_le(req, eo)
-        let elen = read_u32_le(req, eo + 8)
-        let ecnt = entries.len()
-        if ecnt > 0 && elen > 0 {
-          var prev = entries[ecnt - 1]
-          if prev.addr + UInt64(prev.len) == eaddr && UInt64(prev.len) + UInt64(elen) <= 0x40000000 {
-            prev.len = prev.len + elen
-            entries[ecnt - 1] = prev
-            continue
+    if blob_mem != GPU_BLOB_MEM_HOST3D {
+      for i in 0..nr_entries {
+        let eo = 56 + i * 16
+        if eo + 12 <= req.len() {
+          let eaddr = read_u64_le(req, eo)
+          let elen = read_u32_le(req, eo + 8)
+          let ecnt = entries.len()
+          if ecnt > 0 && elen > 0 {
+            var prev = entries[ecnt - 1]
+            if prev.addr + UInt64(prev.len) == eaddr && UInt64(prev.len) + UInt64(elen) <= 0x40000000 {
+              prev.len = prev.len + elen
+              entries[ecnt - 1] = prev
+              continue
+            }
           }
+          entries.push(GpuMemEntry{addr: eaddr, len: elen})
         }
-        entries.push(GpuMemEntry{addr: eaddr, len: elen})
       }
     }
     let packed = pack_backing_entries(entries)
@@ -1555,7 +1579,8 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
           resp = make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id)
         }
 
-        if use_3d && (cmd_flags & GPU_FLAG_FENCE) != 0 {
+        let resp_type = read_u32_le(resp, 0)
+        if use_3d && resp_type < GPU_RESP_ERR_UNSPEC && (cmd_flags & GPU_FLAG_FENCE) != 0 {
           if (cmd_flags & GPU_FLAG_INFO_RING_IDX) != 0 && ctx_id != 0 {
             let frc = virgl.context_create_fence(ctx_id, ring_idx, fence_id)
             virgl.context_poll(ctx_id)

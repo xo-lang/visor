@@ -245,6 +245,14 @@ fn (v: HvVirglBackend) read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw: I
   if !v.active { return "".bytes() }
   hv.virgl_read_blob_scanout(res_id, sx, sy, sw, sh, stride, offset)
 }
+fn (v: HvVirglBackend) scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
+  if !v.active { return false }
+  hv.virgl_scanout_has_nonzero(res_id, sx, sy, sw, sh)
+}
+fn (v: HvVirglBackend) blob_scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bool uses ffi {
+  if !v.active { return false }
+  hv.virgl_blob_scanout_has_nonzero(res_id, sx, sy, sw, sh, stride, offset)
+}
 fn (v: HvVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
   if !v.active { return (0, 0, "".bytes()) }
   hv.virgl_read_cursor_rgba(res_id)
@@ -799,7 +807,7 @@ fn poll_ramfb_present(bus_mu: Mutex[MachineBus]) uses (ffi, sync) {
 }
 
 fn capture_active_rgba(bus_mu: Mutex[MachineBus], deps: MachineDeps) -> (Int, Int, Bytes)? uses (sync, ffi) {
-  let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba_3d(deps.gmem, deps.virgl), g.has_visible_os_scanout_mem(deps.gmem)) })
+  let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba_3d(deps.gmem, deps.virgl), g.has_visible_os_scanout_3d(deps.gmem, deps.virgl)) })
   let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
   // Prefer VirtIO-GPU once the OS driver draws visible content (or has latched os_display_active) or when ramfb is inactive.
   // Keep ramfb visible during boot if Windows is drawing to BasicDisplay while leaving a secondary VirtIO-GPU scanout black.
@@ -836,8 +844,8 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, os: Os, path:
 
 fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, agent_connected: Bool) -> Str uses (ffi, sync) {
   let exits = deps.total_exits.get()
-  let (flushes, scan_id, cur_res, cur_x, cur_y, cur_upd) = deps.gpu_mu.with_read(fn(g) {
-    (g.flush_count, g.scanout_res_id, g.cursor_res_id, g.cursor_x, g.cursor_y, g.cursor_updates)
+  let (flushes, scan_id, cur_res, cur_x, cur_y, cur_upd, pend_fences, gpu_3d) = deps.gpu_mu.with_read(fn(g) {
+    (g.flush_count, g.scanout_res_id, g.cursor_res_id, g.cursor_x, g.cursor_y, g.cursor_updates, g.pending_fences.len(), g.is_virgl_active())
   })
   let (net_tx, net_rx) = deps.net_mu.with_read(fn(n) { (n.tx_packets, n.rx_packets) })
   let blk_zc = deps.blk_mu.with_read(fn(b) { b.zero_copy_reads })
@@ -850,7 +858,7 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, 
   let au_buf = ui.audio_stat(0)
   let au_ur = ui.audio_stat(1)
   let au_dr = ui.audio_stat(2)
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"gpu_3d\":${gpu_3d},\"pending_gpu_fences\":${pend_fences},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -943,7 +951,7 @@ fn dispatch_mmio_write(
             set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
             let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
             let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
-            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout_mem(deps.gmem), g.pending_fences.len() > 0)
+            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout_3d(deps.gmem, deps.virgl), g.pending_fences.len() > 0)
           })
           if has_fences {
             let _ = deps.fence_kick_ch.try_send(1)
@@ -1688,7 +1696,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   bcfg.enable_tpm = ucfg.enable_tpm
   bcfg.rng_seed = os.rand.bytes(64)
 
-  hv.vm_create().map_err(fn(e) { VmErr.Hv(err: e) })?
+  hv.vm_create_ipa4k(ucfg.enable_gpu_3d).map_err(fn(e) { VmErr.Hv(err: e) })?
   defer { hv.vm_destroy().ignore_err("teardown") }
 
   let gp = hv.gic_query().map_err(fn(e) { VmErr.Hv(err: e) })?
@@ -2563,9 +2571,12 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           if stopped.get() { break }
           let now_ms = os.clock.now().unix_millis()
           let dt = now_ms - last_present_ms
-          if last_present_ms > 0 && dt >= 0 && dt < 4 {
-            let wait_ms = 4 - dt
-            if wait_ms >= 3 {
+          let min_frame_ms = if virgl_active && deps.os_display_active.get() { 4 } else { 8 }
+          if last_present_ms > 0 && dt >= 0 && dt < min_frame_ms {
+            let wait_ms = min_frame_ms - dt
+            if wait_ms >= 6 {
+              os.clock.sleep(6ms)
+            } else if wait_ms >= 3 {
               os.clock.sleep(3ms)
             } else {
               os.clock.sleep(1ms)
@@ -2578,7 +2589,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           let rfb_active = deps.ramfb_active.get()
           let os_active = deps.os_display_active.get()
           let (sync_rid, meta_opt, fast_opt, snap_opt, rect_3d_opt, blob_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
-            if rfb_active && !os_active && !g.has_visible_os_scanout_mem(deps.gmem) {
+            if rfb_active && !os_active && !g.has_visible_os_scanout_3d(deps.gmem, deps.virgl) {
               return (UInt32(0), None, None, None, None, None, None)
             }
             match g.scanout_blob_rect() {
