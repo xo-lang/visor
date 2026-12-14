@@ -6,7 +6,7 @@
 
 - **Symptom:** `bootaa64.efi` took `ESR_EL1 = 0x02000000` (Undefined instruction) on `MRS X8, PMCR_EL0` (`0xd53b9c08`) and spun in its exception handler.
 - **Root Cause:** Apple `Hypervisor.framework` defaults `ID_AA64DFR0_EL1.PMUVer` (bits `[11:8]`) to `0` (`0x10305006`), causing EL1 PMU register accesses to trap as UNDEF. Windows `bootaa64.efi` reads `PMCR_EL0` unconditionally during early initialization.
-- **Fix:** On vCPU creation (`vmm/machine.xo`), set `ID_AA64DFR0_EL1.PMUVer = 6` (`0x10305606`) via `hv_vcpu_set_sys_reg(HV_SYS_REG_ID_AA64DFR0_EL1, ...)`.
+- **Fix:** On vCPU creation (`vmm/machine.xo`), set `ID_AA64DFR0_EL1.PMUVer = 1` (`0x10305106`, base ARMv8.0 PMUv3) via `hv_vcpu_set_sys_reg(HV_SYS_REG_ID_AA64DFR0_EL1, ...)`. Avoid `PMUVer >= 5` (`0x500`/`0x600`, PMUv3p4/p5), because Linux 7.0 reads `PMMIR_EL1` when `PMUVer >= 5` and triggers an unimplemented `FIXME: "Implement, system register is PMMIR_EL1"` `SIGTRAP` inside Apple `Hypervisor.framework`.
 
 ## 2. `bootaa64.efi` Null Framebuffer Write with `VirtioGpuDxe` (`PixelBltOnly`)
 

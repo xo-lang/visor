@@ -1779,13 +1779,15 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   for id in 0..ncpus {
     let c = hv.vcpu_create_pinned().map_err(fn(e) { VmErr.Hv(err: e) })?
     c.set_sys_reg(hv.SYS_MPIDR_EL1, UInt64(id)).map_err(fn(e) { VmErr.Hv(err: e) })?
-    // Advertise PMUv3 in ID_AA64DFR0_EL1.PMUVer (bits [11:8]) so Apple Hypervisor
-    // traps/emulates PMCR_EL0 instead of delivering UNDEF to Windows 11 bootaa64.efi.
+    // Advertise base PMUv3 (0x100, ARMv8.0) in ID_AA64DFR0_EL1.PMUVer (bits [11:8]) so
+    // Apple Hypervisor traps/emulates PMCR_EL0 for Windows 11 bootaa64.efi without
+    // advertising PMUv3p4+ (>= 0x500), which causes Linux 7.0 to read PMMIR_EL1 and hit
+    // an unimplemented SIGTRAP inside Apple Hypervisor.framework.
     let dfr0 = c.get_sys_reg(hv.SYS_ID_AA64DFR0_EL1)
     if (dfr0 & 0xf00) == 0 {
-      let mut_res = c.set_sys_reg(hv.SYS_ID_AA64DFR0_EL1, dfr0 | 0x600)
+      let mut_res = c.set_sys_reg(hv.SYS_ID_AA64DFR0_EL1, dfr0 | 0x100)
       if mut_res.is_err() {
-        c.set_sys_reg(hv.SYS_ID_AA64DFR0_EL1, dfr0 | 0x100).ignore_err("set PMUVer")
+        c.set_sys_reg(hv.SYS_ID_AA64DFR0_EL1, dfr0 | 0x400).ignore_err("set PMUVer")
       }
     }
     if ucfg.trace_mmio && id == 0 {
