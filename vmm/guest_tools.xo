@@ -336,7 +336,18 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "Terminal=false\n" +
   "X-GNOME-Autostart-enabled=true\n" +
   "EOF\n" +
-  "chown -R \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/.config/autostart\"\n\n" +
+  "chown -R \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/.config/autostart\"\n" +
+  "if [ -d /etc/polkit-1/rules.d ]; then\n" +
+  "  cat > /etc/polkit-1/rules.d/50-visor-agent.rules <<EOF\n" +
+  "polkit.addRule(function(action, subject) {\n" +
+  "  if (subject.user === \"$TARGET_USER\" && (\n" +
+  "      action.id.indexOf(\"org.freedesktop.login1.reboot\") === 0 ||\n" +
+  "      action.id.indexOf(\"org.freedesktop.login1.power-off\") === 0)) {\n" +
+  "    return polkit.Result.YES;\n" +
+  "  }\n" +
+  "});\n" +
+  "EOF\n" +
+  "fi\n\n" +
   "echo '[4/4] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
   "mkdir -p /mnt/visor\n" +
   "if ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
@@ -379,6 +390,7 @@ pub fn linux_guest_tools_uninstall_sh() -> Str {
   "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
   "pkill -x visor-agent 2>/dev/null || true\n" +
   "rm -f /usr/local/bin/visor-agent\n" +
+  "rm -f /etc/polkit-1/rules.d/50-visor-agent.rules\n" +
   "rm -f \"$TARGET_HOME/.config/autostart/visor-agent.desktop\"\n" +
   "rm -rf \"$TARGET_HOME/.cache/visor\"\n" +
   "if [ -L \"$TARGET_HOME/Visor-Shared\" ]; then rm -f \"$TARGET_HOME/Visor-Shared\"; fi\n" +

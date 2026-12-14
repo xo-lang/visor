@@ -2548,7 +2548,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
             shutdown_requested.set(true)
-            if is_direct_linux {
+            if ucfg.guest_os == "linux" && agent_bridge.connected.get() {
+              os.stdio.eprintln("visor: requesting graceful Linux shutdown via Visor Guest Agent")
+              let _ = agent_bridge.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
+            } else if is_direct_linux {
               os.stdio.eprintln("visor: requesting graceful Linux shutdown (KEY_POWER + Ctrl+Alt+Del)")
               bus_mu.with(fn(var st) {
                 st.kbd.push_event(virtio.EV_KEY, 116, 1) // KEY_POWER down
@@ -2575,7 +2578,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             }
           } else if ev.code == ui.MENU_RESTART {
             shutdown_requested.set(false)
-            if is_direct_linux {
+            if agent_bridge.connected.get() {
+              os.stdio.eprintln("visor: requesting graceful guest restart via Visor Guest Agent")
+              let _ = agent_bridge.send_msg(proto.AgentMsg.PowerAction(action: "restart"))
+            } else if is_direct_linux || ucfg.guest_os == "linux" {
               os.stdio.eprintln("visor: requesting graceful Linux restart (Ctrl+Alt+Del)")
               pending_keys.push((0x3b, true))
               pending_keys.push((0x3a, true))
@@ -2583,9 +2589,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               pending_keys.push((0x75, false))
               pending_keys.push((0x3a, false))
               pending_keys.push((0x3b, false))
-            } else if agent_bridge.connected.get() {
-              os.stdio.eprintln("visor: requesting graceful Windows restart via Visor Guest Agent")
-              let _ = agent_bridge.send_msg(proto.AgentMsg.PowerAction(action: "restart"))
             } else {
               os.stdio.eprintln("visor: requesting graceful guest restart (Win+X -> U -> R)")
               pending_keys.push((0x37, true))

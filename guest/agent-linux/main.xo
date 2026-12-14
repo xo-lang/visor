@@ -514,11 +514,11 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, env, fs, net, proc, sync) {
                     proto.AgentMsg.PowerAction(action) => {
                       if action == "shutdown" {
                         shutting_down.set(true)
-                        os.proc.cmd("systemctl", ["poweroff"]).spawn().ignore_err("agent shutdown")
+                        os.proc.cmd("sh", ["-c", "systemctl poweroff -i || loginctl poweroff -i || poweroff"]).spawn().ignore_err("agent shutdown")
                         os.proc.exit(0)
                       } else if action == "restart" {
                         shutting_down.set(true)
-                        os.proc.cmd("systemctl", ["reboot"]).spawn().ignore_err("agent restart")
+                        os.proc.cmd("sh", ["-c", "systemctl reboot -i || loginctl reboot -i || reboot"]).spawn().ignore_err("agent restart")
                         os.proc.exit(0)
                       }
                     }
