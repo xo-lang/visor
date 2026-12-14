@@ -149,6 +149,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 // Boot & Storage tab containers & fields
 @property (nonatomic, strong) NSView *uefiSection;
 @property (nonatomic, strong) NSView *linuxSection;
+@property (nonatomic, strong) NSTextField *bootPathsNote;
 @property (nonatomic, strong) NSView *disksSection;
 @property (nonatomic, strong) NSView *virtioRow;
 @property (nonatomic, strong) NSButton *downloadFwBtn;
@@ -483,6 +484,16 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [lin addSubview:self.cmdlineField];
   self.linuxSection = lin;
   [v addSubview:lin];
+
+  NSTextField *note = make_label(
+    @"Note: Relative filenames (such as disk.img or vars.fd) are stored inside this VM's .visorvm bundle so cloning or moving the VM keeps its own files.",
+    NSMakeRect(lx, 280, 622, 34), NO, [NSColor secondaryLabelColor]);
+  note.font = [NSFont systemFontOfSize:11.5];
+  note.lineBreakMode = NSLineBreakByWordWrapping;
+  note.usesSingleLineMode = NO;
+  note.maximumNumberOfLines = 2;
+  self.bootPathsNote = note;
+  [v addSubview:note];
 
   return v;
 }
@@ -891,6 +902,11 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSRect lf = self.linuxSection.frame;
   lf.origin.y = bootY;
   self.linuxSection.frame = lf;
+
+  CGFloat bootH = isLinuxDirect ? 126.0 : 94.0;
+  NSRect nf = self.bootPathsNote.frame;
+  nf.origin.y = bootY + bootH + 14.0;
+  self.bootPathsNote.frame = nf;
 
   // Hide network host allow/deny lists when Network Mode is None (Airgapped).
   BOOL isAirgapped = (self.netModePopup.indexOfSelectedItem == 2);
