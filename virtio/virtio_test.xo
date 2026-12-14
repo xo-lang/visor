@@ -193,6 +193,11 @@ test "virtio-input delivers keyboard events into eventq" {
   // Query CFG_ID_NAME (select=1)
   let _ = kbd.mmio_write(0x3000, 1, mem)
   expect(kbd.mmio_read(0x3002, 1) == 14) // "Visor Keyboard".len()
+  // Query CFG_EV_BITS (select=0x11) for EV_REP (subsel=0x14) -> key auto-repeat supported
+  let _ = kbd.mmio_write(0x3000, 0x11, mem)
+  let _ = kbd.mmio_write(0x3001, 0x14, mem)
+  expect(kbd.mmio_read(0x3002, 1) == 1)
+  expect(kbd.mmio_read(0x3008, 1) == 0x03)
 
   // Configure eventq (queue 0) and post one 8-byte writable buffer at 0x4000
   let _ = kbd.mmio_write(0x16, 0, mem)

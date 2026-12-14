@@ -635,9 +635,9 @@ fn poll_ramfb_present(bus_mu: Mutex[MachineBus]) uses (ffi, sync) {
 fn capture_active_rgba(bus_mu: Mutex[MachineBus], deps: MachineDeps) -> (Int, Int, Bytes)? uses (sync, ffi) {
   let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba(), g.has_visible_os_scanout()) })
   let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
-  // Prefer VirtIO-GPU once the OS driver draws visible content (reset_count >= 2 & non-black) or when ramfb is inactive.
-  // Keep ramfb visible if Windows is drawing to BasicDisplay while leaving a secondary VirtIO-GPU scanout black.
-  if !rfb.active || gpu_visible {
+  // Prefer VirtIO-GPU once the OS driver draws visible content (or has latched os_display_active) or when ramfb is inactive.
+  // Keep ramfb visible during boot if Windows is drawing to BasicDisplay while leaving a secondary VirtIO-GPU scanout black.
+  if !rfb.active || deps.os_display_active.get() || gpu_visible {
     match gpu_snap {
       Some(s) => return Some(s)
       None => {}
@@ -779,8 +779,10 @@ fn dispatch_mmio_write(
             let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
             (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout())
           })
-          if deps.os_display_active.get() != os_disp {
-            deps.os_display_active.set(os_disp)
+          // Latch os_display_active once VirtIO-GPU renders real OS content so screensavers /
+          // display blanking never flash the stale UEFI ramfb boot screen.
+          if os_disp && !deps.os_display_active.get() {
+            deps.os_display_active.set(true)
           }
           match cur_img_opt {
             Some((cw, ch, cbgra, cpix)) => ui.set_cursor_image(cw, ch, cbgra, cpix)
@@ -2246,8 +2248,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           if stopped.get() { break }
           last_present_ms = os.clock.now().unix_millis()
           let rfb_active = deps.ramfb_active.get()
+          let os_active = deps.os_display_active.get()
           let (meta_opt, snap_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
-            if rfb_active && !g.has_visible_os_scanout() {
+            if rfb_active && !os_active && !g.has_visible_os_scanout() {
               return (None, None, None)
             }
             match g.scanout_meta() {

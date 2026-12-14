@@ -1609,9 +1609,16 @@ fn main(os: Os) ! {
       return Ok(())
     }
     "linux" => {
-      let cfg = parse_vm_flags(args, 1, true)
+      var cfg = parse_vm_flags(args, 1, true)
+      if cfg.kernel_path == "" && cfg.cdrom_path != "" {
+        let cache_dir = "${vmm.default_library_dir(os)}/.iso-boot-cli"
+        let (ekern, einitrd, ecmd) = vmm.extract_linux_boot_from_iso(os, cfg.cdrom_path, cache_dir)?
+        cfg.kernel_path = ekern
+        if cfg.initrd_path == "" { cfg.initrd_path = einitrd }
+        if cfg.cmdline.trim() == "" { cfg.cmdline = ecmd }
+      }
       if cfg.kernel_path == "" {
-        os.stdio.eprintln("error: --kernel PATH is required")
+        os.stdio.eprintln("error: --kernel PATH or --cdrom ISO is required")
         os.proc.exit(2)
       }
       vmm.boot_vm(os, cfg)?

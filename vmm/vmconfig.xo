@@ -155,7 +155,7 @@ pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig 
       width: 1280,
       height: 800,
       audio: true,
-      cmdline: "modules=loop,squashfs,sd-mod,usb-storage console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
+      cmdline: "",
       disk_path: "",
     }
   }
@@ -532,10 +532,32 @@ pub fn run_vm_bundle(
 
   // Validate required files with clear, actionable messages before spawning the GUI window.
   if cfg.boot_mode == "linux" {
+    if ucfg.kernel_path == "" && ucfg.cdrom_path != "" {
+      let cache_dir = "${bundle_dir}/.iso-boot"
+      match extract_linux_boot_from_iso(os, ucfg.cdrom_path, cache_dir) {
+        Ok((ekern, einitrd, ecmd)) => {
+          ucfg.kernel_path = ekern
+          if ucfg.initrd_path == "" {
+            ucfg.initrd_path = einitrd
+          }
+          if ucfg.cmdline.trim() == "" {
+            ucfg.cmdline = ecmd
+          }
+        }
+        Err(e) => {
+          let msg = e.display()
+          record_bundle_err(os.fs, bundle_dir, msg)
+          return Err(e)
+        }
+      }
+    }
     if ucfg.kernel_path == "" {
-      let msg = "No Linux kernel configured — select a kernel on Boot & Storage"
+      let msg = "No Linux kernel or ISO configured — attach a Linux CD-ROM ISO or select a Kernel Image on Boot & Storage"
       record_bundle_err(os.fs, bundle_dir, msg)
       return Err(VmErr.Io(msg: msg))
+    }
+    if ucfg.cmdline.trim() == "" {
+      ucfg.cmdline = "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000"
     }
     if !(os.fs.exists(ucfg.kernel_path) ?? _ => false) {
       let msg = "Linux kernel not found: ${ucfg.kernel_path}"

@@ -1,0 +1,250 @@
+// Automatic Linux ARM64 kernel, initrd, and GRUB cmdline extraction from installer/live ISOs.
+// Lets users run Linux (Direct Kernel) by simply attaching a CD-ROM ISO (Alpine, Ubuntu, Debian,
+// Fedora, etc.) with Kernel Image, Initrd, and Kernel Cmdline all left blank/optional.
+
+use std/json
+
+pub struct IsoBootSpec {
+  pub kernel_member: Str
+  pub initrd_member: Str
+  pub cmdline: Str
+}
+
+struct IsoBootCacheMeta {
+  iso_path: Str = ""
+  iso_size: Int = 0
+  kernel_path: Str = ""
+  initrd_path: Str = ""
+  cmdline: Str = ""
+} derive Json
+
+fn strip_leading_slash(p: Str) -> Str {
+  var s = p.trim()
+  while s.starts_with("/") {
+    s = s[1..s.len()]
+  }
+  s
+}
+
+fn split_ws_tokens(line: Str) -> List[Str] {
+  var out: List[Str] = []
+  var cur = BytesBuilder.new()
+  let bs = line.bytes()
+  for i in 0..bs.len() {
+    let c = bs[i]
+    if c == 0x20 || c == 0x09 || c == 0x0d {
+      if cur.len() > 0 {
+        out.push(cur.freeze().to_str_lossy())
+        cur = BytesBuilder.new()
+      }
+    } else {
+      cur.write_byte(c)
+    }
+  }
+  if cur.len() > 0 {
+    out.push(cur.freeze().to_str_lossy())
+  }
+  out
+}
+
+// Parses the first ARM64 Linux kernel, initrd, and cmdline from a GRUB config (`boot/grub/grub.cfg`).
+pub fn parse_grub_cfg(text: Str) -> IsoBootSpec? {
+  var kern = ""
+  var initrd = ""
+  var cmd_parts: List[Str] = []
+  var found_kern = false
+
+  for raw_line in text.split("\n") {
+    let line = raw_line.trim()
+    if line == "" || line.starts_with("#") { continue }
+    let toks = split_ws_tokens(line)
+    if toks.len() < 2 { continue }
+    let kw = toks[0]
+    if !found_kern && (kw == "linux" || kw == "linuxefi") {
+      let kp = strip_leading_slash(toks[1])
+      if kp == "" || kp.starts_with("$") { continue }
+      kern = kp
+      found_kern = true
+      for i in 2..toks.len() {
+        let arg = toks[i]
+        if arg == "---" || arg == "quiet" || arg.starts_with("$") { continue }
+        cmd_parts.push(arg)
+      }
+    } else if found_kern && initrd == "" && (kw == "initrd" || kw == "initrdefi") {
+      let ip = strip_leading_slash(toks[1])
+      if ip != "" && !ip.starts_with("$") {
+        initrd = ip
+      }
+      break
+    } else if found_kern && kw == "}" {
+      break
+    }
+  }
+
+  if !found_kern || kern == "" { return None }
+  var cmd = ""
+  for i in 0..cmd_parts.len() {
+    if i > 0 { cmd = "${cmd} " }
+    cmd = "${cmd}${cmd_parts[i]}"
+  }
+  Some(IsoBootSpec{kernel_member: kern, initrd_member: initrd, cmdline: cmd})
+}
+
+// Ensures both VirtIO-GPU framebuffer console (tty0) and PL011 serial console (ttyAMA0)
+// are enabled on direct-boot Linux cmdlines without clobbering distro-specific arguments.
+pub fn normalize_direct_cmdline(raw: Str) -> Str {
+  var s = raw.trim()
+  if !s.contains("console=tty0") {
+    s = if s != "" { "${s} console=tty0" } else { "console=tty0" }
+  }
+  if !s.contains("console=ttyAMA0") {
+    s = "${s} console=ttyAMA0"
+  }
+  if !s.contains("earlycon=") {
+    s = "${s} earlycon=pl011,0x09000000"
+  }
+  s
+}
+
+fn bsdtar_read_member(os: Os, iso_path: Str, member: Str) -> Bytes? uses proc {
+  match os.proc.cmd("bsdtar", ["-xOf", iso_path, member]).output() {
+    Ok(out) => {
+      if out.code == 0 && out.stdout.len() > 0 {
+        Some(out.stdout)
+      } else {
+        None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn detect_iso_boot_spec(os: Os, iso_path: Str) -> IsoBootSpec? uses proc {
+  let grub_paths = ["boot/grub/grub.cfg", "EFI/BOOT/grub.cfg", "EFI/boot/grub.cfg", "grub/grub.cfg"]
+  for gp in grub_paths {
+    match bsdtar_read_member(os, iso_path, gp) {
+      Some(raw) => {
+        match parse_grub_cfg(raw.to_str_lossy()) {
+          Some(spec) => return Some(spec)
+          None => {}
+        }
+      }
+      None => {}
+    }
+  }
+
+  // Fallback: inspect archive entries for well-known ARM64 Linux distro kernel/initrd layouts.
+  let list_out = match os.proc.cmd("bsdtar", ["-tf", iso_path]).output() {
+    Ok(o) => if o.code == 0 { o.stdout.to_str_lossy() } else { return None }
+    Err(_) => return None
+  }
+  var members: Set[Str] = #{}
+  for ln in list_out.split("\n") {
+    let m = strip_leading_slash(ln)
+    if m != "" { members.add(m) }
+  }
+
+  if members.contains("boot/vmlinuz-virt") {
+    let initrd = if members.contains("boot/initramfs-virt") { "boot/initramfs-virt" } else { "" }
+    return Some(IsoBootSpec{
+      kernel_member: "boot/vmlinuz-virt",
+      initrd_member: initrd,
+      cmdline: "modules=loop,squashfs,sd-mod,usb-storage",
+    })
+  }
+  if members.contains("casper/vmlinuz") {
+    let initrd = if members.contains("casper/initrd") { "casper/initrd" } else { "" }
+    return Some(IsoBootSpec{
+      kernel_member: "casper/vmlinuz",
+      initrd_member: initrd,
+      cmdline: "boot=casper",
+    })
+  }
+  if members.contains("install.a64/vmlinuz") {
+    let initrd = if members.contains("install.a64/initrd.gz") { "install.a64/initrd.gz" } else { "" }
+    return Some(IsoBootSpec{
+      kernel_member: "install.a64/vmlinuz",
+      initrd_member: initrd,
+      cmdline: "",
+    })
+  }
+  if members.contains("images/pxeboot/vmlinuz") {
+    let initrd = if members.contains("images/pxeboot/initrd.img") { "images/pxeboot/initrd.img" } else { "" }
+    return Some(IsoBootSpec{
+      kernel_member: "images/pxeboot/vmlinuz",
+      initrd_member: initrd,
+      cmdline: "",
+    })
+  }
+  None
+}
+
+// Extracts (or reuses cached) ARM64 kernel, initrd, and normalized cmdline from a Linux ISO.
+// Returns (kernel_path, initrd_path, cmdline).
+pub fn extract_linux_boot_from_iso(
+  os: Os,
+  iso_path: Str,
+  cache_dir: Str,
+) -> (Str, Str, Str) ! VmErr uses (fs, proc, stdio) {
+  let iso_size = match os.fs.stat(iso_path) {
+    Ok(Some(fi)) => fi.size
+    _ => return Err(VmErr.Io(msg: "ISO not found: ${iso_path}"))
+  }
+  os.fs.create_dir_all(cache_dir)
+    .map_err(fn(e) { VmErr.Io(msg: "create ISO boot cache ${cache_dir}: ${e.display()}") })?
+
+  let meta_path = "${cache_dir}/iso-boot-meta.json"
+  match os.fs.read(meta_path) {
+    Ok(raw) => {
+      match json.decode[IsoBootCacheMeta](raw) {
+        Ok(m) => {
+          let kern_ok = m.kernel_path != "" && (os.fs.exists(m.kernel_path) ?? _ => false)
+          let init_ok = m.initrd_path == "" || (os.fs.exists(m.initrd_path) ?? _ => false)
+          if m.iso_path == iso_path && m.iso_size == iso_size && kern_ok && init_ok {
+            return Ok((m.kernel_path, m.initrd_path, m.cmdline))
+          }
+        }
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+
+  let spec = match detect_iso_boot_spec(os, iso_path) {
+    Some(s) => s
+    None => return Err(VmErr.Io(msg: "could not find an ARM64 Linux kernel inside ${iso_path}; specify Kernel Image manually or use Linux (UEFI) boot mode"))
+  }
+
+  let k_bytes = match bsdtar_read_member(os, iso_path, spec.kernel_member) {
+    Some(b) => b
+    None => return Err(VmErr.Io(msg: "failed to extract ${spec.kernel_member} from ${iso_path}"))
+  }
+  let kern_out = "${cache_dir}/iso-kernel"
+  os.fs.write(kern_out, k_bytes)
+    .map_err(fn(e) { VmErr.Io(msg: "write ${kern_out}: ${e.display()}") })?
+
+  var initrd_out = ""
+  if spec.initrd_member != "" {
+    match bsdtar_read_member(os, iso_path, spec.initrd_member) {
+      Some(ib) => {
+        initrd_out = "${cache_dir}/iso-initrd"
+        os.fs.write(initrd_out, ib)
+          .map_err(fn(e) { VmErr.Io(msg: "write ${initrd_out}: ${e.display()}") })?
+      }
+      None => {}
+    }
+  }
+
+  let cmdline = normalize_direct_cmdline(spec.cmdline)
+  let meta = IsoBootCacheMeta{
+    iso_path: iso_path,
+    iso_size: iso_size,
+    kernel_path: kern_out,
+    initrd_path: initrd_out,
+    cmdline: cmdline,
+  }
+  os.fs.write(meta_path, json.encode(meta)).ignore_err("write iso boot cache meta")
+  os.stdio.eprintln("visor: auto-extracted Linux kernel (${spec.kernel_member}) and initrd (${spec.initrd_member}) from ${iso_path}")
+  os.stdio.eprintln("visor: auto-detected cmdline: ${cmdline}")
+  Ok((kern_out, initrd_out, cmdline))
+}

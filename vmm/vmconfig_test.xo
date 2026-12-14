@@ -172,3 +172,42 @@ test "VmConfig JSON round-trip, bundle sanitization, and path resolution" {
   expect(u.ram_mb == 3072)
   expect(u.idle_freeze_ms == 5000)
 }
+
+test "parse_grub_cfg and normalize_direct_cmdline handle Alpine, Ubuntu, and Fedora ARM64 ISOs" {
+  let alpine_grub =
+    "set timeout=1\n" +
+    "menuentry \"Linux virt\" {\n" +
+    "linux\t/boot/vmlinuz-virt modules=loop,squashfs,sd-mod,usb-storage quiet console=tty0 console=ttyAMA0\n" +
+    "initrd\t/boot/initramfs-virt\n" +
+    "}\n"
+  match parse_grub_cfg(alpine_grub) {
+    Some(spec) => {
+      expect(spec.kernel_member == "boot/vmlinuz-virt")
+      expect(spec.initrd_member == "boot/initramfs-virt")
+      expect(spec.cmdline.contains("modules=loop,squashfs,sd-mod,usb-storage"))
+      expect(!spec.cmdline.contains("quiet"))
+      let norm = normalize_direct_cmdline(spec.cmdline)
+      expect(norm.contains("console=tty0"))
+      expect(norm.contains("console=ttyAMA0"))
+      expect(norm.contains("earlycon=pl011,0x09000000"))
+    }
+    None => expect(false)
+  }
+
+  let ubuntu_grub =
+    "menuentry \"Try or Install Ubuntu Server\" {\n" +
+    "  linux /casper/vmlinuz $vt_handoff ---\n" +
+    "  initrd /casper/initrd\n" +
+    "}\n"
+  match parse_grub_cfg(ubuntu_grub) {
+    Some(spec) => {
+      expect(spec.kernel_member == "casper/vmlinuz")
+      expect(spec.initrd_member == "casper/initrd")
+      expect(!spec.cmdline.contains("$vt_handoff"))
+      expect(!spec.cmdline.contains("---"))
+      let norm = normalize_direct_cmdline(spec.cmdline)
+      expect(norm.contains("console=tty0") && norm.contains("console=ttyAMA0"))
+    }
+    None => expect(false)
+  }
+}

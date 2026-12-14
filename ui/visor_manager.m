@@ -413,11 +413,11 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   // --- Direct Linux Kernel Boot Section (shown only for Linux Direct Kernel) ---
   FlippedView *lin = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 14, 680, 126)];
   CGFloat ly = 0;
-  [lin addSubview:make_label(@"Direct Linux Kernel Boot (no UEFI required)", NSMakeRect(lx, ly, 360, 18), YES, [NSColor secondaryLabelColor])];
+  [lin addSubview:make_label(@"Direct Linux Kernel Boot (no UEFI — all fields optional if CD-ROM ISO is set)", NSMakeRect(lx, ly, 560, 18), YES, [NSColor secondaryLabelColor])];
   ly += 22;
 
   [lin addSubview:make_label(@"Kernel Image:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
-  self.kernelField = make_field(NSMakeRect(fx, ly, fw, 24), @"ARM64 Image, Image.gz, or EFI zboot (vmlinuz)");
+  self.kernelField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional — auto-extracted from CD-ROM ISO if blank");
   [lin addSubview:self.kernelField];
   NSButton *bKernel = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
   bKernel.tag = 3;
@@ -425,7 +425,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   ly += rh;
 
   [lin addSubview:make_label(@"Initrd / Initramfs:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
-  self.initrdField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional initramfs / initrd path");
+  self.initrdField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional — auto-extracted from CD-ROM ISO if blank");
   [lin addSubview:self.initrdField];
   NSButton *bInitrd = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
   bInitrd.tag = 4;
@@ -433,7 +433,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   ly += rh;
 
   [lin addSubview:make_label(@"Kernel Cmdline:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
-  self.cmdlineField = make_field(NSMakeRect(fx, ly, fw + bw + 8, 24), @"console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000");
+  self.cmdlineField = make_field(NSMakeRect(fx, ly, fw + bw + 8, 24), @"Optional — auto-detected from ISO grub.cfg if blank");
   [lin addSubview:self.cmdlineField];
   self.linuxSection = lin;
   [v addSubview:lin];
@@ -1037,7 +1037,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       @"width": @1280,
       @"height": @800,
       @"audio": @YES,
-      @"cmdline": @"modules=loop,squashfs,sd-mod,usb-storage console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
+      @"cmdline": @"",
       @"share_tag": @"visor",
       @"net_mode": @"shared",
       @"balloon_auto": @YES,
@@ -1100,7 +1100,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 - (void)newLinuxDirectVM:(id)sender {
   (void)sender;
   [self loadPresetIntoForm:@"linux-direct" name:@"Linux Direct" clearBundle:YES];
-  [self setStatus:@"Select an ARM64 kernel (Image, Image.gz, or EFI zboot) and optional initrd, then click Create VM." isError:NO];
+  [self setStatus:@"Attach a Linux ARM64 CD-ROM ISO (kernel, initrd, and cmdline auto-detect) or pick a custom kernel, then click Create VM." isError:NO];
 }
 
 - (void)openPresetGuide:(id)sender {

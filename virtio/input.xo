@@ -5,6 +5,7 @@
 pub const EV_SYN: UInt16 = 0x00
 pub const EV_KEY: UInt16 = 0x01
 pub const EV_ABS: UInt16 = 0x03
+pub const EV_REP: UInt16 = 0x14
 
 pub const SYN_REPORT: UInt16 = 0
 pub const ABS_X: UInt16 = 0x00
@@ -120,10 +121,14 @@ fn (inp: VirtioInput) build_cfg_response() -> Bytes {
         out.put_le(2, 36, 1)
         out.put_le(8 + 34, 0x03, 1)
       } else {
-        // Advertise standard keyboard keys 1..127
-        out.put_le(2, 16, 1)
-        for i in 0..16 { out.put_le(8 + i, 0xff, 1) }
+        // Advertise standard + extended keyboard keys 1..191 (includes numpad, nav, KEY_POWER, F16-F20)
+        out.put_le(2, 24, 1)
+        for i in 0..24 { out.put_le(8 + i, 0xff, 1) }
       }
+    } else if inp.subsel == UInt8(EV_REP) && !inp.is_tablet {
+      // Advertise EV_REP (REP_DELAY | REP_PERIOD) so Linux virtio_input enables native key auto-repeat on key hold.
+      out.put_le(2, 1, 1)
+      out.put_le(8, 0x03, 1)
     } else if inp.subsel == UInt8(EV_ABS) && inp.is_tablet {
       // Advertise ABS_X (0) and ABS_Y (1)
       out.put_le(2, 1, 1)
