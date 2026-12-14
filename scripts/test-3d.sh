@@ -219,6 +219,14 @@ static int probe_icd(const char *path, int require_kk_features) {
       fprintf(stderr, "FAIL: KosmicKrisp missing VK_EXT_custom_border_color\n");
       return 1;
     }
+    if (!has_xfb) {
+      fprintf(stderr, "FAIL: KosmicKrisp missing VK_EXT_transform_feedback (required for Zink OpenGL 3.0+)\n");
+      return 1;
+    }
+    if (!has_gs) {
+      fprintf(stderr, "FAIL: KosmicKrisp missing geometryShader (required for Zink OpenGL 3.2+)\n");
+      return 1;
+    }
   }
   return 0;
 }

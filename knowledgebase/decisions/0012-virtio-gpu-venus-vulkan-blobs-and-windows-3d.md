@@ -37,3 +37,8 @@ Extend Visor's VirtIO-GPU 3D stack with **Venus (Vulkan 1.4 on MoltenVK)**, **Vi
 - Linux ARM64 guests gain hardware-accelerated Vulkan 1.4 (`Virtio-GPU Venus` on Apple Silicon Metal via MoltenVK) alongside VirGL OpenGL ES 3.0, plus host-visible blob resources.
 - Windows 11 ARM64 VMs can enable full VirtIO-GPU 3D (VirGL + Venus + Blobs + 1 GiB SHM BAR) to pair with signed `viogpu3d.sys` / Mesa Venus guest drivers.
 - `Visor.app` grows by ~5.0 MB (`libMoltenVK.dylib` + Venus support in `libvirglrenderer.1.dylib`) while remaining 100% self-contained, zero-LLVM, and Hardened-Runtime notarizable.
+
+## Update (2026-12-14): KosmicKrisp Vulkan 1.4 (Zink OpenGL 4.x) and Neptune/DXMT
+
+- **Primary Venus ICD (`libvulkan_kosmickrisp.dylib`):** Bundled Mesa's KosmicKrisp Vulkan 1.4 Metal driver (preferred over `libMoltenVK.dylib` fallback on macOS 26+) built from pinned Mesa `main` (`42359bac12dc`, which includes `geometryShader = true` from MR `!44786`) plus [mesa-kosmickrisp-macos.patch](../../patches/mesa-kosmickrisp-macos.patch) (zero Homebrew runtime dependencies + `MTLTextureType2D` linear image fix) and [mesa-kosmickrisp-xfb-mr44928.patch](../../patches/mesa-kosmickrisp-xfb-mr44928.patch) (upstream MR `!44928` implementing `VK_EXT_transform_feedback`), with `MESA_KK_EXPERIMENTAL=custom_border` enabled in `hv/visor_virgl.c`. Together with `nullDescriptor = true` and `tessellationShader = true`, this unlocks full desktop OpenGL 4.x via guest Mesa Zink over Venus while keeping zero Homebrew runtime dependencies.
+- **Neptune D3D11/DXGI (`libdxmt-native.dylib`, capset 7):** Bundled `utmapp/dxmt` with [dxmt-macos-shared-tex-init.patch](../../patches/dxmt-macos-shared-tex-init.patch) for Windows 11 WDDM (`viogpu3d.sys`) hardware D3D11 acceleration.

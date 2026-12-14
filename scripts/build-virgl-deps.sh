@@ -25,7 +25,7 @@ ANGLE_TAG="chromium-7151_rev1"
 ANGLE_URL="https://github.com/kivy/angle-builder/releases/download/${ANGLE_TAG}/angle-macos-arm64.tar.gz"
 MOLTENVK_TAG="v1.4.2"
 MOLTENVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
-MESA_TAG="mesa-26.3.2"
+MESA_COMMIT="42359bac12dca0c168bf8f579b3c0ba8dc3413f7"
 MESA_REPO="https://gitlab.freedesktop.org/mesa/mesa.git"
 EPOXY_TAG="1.5.10"
 LLVM15_VER="15.0.7"
@@ -208,10 +208,14 @@ if [ ! -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" ] || [ "${VISOR_REBUILD_DX
   unset DEVELOPER_DIR DXMT_DEV_DIR
 fi
 
-# 4c. Build Mesa KosmicKrisp (native Vulkan 1.4 on Metal 4 ICD, macOS 26+, supports nullDescriptor for Zink).
+# 4c. Build Mesa KosmicKrisp (native Vulkan 1.4 on Metal 4 ICD, macOS 26+, supports nullDescriptor + GS + XFB for Zink OpenGL 4.x).
 if [ ! -d "$deps/mesa/.git" ]; then
-  echo "==> Cloning Mesa (${MESA_TAG}) for KosmicKrisp..."
-  git clone --depth 1 --branch "$MESA_TAG" "$MESA_REPO" "$deps/mesa"
+  echo "==> Cloning Mesa (${MESA_COMMIT}) for KosmicKrisp..."
+  git clone --filter=blob:none "$MESA_REPO" "$deps/mesa"
+fi
+if [ "$(git -C "$deps/mesa" rev-parse HEAD)" != "$MESA_COMMIT" ]; then
+  git -C "$deps/mesa" fetch --depth 1 origin "$MESA_COMMIT" || true
+  git -C "$deps/mesa" checkout "$MESA_COMMIT"
 fi
 if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib" ] || [ "${VISOR_REBUILD_KOSMICKRISP:-0}" = "1" ]; then
   if [ ! -x "/opt/homebrew/opt/llvm/bin/llvm-config" ]; then
@@ -219,13 +223,17 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
     exit 1
   fi
   "$deps/.venv/bin/pip" install --quiet mako packaging pyyaml
-  git -C "$deps/mesa" checkout -- src/compiler/spirv/meson.build src/kosmickrisp/vulkan/kk_image_layout.c
+  git -C "$deps/mesa" checkout -- .
   # Omit optional SPIRV-Tools debug disassembler from libvtn so libvulkan_kosmickrisp.dylib has zero Homebrew runtime deps,
   # and keep linear/DRM_FORMAT_MODIFIER textures as MTLTextureType2D even when VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT is set
   # (Metal strictly forbids MTLTextureType2DArray for linear buffer-backed textures; 2DArray views of linear 2D textures still work).
   git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-macos.patch"
   echo "applied patches/mesa-kosmickrisp-macos.patch"
-  echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_TAG} Vulkan 1.4 on Metal 4)..."
+  # Apply upstream Mesa MR !44928 (kk: Implement VK_EXT_transform_feedback) on top of Mesa main's geometryShader support
+  # so guest Zink over Venus reaches full desktop OpenGL 4.x (instead of stopping at OpenGL 2.1).
+  git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-xfb-mr44928.patch"
+  echo "applied patches/mesa-kosmickrisp-xfb-mr44928.patch"
+  echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_COMMIT} Vulkan 1.4 on Metal 4)..."
   rm -rf "$deps/build-kosmickrisp"
   PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \
   PKG_CONFIG_PATH="/opt/homebrew/opt/spirv-llvm-translator/lib/pkgconfig:/opt/homebrew/opt/libclc/share/pkgconfig:/opt/homebrew/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
