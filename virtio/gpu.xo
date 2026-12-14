@@ -43,7 +43,8 @@ pub struct GpuResource {
   pub height: Int
   pub backing: List[GpuMemEntry]
   pub backing_raw: Bytes
-  pub full_frame: Bytes // contiguous W*H*4 frame when last updated full-screen (O(1) Wayland page flip)
+  pub full_frame: Bytes // contiguous W*full_frame_h*4 frame (O(1) Wayland page flip)
+  pub full_frame_h: Int
   pub rows: List[Bytes] // height scanlines of width * 4 bytes (avoids 4-8 MiB CoW copies under Mutex)
 }
 
@@ -52,9 +53,11 @@ pub fn gpu_resource_new(id: UInt32, format: UInt32, width: Int, height: Int, ini
   let stride = width * 4
   var rows: List[Bytes] = []
   var full = "".bytes()
+  var full_h = 0
   if stride > 0 && height > 0 {
     if init_pixels.len() >= stride * height {
       full = init_pixels[0..(stride * height)].clone()
+      full_h = height
       for y in 0..height {
         let off = y * stride
         rows.push(full[off..(off + stride)])
@@ -74,6 +77,7 @@ pub fn gpu_resource_new(id: UInt32, format: UInt32, width: Int, height: Int, ini
     backing: [],
     backing_raw: "".bytes(),
     full_frame: full,
+    full_frame_h: full_h,
     rows: rows,
   }
 }
@@ -129,6 +133,10 @@ pub struct VirtioGpu {
   pub config: Bytes
   pub resources: Map[UInt32, GpuResource]
   pub scanout_res_id: UInt32
+  pub scanout_x: Int = 0
+  pub scanout_y: Int = 0
+  pub scanout_w: Int = 0
+  pub scanout_h: Int = 0
   pub scanout_synced_res: UInt32 = 0
   pub flush_count: Int
   pub reset_count: Int = 0
@@ -185,6 +193,17 @@ pub fn (g: VirtioGpu) scanout_resource() -> GpuResource? {
   g.resources.get(g.scanout_res_id)
 }
 
+// Computes the effective scanout viewport (x, y, w, h) clamped to `r`'s bounds.
+// Honors VIRTIO_GPU_CMD_SET_SCANOUT's rect so tile-aligned resources (e.g. Mesa 1280x832
+// with SET_SCANOUT 1280x800) crop off unused padding rows instead of showing a black bar.
+fn (g: VirtioGpu) effective_scanout_rect(r: GpuResource) -> (Int, Int, Int, Int) {
+  let sx = if g.scanout_w > 0 && g.scanout_x >= 0 && g.scanout_x + g.scanout_w <= r.width { g.scanout_x } else { 0 }
+  let sy = if g.scanout_h > 0 && g.scanout_y >= 0 && g.scanout_y + g.scanout_h <= r.height { g.scanout_y } else { 0 }
+  let sw = if g.scanout_w > 0 && sx + g.scanout_w <= r.width { g.scanout_w } else { r.width }
+  let sh = if g.scanout_h > 0 && sy + g.scanout_h <= r.height { g.scanout_h } else { r.height }
+  (sx, sy, sw, sh)
+}
+
 // Returns true once the guest OS display driver (reset_count >= 2) has an active scanout
 // that contains visible non-black content (or a hardware cursor). Prevents Visor from hiding
 // UEFI ramfb if Windows boots onto BasicDisplay while leaving a secondary VirtIO-GPU scanout
@@ -199,43 +218,59 @@ pub fn (var g: VirtioGpu) has_visible_os_scanout() -> Bool {
   match g.scanout_resource() {
     None => false
     Some(r) => {
-      if r.width <= 0 || r.height <= 0 { return false }
+      let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+      if sw <= 0 || sh <= 0 { return false }
       let stride = r.width * 4
-      let step_y = if r.height >= 16 { r.height / 16 } else { 1 }
-      let step_x = if r.width >= 16 { r.width / 16 } else { 1 }
-      if r.full_frame.len() >= stride * r.height {
-        var y = 0
-        while y < r.height {
-          let row_off = y * stride
-          var x = 0
-          while x < r.width {
-            let o = row_off + x * 4
+      let step_y = if sh >= 16 { sh / 16 } else { 1 }
+      let step_x = if sw >= 16 { sw / 16 } else { 1 }
+      let has_full = r.full_frame_h > 0 && r.full_frame.len() >= stride * r.full_frame_h
+      if has_full && r.full_frame_h >= sy + sh {
+        var dy = 0
+        while dy < sh {
+          let row_off = (sy + dy) * stride
+          var dx = 0
+          while dx < sw {
+            let o = row_off + (sx + dx) * 4
             if r.full_frame[o] != 0 || r.full_frame[o + 1] != 0 || r.full_frame[o + 2] != 0 {
               g.os_content_seen = true
               return true
             }
-            x = x + step_x
+            dx = dx + step_x
           }
-          y = y + step_y
+          dy = dy + step_y
         }
         return false
       }
-      if r.rows.len() == 0 { return false }
-      var y = 0
-      while y < r.height && y < r.rows.len() {
-        let row = r.rows[y]
-        var x = 0
-        while x < r.width {
-          let o = x * 4
-          if o + 2 < row.len() {
-            if row[o] != 0 || row[o + 1] != 0 || row[o + 2] != 0 {
+      if r.rows.len() == 0 && !has_full { return false }
+      var dy = 0
+      while dy < sh {
+        let y = sy + dy
+        if has_full && y < r.full_frame_h {
+          let row_off = y * stride
+          var dx = 0
+          while dx < sw {
+            let o = row_off + (sx + dx) * 4
+            if r.full_frame[o] != 0 || r.full_frame[o + 1] != 0 || r.full_frame[o + 2] != 0 {
               g.os_content_seen = true
               return true
             }
+            dx = dx + step_x
           }
-          x = x + step_x
+        } else if y < r.rows.len() {
+          let row = r.rows[y]
+          var dx = 0
+          while dx < sw {
+            let o = (sx + dx) * 4
+            if o + 2 < row.len() {
+              if row[o] != 0 || row[o + 1] != 0 || row[o + 2] != 0 {
+                g.os_content_seen = true
+                return true
+              }
+            }
+            dx = dx + step_x
+          }
         }
-        y = y + step_y
+        dy = dy + step_y
       }
       false
     }
@@ -282,6 +317,10 @@ pub fn (var g: VirtioGpu) mmio_write_sink(bar_off: UInt64, val: UInt64, mem: Gue
     g.reset_count = g.reset_count + 1
     g.os_content_seen = false
     g.scanout_res_id = 0
+    g.scanout_x = 0
+    g.scanout_y = 0
+    g.scanout_w = 0
+    g.scanout_h = 0
     g.scanout_synced_res = 0
     g.cursor_res_id = 0
     g.cursor_pos_seq = g.cursor_pos_seq + 1
@@ -519,6 +558,10 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
           let res_id = read_u32_le(req, 24)
           if g.scanout_res_id == res_id {
             g.scanout_res_id = 0
+            g.scanout_x = 0
+            g.scanout_y = 0
+            g.scanout_w = 0
+            g.scanout_h = 0
             g.scanout_synced_res = 0
             g.os_content_seen = false
           }
@@ -528,14 +571,23 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
           }
           g.resources.remove(res_id)
         } else if cmd_type == GPU_CMD_SET_SCANOUT {
+          let sx = Int(read_u32_le(req, 24))
+          let sy = Int(read_u32_le(req, 28))
+          let sw = Int(read_u32_le(req, 32))
+          let sh = Int(read_u32_le(req, 36))
           let scanout_id = read_u32_le(req, 40)
           let res_id = read_u32_le(req, 44)
           if scanout_id == 0 {
-            if g.scanout_res_id != res_id {
+            let changed = g.scanout_res_id != res_id || g.scanout_x != sx || g.scanout_y != sy || g.scanout_w != sw || g.scanout_h != sh
+            if changed {
               g.scanout_synced_res = 0
               if res_id == 0 { g.os_content_seen = false }
             }
             g.scanout_res_id = res_id
+            g.scanout_x = sx
+            g.scanout_y = sy
+            g.scanout_w = sw
+            g.scanout_h = sh
             if res_id != 0 { flushed = true }
           }
         } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
@@ -596,7 +648,8 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
             Some(r) => {
               var nr = r
               let stride = nr.width * 4
-              let live_scanout = res_id == g.scanout_res_id && res_id != 0 && g.scanout_synced_res == res_id
+              let (sx, sy, sw, sh) = g.effective_scanout_rect(nr)
+              let live_scanout = res_id == g.scanout_res_id && res_id != 0 && g.scanout_synced_res == res_id && sx == 0 && sy == 0 && sw == nr.width
               // Fast path: full-width transfer gathered in ONE C FFI call across scattered 4 KiB pages.
               if rx == 0 && rw == nr.width && ry >= 0 && rh > 0 && ry + rh <= nr.height && stride > 0 {
                 let total_b = rh * stride
@@ -611,19 +664,31 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
                   read_backing_span(nr.backing, 0, 0, offset, total_b, mem)
                 }
                 if chunk.len() == total_b {
-                  if live_scanout {
-                    sink.write_rows(nr.width, nr.height, ry, chunk)
+                  if live_scanout && ry < sh {
+                    let vis_rh = if ry + rh <= sh { rh } else { sh - ry }
+                    if vis_rh > 0 {
+                      let vis_chunk = if vis_rh == rh { chunk } else { chunk[0..(vis_rh * stride)] }
+                      sink.write_rows(sw, sh, ry, vis_chunk)
+                    }
                   }
-                  if ry == 0 && rh == nr.height {
-                    // Full-frame transfer: store contiguous buffer directly (O(1) Wayland page flip).
+                  if ry == 0 && (rh == nr.height || (g.scanout_h > 0 && rh >= g.scanout_h) || (nr.width == g.display_width && rh >= g.display_height)) {
+                    // Full-frame (or full scanout-height) transfer: store contiguous buffer directly (O(1) Wayland page flip).
                     nr.full_frame = chunk
+                    nr.full_frame_h = rh
                   } else {
-                    var rows = if nr.full_frame.len() == stride * nr.height {
-                      rows_from_full_frame(nr.full_frame, nr.width, nr.height)
+                    var rows = if nr.full_frame_h > 0 && nr.full_frame.len() >= stride * nr.full_frame_h {
+                      var mr = nr.rows
+                      let copy_h = if nr.full_frame_h < mr.len() { nr.full_frame_h } else { mr.len() }
+                      for fy in 0..copy_h {
+                        let fo = fy * stride
+                        mr[fy] = nr.full_frame[fo..(fo + stride)]
+                      }
+                      mr
                     } else {
                       nr.rows
                     }
                     nr.full_frame = "".bytes()
+                    nr.full_frame_h = 0
                     for bi in 0..rh {
                       let cy = ry + bi
                       if cy < rows.len() {
@@ -635,12 +700,19 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
                   }
                 }
               } else {
-                var rows = if nr.full_frame.len() == stride * nr.height {
-                  rows_from_full_frame(nr.full_frame, nr.width, nr.height)
+                var rows = if nr.full_frame_h > 0 && nr.full_frame.len() >= stride * nr.full_frame_h {
+                  var mr = nr.rows
+                  let copy_h = if nr.full_frame_h < mr.len() { nr.full_frame_h } else { mr.len() }
+                  for fy in 0..copy_h {
+                    let fo = fy * stride
+                    mr[fy] = nr.full_frame[fo..(fo + stride)]
+                  }
+                  mr
                 } else {
                   nr.rows
                 }
                 nr.full_frame = "".bytes()
+                nr.full_frame_h = 0
                 var b_idx = 0
                 var b_pos: UInt64 = 0
                 let n_back = nr.backing.len()
@@ -668,8 +740,8 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
                     read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
                   }
                   if data.len() == row_bytes && y < rows.len() {
-                    if live_scanout {
-                      sink.write_row(nr.width, nr.height, rx, y, data)
+                    if live_scanout && y < sh {
+                      sink.write_row(sw, sh, rx, y, data)
                     }
                     if rx == 0 && rw == nr.width {
                       rows[y] = data
@@ -816,23 +888,47 @@ pub fn (g: VirtioGpu) take_scanout_snapshot() -> ScanoutSnapshot? {
     None => None
     Some(r) => {
       let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
-      let scan_rows = if r.full_frame.len() == r.width * r.height * 4 {
-        rows_from_full_frame(r.full_frame, r.width, r.height)
+      let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+      let stride = r.width * 4
+      let has_full = r.full_frame_h > 0 && r.full_frame.len() >= r.full_frame_h * stride
+      var scan_rows: List[Bytes] = []
+      if has_full && r.full_frame_h >= sy + sh {
+        for dy in 0..sh {
+          let ro = (sy + dy) * stride + sx * 4
+          scan_rows.push(r.full_frame[ro..(ro + sw * 4)])
+        }
       } else {
-        r.rows
+        for dy in 0..sh {
+          let y = sy + dy
+          if has_full && y < r.full_frame_h {
+            let ro = y * stride + sx * 4
+            scan_rows.push(r.full_frame[ro..(ro + sw * 4)])
+          } else if y < r.rows.len() {
+            let row = r.rows[y]
+            if sx == 0 && sw == r.width {
+              scan_rows.push(row)
+            } else if (sx + sw) * 4 <= row.len() {
+              scan_rows.push(row[(sx * 4)..((sx + sw) * 4)])
+            } else {
+              scan_rows.push(gpu_zero_bytes(sw * 4))
+            }
+          } else {
+            scan_rows.push(gpu_zero_bytes(sw * 4))
+          }
+        }
       }
       if g.cursor_res_id != 0 {
         match g.resources.get(g.cursor_res_id) {
           Some(cur) => {
             let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
-            let c_rows = if cur.full_frame.len() == cur.width * cur.height * 4 {
+            let c_rows = if cur.full_frame_h >= cur.height && cur.full_frame.len() >= cur.width * cur.height * 4 {
               rows_from_full_frame(cur.full_frame, cur.width, cur.height)
             } else {
               cur.rows
             }
             return Some(ScanoutSnapshot{
-              width: r.width,
-              height: r.height,
+              width: sw,
+              height: sh,
               is_bgra: is_bgra,
               rows: scan_rows,
               has_cursor: true,
@@ -848,8 +944,8 @@ pub fn (g: VirtioGpu) take_scanout_snapshot() -> ScanoutSnapshot? {
         }
       }
       Some(ScanoutSnapshot{
-        width: r.width,
-        height: r.height,
+        width: sw,
+        height: sh,
         is_bgra: is_bgra,
         rows: scan_rows,
         has_cursor: false,
@@ -865,14 +961,18 @@ pub fn (g: VirtioGpu) take_scanout_snapshot() -> ScanoutSnapshot? {
 }
 
 // O(1) zero-copy fast path for double-buffered Wayland/DRM page flips when the active
-// scanout resource already holds a contiguous full-screen buffer.
+// scanout resource already holds a contiguous full-screen buffer (cropped to SET_SCANOUT rect).
 pub fn (g: VirtioGpu) take_scanout_fast_frame() -> (Int, Int, Bool, Bytes)? {
   match g.scanout_resource() {
     None => None
     Some(r) => {
-      if r.width > 0 && r.height > 0 && r.full_frame.len() == r.width * r.height * 4 {
+      let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+      let stride = r.width * 4
+      if sx == 0 && sw == r.width && sw > 0 && sh > 0 && r.full_frame_h >= sy + sh && r.full_frame.len() >= (sy + sh) * stride {
         let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
-        Some((r.width, r.height, is_bgra, r.full_frame))
+        let start = sy * stride
+        let end = (sy + sh) * stride
+        Some((sw, sh, is_bgra, r.full_frame[start..end]))
       } else {
         None
       }
@@ -903,8 +1003,8 @@ pub fn (g: VirtioGpu) cursor_image_flat() -> (Int, Int, Bool, Bytes)? {
     Some(cur) => {
       let cur_bgra = cur.format == GPU_FMT_B8G8R8A8 || cur.format == GPU_FMT_B8G8R8X8
       let stride = cur.width * 4
-      if cur.full_frame.len() == stride * cur.height && stride > 0 && cur.height > 0 {
-        return Some((cur.width, cur.height, cur_bgra, cur.full_frame))
+      if cur.full_frame_h >= cur.height && cur.full_frame.len() >= stride * cur.height && stride > 0 && cur.height > 0 {
+        return Some((cur.width, cur.height, cur_bgra, cur.full_frame[0..(stride * cur.height)]))
       }
       var flat = BytesBuilder.with_capacity(stride * cur.height)
       for y in 0..cur.height {
@@ -924,8 +1024,9 @@ pub fn (g: VirtioGpu) scanout_meta() -> (UInt32, Int, Int, Bool, Bool)? {
   match g.scanout_resource() {
     None => None
     Some(r) => {
+      let (_, _, sw, sh) = g.effective_scanout_rect(r)
       let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
-      Some((r.id, r.width, r.height, is_bgra, g.scanout_synced_res == r.id))
+      Some((r.id, sw, sh, is_bgra, g.scanout_synced_res == r.id))
     }
   }
 }
