@@ -13,6 +13,7 @@ pub struct VmConfig {
   pub ram_mb: Int = 4096
   pub gui: Bool = true
   pub enable_gpu: Bool = true
+  pub gpu_3d: Bool = false
   pub ramfb: Bool = true
   pub width: Int = 1280
   pub height: Int = 800
@@ -135,6 +136,7 @@ pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig 
       ram_mb: 4096,
       gui: true,
       enable_gpu: true,
+      gpu_3d: false,
       width: 1280,
       height: 800,
       audio: true,
@@ -152,6 +154,7 @@ pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig 
       ram_mb: 4096,
       gui: true,
       enable_gpu: true,
+      gpu_3d: true,
       ramfb: false,
       width: 1280,
       height: 800,
@@ -168,6 +171,7 @@ pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig 
     ram_mb: 4096,
     gui: true,
     enable_gpu: true,
+    gpu_3d: true,
     ramfb: false,
     width: 1280,
     height: 800,
@@ -236,6 +240,7 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     ram_mb: if cfg.ram_mb >= 128 { cfg.ram_mb } else { 512 },
     trace_mmio: cfg.trace_mmio,
     enable_gpu: cfg.enable_gpu || cfg.gui,
+    enable_gpu_3d: cfg.gpu_3d && cfg.os_preset != "windows11",
     disable_gpu: !cfg.enable_gpu && !cfg.gui,
     // Windows 11 ARM64 WDDM KMDOD (viogpudo.sys) requires a UEFI linear GOP framebuffer (ramfb)
     // at boot to initialize display targets; always keep ramfb enabled for Windows 11.

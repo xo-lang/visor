@@ -511,3 +511,147 @@ pub fn tty_poll_stdin(timeout_ms: Int) -> Int uses ffi {
 pub fn host_cpu_brand() -> Str uses ffi {
   raw.vhv_host_cpu_brand()
 }
+
+// ---- VirtIO-GPU 3D (VirGL + ANGLE on Metal) ----
+
+pub fn virgl_available() -> Bool uses ffi {
+  raw.vhv_virgl_available() != 0
+}
+
+pub fn virgl_init() -> Bool uses ffi {
+  raw.vhv_virgl_init() == 0
+}
+
+pub fn virgl_destroy() uses ffi {
+  raw.vhv_virgl_destroy()
+}
+
+pub fn virgl_reset() uses ffi {
+  raw.vhv_virgl_reset()
+}
+
+pub fn virgl_get_capset_info(capset_id: UInt32) -> (UInt32, UInt32) uses ffi {
+  let packed = raw.vhv_virgl_get_capset_info(capset_id)
+  let max_ver = UInt32((packed >> 32) & 0xffffffff)
+  let max_size = UInt32(packed & 0xffffffff)
+  (max_ver, max_size)
+}
+
+pub fn virgl_get_capset(capset_id: UInt32, version: UInt32, max_size: UInt32) -> Bytes uses ffi {
+  raw.vhv_virgl_get_capset(capset_id, version, max_size)
+}
+
+pub fn virgl_ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi {
+  Int(raw.vhv_virgl_ctx_create(ctx_id, name))
+}
+
+pub fn virgl_ctx_destroy(ctx_id: UInt32) uses ffi {
+  raw.vhv_virgl_ctx_destroy(ctx_id)
+}
+
+pub fn virgl_ctx_attach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi {
+  raw.vhv_virgl_ctx_attach_resource(ctx_id, res_id)
+}
+
+pub fn virgl_ctx_detach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi {
+  raw.vhv_virgl_ctx_detach_resource(ctx_id, res_id)
+}
+
+pub fn virgl_res_create_2d(res_id: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int uses ffi {
+  Int(raw.vhv_virgl_res_create_2d(res_id, format, width, height))
+}
+
+pub fn virgl_res_create_3d(
+  res_id: UInt32,
+  target: UInt32,
+  format: UInt32,
+  bind: UInt32,
+  width: UInt32,
+  height: UInt32,
+  depth: UInt32,
+  array_size: UInt32,
+  last_level: UInt32,
+  nr_samples: UInt32,
+  flags: UInt32,
+) -> Int uses ffi {
+  Int(raw.vhv_virgl_res_create_3d(res_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags))
+}
+
+pub fn virgl_res_unref(res_id: UInt32) uses ffi {
+  raw.vhv_virgl_res_unref(res_id)
+}
+
+pub fn virgl_res_attach_backing(res_id: UInt32, entries_raw: Bytes) -> Int uses ffi {
+  Int(raw.vhv_virgl_res_attach_backing(res_id, entries_raw))
+}
+
+pub fn virgl_res_detach_backing(res_id: UInt32) uses ffi {
+  raw.vhv_virgl_res_detach_backing(res_id)
+}
+
+pub fn virgl_transfer_to_host_2d(res_id: UInt32, offset: UInt64, x: UInt32, y: UInt32, w: UInt32, h: UInt32) -> Int uses ffi {
+  Int(raw.vhv_virgl_transfer_to_host_2d(res_id, offset, x, y, w, h))
+}
+
+pub fn virgl_transfer_to_host_3d(
+  res_id: UInt32,
+  ctx_id: UInt32,
+  level: UInt32,
+  stride: UInt32,
+  layer_stride: UInt32,
+  x: UInt32,
+  y: UInt32,
+  z: UInt32,
+  w: UInt32,
+  h: UInt32,
+  d: UInt32,
+  offset: UInt64,
+) -> Int uses ffi {
+  Int(raw.vhv_virgl_transfer_to_host_3d(res_id, ctx_id, level, stride, layer_stride, x, y, z, w, h, d, offset))
+}
+
+pub fn virgl_transfer_from_host_3d(
+  res_id: UInt32,
+  ctx_id: UInt32,
+  level: UInt32,
+  stride: UInt32,
+  layer_stride: UInt32,
+  x: UInt32,
+  y: UInt32,
+  z: UInt32,
+  w: UInt32,
+  h: UInt32,
+  d: UInt32,
+  offset: UInt64,
+) -> Int uses ffi {
+  Int(raw.vhv_virgl_transfer_from_host_3d(res_id, ctx_id, level, stride, layer_stride, x, y, z, w, h, d, offset))
+}
+
+pub fn virgl_submit_3d(ctx_id: UInt32, cmd_buf: Bytes) -> Int uses ffi {
+  Int(raw.vhv_virgl_submit_3d(ctx_id, cmd_buf))
+}
+
+pub fn virgl_create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi {
+  raw.vhv_virgl_create_fence(fence_id, ctx_id)
+}
+
+pub fn virgl_poll() uses ffi {
+  raw.vhv_virgl_poll()
+}
+
+pub fn virgl_read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
+  raw.vhv_virgl_read_scanout_rgba(res_id, sx, sy, sw, sh)
+}
+
+pub fn virgl_read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
+  let raw_b = raw.vhv_virgl_read_cursor_rgba(res_id)
+  if raw_b.len() < 8 { return (0, 0, "".bytes()) }
+  let w = Int(raw_b[0]) | (Int(raw_b[1]) << 8) | (Int(raw_b[2]) << 16) | (Int(raw_b[3]) << 24)
+  let h = Int(raw_b[4]) | (Int(raw_b[5]) << 8) | (Int(raw_b[6]) << 16) | (Int(raw_b[7]) << 24)
+  if w <= 0 || h <= 0 || raw_b.len() < 8 + w * h * 4 { return (0, 0, "".bytes()) }
+  (w, h, raw_b[8..(8 + w * h * 4)])
+}
+
+pub fn virgl_renderer_name() -> Str uses ffi {
+  raw.vhv_virgl_renderer_name()
+}

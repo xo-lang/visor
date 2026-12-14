@@ -1085,6 +1085,7 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
   var trace_mmio = false
   var send_on_prompt = ""
   var enable_gpu = false
+  var enable_gpu_3d = false
   var disable_gpu = false
   var enable_ramfb = true
   var gui = false
@@ -1158,8 +1159,17 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
       enable_gpu = true
       disable_gpu = false
       i = i + 1
+    } else if a == "--gpu-3d" {
+      enable_gpu = true
+      enable_gpu_3d = true
+      disable_gpu = false
+      i = i + 1
+    } else if a == "--no-gpu-3d" {
+      enable_gpu_3d = false
+      i = i + 1
     } else if a == "--no-gpu" {
       enable_gpu = false
+      enable_gpu_3d = false
       disable_gpu = true
       i = i + 1
     } else if a == "--no-ramfb" {
@@ -1260,6 +1270,7 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
     trace_mmio: trace_mmio,
     send_on_prompt: send_on_prompt,
     enable_gpu: enable_gpu,
+    enable_gpu_3d: enable_gpu_3d,
     disable_gpu: disable_gpu,
     enable_ramfb: enable_ramfb,
     gui: gui,
@@ -1397,6 +1408,7 @@ fn main(os: Os) ! {
       let target = args[1]
       var lib_dir = vmm.default_library_dir(os)
       var ov_gui = -1
+      var ov_gpu3d = -1
       var ov_cdrom = ""
       var ov_timeout = 0
       var ov_ctl = ""
@@ -1421,11 +1433,18 @@ fn main(os: Os) ! {
           ov_send = args[i + 1]; i = i + 2
         } else if a == "--prompt" && i + 1 < args.len() {
           ov_prompt = args[i + 1]; i = i + 2
+        } else if a == "--gpu-3d" {
+          ov_gpu3d = 1; i = i + 1
+        } else if a == "--no-gpu-3d" {
+          ov_gpu3d = 0; i = i + 1
         } else {
           i = i + 1
         }
       }
-      let (bdir, cfg) = vmm.load_vm_bundle(os.fs, lib_dir, target)?
+      let (bdir, cfg_loaded) = vmm.load_vm_bundle(os.fs, lib_dir, target)?
+      var cfg = cfg_loaded
+      if ov_gpu3d == 1 { cfg.gpu_3d = true }
+      if ov_gpu3d == 0 { cfg.gpu_3d = false }
       vmm.run_vm_bundle(os, bdir, cfg, ov_gui, ov_cdrom, ov_timeout, ov_ctl, ov_send, ov_prompt)?
       return Ok(())
     }
@@ -1508,7 +1527,9 @@ fn main(os: Os) ! {
             if args[k] == "--width" && k + 1 < args.len() { cfg.width = parse_int_or(args[k + 1], cfg.width) }
             if args[k] == "--height" && k + 1 < args.len() { cfg.height = parse_int_or(args[k + 1], cfg.height) }
             if args[k] == "--net" && k + 1 < args.len() { cfg.net_mode = args[k + 1] }
-            if args[k] == "--no-gpu" { cfg.gui = false; cfg.enable_gpu = false }
+            if args[k] == "--no-gpu" { cfg.gui = false; cfg.enable_gpu = false; cfg.gpu_3d = false }
+            if args[k] == "--gpu-3d" { cfg.enable_gpu = true; cfg.gpu_3d = true }
+            if args[k] == "--no-gpu-3d" { cfg.gpu_3d = false }
             if args[k] == "--no-audio" { cfg.audio = false }
             if args[k] == "--audio" { cfg.audio = true }
           }

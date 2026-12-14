@@ -145,6 +145,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSPopUpButton *resPopup;
 @property (nonatomic, strong) NSButton *guiCheck;
 @property (nonatomic, strong) NSButton *gpuCheck;
+@property (nonatomic, strong) NSButton *gpu3dCheck;
 @property (nonatomic, strong) NSButton *audioCheck;
 
 // Boot & Storage tab containers & fields
@@ -327,7 +328,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [v addSubview:self.bootModePopup];
   y += rh + 8;
 
-  FlippedView *lower = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 260)];
+  FlippedView *lower = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 296)];
   CGFloat ly = 0;
 
   [lower addSubview:make_label(@"vCPUs:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
@@ -398,13 +399,16 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [lower addSubview:self.resPopup];
   ly += rh + 10;
 
-  self.guiCheck = make_checkbox(@"Open native macOS GUI window (--gui)", NSMakeRect(fx, ly, 360, 22));
+  self.guiCheck = make_checkbox(@"Open native macOS GUI window (--gui)", NSMakeRect(fx, ly, 380, 22));
   [lower addSubview:self.guiCheck];
   ly += 28;
-  self.gpuCheck = make_checkbox(@"Enable VirtIO-GPU 2D display (--gpu)", NSMakeRect(fx, ly, 360, 22));
+  self.gpuCheck = make_checkbox(@"Enable VirtIO-GPU display (--gpu)", NSMakeRect(fx, ly, 380, 22));
   [lower addSubview:self.gpuCheck];
   ly += 28;
-  self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, ly, 360, 22));
+  self.gpu3dCheck = make_checkbox(@"Enable 3D Acceleration (VirGL on Metal, Linux only)", NSMakeRect(fx, ly, 380, 22));
+  [lower addSubview:self.gpu3dCheck];
+  ly += 28;
+  self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, ly, 380, 22));
   [lower addSubview:self.audioCheck];
 
   self.generalLowerSection = lower;
@@ -810,7 +814,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     [self wireDirtyTrackingForView:item.view];
   }
   NSArray<NSButton *> *dirtyChecks = @[
-    self.guiCheck, self.gpuCheck, self.audioCheck,
+    self.guiCheck, self.gpuCheck, self.gpu3dCheck, self.audioCheck,
     self.diskRoCheck, self.shareRoCheck, self.traceMmioCheck,
   ];
   for (NSButton *cb in dirtyChecks) {
@@ -936,6 +940,10 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.uefiSection.hidden = isLinuxDirect;
   self.linuxSection.hidden = !isLinuxDirect;
   self.virtioRow.hidden = !isWindows;
+  self.gpu3dCheck.enabled = !isWindows;
+  if (isWindows) {
+    self.gpu3dCheck.state = NSControlStateValueOff;
+  }
 
   // Keep Disks & Media at the top and reflow whichever boot section is visible right below it.
   CGFloat disksH = isWindows ? 142.0 : 110.0;
@@ -994,6 +1002,9 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [self syncResPopupToWidth:dispW height:dispH];
   self.guiCheck.state = json_bool(cfg, @"gui", YES) ? NSControlStateValueOn : NSControlStateValueOff;
   self.gpuCheck.state = json_bool(cfg, @"enable_gpu", YES) ? NSControlStateValueOn : NSControlStateValueOff;
+  BOOL isWin = [json_str(cfg, @"os_preset", @"linux-uefi") isEqualToString:@"windows11"];
+  self.gpu3dCheck.state = (!isWin && json_bool(cfg, @"gpu_3d", NO)) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.gpu3dCheck.enabled = !isWin;
   self.audioCheck.state = json_bool(cfg, @"audio", YES) ? NSControlStateValueOn : NSControlStateValueOff;
 
   self.fwField.stringValue = json_str(cfg, @"fw_path", @"");
@@ -1057,6 +1068,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     @"ram_mb": @(ramMb),
     @"gui": (self.guiCheck.state == NSControlStateValueOn) ? @YES : @NO,
     @"enable_gpu": (self.gpuCheck.state == NSControlStateValueOn) ? @YES : @NO,
+    @"gpu_3d": (![preset isEqualToString:@"windows11"] && self.gpu3dCheck.state == NSControlStateValueOn) ? @YES : @NO,
     @"ramfb": [preset isEqualToString:@"windows11"] ? @YES : @NO,
     @"width": @(w),
     @"height": @(h),
@@ -1096,6 +1108,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       @"ram_mb": @4096,
       @"gui": @YES,
       @"enable_gpu": @YES,
+      @"gpu_3d": @NO,
       @"width": @1280,
       @"height": @800,
       @"audio": @YES,
@@ -1115,6 +1128,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       @"ram_mb": @4096,
       @"gui": @YES,
       @"enable_gpu": @YES,
+      @"gpu_3d": @YES,
       @"width": @1280,
       @"height": @800,
       @"audio": @YES,
@@ -1132,6 +1146,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       @"ram_mb": @4096,
       @"gui": @YES,
       @"enable_gpu": @YES,
+      @"gpu_3d": @YES,
       @"width": @1280,
       @"height": @800,
       @"audio": @YES,

@@ -520,6 +520,10 @@ static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
   return NULL;
 }
 
+unsigned char *vhv_resolve_gpa_ptr(uint64_t ipa, uint64_t len) {
+  return resolve_gpa(ipa, len);
+}
+
 #define GPA_GATHER_BUF_CAP (36 * 1024 * 1024)
 static _Thread_local unsigned char *tls_gather_buf = NULL;
 

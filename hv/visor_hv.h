@@ -171,4 +171,43 @@ vhv_bytes vhv_surf_transfer_2d(int64_t surf_id, const unsigned char *entries, in
 vhv_bytes vhv_surf_read_rect(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 int64_t vhv_surf_has_nonzero(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 
+// VirtIO-GPU 3D (VirGL + ANGLE on Metal) runtime-loaded backend.
+// All GL/EGL/virglrenderer calls execute on a dedicated renderer pthread.
+int64_t vhv_virgl_available(void);
+int64_t vhv_virgl_init(void);
+void vhv_virgl_destroy(void);
+void vhv_virgl_reset(void);
+// Returns ((max_ver << 32) | max_size), or 0 if unavailable.
+uint64_t vhv_virgl_get_capset_info(uint32_t capset_id);
+vhv_bytes vhv_virgl_get_capset(uint32_t capset_id, uint32_t version, uint32_t max_size);
+int64_t vhv_virgl_ctx_create(uint32_t ctx_id, const unsigned char *data, int64_t n);
+void vhv_virgl_ctx_destroy(uint32_t ctx_id);
+void vhv_virgl_ctx_attach_resource(uint32_t ctx_id, uint32_t res_id);
+void vhv_virgl_ctx_detach_resource(uint32_t ctx_id, uint32_t res_id);
+int64_t vhv_virgl_res_create_2d(uint32_t res_id, uint32_t format, uint32_t width, uint32_t height);
+int64_t vhv_virgl_res_create_3d(uint32_t res_id, uint32_t target, uint32_t format, uint32_t bind,
+                                uint32_t width, uint32_t height, uint32_t depth,
+                                uint32_t array_size, uint32_t last_level,
+                                uint32_t nr_samples, uint32_t flags);
+void vhv_virgl_res_unref(uint32_t res_id);
+int64_t vhv_virgl_res_attach_backing(uint32_t res_id, const unsigned char *entries, int64_t entries_len);
+void vhv_virgl_res_detach_backing(uint32_t res_id);
+int64_t vhv_virgl_transfer_to_host_2d(uint32_t res_id, uint64_t offset,
+                                      uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+int64_t vhv_virgl_transfer_to_host_3d(uint32_t res_id, uint32_t ctx_id,
+                                      uint32_t level, uint32_t stride, uint32_t layer_stride,
+                                      uint32_t x, uint32_t y, uint32_t z,
+                                      uint32_t w, uint32_t h, uint32_t d, uint64_t offset);
+int64_t vhv_virgl_transfer_from_host_3d(uint32_t res_id, uint32_t ctx_id,
+                                        uint32_t level, uint32_t stride, uint32_t layer_stride,
+                                        uint32_t x, uint32_t y, uint32_t z,
+                                        uint32_t w, uint32_t h, uint32_t d, uint64_t offset);
+int64_t vhv_virgl_submit_3d(uint32_t ctx_id, const unsigned char *cmd_buf, int64_t cmd_len);
+void vhv_virgl_create_fence(uint32_t fence_id, uint32_t ctx_id);
+void vhv_virgl_poll(void);
+vhv_bytes vhv_virgl_read_scanout_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+// Returns RGBA8 cursor pixels prefixed by 8-byte little-endian (u32 width, u32 height).
+vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id);
+const char *vhv_virgl_renderer_name(void);
+
 #endif

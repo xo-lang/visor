@@ -141,6 +141,84 @@ fn (m: HvGuestMem) mut_bytes(ipa: UInt64, n: Int) -> MutBytes uses ffi {
   hv.gpa_mut_bytes(ipa, n)
 }
 
+struct HvVirglBackend {
+  active: Bool
+}
+
+fn (v: HvVirglBackend) is_active() -> Bool { v.active }
+fn (v: HvVirglBackend) get_capset_info(capset_id: UInt32) -> (UInt32, UInt32) uses ffi {
+  if !v.active { return (0, 0) }
+  hv.virgl_get_capset_info(capset_id)
+}
+fn (v: HvVirglBackend) get_capset(capset_id: UInt32, version: UInt32, max_size: UInt32) -> Bytes uses ffi {
+  if !v.active { return "".bytes() }
+  hv.virgl_get_capset(capset_id, version, max_size)
+}
+fn (v: HvVirglBackend) ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_ctx_create(ctx_id, name)
+}
+fn (v: HvVirglBackend) ctx_destroy(ctx_id: UInt32) uses ffi {
+  if v.active { hv.virgl_ctx_destroy(ctx_id) }
+}
+fn (v: HvVirglBackend) ctx_attach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi {
+  if v.active { hv.virgl_ctx_attach_resource(ctx_id, res_id) }
+}
+fn (v: HvVirglBackend) ctx_detach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi {
+  if v.active { hv.virgl_ctx_detach_resource(ctx_id, res_id) }
+}
+fn (v: HvVirglBackend) resource_create_2d(res_id: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_res_create_2d(res_id, format, width, height)
+}
+fn (v: HvVirglBackend) resource_create_3d(args: virtio.VirglRes3dArgs) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_res_create_3d(args.res_id, args.target, args.format, args.bind, args.width, args.height, args.depth, args.array_size, args.last_level, args.nr_samples, args.flags)
+}
+fn (v: HvVirglBackend) resource_unref(res_id: UInt32) uses ffi {
+  if v.active { hv.virgl_res_unref(res_id) }
+}
+fn (v: HvVirglBackend) resource_attach_backing(res_id: UInt32, entries_raw: Bytes) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_res_attach_backing(res_id, entries_raw)
+}
+fn (v: HvVirglBackend) resource_detach_backing(res_id: UInt32) uses ffi {
+  if v.active { hv.virgl_res_detach_backing(res_id) }
+}
+fn (v: HvVirglBackend) transfer_to_host_2d(res_id: UInt32, offset: UInt64, x: UInt32, y: UInt32, w: UInt32, h: UInt32) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_transfer_to_host_2d(res_id, offset, x, y, w, h)
+}
+fn (v: HvVirglBackend) transfer_to_host_3d(args: virtio.VirglTransfer3dArgs) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_transfer_to_host_3d(args.res_id, args.ctx_id, args.level, args.stride, args.layer_stride, args.x, args.y, args.z, args.w, args.h, args.d, args.offset)
+}
+fn (v: HvVirglBackend) transfer_from_host_3d(args: virtio.VirglTransfer3dArgs) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_transfer_from_host_3d(args.res_id, args.ctx_id, args.level, args.stride, args.layer_stride, args.x, args.y, args.z, args.w, args.h, args.d, args.offset)
+}
+fn (v: HvVirglBackend) submit_3d(ctx_id: UInt32, cmd_buf: Bytes) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_submit_3d(ctx_id, cmd_buf)
+}
+fn (v: HvVirglBackend) create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi {
+  if v.active { hv.virgl_create_fence(fence_id, ctx_id) }
+}
+fn (v: HvVirglBackend) poll() uses ffi {
+  if v.active { hv.virgl_poll() }
+}
+fn (v: HvVirglBackend) reset() uses ffi {
+  if v.active { hv.virgl_reset() }
+}
+fn (v: HvVirglBackend) read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
+  if !v.active { return "".bytes() }
+  hv.virgl_read_scanout_rgba(res_id, sx, sy, sw, sh)
+}
+fn (v: HvVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
+  if !v.active { return (0, 0, "".bytes()) }
+  hv.virgl_read_cursor_rgba(res_id)
+}
+
 struct HvPageReclaimer {
   ram: hv.MemRegion
 }
@@ -205,6 +283,7 @@ pub struct UefiConfig {
   pub trace_mmio: Bool = false
   pub send_on_prompt: Str = ""
   pub enable_gpu: Bool = false
+  pub enable_gpu_3d: Bool = false
   pub disable_gpu: Bool = false
   pub enable_ramfb: Bool = true
   pub bundle_dir: Str = ""
@@ -376,6 +455,7 @@ struct MachineDeps {
   has_snd: Bool
   audio_sink: HvAudioSink
   scanout_sink: HvScanoutSink
+  virgl: HvVirglBackend
   pcie_mu: Mutex[board.PcieBus]
   slot_bar0: List[Atomic[Int]]
   gpu_mu: Mutex[virtio.VirtioGpu]
@@ -687,7 +767,7 @@ fn poll_ramfb_present(bus_mu: Mutex[MachineBus]) uses (ffi, sync) {
 }
 
 fn capture_active_rgba(bus_mu: Mutex[MachineBus], deps: MachineDeps) -> (Int, Int, Bytes)? uses (sync, ffi) {
-  let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba_mem(deps.gmem), g.has_visible_os_scanout_mem(deps.gmem)) })
+  let (gpu_snap, gpu_visible) = deps.gpu_mu.with(fn(var g) { (g.scanout_rgba_3d(deps.gmem, deps.virgl), g.has_visible_os_scanout_mem(deps.gmem)) })
   let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
   // Prefer VirtIO-GPU once the OS driver draws visible content (or has latched os_display_active) or when ramfb is inactive.
   // Keep ramfb visible during boot if Windows is drawing to BasicDisplay while leaving a secondary VirtIO-GPU scanout black.
@@ -827,9 +907,9 @@ fn dispatch_mmio_write(
           let (dirty_gpu, cur_img_opt, send_cur_pos, cx, cy, cvis, os_disp) = deps.gpu_mu.with(fn(var g) {
             let img_before = g.cursor_img_seq
             let pos_before = g.cursor_pos_seq
-            let d = g.mmio_write_sink(hit.offset, wval, deps.gmem, deps.scanout_sink)
+            let d = g.mmio_write_sink_3d(hit.offset, wval, deps.gmem, deps.scanout_sink, deps.virgl)
             set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
-            let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat_mem(deps.gmem) } else { None }
+            let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
             let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
             (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout_mem(deps.gmem))
           })
@@ -1700,10 +1780,23 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let has_gpu = !ucfg.disable_gpu && (ucfg.enable_gpu || ucfg.gui || ucfg.screenshot_path != "" || ucfg.control_addr != "")
   let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
   let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
-  let gpu = virtio.virtio_gpu_new(2, gw, gh)
+  var virgl_active = false
+  if has_gpu && ucfg.enable_gpu_3d && ucfg.guest_os != "windows" {
+    if hv.virgl_available() && hv.virgl_init() {
+      virgl_active = true
+    } else {
+      os.stdio.eprintln("visor: 3D VirGL libraries unavailable; falling back to virtio-gpu 2D")
+    }
+  }
+  let virgl_backend = HvVirglBackend{active: virgl_active}
+  let gpu = virtio.virtio_gpu_new_3d(2, gw, gh, virgl_active)
   if has_gpu {
     pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
-    os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh})")
+    if virgl_active {
+      os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
+    } else {
+      os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh})")
+    }
   }
 
   pcie.add_virtio_pci(4, virtio.VIRTIO_ID_BALLOON, 0x00ff00)
@@ -1911,6 +2004,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let gpu_mu = Mutex.new(gpu)
   defer {
     gpu_mu.with(fn(var g) { g.destroy_surfaces(gmem) })
+    if virgl_backend.active {
+      hv.virgl_destroy()
+    }
   }
   let blk_mu = Mutex.new(blk)
   let net_mu = Mutex.new(net_dev)
@@ -2019,6 +2115,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     has_snd: has_snd,
     audio_sink: audio_sink,
     scanout_sink: HvScanoutSink{enabled: ucfg.gui},
+    virgl: virgl_backend,
     pcie_mu: pcie_mu,
     slot_bar0: slot_bar0,
     gpu_mu: gpu_mu,
@@ -2392,12 +2489,12 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                   // Fast path: dirty rows already written straight into staged framebuffer!
                   (UInt32(0), Some((w, h, is_bgra)), None, None, None)
                 } else {
-                  // New scanout resource (e.g. Wayland/DRM double-buffer page flip):
+                  // New scanout resource (e.g. Wayland/DRM double-buffer page flip or 3D VirGL frame):
                   // prefer O(1) pre-gathered full_frame and avoid re-uploading unchanged cursor.
-                  let cur_opt = if !cursor_seeded { g.cursor_image_flat_mem(deps.gmem) } else { None }
-                  match g.take_scanout_fast_frame_mem(deps.gmem) {
+                  let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
+                  match g.take_scanout_fast_frame_3d(deps.gmem, deps.virgl) {
                     Some(ff) => (rid, Some((w, h, is_bgra)), Some(ff), None, cur_opt)
-                    None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot_mem(deps.gmem), cur_opt)
+                    None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot_3d(deps.gmem, deps.virgl), cur_opt)
                   }
                 }
               }

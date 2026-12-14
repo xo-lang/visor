@@ -8,7 +8,7 @@ export MACOSX_DEPLOYMENT_TARGET=15.0
 clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fPIC -shared -framework Hypervisor \
   -install_name "$root/hv/libvisorhv.dylib" \
   -o "$root/hv/libvisorhv.dylib.tmp" \
-  "$root/hv/visor_hv.c"
+  "$root/hv/visor_hv.c" "$root/hv/visor_virgl.c"
 mv -f "$root/hv/libvisorhv.dylib.tmp" "$root/hv/libvisorhv.dylib"
 
 clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \

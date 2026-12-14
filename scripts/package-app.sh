@@ -30,6 +30,11 @@ cp -p "$root/bin/visor" "$app/Contents/MacOS/visor"
 cp -p "$root/bin/visor-ui" "$app/Contents/MacOS/visor-ui"
 cp -p "$root/hv/libvisorhv.dylib" "$app/Contents/Frameworks/libvisorhv.dylib"
 cp -p "$root/ui/libvisorui.dylib" "$app/Contents/Frameworks/libvisorui.dylib"
+for vlib in libEGL.dylib libGLESv2.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+  if [ -f "$root/work/virgl/lib/$vlib" ]; then
+    cp -p "$root/work/virgl/lib/$vlib" "$app/Contents/Frameworks/$vlib"
+  fi
+done
 if [ -f "$root/bin/visor-agent.exe" ]; then
   cp -p "$root/bin/visor-agent.exe" "$app/Contents/Resources/visor-agent.exe"
 fi
@@ -66,10 +71,10 @@ if [ -n "$ui_old" ]; then
   install_name_tool -change "$ui_old" "@executable_path/../Frameworks/libvisorui.dylib" "$app/Contents/MacOS/visor"
 fi
 
-# Verify zero absolute references to the build workspace remain in linked dependencies.
+# Verify zero absolute references to the build workspace or Homebrew remain in linked dependencies.
 if otool -L "$app/Contents/MacOS/visor" "$app/Contents/MacOS/visor-ui" \
-     "$app/Contents/Frameworks/libvisorhv.dylib" "$app/Contents/Frameworks/libvisorui.dylib" | grep '^[[:space:]]' | grep -q "$root"; then
-  echo "package-app.sh: ERROR: build-tree path still referenced in packaged binary" >&2
+     "$app"/Contents/Frameworks/*.dylib | grep '^[[:space:]]' | grep -E "$root|/opt/homebrew|/usr/local" >/dev/null; then
+  echo "package-app.sh: ERROR: build-tree or Homebrew path still referenced in packaged binary" >&2
   exit 1
 fi
 
@@ -143,8 +148,10 @@ EOF
 
 # Ad-hoc re-sign after install_name_tool edits so the bundle runs immediately on Apple Silicon.
 # (scripts/sign-macos.sh replaces this with a Developer ID + Hardened Runtime signature.)
-codesign --force --sign - "$app/Contents/Frameworks/libvisorhv.dylib"
-codesign --force --sign - "$app/Contents/Frameworks/libvisorui.dylib"
+for dylib in "$app"/Contents/Frameworks/*.dylib; do
+  [ -f "$dylib" ] || continue
+  codesign --force --sign - "$dylib"
+done
 codesign --force --sign - "$app/Contents/MacOS/visor-ui"
 codesign --force --sign - --entitlements "$root/entitlements.plist" "$app/Contents/MacOS/visor"
 codesign --force --sign - --entitlements "$root/entitlements.plist" "$app"

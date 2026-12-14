@@ -1550,3 +1550,236 @@ test "virtio-rng fills guest entropy buffers and raises IRQ" {
   let got = mem.read_bytes(0x4000, 32)
   expect(got[0] == 0xa0 && got[31] == 0xbf)
 }
+
+struct MockVirglBackend {
+  events: Mutex[List[Str]]
+  fences: Mutex[List[UInt32]]
+  polls: Mutex[Int]
+  resets: Mutex[Int]
+}
+
+fn mock_virgl_new() -> MockVirglBackend {
+  MockVirglBackend{
+    events: Mutex.new([]),
+    fences: Mutex.new([]),
+    polls: Mutex.new(0),
+    resets: Mutex.new(0),
+  }
+}
+
+fn (m: MockVirglBackend) is_active() -> Bool { true }
+fn (m: MockVirglBackend) get_capset_info(capset_id: UInt32) -> (UInt32, UInt32) uses ffi {
+  if capset_id == 1 { (1, 308) } else if capset_id == 2 { (2, 1408) } else { (0, 0) }
+}
+fn (m: MockVirglBackend) get_capset(capset_id: UInt32, version: UInt32, max_size: UInt32) -> Bytes uses ffi {
+  let _ = version
+  var b = BytesBuilder.with_capacity(Int(max_size))
+  b.write_le(Int(capset_id), 4)
+  for _ in 4..Int(max_size) { b.write_byte(0x5a) }
+  b.freeze()
+}
+fn (m: MockVirglBackend) ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("ctx_create:${ctx_id}:${name.to_str_lossy()}") })
+  0
+}
+fn (m: MockVirglBackend) ctx_destroy(ctx_id: UInt32) uses ffi {
+  m.events.with(fn(var ev) { ev.push("ctx_destroy:${ctx_id}") })
+}
+fn (m: MockVirglBackend) ctx_attach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi {
+  m.events.with(fn(var ev) { ev.push("ctx_attach:${ctx_id}:${res_id}") })
+}
+fn (m: MockVirglBackend) ctx_detach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi {
+  m.events.with(fn(var ev) { ev.push("ctx_detach:${ctx_id}:${res_id}") })
+}
+fn (m: MockVirglBackend) resource_create_2d(res_id: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int uses ffi {
+  let _ = format
+  m.events.with(fn(var ev) { ev.push("res2d:${res_id}:${width}x${height}") })
+  0
+}
+fn (m: MockVirglBackend) resource_create_3d(args: VirglRes3dArgs) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("res3d:${args.res_id}:${args.width}x${args.height}") })
+  0
+}
+fn (m: MockVirglBackend) resource_unref(res_id: UInt32) uses ffi {
+  m.events.with(fn(var ev) { ev.push("unref:${res_id}") })
+}
+fn (m: MockVirglBackend) resource_attach_backing(res_id: UInt32, entries_raw: Bytes) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("attach_backing:${res_id}:${entries_raw.len()}") })
+  0
+}
+fn (m: MockVirglBackend) resource_detach_backing(res_id: UInt32) uses ffi {
+  m.events.with(fn(var ev) { ev.push("detach_backing:${res_id}") })
+}
+fn (m: MockVirglBackend) transfer_to_host_2d(res_id: UInt32, offset: UInt64, x: UInt32, y: UInt32, w: UInt32, h: UInt32) -> Int uses ffi {
+  let _ = offset; let _ = x; let _ = y
+  m.events.with(fn(var ev) { ev.push("xfer2d:${res_id}:${w}x${h}") })
+  0
+}
+fn (m: MockVirglBackend) transfer_to_host_3d(args: VirglTransfer3dArgs) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("xfer_to_3d:${args.ctx_id}:${args.res_id}") })
+  0
+}
+fn (m: MockVirglBackend) transfer_from_host_3d(args: VirglTransfer3dArgs) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("xfer_from_3d:${args.ctx_id}:${args.res_id}") })
+  0
+}
+fn (m: MockVirglBackend) submit_3d(ctx_id: UInt32, cmd_buf: Bytes) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("submit3d:${ctx_id}:${cmd_buf.len()}") })
+  0
+}
+fn (m: MockVirglBackend) create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi {
+  let _ = ctx_id
+  m.fences.with(fn(var fs) { fs.push(fence_id) })
+}
+fn (m: MockVirglBackend) poll() uses ffi {
+  m.polls.with(fn(var p) { p = p + 1 })
+}
+fn (m: MockVirglBackend) reset() uses ffi {
+  m.resets.with(fn(var r) { r = r + 1 })
+}
+fn (m: MockVirglBackend) read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
+  let _ = res_id; let _ = sx; let _ = sy
+  var b = BytesBuilder.with_capacity(sw * sh * 4)
+  for _ in 0..(sw * sh) {
+    b.write_byte(0x11)
+    b.write_byte(0x22)
+    b.write_byte(0x33)
+    b.write_byte(0xff)
+  }
+  b.freeze()
+}
+fn (m: MockVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
+  let _ = res_id
+  var b = BytesBuilder.with_capacity(16)
+  for _ in 0..4 { b.write_byte(0xff); b.write_byte(0); b.write_byte(0); b.write_byte(0xff) }
+  (2, 2, b.freeze())
+}
+
+fn gpu_send_ctrl(var gpu: VirtioGpu, mem: FakeMem, virgl: VirglBackend, avail_seq: UInt16, req: Bytes, resp_len: Int) -> (UInt32, Bytes) uses ffi {
+  let req_addr: UInt64 = 0x5000
+  let resp_addr: UInt64 = 0x7000
+  let _ = mem.write_bytes(req_addr, req)
+  let _ = mem.write_u32(0x1000, UInt32(req_addr))
+  let _ = mem.write_u32(0x1004, 0)
+  let _ = mem.write_u32(0x1008, UInt32(req.len()))
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, UInt32(resp_addr))
+  let _ = mem.write_u32(0x1014, 0)
+  let _ = mem.write_u32(0x1018, UInt32(resp_len))
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE)
+  let slot = UInt64(avail_seq % 256)
+  let _ = mem.write_u16(0x2004 + slot * 2, 0)
+  let _ = mem.write_u16(0x2002, avail_seq + 1)
+  let _ = gpu.mmio_write_3d(0x1000, 0, mem, virgl)
+  let used_len = mem.read_u32(0x3004 + slot * 8 + 4)
+  (used_len, mem.read_bytes(resp_addr, Int(used_len)))
+}
+
+test "virtio-gpu 3D (VirGL) capsets, contexts, resources, submit_3d, fences, scanout and reset" {
+  let mem = fake_mem_new(0x10000)
+  let mock = mock_virgl_new()
+  var gpu = virtio_gpu_new_3d(2, 1280, 800, true)
+
+  // Advertises VIRTIO_GPU_F_VIRGL (bit 0) | VIRTIO_GPU_F_EDID (bit 1) and num_capsets == 2.
+  expect((gpu.transport.device_features & UInt64(3)) == UInt64(3))
+  expect(gpu.mmio_read(0x300c, 4) == 2)
+
+  // Before guest negotiates VIRTIO_GPU_F_VIRGL (e.g. EDK2 UEFI), is_virgl_active() is false.
+  expect(!gpu.is_virgl_active())
+
+  // Guest negotiates VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_EDID and enables ctrlq.
+  let _ = gpu.mmio_write_3d(0x08, 0, mem, mock) // driver_feature_select = 0
+  let _ = gpu.mmio_write_3d(0x0c, 3, mem, mock) // VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_EDID
+  expect(gpu.is_virgl_active())
+
+  let _ = gpu.mmio_write_3d(0x16, 0, mem, mock)
+  let _ = gpu.mmio_write_3d(0x18, 256, mem, mock)
+  let _ = gpu.mmio_write_3d(0x20, 0x1000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x28, 0x2000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x30, 0x3000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x1c, 1, mem, mock)
+
+  var seq: UInt16 = 0
+
+  // 1. GET_CAPSET_INFO for index 1 (VIRGL2)
+  var r1 = BytesBuilder.new()
+  r1.write_le(0x0108, 4); r1.write_le(0, 4); r1.write_le(0, 8); r1.write_le(0, 8)
+  r1.write_le(1, 4); r1.write_le(0, 4)
+  let (len1, resp1) = gpu_send_ctrl(gpu, mem, mock, seq, r1.freeze(), 40); seq = seq + 1
+  expect(len1 == 40)
+  expect(read_u32_le(resp1, 0) == 0x1102)
+  expect(read_u32_le(resp1, 24) == 2)    // capset_id = VIRGL2
+  expect(read_u32_le(resp1, 28) == 2)    // max_version
+  expect(read_u32_le(resp1, 32) == 1408) // max_size
+
+  // 2. GET_CAPSET for capset_id=2
+  var r2 = BytesBuilder.new()
+  r2.write_le(0x0109, 4); r2.write_le(0, 4); r2.write_le(0, 8); r2.write_le(0, 8)
+  r2.write_le(2, 4); r2.write_le(2, 4)
+  let (len2, resp2) = gpu_send_ctrl(gpu, mem, mock, seq, r2.freeze(), 24 + 1408); seq = seq + 1
+  expect(len2 == 24 + 1408)
+  expect(read_u32_le(resp2, 0) == 0x1103)
+  expect(read_u32_le(resp2, 24) == 2)
+
+  // 3. CTX_CREATE (ctx_id=7, name="mesa")
+  var r3 = BytesBuilder.new()
+  r3.write_le(0x0200, 4); r3.write_le(0, 4); r3.write_le(0, 8); r3.write_le(7, 4); r3.write_le(0, 4)
+  r3.write_le(4, 4); r3.write_le(0, 4)
+  r3.write("mesa".bytes())
+  for _ in 0..60 { r3.write_byte(0) }
+  let (_, resp3) = gpu_send_ctrl(gpu, mem, mock, seq, r3.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp3, 0) == 0x1100)
+
+  // 4. RESOURCE_CREATE_3D (res_id=10, 4x4)
+  var r4 = BytesBuilder.new()
+  r4.write_le(0x0204, 4); r4.write_le(0, 4); r4.write_le(0, 8); r4.write_le(0, 8)
+  r4.write_le(10, 4); r4.write_le(2, 4); r4.write_le(67, 4); r4.write_le(0x40008, 4)
+  r4.write_le(4, 4); r4.write_le(4, 4); r4.write_le(1, 4); r4.write_le(1, 4)
+  r4.write_le(0, 4); r4.write_le(0, 4); r4.write_le(0, 4); r4.write_le(0, 4)
+  let (_, resp4) = gpu_send_ctrl(gpu, mem, mock, seq, r4.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp4, 0) == 0x1100)
+
+  // 5. CTX_ATTACH_RESOURCE + SUBMIT_3D with fence flag (cmd_flags=1, fence_id=42)
+  var r5 = BytesBuilder.new()
+  r5.write_le(0x0202, 4); r5.write_le(0, 4); r5.write_le(0, 8); r5.write_le(7, 4); r5.write_le(0, 4)
+  r5.write_le(10, 4); r5.write_le(0, 4)
+  let (_, _) = gpu_send_ctrl(gpu, mem, mock, seq, r5.freeze(), 24); seq = seq + 1
+
+  var r6 = BytesBuilder.new()
+  r6.write_le(0x0207, 4); r6.write_le(1, 4); r6.write_le(42, 4); r6.write_le(0, 4); r6.write_le(7, 4); r6.write_le(0, 4)
+  r6.write_le(16, 4) // 16-byte VirGL command buffer
+  for _ in 0..16 { r6.write_byte(0x01) }
+  let (_, resp6) = gpu_send_ctrl(gpu, mem, mock, seq, r6.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp6, 0) == 0x1100)
+  expect(read_u32_le(resp6, 4) == 1)  // VIRTIO_GPU_FLAG_FENCE echoed
+  expect(read_u32_le(resp6, 8) == 42) // fence_id echoed
+
+  // 6. SET_SCANOUT to 3D resource 10 + read back scanout frame
+  var r7 = BytesBuilder.new()
+  r7.write_le(0x0103, 4); r7.write_le(0, 4); r7.write_le(0, 8); r7.write_le(0, 8)
+  r7.write_le(0, 4); r7.write_le(0, 4); r7.write_le(4, 4); r7.write_le(4, 4)
+  r7.write_le(0, 4); r7.write_le(10, 4)
+  let (_, _) = gpu_send_ctrl(gpu, mem, mock, seq, r7.freeze(), 24); seq = seq + 1
+
+  match gpu.take_scanout_fast_frame_3d(mem, mock) {
+    Some((w, h, is_bgra, pix)) => {
+      expect(w == 4 && h == 4 && !is_bgra && pix.len() == 64)
+      expect(pix[0] == 0x11 && pix[1] == 0x22 && pix[2] == 0x33 && pix[3] == 0xff)
+    }
+    None => expect(false)
+  }
+
+  // 7. Device reset invokes virgl.reset()
+  let _ = gpu.mmio_write_3d(0x14, 0, mem, mock)
+
+  let evs = mock.events.with(fn(xs) { xs })
+  expect(evs.len() == 4)
+  expect(evs[0] == "ctx_create:7:mesa")
+  expect(evs[1] == "res3d:10:4x4")
+  expect(evs[2] == "ctx_attach:7:10")
+  expect(evs[3] == "submit3d:7:16")
+  expect(mock.fences.with(fn(fs) { fs.len() == 1 && fs[0] == 42 }))
+  expect(mock.polls.with(fn(p) { p == 1 }))
+  expect(mock.resets.with(fn(r) { r == 1 }))
+}

@@ -1,0 +1,1234 @@
+// Thin C shim for VirtIO-GPU 3D (VirGL + ANGLE on Metal) compiled into libvisorhv.dylib.
+// Dynamically loads libGLESv2, libEGL, libepoxy, and libvirglrenderer at runtime via dlopen
+// so Visor builds cleanly without external headers and falls back gracefully to 2D if absent.
+// All EGL/GLES/virglrenderer calls execute on one dedicated pthread for strict EGL thread affinity.
+
+#include "visor_hv.h"
+
+#include <dlfcn.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+extern unsigned char *vhv_resolve_gpa_ptr(uint64_t ipa, uint64_t len);
+
+// ---- Minimal EGL / GLES3 / virglrenderer ABI definitions (no external headers needed) ----
+
+typedef void *EGLDisplay;
+typedef void *EGLConfig;
+typedef void *EGLContext;
+typedef void *EGLSurface;
+typedef unsigned int EGLBoolean;
+typedef unsigned int EGLenum;
+typedef int32_t EGLint;
+typedef intptr_t EGLAttrib;
+
+typedef unsigned int GLenum;
+typedef unsigned int GLuint;
+typedef int GLint;
+typedef int GLsizei;
+typedef unsigned char GLubyte;
+
+#define EGL_NO_DISPLAY ((EGLDisplay)0)
+#define EGL_NO_CONTEXT ((EGLContext)0)
+#define EGL_NO_SURFACE ((EGLSurface)0)
+#define EGL_NONE 0x3038
+#define EGL_VENDOR 0x3053
+#define EGL_SURFACE_TYPE 0x3033
+#define EGL_PBUFFER_BIT 0x0001
+#define EGL_RENDERABLE_TYPE 0x3040
+#define EGL_OPENGL_ES3_BIT 0x00000040
+#define EGL_RED_SIZE 0x3024
+#define EGL_GREEN_SIZE 0x3023
+#define EGL_BLUE_SIZE 0x3022
+#define EGL_ALPHA_SIZE 0x3021
+#define EGL_WIDTH 0x3057
+#define EGL_HEIGHT 0x3056
+#define EGL_OPENGL_ES_API 0x30A0
+#define EGL_CONTEXT_MAJOR_VERSION 0x3098
+#define EGL_CONTEXT_MINOR_VERSION 0x30FB
+
+#define EGL_PLATFORM_ANGLE_ANGLE 0x3202
+#define EGL_PLATFORM_ANGLE_TYPE_ANGLE 0x3203
+#define EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE 0x3489
+
+#define GL_RENDERER 0x1F01
+#define GL_VERSION 0x1F02
+#define GL_TEXTURE_2D 0x0DE1
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_RGBA 0x1908
+#define GL_UNSIGNED_BYTE 0x1401
+#define GL_PACK_ALIGNMENT 0x0D05
+
+#define VIRGL_RENDERER_USE_GLES (1 << 4)
+#define VIRGL_RESOURCE_Y_0_TOP (1 << 0)
+#define VIRGL_RES_BIND_RENDER_TARGET (1 << 1)
+#define VIRGL_RES_BIND_SAMPLER_VIEW (1 << 3)
+#define VIRGL_RES_BIND_SCANOUT (1 << 18)
+
+typedef void *virgl_renderer_gl_context;
+
+struct virgl_box {
+  uint32_t x, y, z, w, h, d;
+};
+
+struct virgl_renderer_gl_ctx_param {
+  int version;
+  bool shared;
+  int major_ver;
+  int minor_ver;
+  int compat_ctx;
+};
+
+struct virgl_renderer_callbacks {
+  int version;
+  void (*write_fence)(void *cookie, uint32_t fence);
+  virgl_renderer_gl_context (*create_gl_context)(void *cookie, int scanout_idx,
+                                                 struct virgl_renderer_gl_ctx_param *param);
+  void (*destroy_gl_context)(void *cookie, virgl_renderer_gl_context ctx);
+  int (*make_current)(void *cookie, int scanout_idx, virgl_renderer_gl_context ctx);
+};
+
+struct virgl_renderer_resource_create_args {
+  uint32_t handle;
+  uint32_t target;
+  uint32_t format;
+  uint32_t bind;
+  uint32_t width;
+  uint32_t height;
+  uint32_t depth;
+  uint32_t array_size;
+  uint32_t last_level;
+  uint32_t nr_samples;
+  uint32_t flags;
+};
+
+struct virgl_renderer_resource_info {
+  uint32_t handle;
+  uint32_t virgl_format;
+  uint32_t width;
+  uint32_t height;
+  uint32_t depth;
+  uint32_t flags;
+  uint32_t tex_id;
+  uint32_t stride;
+  int drm_fourcc;
+  int fd;
+};
+
+// ---- Dynamic symbol table ----
+
+typedef EGLDisplay (*pfn_eglGetPlatformDisplay)(EGLenum, void *, const EGLAttrib *);
+typedef EGLBoolean (*pfn_eglInitialize)(EGLDisplay, EGLint *, EGLint *);
+typedef EGLBoolean (*pfn_eglTerminate)(EGLDisplay);
+typedef EGLBoolean (*pfn_eglBindAPI)(EGLenum);
+typedef EGLBoolean (*pfn_eglChooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
+typedef EGLContext (*pfn_eglCreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
+typedef EGLBoolean (*pfn_eglDestroyContext)(EGLDisplay, EGLContext);
+typedef EGLBoolean (*pfn_eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+typedef EGLContext (*pfn_eglGetCurrentContext)(void);
+typedef EGLSurface (*pfn_eglCreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint *);
+typedef EGLBoolean (*pfn_eglDestroySurface)(EGLDisplay, EGLSurface);
+
+typedef const GLubyte *(*pfn_glGetString)(GLenum);
+typedef void (*pfn_glGenFramebuffers)(GLsizei, GLuint *);
+typedef void (*pfn_glBindFramebuffer)(GLenum, GLuint);
+typedef void (*pfn_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef void (*pfn_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+typedef void (*pfn_glDeleteFramebuffers)(GLsizei, const GLuint *);
+typedef void (*pfn_glPixelStorei)(GLenum, GLint);
+typedef void (*pfn_glFinish)(void);
+
+typedef int (*pfn_vr_init)(void *, int, struct virgl_renderer_callbacks *);
+typedef void (*pfn_vr_cleanup)(void *);
+typedef void (*pfn_vr_reset)(void);
+typedef void (*pfn_vr_poll)(void);
+typedef void (*pfn_vr_get_cap_set)(uint32_t, uint32_t *, uint32_t *);
+typedef void (*pfn_vr_fill_caps)(uint32_t, uint32_t, void *);
+typedef int (*pfn_vr_ctx_create)(uint32_t, uint32_t, const char *);
+typedef void (*pfn_vr_ctx_destroy)(uint32_t);
+typedef void (*pfn_vr_ctx_attach)(int, int);
+typedef void (*pfn_vr_ctx_detach)(int, int);
+typedef int (*pfn_vr_res_create)(struct virgl_renderer_resource_create_args *, struct iovec *, uint32_t);
+typedef void (*pfn_vr_res_unref)(uint32_t);
+typedef int (*pfn_vr_res_attach_iov)(int, struct iovec *, int);
+typedef void (*pfn_vr_res_detach_iov)(int, struct iovec **, int *);
+typedef int (*pfn_vr_xfer_write)(uint32_t, uint32_t, int, uint32_t, uint32_t, struct virgl_box *, uint64_t, struct iovec *, unsigned int);
+typedef int (*pfn_vr_xfer_read)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, struct virgl_box *, uint64_t, struct iovec *, int);
+typedef int (*pfn_vr_submit_cmd)(void *, int, int);
+typedef int (*pfn_vr_create_fence)(int, uint32_t);
+typedef int (*pfn_vr_res_get_info)(int, struct virgl_renderer_resource_info *);
+typedef void *(*pfn_vr_get_cursor_data)(uint32_t, uint32_t *, uint32_t *);
+
+typedef struct iov_entry {
+  uint32_t res_id;
+  struct iovec *iov;
+  int count;
+} iov_entry;
+
+#define MAX_IOV_ENTRIES 4096
+
+static struct {
+  bool libs_probed;
+  bool libs_loaded;
+  void *h_gles;
+  void *h_egl;
+  void *h_epoxy;
+  void *h_virgl;
+
+  pfn_eglGetPlatformDisplay eglGetPlatformDisplay;
+  pfn_eglInitialize eglInitialize;
+  pfn_eglTerminate eglTerminate;
+  pfn_eglBindAPI eglBindAPI;
+  pfn_eglChooseConfig eglChooseConfig;
+  pfn_eglCreateContext eglCreateContext;
+  pfn_eglDestroyContext eglDestroyContext;
+  pfn_eglMakeCurrent eglMakeCurrent;
+  pfn_eglGetCurrentContext eglGetCurrentContext;
+  pfn_eglCreatePbufferSurface eglCreatePbufferSurface;
+  pfn_eglDestroySurface eglDestroySurface;
+
+  pfn_glGetString glGetString;
+  pfn_glGenFramebuffers glGenFramebuffers;
+  pfn_glBindFramebuffer glBindFramebuffer;
+  pfn_glFramebufferTexture2D glFramebufferTexture2D;
+  pfn_glReadPixels glReadPixels;
+  pfn_glDeleteFramebuffers glDeleteFramebuffers;
+  pfn_glPixelStorei glPixelStorei;
+  pfn_glFinish glFinish;
+
+  pfn_vr_init vr_init;
+  pfn_vr_cleanup vr_cleanup;
+  pfn_vr_reset vr_reset;
+  pfn_vr_poll vr_poll;
+  pfn_vr_get_cap_set vr_get_cap_set;
+  pfn_vr_fill_caps vr_fill_caps;
+  pfn_vr_ctx_create vr_ctx_create;
+  pfn_vr_ctx_destroy vr_ctx_destroy;
+  pfn_vr_ctx_attach vr_ctx_attach;
+  pfn_vr_ctx_detach vr_ctx_detach;
+  pfn_vr_res_create vr_res_create;
+  pfn_vr_res_unref vr_res_unref;
+  pfn_vr_res_attach_iov vr_res_attach_iov;
+  pfn_vr_res_detach_iov vr_res_detach_iov;
+  pfn_vr_xfer_write vr_xfer_write;
+  pfn_vr_xfer_read vr_xfer_read;
+  pfn_vr_submit_cmd vr_submit_cmd;
+  pfn_vr_create_fence vr_create_fence;
+  pfn_vr_res_get_info vr_res_get_info;
+  pfn_vr_get_cursor_data vr_get_cursor_data;
+
+  EGLDisplay dpy;
+  EGLConfig cfg;
+  EGLContext root_ctx;
+  EGLSurface pbuf;
+  GLuint scanout_fbo;
+  char renderer_name[256];
+
+  iov_entry iovs[MAX_IOV_ENTRIES];
+  unsigned char *cmd_scratch;
+  size_t cmd_scratch_cap;
+  unsigned char *worker_buf;
+  size_t worker_buf_cap;
+} g_v;
+
+// ---- Library discovery & dynamic loading ----
+
+static bool try_load_from_dir(const char *dir) {
+  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_virgl[PATH_MAX];
+  if (dir && dir[0] != '\0') {
+    snprintf(p_gles, sizeof(p_gles), "%s/libGLESv2.dylib", dir);
+    snprintf(p_egl, sizeof(p_egl), "%s/libEGL.dylib", dir);
+    snprintf(p_epoxy, sizeof(p_epoxy), "%s/libepoxy.0.dylib", dir);
+    snprintf(p_virgl, sizeof(p_virgl), "%s/libvirglrenderer.1.dylib", dir);
+    if (access(p_virgl, R_OK) != 0 || access(p_egl, R_OK) != 0) return false;
+  } else {
+    snprintf(p_gles, sizeof(p_gles), "@rpath/libGLESv2.dylib");
+    snprintf(p_egl, sizeof(p_egl), "@rpath/libEGL.dylib");
+    snprintf(p_epoxy, sizeof(p_epoxy), "@rpath/libepoxy.0.dylib");
+    snprintf(p_virgl, sizeof(p_virgl), "@rpath/libvirglrenderer.1.dylib");
+  }
+
+  void *hg = dlopen(p_gles, RTLD_LAZY | RTLD_GLOBAL);
+  if (!hg) return false;
+  void *he = dlopen(p_egl, RTLD_LAZY | RTLD_GLOBAL);
+  if (!he) return false;
+  void *hep = dlopen(p_epoxy, RTLD_LAZY | RTLD_GLOBAL);
+  if (!hep) return false;
+  void *hv = dlopen(p_virgl, RTLD_LAZY | RTLD_LOCAL);
+  if (!hv) return false;
+
+  g_v.h_gles = hg;
+  g_v.h_egl = he;
+  g_v.h_epoxy = hep;
+  g_v.h_virgl = hv;
+  return true;
+}
+
+static void parent_dir(const char *path, char *out, size_t cap) {
+  snprintf(out, cap, "%s", path);
+  char *slash = strrchr(out, '/');
+  if (slash) *slash = '\0';
+}
+
+static bool load_virgl_libs(void) {
+  if (g_v.libs_probed) return g_v.libs_loaded;
+  g_v.libs_probed = true;
+
+  bool ok = false;
+  const char *env_dir = getenv("VISOR_VIRGL_DIR");
+  if (env_dir && env_dir[0] != '\0') {
+    ok = try_load_from_dir(env_dir);
+  }
+
+  if (!ok) {
+    char exe_raw[PATH_MAX], exe_real[PATH_MAX], exe_dir[PATH_MAX], cand[PATH_MAX];
+    uint32_t sz = (uint32_t)sizeof(exe_raw);
+    if (_NSGetExecutablePath(exe_raw, &sz) == 0) {
+      const char *base = realpath(exe_raw, exe_real) ? exe_real : exe_raw;
+      parent_dir(base, exe_dir, sizeof(exe_dir));
+      snprintf(cand, sizeof(cand), "%s/../Frameworks", exe_dir);
+      ok = try_load_from_dir(cand);
+      if (!ok) {
+        snprintf(cand, sizeof(cand), "%s/../work/virgl/lib", exe_dir);
+        ok = try_load_from_dir(cand);
+      }
+      if (!ok) {
+        ok = try_load_from_dir(exe_dir);
+      }
+    }
+  }
+
+  if (!ok) {
+    Dl_info dli;
+    if (dladdr((void *)&vhv_virgl_available, &dli) != 0 && dli.dli_fname) {
+      char lib_real[PATH_MAX], lib_dir[PATH_MAX], cand[PATH_MAX];
+      const char *base = realpath(dli.dli_fname, lib_real) ? lib_real : dli.dli_fname;
+      parent_dir(base, lib_dir, sizeof(lib_dir));
+      snprintf(cand, sizeof(cand), "%s/../work/virgl/lib", lib_dir);
+      ok = try_load_from_dir(cand);
+      if (!ok) {
+        snprintf(cand, sizeof(cand), "%s/../Frameworks", lib_dir);
+        ok = try_load_from_dir(cand);
+      }
+      if (!ok) {
+        ok = try_load_from_dir(lib_dir);
+      }
+    }
+  }
+
+  if (!ok) {
+    ok = try_load_from_dir(NULL);
+  }
+  if (!ok) return false;
+
+#define LOAD_SYM(handle, field, name) \
+  do { \
+    g_v.field = dlsym(handle, name); \
+    if (!g_v.field) return false; \
+  } while (0)
+
+  LOAD_SYM(g_v.h_egl, eglGetPlatformDisplay, "eglGetPlatformDisplay");
+  LOAD_SYM(g_v.h_egl, eglInitialize, "eglInitialize");
+  LOAD_SYM(g_v.h_egl, eglTerminate, "eglTerminate");
+  LOAD_SYM(g_v.h_egl, eglBindAPI, "eglBindAPI");
+  LOAD_SYM(g_v.h_egl, eglChooseConfig, "eglChooseConfig");
+  LOAD_SYM(g_v.h_egl, eglCreateContext, "eglCreateContext");
+  LOAD_SYM(g_v.h_egl, eglDestroyContext, "eglDestroyContext");
+  LOAD_SYM(g_v.h_egl, eglMakeCurrent, "eglMakeCurrent");
+  LOAD_SYM(g_v.h_egl, eglGetCurrentContext, "eglGetCurrentContext");
+  LOAD_SYM(g_v.h_egl, eglCreatePbufferSurface, "eglCreatePbufferSurface");
+  LOAD_SYM(g_v.h_egl, eglDestroySurface, "eglDestroySurface");
+
+  LOAD_SYM(g_v.h_gles, glGetString, "glGetString");
+  LOAD_SYM(g_v.h_gles, glGenFramebuffers, "glGenFramebuffers");
+  LOAD_SYM(g_v.h_gles, glBindFramebuffer, "glBindFramebuffer");
+  LOAD_SYM(g_v.h_gles, glFramebufferTexture2D, "glFramebufferTexture2D");
+  LOAD_SYM(g_v.h_gles, glReadPixels, "glReadPixels");
+  LOAD_SYM(g_v.h_gles, glDeleteFramebuffers, "glDeleteFramebuffers");
+  LOAD_SYM(g_v.h_gles, glPixelStorei, "glPixelStorei");
+  LOAD_SYM(g_v.h_gles, glFinish, "glFinish");
+
+  LOAD_SYM(g_v.h_virgl, vr_init, "virgl_renderer_init");
+  LOAD_SYM(g_v.h_virgl, vr_cleanup, "virgl_renderer_cleanup");
+  LOAD_SYM(g_v.h_virgl, vr_reset, "virgl_renderer_reset");
+  LOAD_SYM(g_v.h_virgl, vr_poll, "virgl_renderer_poll");
+  LOAD_SYM(g_v.h_virgl, vr_get_cap_set, "virgl_renderer_get_cap_set");
+  LOAD_SYM(g_v.h_virgl, vr_fill_caps, "virgl_renderer_fill_caps");
+  LOAD_SYM(g_v.h_virgl, vr_ctx_create, "virgl_renderer_context_create");
+  LOAD_SYM(g_v.h_virgl, vr_ctx_destroy, "virgl_renderer_context_destroy");
+  LOAD_SYM(g_v.h_virgl, vr_ctx_attach, "virgl_renderer_ctx_attach_resource");
+  LOAD_SYM(g_v.h_virgl, vr_ctx_detach, "virgl_renderer_ctx_detach_resource");
+  LOAD_SYM(g_v.h_virgl, vr_res_create, "virgl_renderer_resource_create");
+  LOAD_SYM(g_v.h_virgl, vr_res_unref, "virgl_renderer_resource_unref");
+  LOAD_SYM(g_v.h_virgl, vr_res_attach_iov, "virgl_renderer_resource_attach_iov");
+  LOAD_SYM(g_v.h_virgl, vr_res_detach_iov, "virgl_renderer_resource_detach_iov");
+  LOAD_SYM(g_v.h_virgl, vr_xfer_write, "virgl_renderer_transfer_write_iov");
+  LOAD_SYM(g_v.h_virgl, vr_xfer_read, "virgl_renderer_transfer_read_iov");
+  LOAD_SYM(g_v.h_virgl, vr_submit_cmd, "virgl_renderer_submit_cmd");
+  LOAD_SYM(g_v.h_virgl, vr_create_fence, "virgl_renderer_create_fence");
+  LOAD_SYM(g_v.h_virgl, vr_res_get_info, "virgl_renderer_resource_get_info");
+  LOAD_SYM(g_v.h_virgl, vr_get_cursor_data, "virgl_renderer_get_cursor_data");
+#undef LOAD_SYM
+
+  g_v.libs_loaded = true;
+  return true;
+}
+
+// ---- virglrenderer callbacks (always executed on virgl_worker thread) ----
+
+static void cb_write_fence(void *cookie, uint32_t fence) {
+  (void)cookie;
+  (void)fence;
+}
+
+static virgl_renderer_gl_context cb_create_ctx(void *cookie, int scanout_idx,
+                                               struct virgl_renderer_gl_ctx_param *param) {
+  (void)cookie;
+  (void)scanout_idx;
+  // Reject desktop GL 4.x probes so virglrenderer cleanly selects GLES 3.0 on ANGLE Metal.
+  if (param->major_ver > 3) return NULL;
+  EGLint maj = (param->major_ver >= 2 && param->major_ver <= 3) ? param->major_ver : 3;
+  EGLint min = (maj == 3 && param->minor_ver == 0) ? 0 : 0;
+  EGLint attrs[] = {
+      EGL_CONTEXT_MAJOR_VERSION, maj,
+      EGL_CONTEXT_MINOR_VERSION, min,
+      EGL_NONE,
+  };
+  // Always share with root_ctx so scanout readback sees every texture regardless of context.
+  return g_v.eglCreateContext(g_v.dpy, g_v.cfg, g_v.root_ctx, attrs);
+}
+
+static void cb_destroy_ctx(void *cookie, virgl_renderer_gl_context ctx) {
+  (void)cookie;
+  if (ctx) g_v.eglDestroyContext(g_v.dpy, (EGLContext)ctx);
+}
+
+static int cb_make_current(void *cookie, int scanout_idx, virgl_renderer_gl_context ctx) {
+  (void)cookie;
+  (void)scanout_idx;
+  EGLBoolean ok = g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, (EGLContext)ctx);
+  return ok ? 0 : -1;
+}
+
+// ---- Resource backing iovec ownership table ----
+
+static void iov_track_free(uint32_t res_id) {
+  for (int i = 0; i < MAX_IOV_ENTRIES; i++) {
+    if (g_v.iovs[i].res_id == res_id) {
+      free(g_v.iovs[i].iov);
+      g_v.iovs[i].res_id = 0;
+      g_v.iovs[i].iov = NULL;
+      g_v.iovs[i].count = 0;
+      return;
+    }
+  }
+}
+
+static void iov_track_set(uint32_t res_id, struct iovec *iov, int count) {
+  iov_track_free(res_id);
+  for (int i = 0; i < MAX_IOV_ENTRIES; i++) {
+    if (g_v.iovs[i].res_id == 0) {
+      g_v.iovs[i].res_id = res_id;
+      g_v.iovs[i].iov = iov;
+      g_v.iovs[i].count = count;
+      return;
+    }
+  }
+}
+
+static void iov_track_free_all(void) {
+  for (int i = 0; i < MAX_IOV_ENTRIES; i++) {
+    if (g_v.iovs[i].iov) free(g_v.iovs[i].iov);
+    g_v.iovs[i].res_id = 0;
+    g_v.iovs[i].iov = NULL;
+    g_v.iovs[i].count = 0;
+  }
+}
+
+static unsigned char *ensure_worker_buf(size_t need) {
+  if (need > g_v.worker_buf_cap) {
+    unsigned char *nb = (unsigned char *)realloc(g_v.worker_buf, need);
+    if (!nb) return NULL;
+    g_v.worker_buf = nb;
+    g_v.worker_buf_cap = need;
+  }
+  return g_v.worker_buf;
+}
+
+// ---- Dedicated VirGL renderer thread RPC ----
+
+typedef enum virgl_op {
+  VOP_NONE = 0,
+  VOP_INIT,
+  VOP_DESTROY,
+  VOP_RESET,
+  VOP_GET_CAPSET_INFO,
+  VOP_GET_CAPSET,
+  VOP_CTX_CREATE,
+  VOP_CTX_DESTROY,
+  VOP_CTX_ATTACH,
+  VOP_CTX_DETACH,
+  VOP_RES_CREATE_2D,
+  VOP_RES_CREATE_3D,
+  VOP_RES_UNREF,
+  VOP_RES_ATTACH_BACKING,
+  VOP_RES_DETACH_BACKING,
+  VOP_XFER_TO_2D,
+  VOP_XFER_TO_3D,
+  VOP_XFER_FROM_3D,
+  VOP_SUBMIT_3D,
+  VOP_CREATE_FENCE,
+  VOP_POLL,
+  VOP_READ_SCANOUT,
+  VOP_READ_CURSOR,
+} virgl_op;
+
+typedef struct virgl_req {
+  virgl_op op;
+  uint32_t u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10;
+  uint64_t off;
+  int64_t i0, i1, i2, i3;
+  const unsigned char *in_ptr;
+  int64_t in_len;
+
+  int64_t rc;
+  uint64_t u64_out;
+  unsigned char *out_ptr;
+  int64_t out_len;
+} virgl_req;
+
+static pthread_mutex_t g_call_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_rpc_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_rpc_req_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_rpc_done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_worker_tid;
+static bool g_worker_started = false;
+static bool g_virgl_ready = false;
+static bool g_req_pending = false;
+static bool g_req_done = false;
+static virgl_req g_req;
+
+static _Thread_local unsigned char *tls_virgl_out = NULL;
+static _Thread_local size_t tls_virgl_out_cap = 0;
+
+static vhv_bytes copy_to_tls(const unsigned char *src, int64_t n) {
+  vhv_bytes r = {NULL, 0};
+  if (!src || n <= 0) return r;
+  if ((size_t)n > tls_virgl_out_cap) {
+    unsigned char *nb = (unsigned char *)realloc(tls_virgl_out, (size_t)n);
+    if (!nb) return r;
+    tls_virgl_out = nb;
+    tls_virgl_out_cap = (size_t)n;
+  }
+  memcpy(tls_virgl_out, src, (size_t)n);
+  r.p = tls_virgl_out;
+  r.n = n;
+  return r;
+}
+
+static int64_t worker_do_init(void) {
+  if (g_virgl_ready) return 0;
+  if (!load_virgl_libs()) return -1;
+
+  EGLAttrib dpy_attrs[] = {
+      EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_METAL_ANGLE,
+      EGL_NONE,
+  };
+  g_v.dpy = g_v.eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, NULL, dpy_attrs);
+  if (g_v.dpy == EGL_NO_DISPLAY) return -2;
+
+  EGLint maj = 0, min = 0;
+  if (!g_v.eglInitialize(g_v.dpy, &maj, &min)) return -3;
+  g_v.eglBindAPI(EGL_OPENGL_ES_API);
+
+  EGLint cfg_attrs[] = {
+      EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+      EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+      EGL_RED_SIZE, 8,
+      EGL_GREEN_SIZE, 8,
+      EGL_BLUE_SIZE, 8,
+      EGL_ALPHA_SIZE, 8,
+      EGL_NONE,
+  };
+  EGLint ncfg = 0;
+  if (!g_v.eglChooseConfig(g_v.dpy, cfg_attrs, &g_v.cfg, 1, &ncfg) || ncfg < 1) return -4;
+
+  EGLint pbuf_attrs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+  g_v.pbuf = g_v.eglCreatePbufferSurface(g_v.dpy, g_v.cfg, pbuf_attrs);
+  if (g_v.pbuf == EGL_NO_SURFACE) return -5;
+
+  EGLint ctx_attrs[] = {
+      EGL_CONTEXT_MAJOR_VERSION, 3,
+      EGL_CONTEXT_MINOR_VERSION, 0,
+      EGL_NONE,
+  };
+  g_v.root_ctx = g_v.eglCreateContext(g_v.dpy, g_v.cfg, EGL_NO_CONTEXT, ctx_attrs);
+  if (g_v.root_ctx == EGL_NO_CONTEXT) return -6;
+  if (!g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx)) return -7;
+
+  const char *rname = (const char *)g_v.glGetString(GL_RENDERER);
+  if (rname) {
+    snprintf(g_v.renderer_name, sizeof(g_v.renderer_name), "%s", rname);
+  }
+  g_v.glGenFramebuffers(1, &g_v.scanout_fbo);
+
+  struct virgl_renderer_callbacks cbs;
+  memset(&cbs, 0, sizeof(cbs));
+  cbs.version = 1;
+  cbs.write_fence = cb_write_fence;
+  cbs.create_gl_context = cb_create_ctx;
+  cbs.destroy_gl_context = cb_destroy_ctx;
+  cbs.make_current = cb_make_current;
+
+  if (g_v.vr_init(&g_v, VIRGL_RENDERER_USE_GLES, &cbs) != 0) {
+    g_v.glDeleteFramebuffers(1, &g_v.scanout_fbo);
+    g_v.scanout_fbo = 0;
+    g_v.eglMakeCurrent(g_v.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    g_v.eglDestroyContext(g_v.dpy, g_v.root_ctx);
+    g_v.eglDestroySurface(g_v.dpy, g_v.pbuf);
+    g_v.eglTerminate(g_v.dpy);
+    g_v.root_ctx = EGL_NO_CONTEXT;
+    g_v.pbuf = EGL_NO_SURFACE;
+    g_v.dpy = EGL_NO_DISPLAY;
+    return -8;
+  }
+
+  g_virgl_ready = true;
+  return 0;
+}
+
+static void worker_do_destroy(void) {
+  if (!g_virgl_ready) return;
+  g_v.vr_cleanup(&g_v);
+  iov_track_free_all();
+  if (g_v.root_ctx != EGL_NO_CONTEXT) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
+    if (g_v.scanout_fbo != 0) {
+      g_v.glDeleteFramebuffers(1, &g_v.scanout_fbo);
+      g_v.scanout_fbo = 0;
+    }
+  }
+  g_v.eglMakeCurrent(g_v.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  if (g_v.root_ctx != EGL_NO_CONTEXT) g_v.eglDestroyContext(g_v.dpy, g_v.root_ctx);
+  if (g_v.pbuf != EGL_NO_SURFACE) g_v.eglDestroySurface(g_v.dpy, g_v.pbuf);
+  if (g_v.dpy != EGL_NO_DISPLAY) g_v.eglTerminate(g_v.dpy);
+  g_v.root_ctx = EGL_NO_CONTEXT;
+  g_v.pbuf = EGL_NO_SURFACE;
+  g_v.dpy = EGL_NO_DISPLAY;
+  g_virgl_ready = false;
+}
+
+static void worker_read_tex_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                 bool prefix_wh, virgl_req *req) {
+  req->out_ptr = NULL;
+  req->out_len = 0;
+  if (!g_virgl_ready) return;
+
+  struct virgl_renderer_resource_info info;
+  memset(&info, 0, sizeof(info));
+  if (g_v.vr_res_get_info((int)res_id, &info) != 0 || info.tex_id == 0) {
+    if (prefix_wh) {
+      uint32_t cw = 0, ch = 0;
+      void *cdata = g_v.vr_get_cursor_data(res_id, &cw, &ch);
+      if (cdata && cw > 0 && ch > 0 && cw <= 512 && ch <= 512) {
+        size_t pix_bytes = (size_t)cw * (size_t)ch * 4;
+        unsigned char *dst = ensure_worker_buf(8 + pix_bytes);
+        if (dst) {
+          memcpy(dst, &cw, 4);
+          memcpy(dst + 4, &ch, 4);
+          // virgl_renderer_get_cursor_data returns BGRA8; swap B/R to RGBA8.
+          const unsigned char *s = (const unsigned char *)cdata;
+          unsigned char *d = dst + 8;
+          for (size_t i = 0; i < pix_bytes; i += 4) {
+            d[i + 0] = s[i + 2];
+            d[i + 1] = s[i + 1];
+            d[i + 2] = s[i + 0];
+            d[i + 3] = s[i + 3];
+          }
+          req->out_ptr = dst;
+          req->out_len = (int64_t)(8 + pix_bytes);
+        }
+        free(cdata);
+      }
+    }
+    return;
+  }
+
+  if (prefix_wh) {
+    sx = 0;
+    sy = 0;
+    sw = (int64_t)info.width;
+    sh = (int64_t)info.height;
+  }
+  if (sw <= 0 || sh <= 0 || sx < 0 || sy < 0 ||
+      sx + sw > (int64_t)info.width || sy + sh > (int64_t)info.height) {
+    return;
+  }
+  size_t row_bytes = (size_t)sw * 4;
+  size_t pix_bytes = row_bytes * (size_t)sh;
+  size_t hdr_bytes = prefix_wh ? 8 : 0;
+  unsigned char *dst = ensure_worker_buf(hdr_bytes + pix_bytes);
+  if (!dst) return;
+  if (prefix_wh) {
+    uint32_t uw = (uint32_t)sw, uh = (uint32_t)sh;
+    memcpy(dst, &uw, 4);
+    memcpy(dst + 4, &uh, 4);
+  }
+  unsigned char *pix = dst + hdr_bytes;
+
+  EGLContext prev = g_v.eglGetCurrentContext();
+  if (prev != g_v.root_ctx) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
+  }
+
+  bool y_0_top = (info.flags & VIRGL_RESOURCE_Y_0_TOP) != 0;
+  GLint gl_y = y_0_top ? (GLint)((int64_t)info.height - sy - sh) : (GLint)sy;
+
+  g_v.glBindFramebuffer(GL_FRAMEBUFFER, g_v.scanout_fbo);
+  g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
+  g_v.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  g_v.glReadPixels((GLint)sx, gl_y, (GLsizei)sw, (GLsizei)sh, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+  g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+  g_v.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+  if (prev && prev != g_v.root_ctx) {
+    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
+  }
+
+  // Flip rows vertically when VIRGL_RESOURCE_Y_0_TOP is set so display always receives top-down pixels.
+  if (y_0_top && sh > 1) {
+    unsigned char *tmp = (unsigned char *)malloc(row_bytes);
+    if (tmp) {
+      for (int64_t y = 0; y < sh / 2; y++) {
+        unsigned char *top = pix + (size_t)y * row_bytes;
+        unsigned char *bot = pix + (size_t)(sh - 1 - y) * row_bytes;
+        memcpy(tmp, top, row_bytes);
+        memcpy(top, bot, row_bytes);
+        memcpy(bot, tmp, row_bytes);
+      }
+      free(tmp);
+    }
+  }
+
+  req->out_ptr = dst;
+  req->out_len = (int64_t)(hdr_bytes + pix_bytes);
+}
+
+static void worker_exec(virgl_req *req) {
+  req->rc = 0;
+  req->u64_out = 0;
+  req->out_ptr = NULL;
+  req->out_len = 0;
+
+  switch (req->op) {
+    case VOP_INIT:
+      req->rc = worker_do_init();
+      break;
+    case VOP_DESTROY:
+      worker_do_destroy();
+      break;
+    case VOP_RESET:
+      if (g_virgl_ready) {
+        g_v.vr_reset();
+        iov_track_free_all();
+      }
+      break;
+    case VOP_GET_CAPSET_INFO:
+      if (g_virgl_ready) {
+        uint32_t max_ver = 0, max_size = 0;
+        g_v.vr_get_cap_set(req->u0, &max_ver, &max_size);
+        req->u64_out = ((uint64_t)max_ver << 32) | (uint64_t)max_size;
+      }
+      break;
+    case VOP_GET_CAPSET:
+      if (g_virgl_ready && req->u2 > 0 && req->u2 <= 65536) {
+        unsigned char *dst = ensure_worker_buf(req->u2);
+        if (dst) {
+          memset(dst, 0, req->u2);
+          g_v.vr_fill_caps(req->u0, req->u1, dst);
+          req->out_ptr = dst;
+          req->out_len = (int64_t)req->u2;
+        }
+      }
+      break;
+    case VOP_CTX_CREATE:
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      req->rc = g_v.vr_ctx_create(req->u0, (uint32_t)req->in_len, (const char *)req->in_ptr);
+      break;
+    case VOP_CTX_DESTROY:
+      if (g_virgl_ready) g_v.vr_ctx_destroy(req->u0);
+      break;
+    case VOP_CTX_ATTACH:
+      if (g_virgl_ready) g_v.vr_ctx_attach((int)req->u0, (int)req->u1);
+      break;
+    case VOP_CTX_DETACH:
+      if (g_virgl_ready) g_v.vr_ctx_detach((int)req->u0, (int)req->u1);
+      break;
+    case VOP_RES_CREATE_2D: {
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      struct virgl_renderer_resource_create_args a;
+      memset(&a, 0, sizeof(a));
+      a.handle = req->u0;
+      a.target = 2; // PIPE_TEXTURE_2D
+      a.format = req->u1;
+      a.bind = VIRGL_RES_BIND_SAMPLER_VIEW | VIRGL_RES_BIND_RENDER_TARGET | VIRGL_RES_BIND_SCANOUT;
+      a.width = req->u2;
+      a.height = req->u3;
+      a.depth = 1;
+      a.array_size = 1;
+      a.last_level = 0;
+      a.nr_samples = 0;
+      a.flags = 0;
+      req->rc = g_v.vr_res_create(&a, NULL, 0);
+      break;
+    }
+    case VOP_RES_CREATE_3D: {
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      struct virgl_renderer_resource_create_args a;
+      a.handle = req->u0;
+      a.target = req->u1;
+      a.format = req->u2;
+      a.bind = req->u3;
+      a.width = req->u4;
+      a.height = req->u5;
+      a.depth = req->u6;
+      a.array_size = req->u7;
+      a.last_level = req->u8;
+      a.nr_samples = req->u9;
+      a.flags = req->u10;
+      req->rc = g_v.vr_res_create(&a, NULL, 0);
+      break;
+    }
+    case VOP_RES_UNREF:
+      if (g_virgl_ready) {
+        struct iovec *old_iov = NULL;
+        int old_cnt = 0;
+        g_v.vr_res_detach_iov((int)req->u0, &old_iov, &old_cnt);
+        iov_track_free(req->u0);
+        g_v.vr_res_unref(req->u0);
+      }
+      break;
+    case VOP_RES_ATTACH_BACKING: {
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      int64_t count = req->in_len / 16;
+      if (count <= 0 || count > 65536) { req->rc = -1; break; }
+      struct iovec *iov = (struct iovec *)calloc((size_t)count, sizeof(struct iovec));
+      if (!iov) { req->rc = -1; break; }
+      int valid = 0;
+      for (int64_t i = 0; i < count; i++) {
+        uint64_t eaddr = 0;
+        uint32_t elen = 0;
+        memcpy(&eaddr, req->in_ptr + i * 16, 8);
+        memcpy(&elen, req->in_ptr + i * 16 + 8, 4);
+        if (elen == 0) continue;
+        unsigned char *p = vhv_resolve_gpa_ptr(eaddr, (uint64_t)elen);
+        if (!p) {
+          free(iov);
+          req->rc = -1;
+          goto attach_done;
+        }
+        iov[valid].iov_base = p;
+        iov[valid].iov_len = (size_t)elen;
+        valid++;
+      }
+      struct iovec *old_iov = NULL;
+      int old_cnt = 0;
+      g_v.vr_res_detach_iov((int)req->u0, &old_iov, &old_cnt);
+      iov_track_free(req->u0);
+      int rc = g_v.vr_res_attach_iov((int)req->u0, iov, valid);
+      if (rc != 0) {
+        free(iov);
+        req->rc = rc;
+      } else {
+        iov_track_set(req->u0, iov, valid);
+        req->rc = 0;
+      }
+    attach_done:
+      break;
+    }
+    case VOP_RES_DETACH_BACKING:
+      if (g_virgl_ready) {
+        struct iovec *old_iov = NULL;
+        int old_cnt = 0;
+        g_v.vr_res_detach_iov((int)req->u0, &old_iov, &old_cnt);
+        iov_track_free(req->u0);
+      }
+      break;
+    case VOP_XFER_TO_2D: {
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      struct virgl_box box = {req->u1, req->u2, 0, req->u3, req->u4, 1};
+      req->rc = g_v.vr_xfer_write(req->u0, 0, 0, 0, 0, &box, req->off, NULL, 0);
+      break;
+    }
+    case VOP_XFER_TO_3D: {
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      struct virgl_box box = {req->u5, req->u6, req->u7, req->u8, req->u9, req->u10};
+      req->rc = g_v.vr_xfer_write(req->u0, req->u1, (int)req->u2, req->u3, req->u4,
+                                  &box, req->off, NULL, 0);
+      break;
+    }
+    case VOP_XFER_FROM_3D: {
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      struct virgl_box box = {req->u5, req->u6, req->u7, req->u8, req->u9, req->u10};
+      req->rc = g_v.vr_xfer_read(req->u0, req->u1, req->u2, req->u3, req->u4,
+                                 &box, req->off, NULL, 0);
+      break;
+    }
+    case VOP_SUBMIT_3D: {
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      if (req->in_len <= 0 || (req->in_len & 3) != 0) { req->rc = -1; break; }
+      void *buf = (void *)req->in_ptr;
+      if (((uintptr_t)buf & 7u) != 0) {
+        if ((size_t)req->in_len > g_v.cmd_scratch_cap) {
+          unsigned char *nb = (unsigned char *)realloc(g_v.cmd_scratch, (size_t)req->in_len);
+          if (!nb) { req->rc = -1; break; }
+          g_v.cmd_scratch = nb;
+          g_v.cmd_scratch_cap = (size_t)req->in_len;
+        }
+        memcpy(g_v.cmd_scratch, req->in_ptr, (size_t)req->in_len);
+        buf = g_v.cmd_scratch;
+      }
+      req->rc = g_v.vr_submit_cmd(buf, (int)req->u0, (int)(req->in_len / 4));
+      break;
+    }
+    case VOP_CREATE_FENCE:
+      if (g_virgl_ready) {
+        g_v.vr_create_fence((int)req->u0, req->u1);
+      }
+      break;
+    case VOP_POLL:
+      if (g_virgl_ready) {
+        g_v.glFinish();
+        g_v.vr_poll();
+      }
+      break;
+    case VOP_READ_SCANOUT:
+      worker_read_tex_rgba(req->u0, req->i0, req->i1, req->i2, req->i3, false, req);
+      break;
+    case VOP_READ_CURSOR:
+      worker_read_tex_rgba(req->u0, 0, 0, 0, 0, true, req);
+      break;
+    default:
+      break;
+  }
+}
+
+static void *virgl_worker_main(void *arg) {
+  (void)arg;
+  pthread_mutex_lock(&g_rpc_mu);
+  for (;;) {
+    while (!g_req_pending) {
+      pthread_cond_wait(&g_rpc_req_cv, &g_rpc_mu);
+    }
+    g_req_pending = false;
+    worker_exec(&g_req);
+    g_req_done = true;
+    pthread_cond_signal(&g_rpc_done_cv);
+  }
+  pthread_mutex_unlock(&g_rpc_mu);
+  return NULL;
+}
+
+static void ensure_worker_started(void) {
+  if (!g_worker_started) {
+    pthread_create(&g_worker_tid, NULL, virgl_worker_main, NULL);
+    pthread_detach(g_worker_tid);
+    g_worker_started = true;
+  }
+}
+
+static void run_rpc(virgl_req *req, vhv_bytes *out_tls) {
+  pthread_mutex_lock(&g_call_mu);
+  ensure_worker_started();
+
+  pthread_mutex_lock(&g_rpc_mu);
+  g_req = *req;
+  g_req_done = false;
+  g_req_pending = true;
+  pthread_cond_signal(&g_rpc_req_cv);
+  while (!g_req_done) {
+    pthread_cond_wait(&g_rpc_done_cv, &g_rpc_mu);
+  }
+  *req = g_req;
+  pthread_mutex_unlock(&g_rpc_mu);
+
+  if (out_tls) {
+    *out_tls = copy_to_tls(req->out_ptr, req->out_len);
+  }
+  pthread_mutex_unlock(&g_call_mu);
+}
+
+// ---- Public flat C API (declared in hv/visor_hv.h) ----
+
+int64_t vhv_virgl_available(void) {
+  pthread_mutex_lock(&g_call_mu);
+  bool ok = load_virgl_libs();
+  pthread_mutex_unlock(&g_call_mu);
+  return ok ? 1 : 0;
+}
+
+int64_t vhv_virgl_init(void) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_INIT;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+void vhv_virgl_destroy(void) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_DESTROY;
+  run_rpc(&req, NULL);
+}
+
+void vhv_virgl_reset(void) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RESET;
+  run_rpc(&req, NULL);
+}
+
+uint64_t vhv_virgl_get_capset_info(uint32_t capset_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_GET_CAPSET_INFO;
+  req.u0 = capset_id;
+  run_rpc(&req, NULL);
+  return req.u64_out;
+}
+
+vhv_bytes vhv_virgl_get_capset(uint32_t capset_id, uint32_t version, uint32_t max_size) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_GET_CAPSET;
+  req.u0 = capset_id;
+  req.u1 = version;
+  req.u2 = max_size;
+  vhv_bytes out = {NULL, 0};
+  run_rpc(&req, &out);
+  return out;
+}
+
+int64_t vhv_virgl_ctx_create(uint32_t ctx_id, const unsigned char *data, int64_t n) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CTX_CREATE;
+  req.u0 = ctx_id;
+  req.in_ptr = data;
+  req.in_len = n;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+void vhv_virgl_ctx_destroy(uint32_t ctx_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CTX_DESTROY;
+  req.u0 = ctx_id;
+  run_rpc(&req, NULL);
+}
+
+void vhv_virgl_ctx_attach_resource(uint32_t ctx_id, uint32_t res_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CTX_ATTACH;
+  req.u0 = ctx_id;
+  req.u1 = res_id;
+  run_rpc(&req, NULL);
+}
+
+void vhv_virgl_ctx_detach_resource(uint32_t ctx_id, uint32_t res_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CTX_DETACH;
+  req.u0 = ctx_id;
+  req.u1 = res_id;
+  run_rpc(&req, NULL);
+}
+
+int64_t vhv_virgl_res_create_2d(uint32_t res_id, uint32_t format, uint32_t width, uint32_t height) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_CREATE_2D;
+  req.u0 = res_id;
+  req.u1 = format;
+  req.u2 = width;
+  req.u3 = height;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_res_create_3d(uint32_t res_id, uint32_t target, uint32_t format, uint32_t bind,
+                                uint32_t width, uint32_t height, uint32_t depth,
+                                uint32_t array_size, uint32_t last_level,
+                                uint32_t nr_samples, uint32_t flags) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_CREATE_3D;
+  req.u0 = res_id;
+  req.u1 = target;
+  req.u2 = format;
+  req.u3 = bind;
+  req.u4 = width;
+  req.u5 = height;
+  req.u6 = depth;
+  req.u7 = array_size;
+  req.u8 = last_level;
+  req.u9 = nr_samples;
+  req.u10 = flags;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+void vhv_virgl_res_unref(uint32_t res_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_UNREF;
+  req.u0 = res_id;
+  run_rpc(&req, NULL);
+}
+
+int64_t vhv_virgl_res_attach_backing(uint32_t res_id, const unsigned char *entries, int64_t entries_len) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_ATTACH_BACKING;
+  req.u0 = res_id;
+  req.in_ptr = entries;
+  req.in_len = entries_len;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+void vhv_virgl_res_detach_backing(uint32_t res_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_DETACH_BACKING;
+  req.u0 = res_id;
+  run_rpc(&req, NULL);
+}
+
+int64_t vhv_virgl_transfer_to_host_2d(uint32_t res_id, uint64_t offset,
+                                      uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_XFER_TO_2D;
+  req.u0 = res_id;
+  req.u1 = x;
+  req.u2 = y;
+  req.u3 = w;
+  req.u4 = h;
+  req.off = offset;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_transfer_to_host_3d(uint32_t res_id, uint32_t ctx_id,
+                                      uint32_t level, uint32_t stride, uint32_t layer_stride,
+                                      uint32_t x, uint32_t y, uint32_t z,
+                                      uint32_t w, uint32_t h, uint32_t d, uint64_t offset) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_XFER_TO_3D;
+  req.u0 = res_id;
+  req.u1 = ctx_id;
+  req.u2 = level;
+  req.u3 = stride;
+  req.u4 = layer_stride;
+  req.u5 = x;
+  req.u6 = y;
+  req.u7 = z;
+  req.u8 = w;
+  req.u9 = h;
+  req.u10 = d;
+  req.off = offset;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_transfer_from_host_3d(uint32_t res_id, uint32_t ctx_id,
+                                        uint32_t level, uint32_t stride, uint32_t layer_stride,
+                                        uint32_t x, uint32_t y, uint32_t z,
+                                        uint32_t w, uint32_t h, uint32_t d, uint64_t offset) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_XFER_FROM_3D;
+  req.u0 = res_id;
+  req.u1 = ctx_id;
+  req.u2 = level;
+  req.u3 = stride;
+  req.u4 = layer_stride;
+  req.u5 = x;
+  req.u6 = y;
+  req.u7 = z;
+  req.u8 = w;
+  req.u9 = h;
+  req.u10 = d;
+  req.off = offset;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_submit_3d(uint32_t ctx_id, const unsigned char *cmd_buf, int64_t cmd_len) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_SUBMIT_3D;
+  req.u0 = ctx_id;
+  req.in_ptr = cmd_buf;
+  req.in_len = cmd_len;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+void vhv_virgl_create_fence(uint32_t fence_id, uint32_t ctx_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CREATE_FENCE;
+  req.u0 = fence_id;
+  req.u1 = ctx_id;
+  run_rpc(&req, NULL);
+}
+
+void vhv_virgl_poll(void) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_POLL;
+  run_rpc(&req, NULL);
+}
+
+vhv_bytes vhv_virgl_read_scanout_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_READ_SCANOUT;
+  req.u0 = res_id;
+  req.i0 = sx;
+  req.i1 = sy;
+  req.i2 = sw;
+  req.i3 = sh;
+  vhv_bytes out = {NULL, 0};
+  run_rpc(&req, &out);
+  return out;
+}
+
+vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_READ_CURSOR;
+  req.u0 = res_id;
+  vhv_bytes out = {NULL, 0};
+  run_rpc(&req, &out);
+  return out;
+}
+
+const char *vhv_virgl_renderer_name(void) {
+  return g_v.renderer_name;
+}

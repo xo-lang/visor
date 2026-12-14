@@ -1,0 +1,26 @@
+// Live smoke test for the runtime-loaded VirGL + ANGLE Metal renderer in libvisorhv.dylib.
+// Skips gracefully if work/virgl/lib/ dylibs have not been built yet.
+
+test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
+  if !virgl_available() {
+    return
+  }
+  expect(virgl_init())
+  let rname = virgl_renderer_name()
+  expect(rname.contains("ANGLE") && rname.contains("Metal"))
+
+  let (ver1, sz1) = virgl_get_capset_info(1)
+  expect(ver1 >= 1 && sz1 > 0)
+  let (ver2, sz2) = virgl_get_capset_info(2)
+  expect(ver2 >= 2 && sz2 > 0)
+  let caps2 = virgl_get_capset(2, ver2, sz2)
+  expect(caps2.len() == Int(sz2))
+
+  // Create a 2D scanout resource and verify reset + cleanup succeed cleanly.
+  expect(virgl_res_create_2d(1, 67, 64, 64) == 0)
+  let scan = virgl_read_scanout_rgba(1, 0, 0, 64, 64)
+  expect(scan.len() == 64 * 64 * 4)
+  virgl_res_unref(1)
+  virgl_reset()
+  virgl_destroy()
+}
