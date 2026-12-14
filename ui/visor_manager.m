@@ -236,7 +236,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [fileMenu addItemWithTitle:@"New Linux (UEFI) VM" action:@selector(newLinuxUefiVM:) keyEquivalent:@""];
   [fileMenu addItemWithTitle:@"New Linux (Direct Kernel) VM" action:@selector(newLinuxDirectVM:) keyEquivalent:@""];
   [fileMenu addItem:[NSMenuItem separatorItem]];
-  [fileMenu addItemWithTitle:@"Save VM" action:@selector(saveVM:) keyEquivalent:@"s"];
+  [fileMenu addItemWithTitle:@"Save" action:@selector(saveVM:) keyEquivalent:@"s"];
   [fileMenu addItemWithTitle:@"Start / Stop VM" action:@selector(toggleStartStop:) keyEquivalent:@"r"];
   [fileMenu addItemWithTitle:@"Clone VM…" action:@selector(cloneVM:) keyEquivalent:@"d"];
   [fileMenu addItemWithTitle:@"Show in Finder" action:@selector(revealVM:) keyEquivalent:@""];
@@ -577,7 +577,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   dy += 36;
 
   [diag addSubview:make_label(@"Bundle Path:", NSMakeRect(lx, dy + 3, lw, 20), NO, nil)];
-  self.bundlePathField = make_field(NSMakeRect(fx, dy, 450, 24), @"(Unsaved — click Save VM to create in ~/Visor)");
+  self.bundlePathField = make_field(NSMakeRect(fx, dy, 450, 24), @"(Unsaved — click Save to create in ~/Visor)");
   self.bundlePathField.editable = NO;
   self.bundlePathField.drawsBackground = NO;
   self.bundlePathField.bezeled = NO;
@@ -746,7 +746,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.startStopBottomBtn.autoresizingMask = NSViewMinXMargin;
   [footer addSubview:self.startStopBottomBtn];
 
-  self.saveBtn = make_button(@"Save VM", NSMakeRect(W - 216, 10, 94, 28), self, @selector(saveVM:));
+  self.saveBtn = make_button(@"Save", NSMakeRect(W - 216, 10, 94, 28), self, @selector(saveVM:));
   self.saveBtn.autoresizingMask = NSViewMinXMargin;
   [footer addSubview:self.saveBtn];
 
@@ -841,7 +841,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   if (self.isCreatingNew) {
     self.saveBtn.title = @"Create VM";
   } else {
-    self.saveBtn.title = self.hasUnsavedChanges ? @"Save VM*" : @"Save VM";
+    self.saveBtn.title = self.hasUnsavedChanges ? @"Save*" : @"Save";
   }
 }
 

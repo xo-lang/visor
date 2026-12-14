@@ -235,7 +235,7 @@ Use **Linux (UEFI)** to install and run standard ARM64 Linux distributions from 
 | Item | Required? | How to Get / Create It |
 | --- | --- | --- |
 | **1. UEFI Firmware** (`AAVMF_CODE.fd`) | **Required** | Click **`Download…`** next to **UEFI Firmware** on **Boot & Storage** in the Manager UI (or run `./bin/visor firmware pull`). Visor also auto-detects Homebrew QEMU's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` if installed. |
-| **2. Virtual Hard Drive** (`disk.img`) | **Required** | **Must exist on disk before booting.** When you click **Create VM** (or **Save VM**) in the Manager UI, Visor automatically creates a `32` GiB APFS sparse `disk.img` inside `~/Visor/<VM>.visorvm/` if it does not exist yet. Click **`Create Sparse…`** for a custom size. |
+| **2. Virtual Hard Drive** (`disk.img`) | **Required** | **Must exist on disk before booting.** When you click **Create VM** (or **Save**) in the Manager UI, Visor automatically creates a `32` GiB APFS sparse `disk.img` inside `~/Visor/<VM>.visorvm/` if it does not exist yet. Click **`Create Sparse…`** for a custom size. |
 | **3. ARM64 Linux Installer ISO** (**CD-ROM ISO**) | **Required for install** | Download an official `aarch64` / `arm64` ISO: [Ubuntu ARM64](https://ubuntu.com/download/server/arm) (for **Ubuntu Desktop / Live** or standard `ubuntu-…-live-server-arm64.iso`, click **Alternative and previous releases** on Ubuntu's download page—avoid `+largemem`), [Debian ARM64](https://www.debian.org/distrib/), [Fedora ARM64](https://fedoraproject.org/server/download), or [Alpine Linux Virtual ARM64](https://alpinelinux.org/downloads/). Clear this field after installation. |
 
 #### Step-by-Step in the Manager UI
@@ -247,7 +247,7 @@ Use **Linux (UEFI)** to install and run standard ARM64 Linux distributions from 
    - **Primary Disk:** Leave as `disk.img` (Visor creates a `32` GiB sparse disk when you save), or click **`Create Sparse…`** for a custom size.
    - **CD-ROM ISO:** Click **Browse…** and select your downloaded ARM64 Linux `.iso`.
 4. Click **Create VM**, then click **Start VM** and walk through the Linux installer.
-5. After installation finishes, clear **CD-ROM ISO** on **Boot & Storage** and click **Save VM** so future boots launch directly from `disk.img`.
+5. After installation finishes, clear **CD-ROM ISO** on **Boot & Storage** and click **Save** so future boots launch directly from `disk.img`.
 
 #### CLI Equivalent
 
@@ -322,7 +322,7 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
 | Item | Required? | How to Get / Create It |
 | --- | --- | --- |
 | **1. Secure Boot UEFI Firmware** (`AAVMF_CODE.ms.fd` + `AAVMF_VARS.ms.fd`) | **Required** | Click **`Download…`** next to **UEFI Firmware** in the Manager UI (or run `./bin/visor firmware pull`). Automatically downloads and extracts Debian's official [`qemu-efi-aarch64`](https://packages.debian.org/stable/qemu-efi-aarch64) firmware into `~/Visor/` — no manual `.deb` extraction needed. |
-| **2. Virtual Hard Drive** (`disk.img`) | **Required** | **Must exist on disk before booting.** When you click **Create VM** (or **Save VM**) in the Manager UI, Visor automatically creates a `64` GiB APFS sparse `disk.img` inside `~/Visor/<VM>.visorvm/` if it does not exist yet (uses ~0 bytes on macOS until Windows writes to it). To pick a custom size (e.g. `128` GiB), click **`Create Sparse…`** next to **Primary Disk**. On the CLI, pass `--disk-gb 64` (or run `./bin/visor create-disk ... 64`). |
+| **2. Virtual Hard Drive** (`disk.img`) | **Required** | **Must exist on disk before booting.** When you click **Create VM** (or **Save**) in the Manager UI, Visor automatically creates a `64` GiB APFS sparse `disk.img` inside `~/Visor/<VM>.visorvm/` if it does not exist yet (uses ~0 bytes on macOS until Windows writes to it). To pick a custom size (e.g. `128` GiB), click **`Create Sparse…`** next to **Primary Disk**. On the CLI, pass `--disk-gb 64` (or run `./bin/visor create-disk ... 64`). |
 | **3. Windows 11 ARM64 ISO** (**CD-ROM ISO**) | **Required for install** | Download from [Microsoft Windows 11 Arm64 Download](https://www.microsoft.com/en-us/software-download/windows11arm64) (multi-edition ISO for Arm-based PCs) and attach under **CD-ROM ISO**. Clear this field after Windows is installed. |
 | **4. Signed `virtio-win.iso`** (**VirtIO Driver ISO**) | **Required for install** | Download the direct stable ISO from Fedora/KVM ([virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso); archive at [virtio-win/virtio-win-pkg-scripts](https://github.com/virtio-win/virtio-win-pkg-scripts)) and attach under **VirtIO Driver ISO**. Windows Setup needs `viostor` from this ISO to detect the virtual hard drive. |
 
@@ -352,7 +352,7 @@ To boot and install Windows 11 ARM64, four things must be in place on the **Boot
      3. Installs and starts `visor-agent.exe` (`C:\ProgramData\Visor\visor-agent.exe`) for Mac ↔ Windows text & file clipboard sync, Mac → Windows drag-and-drop onto Desktop, and OpenURL sync.
      4. Automatically restarts Windows after 3 seconds so all drivers activate cleanly. *(The same `VISOR_TOOLS` drive also includes `Update-Visor-Agent.cmd` to upgrade `visor-agent.exe` in place with no restart required, and `Uninstall-Visor-Tools.cmd` to cleanly remove VirtIO drivers while preserving `viostor.inf` for testing.)*
    - *(Manual alternative: open **Terminal (Admin)** / **PowerShell (Admin)** and run `Get-ChildItem E:\*\w11\ARM64\*.inf | ForEach-Object { pnputil /add-driver $_.FullName /install }` — avoid `virtio-win-guest-tools.exe` on Windows 11 ARM64 because its bundled x64 MSI sub-installer fails on ARM64.)*
-   - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save VM** so future boots start directly from `disk.img`.
+   - Clear **CD-ROM ISO** (and optionally **VirtIO Driver ISO**) on **Boot & Storage** and click **Save** so future boots start directly from `disk.img`.
 
 ### VirtIO Driver Reference (`virtio-win.iso`)
 
