@@ -675,6 +675,9 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
                     // Full-frame (or full scanout-height) transfer: store contiguous buffer directly (O(1) Wayland page flip).
                     nr.full_frame = chunk
                     nr.full_frame_h = rh
+                  } else if nr.full_frame_h >= ry + rh && nr.full_frame.len() >= nr.full_frame_h * stride {
+                    // Partial full-width strip on an existing full_frame: patch in-place to preserve O(1) Wayland flips.
+                    nr.full_frame.put(ry * stride, chunk)
                   } else {
                     var rows = if nr.full_frame_h > 0 && nr.full_frame.len() >= stride * nr.full_frame_h {
                       var mr = nr.rows
@@ -700,60 +703,92 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink) -> Bool us
                   }
                 }
               } else {
-                var rows = if nr.full_frame_h > 0 && nr.full_frame.len() >= stride * nr.full_frame_h {
-                  var mr = nr.rows
-                  let copy_h = if nr.full_frame_h < mr.len() { nr.full_frame_h } else { mr.len() }
-                  for fy in 0..copy_h {
-                    let fo = fy * stride
-                    mr[fy] = nr.full_frame[fo..(fo + stride)]
-                  }
-                  mr
-                } else {
-                  nr.rows
-                }
-                nr.full_frame = "".bytes()
-                nr.full_frame_h = 0
-                var b_idx = 0
-                var b_pos: UInt64 = 0
-                let n_back = nr.backing.len()
                 let row_bytes = rw * 4
-                var row = 0
-                while row < rh {
-                  let y = ry + row
-                  if y < 0 || y >= nr.height || rx < 0 || rx + rw > nr.width || row_bytes <= 0 {
-                    row = row + 1
-                    continue
-                  }
-                  let row_off = offset + UInt64(row * stride)
-                  let gathered = if nr.backing_raw.len() >= 16 {
-                    mem.gather_bytes(nr.backing_raw, row_off, row_bytes)
-                  } else {
-                    "".bytes()
-                  }
-                  let data = if gathered.len() == row_bytes {
-                    gathered
-                  } else {
-                    while b_idx < n_back && b_pos + UInt64(nr.backing[b_idx].len) <= row_off {
-                      b_pos = b_pos + UInt64(nr.backing[b_idx].len)
-                      b_idx = b_idx + 1
-                    }
-                    read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
-                  }
-                  if data.len() == row_bytes && y < rows.len() {
-                    if live_scanout && y < sh {
-                      sink.write_row(sw, sh, rx, y, data)
-                    }
-                    if rx == 0 && rw == nr.width {
-                      rows[y] = data
-                    } else {
-                      var rb = rows[y]
-                      rb.put(rx * 4, data)
-                      rows[y] = rb
-                    }
-                  }
-                  row = row + 1
+                let valid_rect = rx >= 0 && ry >= 0 && rw > 0 && rh > 0 && rx + rw <= nr.width && ry + rh <= nr.height && row_bytes > 0
+                let rect_gathered = if valid_rect && nr.backing_raw.len() >= 16 {
+                  mem.gather_rect_bytes(nr.backing_raw, offset, stride, row_bytes, rh)
+                } else {
+                  "".bytes()
                 }
-                nr.rows = rows
+                let use_full = valid_rect && nr.full_frame_h >= ry + rh && nr.full_frame.len() >= nr.full_frame_h * stride
+                if use_full {
+                  // Preserve contiguous full_frame across partial 2D damage (GNOME Wayland EXT_buffer_age).
+                  var b_idx = 0
+                  var b_pos: UInt64 = 0
+                  let n_back = nr.backing.len()
+                  let have_fast = rect_gathered.len() == rh * row_bytes
+                  for row in 0..rh {
+                    let y = ry + row
+                    let data = if have_fast {
+                      let ro = row * row_bytes
+                      rect_gathered[ro..(ro + row_bytes)]
+                    } else {
+                      let row_off = offset + UInt64(row * stride)
+                      while b_idx < n_back && b_pos + UInt64(nr.backing[b_idx].len) <= row_off {
+                        b_pos = b_pos + UInt64(nr.backing[b_idx].len)
+                        b_idx = b_idx + 1
+                      }
+                      read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
+                    }
+                    if data.len() == row_bytes {
+                      if live_scanout && y < sh {
+                        sink.write_row(sw, sh, rx, y, data)
+                      }
+                      nr.full_frame.put(y * stride + rx * 4, data)
+                    }
+                  }
+                } else {
+                  var rows = if nr.full_frame_h > 0 && nr.full_frame.len() >= stride * nr.full_frame_h {
+                    var mr = nr.rows
+                    let copy_h = if nr.full_frame_h < mr.len() { nr.full_frame_h } else { mr.len() }
+                    for fy in 0..copy_h {
+                      let fo = fy * stride
+                      mr[fy] = nr.full_frame[fo..(fo + stride)]
+                    }
+                    mr
+                  } else {
+                    nr.rows
+                  }
+                  nr.full_frame = "".bytes()
+                  nr.full_frame_h = 0
+                  var b_idx = 0
+                  var b_pos: UInt64 = 0
+                  let n_back = nr.backing.len()
+                  let have_fast = valid_rect && rect_gathered.len() == rh * row_bytes
+                  var row = 0
+                  while row < rh {
+                    let y = ry + row
+                    if y < 0 || y >= nr.height || rx < 0 || rx + rw > nr.width || row_bytes <= 0 {
+                      row = row + 1
+                      continue
+                    }
+                    let data = if have_fast {
+                      let ro = row * row_bytes
+                      rect_gathered[ro..(ro + row_bytes)]
+                    } else {
+                      let row_off = offset + UInt64(row * stride)
+                      while b_idx < n_back && b_pos + UInt64(nr.backing[b_idx].len) <= row_off {
+                        b_pos = b_pos + UInt64(nr.backing[b_idx].len)
+                        b_idx = b_idx + 1
+                      }
+                      read_backing_span(nr.backing, b_idx, b_pos, row_off, row_bytes, mem)
+                    }
+                    if data.len() == row_bytes && y < rows.len() {
+                      if live_scanout && y < sh {
+                        sink.write_row(sw, sh, rx, y, data)
+                      }
+                      if rx == 0 && rw == nr.width {
+                        rows[y] = data
+                      } else {
+                        var rb = rows[y]
+                        rb.put(rx * 4, data)
+                        rows[y] = rb
+                      }
+                    }
+                    row = row + 1
+                  }
+                  nr.rows = rows
+                }
               }
               g.resources.put(res_id, nr)
               if res_id == g.cursor_res_id && res_id != 0 {

@@ -22,6 +22,15 @@ fn (m: FakeMem) gather_bytes(entries_raw: Bytes, src_off: UInt64, total_len: Int
   "".bytes()
 }
 
+fn (m: FakeMem) gather_rect_bytes(entries_raw: Bytes, src_off: UInt64, stride: Int, row_bytes: Int, rows: Int) -> Bytes uses ffi {
+  let _ = entries_raw
+  let _ = src_off
+  let _ = stride
+  let _ = row_bytes
+  let _ = rows
+  "".bytes()
+}
+
 fn (m: FakeMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   let off = Int(ipa)
   m.buf.with(fn(var b) { b.put(off, data) })
@@ -1159,6 +1168,30 @@ test "virtio-gpu SET_SCANOUT crops tile-padded resource height (Mesa llvmpipe 12
     }
   }
   expect(gpu.has_visible_os_scanout())
+
+  // Partial 2D damage (rx=2, ry=3, rw=4, rh=2) must preserve full_frame so O(1) Wayland flips stay fast!
+  let _ = mem.write_u32(UInt64(0x8000 + (3 * 16 + 2) * 4), 0xffaabbcc)
+  let _ = mem.write_u32(0x4000, 0x0105)
+  let _ = mem.write_u32(0x4018, 2)
+  let _ = mem.write_u32(0x401c, 3)
+  let _ = mem.write_u32(0x4020, 4)
+  let _ = mem.write_u32(0x4024, 2)
+  let _ = mem.write_u32(0x4028, UInt32((3 * 16 + 2) * 4))
+  let _ = mem.write_u32(0x4030, 1)
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 56)
+  let _ = mem.write_u16(0x200a, 0)
+  let _ = mem.write_u16(0x2002, 4)
+  let _ = gpu.mmio_write(0x1000, 0, mem)
+
+  match gpu.take_scanout_fast_frame() {
+    None => expect(false)
+    Some((fw, fh, _, buf)) => {
+      expect(fw == 16 && fh == 12)
+      let p = (3 * 16 + 2) * 4
+      expect(buf[p] == 0xcc && buf[p + 1] == 0xbb && buf[p + 2] == 0xaa)
+    }
+  }
 }
 
 test "virtio-net advertises CSUM/GUEST_CSUM/HOST_TSO4 and sets DATA_VALID on RX IPv4 TCP" {

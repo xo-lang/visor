@@ -98,6 +98,7 @@ struct HvGuestMem {}
 
 fn (m: HvGuestMem) read_bytes(ipa: UInt64, n: Int) -> Bytes uses ffi { hv.gpa_read(ipa, n) }
 fn (m: HvGuestMem) gather_bytes(entries_raw: Bytes, src_off: UInt64, total_len: Int) -> Bytes uses ffi { hv.gpa_gather(entries_raw, src_off, total_len) }
+fn (m: HvGuestMem) gather_rect_bytes(entries_raw: Bytes, src_off: UInt64, stride: Int, row_bytes: Int, rows: Int) -> Bytes uses ffi { hv.gpa_gather_rect(entries_raw, src_off, stride, row_bytes, rows) }
 fn (m: HvGuestMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   match hv.gpa_write(ipa, data) {
     Ok(_) => true
@@ -2297,24 +2298,23 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           last_present_ms = os.clock.now().unix_millis()
           let rfb_active = deps.ramfb_active.get()
           let os_active = deps.os_display_active.get()
-          let (meta_opt, fast_opt, snap_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
+          let (sync_rid, meta_opt, fast_opt, snap_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
             if rfb_active && !os_active && !g.has_visible_os_scanout() {
-              return (None, None, None, None)
+              return (UInt32(0), None, None, None, None)
             }
             match g.scanout_meta() {
-              None => (None, None, None, None)
+              None => (UInt32(0), None, None, None, None)
               Some((rid, w, h, is_bgra, synced)) => {
                 if synced {
-                  // Fast path: dirty rows already written straight into zero-copy SHM slot 0!
-                  (Some((w, h, is_bgra)), None, None, None)
+                  // Fast path: dirty rows already written straight into staged framebuffer!
+                  (UInt32(0), Some((w, h, is_bgra)), None, None, None)
                 } else {
                   // New scanout resource (e.g. Wayland/DRM double-buffer page flip):
                   // prefer O(1) pre-gathered full_frame and avoid re-uploading unchanged cursor.
-                  g.scanout_synced_res = rid
                   let cur_opt = if !cursor_seeded { g.cursor_image_flat() } else { None }
                   match g.take_scanout_fast_frame() {
-                    Some(ff) => (Some((w, h, is_bgra)), Some(ff), None, cur_opt)
-                    None => (Some((w, h, is_bgra)), None, g.take_scanout_snapshot(), cur_opt)
+                    Some(ff) => (rid, Some((w, h, is_bgra)), Some(ff), None, cur_opt)
+                    None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot(), cur_opt)
                   }
                 }
               }
@@ -2349,6 +2349,13 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 }
               }
             }
+          }
+          if sync_rid != 0 {
+            deps.gpu_mu.with(fn(var g) {
+              if g.scanout_res_id == sync_rid {
+                g.scanout_synced_res = sync_rid
+              }
+            })
           }
         }
       }

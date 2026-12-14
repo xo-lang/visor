@@ -46,8 +46,13 @@ typedef struct {
 
 static int g_sock_fd = -1;
 static pthread_mutex_t g_sock_w_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_shm_mu = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_child_pid = -1;
 static unsigned char *g_shm = NULL;
+static unsigned char *g_fb_stage = NULL;
+static int g_fb_stage_valid = 0;
+static uint32_t g_last_present_slot = 0;
+static uint64_t g_last_present_bytes = 0;
 static char g_shm_name[64] = {0};
 static uint32_t g_frame_seq = 0;
 static uint32_t g_shm_seq = 0;
@@ -371,9 +376,25 @@ int64_t vui_notify_drag_done(int64_t req_id, int64_t ok) {
   return rc == 0 ? 0 : -1;
 }
 
+static int vui_ensure_stage_locked(void) {
+  if (!g_fb_stage) {
+    void *p = mmap(NULL, VUI_SHM_SLOT_BYTES, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return 0;
+    g_fb_stage = (unsigned char *)p;
+  }
+  if (!g_fb_stage_valid && g_shm && g_last_present_bytes > 0 && g_last_present_bytes <= VUI_SHM_SLOT_BYTES) {
+    memcpy(g_fb_stage,
+           g_shm + ((size_t)(g_last_present_slot & 1u) * VUI_SHM_SLOT_BYTES),
+           (size_t)g_last_present_bytes);
+    g_fb_stage_valid = 1;
+  }
+  return 1;
+}
+
 int64_t vui_fb_write_row(int64_t fb_w, int64_t fb_h, int64_t rx, int64_t ry,
                          const unsigned char *row, int64_t n) {
-  if (!g_window_open || !g_shm || !row || n <= 0) return 0;
+  if (!g_window_open || !row || n <= 0) return 0;
   if (fb_w <= 0 || fb_h <= 0 || fb_w > 8192 || fb_h > 8192) return -1;
   if (rx < 0 || ry < 0 || ry >= fb_h || rx >= fb_w) return 0;
   uint64_t off = ((uint64_t)ry * (uint64_t)fb_w + (uint64_t)rx) * 4ull;
@@ -381,13 +402,20 @@ int64_t vui_fb_write_row(int64_t fb_w, int64_t fb_h, int64_t rx, int64_t ry,
   uint64_t copy_n = (uint64_t)n;
   if (copy_n > max_row) copy_n = max_row;
   if (off + copy_n > VUI_SHM_SLOT_BYTES) return -1;
-  memcpy(g_shm + off, row, (size_t)copy_n);
+  pthread_mutex_lock(&g_shm_mu);
+  if (!g_shm || !vui_ensure_stage_locked()) {
+    pthread_mutex_unlock(&g_shm_mu);
+    return 0;
+  }
+  memcpy(g_fb_stage + off, row, (size_t)copy_n);
+  g_fb_stage_valid = 1;
+  pthread_mutex_unlock(&g_shm_mu);
   return 0;
 }
 
 int64_t vui_fb_write_rows(int64_t fb_w, int64_t fb_h, int64_t ry,
                           const unsigned char *rows, int64_t n) {
-  if (!g_window_open || !g_shm || !rows || n <= 0) return 0;
+  if (!g_window_open || !rows || n <= 0) return 0;
   if (fb_w <= 0 || fb_h <= 0 || fb_w > 8192 || fb_h > 8192) return -1;
   if (ry < 0 || ry >= fb_h) return 0;
   uint64_t off = (uint64_t)ry * (uint64_t)fb_w * 4ull;
@@ -395,12 +423,19 @@ int64_t vui_fb_write_rows(int64_t fb_w, int64_t fb_h, int64_t ry,
   uint64_t copy_n = (uint64_t)n;
   if (copy_n > max_rem) copy_n = max_rem;
   if (off + copy_n > VUI_SHM_SLOT_BYTES) return -1;
-  memcpy(g_shm + off, rows, (size_t)copy_n);
+  pthread_mutex_lock(&g_shm_mu);
+  if (!g_shm || !vui_ensure_stage_locked()) {
+    pthread_mutex_unlock(&g_shm_mu);
+    return 0;
+  }
+  memcpy(g_fb_stage + off, rows, (size_t)copy_n);
+  g_fb_stage_valid = 1;
+  pthread_mutex_unlock(&g_shm_mu);
   return 0;
 }
 
 int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra) {
-  if (!g_window_open || g_sock_fd < 0 || !g_shm) return -1;
+  if (!g_window_open || g_sock_fd < 0) return -1;
   if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;
   uint64_t need = (uint64_t)width * (uint64_t)height * 4ull;
   if (need > VUI_SHM_SLOT_BYTES) return -1;
@@ -410,12 +445,30 @@ int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra) {
     pthread_mutex_unlock(&g_sock_w_mu);
     return -1;
   }
+  pthread_mutex_lock(&g_shm_mu);
+  if (!g_shm) {
+    pthread_mutex_unlock(&g_shm_mu);
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
+  uint32_t slot = (g_frame_seq++) & 1u;
+  if (g_fb_stage && g_fb_stage_valid) {
+    memcpy(g_shm + ((size_t)slot * VUI_SHM_SLOT_BYTES), g_fb_stage, (size_t)need);
+  } else if (slot != (g_last_present_slot & 1u)) {
+    memcpy(g_shm + ((size_t)slot * VUI_SHM_SLOT_BYTES),
+           g_shm + ((size_t)(g_last_present_slot & 1u) * VUI_SHM_SLOT_BYTES),
+           (size_t)need);
+  }
+  g_last_present_slot = slot;
+  g_last_present_bytes = need;
+  pthread_mutex_unlock(&g_shm_mu);
+
   VuiFrameMsg msg;
   msg.magic = VUI_FRAME_MAGIC;
   msg.width = (uint32_t)width;
   msg.height = (uint32_t)height;
   msg.is_bgra = is_bgra ? 1u : 0u;
-  msg.slot = 0u;
+  msg.slot = slot;
   msg.bytes = (uint32_t)need;
   int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
   pthread_mutex_unlock(&g_sock_w_mu);
@@ -467,25 +520,35 @@ int64_t vui_set_cursor_pos(int64_t x, int64_t y, int64_t visible) {
 
 int64_t vui_present(const unsigned char *pixels, int64_t n,
                     int64_t width, int64_t height, int64_t is_bgra) {
-  if (!g_window_open || g_sock_fd < 0 || !g_shm || !pixels) return -1;
+  if (!g_window_open || g_sock_fd < 0 || !pixels) return -1;
   if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;
   uint64_t need = (uint64_t)width * (uint64_t)height * 4ull;
   if (need > VUI_SHM_SLOT_BYTES || (uint64_t)n < need) return -1;
 
   pthread_mutex_lock(&g_sock_w_mu);
-  if (!g_window_open || g_sock_fd < 0 || !g_shm) {
+  if (!g_window_open || g_sock_fd < 0) {
     pthread_mutex_unlock(&g_sock_w_mu);
     return -1;
   }
-  g_frame_seq++;
-  memcpy(g_shm, pixels, (size_t)need);
+  pthread_mutex_lock(&g_shm_mu);
+  if (!g_shm) {
+    pthread_mutex_unlock(&g_shm_mu);
+    pthread_mutex_unlock(&g_sock_w_mu);
+    return -1;
+  }
+  uint32_t slot = (g_frame_seq++) & 1u;
+  memcpy(g_shm + ((size_t)slot * VUI_SHM_SLOT_BYTES), pixels, (size_t)need);
+  g_last_present_slot = slot;
+  g_last_present_bytes = need;
+  g_fb_stage_valid = 0;
+  pthread_mutex_unlock(&g_shm_mu);
 
   VuiFrameMsg msg;
   msg.magic = VUI_FRAME_MAGIC;
   msg.width = (uint32_t)width;
   msg.height = (uint32_t)height;
   msg.is_bgra = is_bgra ? 1u : 0u;
-  msg.slot = 0u;
+  msg.slot = slot;
   msg.bytes = (uint32_t)need;
   int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
   pthread_mutex_unlock(&g_sock_w_mu);
@@ -993,10 +1056,19 @@ void vui_close(void) {
     }
     g_child_pid = -1;
   }
+  pthread_mutex_lock(&g_shm_mu);
   if (g_shm) {
     munmap(g_shm, VUI_SHM_TOTAL_BYTES);
     g_shm = NULL;
   }
+  if (g_fb_stage) {
+    munmap(g_fb_stage, VUI_SHM_SLOT_BYTES);
+    g_fb_stage = NULL;
+  }
+  g_fb_stage_valid = 0;
+  g_last_present_slot = 0;
+  g_last_present_bytes = 0;
+  pthread_mutex_unlock(&g_shm_mu);
   if (g_shm_name[0]) {
     shm_unlink(g_shm_name);
     g_shm_name[0] = '\0';

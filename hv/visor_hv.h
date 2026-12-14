@@ -100,6 +100,9 @@ int64_t vhv_mem_is_zero(int64_t handle, uint64_t offset, uint64_t len);
 vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n);
 vhv_bytes vhv_gpa_gather(const unsigned char *entries, int64_t entries_len,
                          uint64_t src_off, int64_t total_len);
+vhv_bytes vhv_gpa_gather_rect(const unsigned char *entries, int64_t entries_len,
+                              uint64_t src_off, int64_t stride,
+                              int64_t row_bytes, int64_t rows);
 vhv_mut_bytes vhv_gpa_mut_bytes(uint64_t ipa, int64_t n);
 int64_t vhv_gpa_write(uint64_t ipa, const unsigned char *data, int64_t n);
 uint16_t vhv_gpa_read_u16(uint64_t ipa);

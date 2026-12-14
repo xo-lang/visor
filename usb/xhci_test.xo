@@ -22,6 +22,15 @@ fn (m: UsbTestMem) gather_bytes(entries_raw: Bytes, src_off: UInt64, total_len: 
   "".bytes()
 }
 
+fn (m: UsbTestMem) gather_rect_bytes(entries_raw: Bytes, src_off: UInt64, stride: Int, row_bytes: Int, rows: Int) -> Bytes uses ffi {
+  let _ = entries_raw
+  let _ = src_off
+  let _ = stride
+  let _ = row_bytes
+  let _ = rows
+  "".bytes()
+}
+
 fn (m: UsbTestMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   let off = Int(ipa)
   m.buf.with(fn(var b) { b.put(off, data) })

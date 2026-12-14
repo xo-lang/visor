@@ -571,6 +571,73 @@ vhv_bytes vhv_gpa_gather(const unsigned char *entries, int64_t entries_len,
   return out;
 }
 
+vhv_bytes vhv_gpa_gather_rect(const unsigned char *entries, int64_t entries_len,
+                              uint64_t src_off, int64_t stride,
+                              int64_t row_bytes, int64_t rows) {
+  vhv_bytes out = {NULL, 0};
+  if (!entries || entries_len < 16 || stride <= 0 || row_bytes <= 0 || rows <= 0 || row_bytes > stride) {
+    return out;
+  }
+  uint64_t total_u64 = (uint64_t)row_bytes * (uint64_t)rows;
+  if (total_u64 == 0 || total_u64 > GPA_GATHER_BUF_CAP) {
+    return out;
+  }
+  if (!tls_gather_buf) {
+    unsigned char *b = mmap(NULL, GPA_GATHER_BUF_CAP, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (b == MAP_FAILED) return out;
+    tls_gather_buf = b;
+  }
+  int64_t count = entries_len / 16;
+  int64_t e_idx = 0;
+  uint64_t e_pos = 0;
+  int64_t dst_off = 0;
+  for (int64_t r = 0; r < rows; r++) {
+    uint64_t need_off = src_off + (uint64_t)r * (uint64_t)stride;
+    int64_t rem = row_bytes;
+    while (e_idx < count) {
+      uint32_t elen32 = 0;
+      memcpy(&elen32, entries + e_idx * 16 + 8, 4);
+      uint64_t elen = (uint64_t)elen32;
+      if (e_pos + elen > need_off) break;
+      e_pos += elen;
+      e_idx++;
+    }
+    int64_t cur_i = e_idx;
+    uint64_t cur_pos = e_pos;
+    while (cur_i < count && rem > 0) {
+      uint64_t eaddr = 0;
+      uint32_t elen32 = 0;
+      memcpy(&eaddr, entries + cur_i * 16, 8);
+      memcpy(&elen32, entries + cur_i * 16 + 8, 4);
+      uint64_t elen = (uint64_t)elen32;
+      if (elen > 0 && need_off < cur_pos + elen) {
+        uint64_t in_e = need_off - cur_pos;
+        uint64_t avail = elen - in_e;
+        int64_t take = ((uint64_t)rem < avail) ? rem : (int64_t)avail;
+        unsigned char *p = resolve_gpa(eaddr + in_e, (uint64_t)take);
+        if (p) {
+          memcpy(tls_gather_buf + dst_off, p, (size_t)take);
+        } else {
+          memset(tls_gather_buf + dst_off, 0, (size_t)take);
+        }
+        dst_off += take;
+        need_off += (uint64_t)take;
+        rem -= take;
+      }
+      cur_pos += elen;
+      cur_i++;
+    }
+    if (rem > 0) {
+      memset(tls_gather_buf + dst_off, 0, (size_t)rem);
+      dst_off += rem;
+    }
+  }
+  out.p = tls_gather_buf;
+  out.n = (int64_t)total_u64;
+  return out;
+}
+
 vhv_bytes vhv_gpa_read(uint64_t ipa, int64_t n) {
   vhv_bytes out = {NULL, 0};
   if (n <= 0) return out;
