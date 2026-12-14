@@ -349,11 +349,11 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "EOF\n" +
   "fi\n\n" +
   "echo '[4/4] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
-  "mkdir -p /mnt/visor\n" +
+  "[ -d /mnt/visor ] || mkdir -p /mnt/visor || true\n" +
   "if ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
   "  echo 'visor /mnt/visor virtiofs defaults,nofail,x-systemd.automount 0 0' >> /etc/fstab\n" +
   "fi\n" +
-  "if mount -t virtiofs visor /mnt/visor 2>/dev/null; then\n" +
+  "if mountpoint -q /mnt/visor 2>/dev/null || mount -t virtiofs visor /mnt/visor 2>/dev/null; then\n" +
   "  if [ ! -e \"$TARGET_HOME/Visor-Shared\" ]; then\n" +
   "    ln -s /mnt/visor \"$TARGET_HOME/Visor-Shared\"\n" +
   "    chown -h \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/Visor-Shared\"\n" +

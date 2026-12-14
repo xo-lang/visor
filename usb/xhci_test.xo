@@ -676,6 +676,17 @@ test "CD-ROM set_cdrom_media keeps empty tray attached and signals MMC-3 media e
   // Next TUR succeeds cleanly!
   bot.handle_cbw(make_test_cbw(9, 0, false, 0x00, 0), 1, 2048 * 32, backend)
   expect(bot.csw_status == 0)
+
+  // Live disc swap (Disc A -> Disc B) reports Removed (0x03/0x00) then New Media (0x02/0x02).
+  bot.notify_media_swap()
+  bot.handle_cbw(make_test_cbw(10, 8, true, 0x4a, 0x10), 1, 2048 * 64, backend)
+  expect(bot.csw_status == 0 && bot.data_buf[4] == MEDIA_EVENT_REMOVED && bot.data_buf[5] == 0x00)
+  bot.handle_cbw(make_test_cbw(11, 8, true, 0x4a, 0x10), 1, 2048 * 64, backend)
+  expect(bot.csw_status == 0 && bot.data_buf[4] == MEDIA_EVENT_NEW && bot.data_buf[5] == 0x02)
+
+  // Guest-initiated eject via START STOP UNIT (0x1b, LoEj=1, Start=0 -> cdb[4]=0x02).
+  bot.handle_cbw(make_test_cbw(12, 0, false, 0x1b, 0x02), 1, 2048 * 64, backend)
+  expect(bot.csw_status == 0 && bot.eject_requested && bot.media_event == MEDIA_EVENT_REMOVED)
 }
 
 test "mac_keycode_to_usb_hid maps full numeric keypad, navigation cluster, and extended keys" {

@@ -154,6 +154,7 @@ pub struct XhciController {
   pub cdrom2_size: UInt64 = 0
   pub cdrom1_attached: Bool = false
   pub cdrom2_attached: Bool = false
+  ejected_drives: List[Int] = []
   pub trace_enabled: Bool = false
   pub trace_lines: List[Str] = []
   audio_enabled: Bool = false
@@ -316,6 +317,7 @@ pub fn (var x: XhciController) set_cdrom_media(target_id: Int, size_bytes: UInt6
     }
     return
   }
+  let was_present = if target_id == 1 { x.cdrom1_size > 0 } else { x.cdrom2_size > 0 }
   if target_id == 1 {
     x.cdrom1_size = size_bytes
   } else {
@@ -323,9 +325,19 @@ pub fn (var x: XhciController) set_cdrom_media(target_id: Int, size_bytes: UInt6
   }
   for si in 0..MAX_SLOTS {
     if x.slots[si].enabled && x.slots[si].port_num == port_num {
-      x.slots[si].bot.notify_media_change(size_bytes > 0)
+      if was_present && size_bytes > 0 {
+        x.slots[si].bot.notify_media_swap()
+      } else {
+        x.slots[si].bot.notify_media_change(size_bytes > 0)
+      }
     }
   }
+}
+
+pub fn (var x: XhciController) drain_ejected_drives() -> List[Int] {
+  let out = x.ejected_drives
+  x.ejected_drives = []
+  out
 }
 
 fn (var x: XhciController) tlog(msg: Str) {
@@ -1670,6 +1682,11 @@ fn (var x: XhciController) process_msc_bulk_out(si: Int, slot_id: Int, mem: virt
     x.transfer_count = x.transfer_count + 1
     if sl.bot.phase == BOT_IDLE {
       sl.bot.handle_cbw(payload, target_id, size_bytes, backend)
+      if sl.bot.eject_requested {
+        sl.bot.eject_requested = false
+        if target_id == 1 { x.cdrom1_size = 0 } else if target_id == 2 { x.cdrom2_size = 0 }
+        x.ejected_drives.push(target_id)
+      }
     } else if sl.bot.phase == BOT_DATA_OUT {
       sl.bot.transferred = sl.bot.transferred + payload.len()
       sl.bot.out_rem = sl.bot.out_rem - payload.len()

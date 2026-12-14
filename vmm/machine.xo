@@ -832,14 +832,28 @@ fn dispatch_mmio_write(
           let cd_opt = deps.cdrom_mu.with_read(fn(c) { c })
           let cd2_opt = deps.cdrom2_mu.with_read(fn(c) { c })
           let now_ns = os.clock.now().unix_nanos()
-          let traces = deps.xhci_mu.with(fn(var x) {
+          let (traces, ejected) = deps.xhci_mu.with(fn(var x) {
             x.tick_mfindex_ns(now_ns)
             let sbm = HvScsiBackends{cdrom: cd_opt, virtio_iso: cd2_opt}
             x.trace_enabled = deps.ucfg.trace_mmio
             x.mmio_write_scsi(hit.offset, size, wval, deps.gmem, sbm)
             set_slot_irq(deps.spi_high, 9, x.irq_level())
-            x.drain_trace()
+            (x.drain_trace(), x.drain_ejected_drives())
           })
+          for drive in ejected {
+            let mu = if drive == 2 { deps.cdrom2_mu } else { deps.cdrom_mu }
+            let prev = mu.with(fn(var cur) {
+              let old = cur
+              cur = None
+              old
+            })
+            match prev {
+              Some(old_fd) => old_fd.close().ignore_err("close guest-ejected cdrom")
+              None => {}
+            }
+            let _ = ui.set_cdrom_state(drive, "")
+            os.stdio.eprintln("visor: guest ejected media from USB CD-ROM Drive ${drive}")
+          }
           for tl in traces {
             os.stdio.eprintln("visor: ${tl}")
           }

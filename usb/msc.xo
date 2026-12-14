@@ -31,7 +31,9 @@ pub struct BotState {
   pub asc: UInt8
   pub ascq: UInt8
   pub media_event: UInt8
+  pub next_media_event: UInt8 = 0
   pub unit_attention: Bool
+  pub eject_requested: Bool = false
 }
 
 pub fn bot_state_new() -> BotState {
@@ -55,11 +57,21 @@ pub fn bot_state_new() -> BotState {
 pub fn (var b: BotState) notify_media_change(present: Bool) {
   if present {
     b.media_event = MEDIA_EVENT_NEW
+    b.next_media_event = MEDIA_EVENT_NONE
     b.unit_attention = true
   } else {
     b.media_event = MEDIA_EVENT_REMOVED
+    b.next_media_event = MEDIA_EVENT_NONE
     b.unit_attention = false
   }
+}
+
+pub fn (var b: BotState) notify_media_swap() {
+  // Two-step MMC-3 notification: report Removed (unmounting stale guest dentry/page cache)
+  // followed on the next poll by New Media so Linux udisks2 / Windows cleanly remount the new ISO.
+  b.media_event = MEDIA_EVENT_REMOVED
+  b.next_media_event = MEDIA_EVENT_NEW
+  b.unit_attention = true
 }
 
 pub fn (var b: BotState) reset() {
@@ -415,10 +427,11 @@ pub fn (var bot: BotState) handle_cbw(
     let req_classes = cdb[4]
     if (req_classes & 0x10) != 0 {
       let ev = bot.media_event
+      let status: UInt8 = if ev == MEDIA_EVENT_REMOVED { 0x00 } else if size_bytes > 0 { 0x02 } else { 0x00 }
       if bot.expected_len >= 8 {
-        bot.media_event = MEDIA_EVENT_NONE
+        bot.media_event = bot.next_media_event
+        bot.next_media_event = MEDIA_EVENT_NONE
       }
-      let status: UInt8 = if size_bytes > 0 { 0x02 } else { 0x00 }
       var b = BytesBuilder.with_capacity(8)
       b.write_byte(0)
       b.write_byte(6)
@@ -480,8 +493,17 @@ pub fn (var bot: BotState) handle_cbw(
       b.write_be(0, 4)
       bot.data_buf = b.freeze()
     }
-  } else if op == 0x1b || op == 0x1e {
-    // START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL
+  } else if op == 0x1b {
+    // START STOP UNIT: LoEj=1, Start=0 (cdb[4] & 0x03 == 0x02) is guest-initiated tray eject.
+    if (cdb[4] & 0x03) == 0x02 {
+      bot.eject_requested = true
+      bot.media_event = MEDIA_EVENT_REMOVED
+      bot.next_media_event = MEDIA_EVENT_NONE
+      bot.unit_attention = false
+    }
+    bot.csw_status = 0
+  } else if op == 0x1e {
+    // PREVENT ALLOW MEDIUM REMOVAL
     bot.csw_status = 0
   } else if bot.unit_attention {
     // Report Unit Attention once after media insertion/swap so guest invalidates caches.
