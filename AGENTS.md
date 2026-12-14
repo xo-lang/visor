@@ -1,6 +1,6 @@
 # Agent Guidelines (`xo-lang/visor`)
 
-Read this file first at the start of every session, then check [DESIGN.md](DESIGN.md) and [knowledgebase/README.md](knowledgebase/README.md).
+Read this file first at the start of every session, then check [DESIGN.md](DESIGN.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), and [knowledgebase/README.md](knowledgebase/README.md).
 
 ## 1. Keep `knowledgebase/` Up to Date (Required)
 
