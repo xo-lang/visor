@@ -887,3 +887,7 @@ pub fn virgl_read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
 pub fn virgl_renderer_name() -> Str uses ffi {
   raw.vhv_virgl_renderer_name()
 }
+
+pub fn virgl_diag_count(which: Int) -> Int uses ffi {
+  Int(raw.vhv_virgl_diag_count(which))
+}

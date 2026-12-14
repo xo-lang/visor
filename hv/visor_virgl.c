@@ -26,6 +26,7 @@ extern unsigned char *vhv_resolve_gpa_ptr(uint64_t ipa, uint64_t len);
 extern int64_t vhv_shm_map_ptr(uint64_t ipa, void *host_ptr, uint64_t size, int read_write);
 extern int64_t vhv_shm_unmap_ipa(uint64_t ipa, uint64_t size);
 extern void vhv_shm_unmap_all(void);
+extern int64_t vhv_shm_map_active_count(void);
 
 // ---- Minimal EGL / GLES3 / virglrenderer ABI definitions (no external headers needed) ----
 
@@ -399,32 +400,44 @@ static ctx_fence_entry g_ctx_fences[MAX_CTX_FENCES];
 static uint64_t g_fence_seq = 0;
 
 static void proxy_ctx_reset_all(void) {
+  pthread_mutex_lock(&g_fence_mu);
   memset(g_v.proxy_ctxs, 0, sizeof(g_v.proxy_ctxs));
+  pthread_mutex_unlock(&g_fence_mu);
 }
 
 static bool proxy_ctx_contains(uint32_t ctx_id) {
   if (ctx_id == 0) return false;
+  pthread_mutex_lock(&g_fence_mu);
+  bool found = false;
   for (int i = 0; i < MAX_CTX_FENCES; i++) {
-    if (g_v.proxy_ctxs[i] == ctx_id) return true;
+    if (g_v.proxy_ctxs[i] == ctx_id) { found = true; break; }
   }
-  return false;
+  pthread_mutex_unlock(&g_fence_mu);
+  return found;
 }
 
 static void proxy_ctx_add(uint32_t ctx_id) {
-  if (ctx_id == 0 || proxy_ctx_contains(ctx_id)) return;
+  if (ctx_id == 0) return;
+  pthread_mutex_lock(&g_fence_mu);
+  int empty = -1;
   for (int i = 0; i < MAX_CTX_FENCES; i++) {
-    if (g_v.proxy_ctxs[i] == 0) {
-      g_v.proxy_ctxs[i] = ctx_id;
+    if (g_v.proxy_ctxs[i] == ctx_id) {
+      pthread_mutex_unlock(&g_fence_mu);
       return;
     }
+    if (g_v.proxy_ctxs[i] == 0 && empty < 0) empty = i;
   }
+  if (empty >= 0) g_v.proxy_ctxs[empty] = ctx_id;
+  pthread_mutex_unlock(&g_fence_mu);
 }
 
 static void proxy_ctx_remove(uint32_t ctx_id) {
   if (ctx_id == 0) return;
+  pthread_mutex_lock(&g_fence_mu);
   for (int i = 0; i < MAX_CTX_FENCES; i++) {
     if (g_v.proxy_ctxs[i] == ctx_id) g_v.proxy_ctxs[i] = 0;
   }
+  pthread_mutex_unlock(&g_fence_mu);
 }
 
 static void ctx_fence_reset_all(void) {
@@ -719,7 +732,13 @@ static void cb_destroy_ctx(void *cookie, virgl_renderer_gl_context ctx) {
 static int cb_make_current(void *cookie, int scanout_idx, virgl_renderer_gl_context ctx) {
   (void)cookie;
   (void)scanout_idx;
-  EGLBoolean ok = g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, (EGLContext)ctx);
+  // Prefer surfaceless EGL (ANGLE Metal supports EGL_KHR_surfaceless_context) so any
+  // secondary sync thread never collides with virgl_worker_main on g_v.pbuf (EGL_BAD_ACCESS).
+  if (g_v.eglMakeCurrent(g_v.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, (EGLContext)ctx)) {
+    return 0;
+  }
+  EGLSurface s = ctx ? g_v.pbuf : EGL_NO_SURFACE;
+  EGLBoolean ok = g_v.eglMakeCurrent(g_v.dpy, s, s, (EGLContext)ctx);
   return ok ? 0 : -1;
 }
 
@@ -2450,6 +2469,9 @@ int64_t vhv_virgl_ctx_create_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t 
 }
 
 void vhv_virgl_ctx_poll(uint32_t ctx_id) {
+  // Fast-path skip for Venus/Neptune proxy contexts (they retire fences asynchronously via
+  // cb_write_context_fence) without contending on g_call_mu or waking virgl_worker_main.
+  if (proxy_ctx_contains(ctx_id)) return;
   virgl_req req;
   memset(&req, 0, sizeof(req));
   req.op = VOP_CTX_POLL;
@@ -2595,4 +2617,36 @@ vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id) {
 
 const char *vhv_virgl_renderer_name(void) {
   return g_v.renderer_name;
+}
+
+int64_t vhv_virgl_diag_count(int64_t which) {
+  if (which == 4) return vhv_shm_map_active_count();
+  if (which == 2 || which == 3) {
+    int64_t cnt = 0;
+    pthread_mutex_lock(&g_fence_mu);
+    if (which == 2) {
+      for (int i = 0; i < MAX_CTX_FENCES; i++) {
+        if (g_v.proxy_ctxs[i] != 0) cnt++;
+      }
+    } else {
+      for (int i = 0; i < MAX_CTX_FENCES; i++) {
+        if (g_ctx_fences[i].used) cnt++;
+      }
+    }
+    pthread_mutex_unlock(&g_fence_mu);
+    return cnt;
+  }
+  int64_t cnt = 0;
+  pthread_mutex_lock(&g_call_mu);
+  if (which == 0) {
+    for (int i = 0; i < MAX_BLOB_MAPS; i++) {
+      if (g_v.blobs[i].res_id != 0) cnt++;
+    }
+  } else if (which == 1) {
+    for (int i = 0; i < MAX_IOV_ENTRIES; i++) {
+      if (g_v.iovs[i].res_id != 0) cnt++;
+    }
+  }
+  pthread_mutex_unlock(&g_call_mu);
+  return cnt;
 }

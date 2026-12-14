@@ -425,6 +425,10 @@ pub fn (g: VirtioGpu) is_virgl_active() -> Bool {
   g.virgl_enabled && (g.transport.driver_features & VIRTIO_GPU_F_VIRGL) != 0
 }
 
+pub fn (g: VirtioGpu) resource_count() -> Int {
+  g.resources.len() + (if g.active_res_id != 0 { 1 } else { 0 })
+}
+
 pub fn (g: VirtioGpu) is_context_init_active() -> Bool {
   (g.venus_enabled || g.neptune_enabled) && (g.transport.driver_features & VIRTIO_GPU_F_CONTEXT_INIT) != 0
 }
@@ -968,10 +972,18 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
     }
     if g.active_res_id == res_id {
+      if g.active_res.blob_mapped { let _ = virgl.resource_unmap_blob(res_id) }
+      if g.active_res.is_3d { virgl.resource_unref(res_id) }
       g.active_res_id = 0
       g.active_res = gpu_resource_empty()
     } else {
-      let _ = g.resources.remove(res_id)
+      match g.resources.remove(res_id) {
+        Some(old_r) => {
+          if old_r.blob_mapped { let _ = virgl.resource_unmap_blob(res_id) }
+          if old_r.is_3d { virgl.resource_unref(res_id) }
+        }
+        None => {}
+      }
     }
     g.resources.put(res_id, GpuResource{
       id: res_id,
@@ -1053,10 +1065,18 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
     }
     if g.active_res_id == args.res_id {
+      if g.active_res.blob_mapped { let _ = virgl.resource_unmap_blob(args.res_id) }
+      if g.active_res.is_3d { virgl.resource_unref(args.res_id) }
       g.active_res_id = 0
       g.active_res = gpu_resource_empty()
     } else {
-      let _ = g.resources.remove(args.res_id)
+      match g.resources.remove(args.res_id) {
+        Some(old_r) => {
+          if old_r.blob_mapped { let _ = virgl.resource_unmap_blob(args.res_id) }
+          if old_r.is_3d { virgl.resource_unref(args.res_id) }
+        }
+        None => {}
+      }
     }
     g.resources.put(args.res_id, GpuResource{
       id: args.res_id,
@@ -1171,7 +1191,32 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
         }
 
         if handled_3d {
-          // Already handled above.
+          // On CTX_DESTROY, retire any deferred per-context fences for ctx_id so a closed
+          // Venus/VirGL context can never leave orphaned entries spinning gpu_fence_task.
+          if cmd_type == GPU_CMD_CTX_DESTROY && ctx_id != 0 && g.pending_fences.len() > 0 {
+            var remaining: List[PendingGpuFence] = []
+            for pf in g.pending_fences {
+              if pf.ctx_id == ctx_id {
+                var pf_written: UInt32 = 0
+                var pf_off = 0
+                for rd in pf.resp_descs {
+                  if pf_off >= pf.resp.len() { break }
+                  let cap = Int(rd.len)
+                  if cap <= 0 { continue }
+                  let rem = pf.resp.len() - pf_off
+                  let take = if rem < cap { rem } else { cap }
+                  let _ = mem.write_bytes(rd.addr, pf.resp[pf_off..(pf_off + take)])
+                  pf_off = pf_off + take
+                  pf_written = pf_written + UInt32(take)
+                }
+                q.push_used(mem, pf.head, pf_written)
+                completed = true
+              } else {
+                remaining.push(pf)
+              }
+            }
+            g.pending_fences = remaining
+          }
         } else if cmd_type == GPU_CMD_GET_DISPLAY_INFO {
           // 24-byte hdr + 16 * 24-byte virtio_gpu_display_one = 408 bytes.
           var b = BytesBuilder.with_capacity(408)
@@ -1599,17 +1644,19 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
         if use_3d && resp_type < GPU_RESP_ERR_UNSPEC && (cmd_flags & GPU_FLAG_FENCE) != 0 {
           if (cmd_flags & GPU_FLAG_INFO_RING_IDX) != 0 && ctx_id != 0 {
             let frc = virgl.context_create_fence(ctx_id, ring_idx, fence_id)
-            virgl.context_poll(ctx_id)
             if frc == 0 && !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
-              g.pending_fences.push(PendingGpuFence{
-                head: head,
-                resp_descs: resp_descs,
-                resp: resp,
-                ctx_id: ctx_id,
-                ring_idx: ring_idx,
-                fence_id: fence_id,
-              })
-              continue
+              virgl.context_poll(ctx_id)
+              if !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
+                g.pending_fences.push(PendingGpuFence{
+                  head: head,
+                  resp_descs: resp_descs,
+                  resp: resp,
+                  ctx_id: ctx_id,
+                  ring_idx: ring_idx,
+                  fence_id: fence_id,
+                })
+                continue
+              }
             }
           } else {
             virgl.create_fence(UInt32(fence_id & 0xffffffff), ctx_id)
@@ -1650,8 +1697,12 @@ pub fn (var g: VirtioGpu) drain_completed_fences(mem: GuestMem, virgl: VirglBack
   var remaining: List[PendingGpuFence] = []
   var completed = false
   for pf in g.pending_fences {
-    virgl.context_poll(pf.ctx_id)
-    if virgl.is_context_fence_done(pf.ctx_id, pf.ring_idx, pf.fence_id) {
+    var done = virgl.is_context_fence_done(pf.ctx_id, pf.ring_idx, pf.fence_id)
+    if !done {
+      virgl.context_poll(pf.ctx_id)
+      done = virgl.is_context_fence_done(pf.ctx_id, pf.ring_idx, pf.fence_id)
+    }
+    if done {
       var written: UInt32 = 0
       var r_off = 0
       for rd in pf.resp_descs {

@@ -227,5 +227,7 @@ int64_t vhv_virgl_blob_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t 
 // Returns RGBA8 cursor pixels prefixed by 8-byte little-endian (u32 width, u32 height).
 vhv_bytes vhv_virgl_read_cursor_rgba(uint32_t res_id);
 const char *vhv_virgl_renderer_name(void);
+// Live host 3D resource table counts: 0=blobs, 1=iovs, 2=proxy_ctxs, 3=ctx_fences, 4=shm_maps.
+int64_t vhv_virgl_diag_count(int64_t which);
 
 #endif

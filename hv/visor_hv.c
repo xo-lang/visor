@@ -186,6 +186,10 @@ int64_t vhv_vm_create(void) {
   return vhv_vm_create_ex(0);
 }
 
+int64_t vhv_shm_map_active_count(void) {
+  return (int64_t)atomic_load_explicit(&g_shm_map_count, memory_order_acquire);
+}
+
 void vhv_shm_unmap_all(void) {
   pthread_mutex_lock(&g_shm_map_mu);
   for (int i = 0; i < MAX_SHM_MAPS; i++) {
