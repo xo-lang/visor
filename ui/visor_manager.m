@@ -1057,7 +1057,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     @"ram_mb": @(ramMb),
     @"gui": (self.guiCheck.state == NSControlStateValueOn) ? @YES : @NO,
     @"enable_gpu": (self.gpuCheck.state == NSControlStateValueOn) ? @YES : @NO,
-    @"ramfb": @YES,
+    @"ramfb": [preset isEqualToString:@"windows11"] ? @YES : @NO,
     @"width": @(w),
     @"height": @(h),
     @"audio": (self.audioCheck.state == NSControlStateValueOn) ? @YES : @NO,

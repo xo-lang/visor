@@ -152,6 +152,7 @@ pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig 
       ram_mb: 2048,
       gui: true,
       enable_gpu: true,
+      ramfb: false,
       width: 1280,
       height: 800,
       audio: true,
@@ -167,6 +168,7 @@ pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig 
     ram_mb: 2048,
     gui: true,
     enable_gpu: true,
+    ramfb: false,
     width: 1280,
     height: 800,
     audio: true,
@@ -237,7 +239,10 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     disable_gpu: !cfg.enable_gpu && !cfg.gui,
     // Windows 11 ARM64 WDDM KMDOD (viogpudo.sys) requires a UEFI linear GOP framebuffer (ramfb)
     // at boot to initialize display targets; always keep ramfb enabled for Windows 11.
-    enable_ramfb: if cfg.os_preset == "windows11" { true } else { cfg.ramfb },
+    // Linux UEFI guests boot directly onto EDK2 VirtioGpuDxe at the configured resolution;
+    // exposing ramfb creates a phantom 800x600 simpledrm second monitor ("Unknown 10\"") beside
+    // virtio-gpu (1280x800), stretching GNOME/Wayland's desktop to 2080px and skewing mouse X.
+    enable_ramfb: cfg.os_preset == "windows11",
     bundle_dir: bundle_dir,
     gui: cfg.gui,
     gpu_width: if cfg.width >= 640 { cfg.width } else { 1280 },

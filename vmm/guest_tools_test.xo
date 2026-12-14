@@ -58,9 +58,12 @@ test "Windows 11 preset omits PCI virtio-snd and duplicate virtio-scsi CD-ROMs w
   expect(!win_uefi.enable_virtio_scsi)
   expect(win_uefi.enable_ramfb)
 
-  let lin_cfg = VmConfig{os_preset: "linux-uefi", audio: true}
+  let lin_cfg = VmConfig{os_preset: "linux-uefi", audio: true, ramfb: true}
   let lin_uefi = bundle_to_uefi_config("/tmp/Ubuntu.visorvm", "/tmp", lin_cfg)
   expect(lin_uefi.enable_audio)
   expect(lin_uefi.enable_virtio_snd)
   expect(lin_uefi.enable_virtio_scsi)
+  // Linux UEFI disables ramfb even on existing bundles saved with ramfb=true so simpledrm
+  // does not create a phantom second 800x600 display beside virtio-gpu.
+  expect(!lin_uefi.enable_ramfb)
 }
