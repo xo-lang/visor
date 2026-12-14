@@ -23,6 +23,15 @@ const ISO_BOOT_CACHE_VER: Int = 2
 
 fn strip_leading_slash(p: Str) -> Str {
   var s = p.trim()
+  // Strip GRUB device prefixes such as ($root)/... or (cd0)/...
+  if s.starts_with("(") {
+    match s.find(")") {
+      Some(idx) => {
+        s = s[(idx + 1)..s.len()]
+      }
+      None => {}
+    }
+  }
   while s.starts_with("/") {
     s = s[1..s.len()]
   }
@@ -135,7 +144,15 @@ fn bsdtar_read_member(os: Os, iso_path: Str, member: Str) -> Bytes? uses proc {
 }
 
 fn detect_iso_boot_spec(os: Os, iso_path: Str) -> IsoBootSpec? uses proc {
-  let grub_paths = ["boot/grub/grub.cfg", "EFI/BOOT/grub.cfg", "EFI/boot/grub.cfg", "grub/grub.cfg"]
+  let grub_paths = [
+    "boot/grub/grub.cfg",
+    "boot/grub2/grub.cfg",
+    "EFI/BOOT/grub.cfg",
+    "EFI/boot/grub.cfg",
+    "EFI/fedora/grub.cfg",
+    "grub/grub.cfg",
+    "grub2/grub.cfg",
+  ]
   for gp in grub_paths {
     match bsdtar_read_member(os, iso_path, gp) {
       Some(raw) => {
@@ -173,6 +190,14 @@ fn detect_iso_boot_spec(os: Os, iso_path: Str) -> IsoBootSpec? uses proc {
       kernel_member: "casper/vmlinuz",
       initrd_member: initrd,
       cmdline: "boot=casper",
+    })
+  }
+  if members.contains("boot/aarch64/loader/linux") {
+    let initrd = if members.contains("boot/aarch64/loader/initrd") { "boot/aarch64/loader/initrd" } else { "" }
+    return Some(IsoBootSpec{
+      kernel_member: "boot/aarch64/loader/linux",
+      initrd_member: initrd,
+      cmdline: "rd.live.image",
     })
   }
   if members.contains("install.a64/vmlinuz") {

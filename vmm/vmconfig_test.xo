@@ -209,6 +209,22 @@ test "parse_grub_cfg and normalize_direct_cmdline handle Alpine, Ubuntu, and Fed
     }
     None => expect(false)
   }
+
+  let fedora_grub =
+    "menuentry \"Start Fedora-Workstation-Live\" {\n" +
+    "\tlinux ($root)/boot/aarch64/loader/linux quiet rhgb root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image\n" +
+    "\tinitrd ($root)/boot/aarch64/loader/initrd\n" +
+    "}\n"
+  match parse_grub_cfg(fedora_grub) {
+    Some(spec) => {
+      expect(spec.kernel_member == "boot/aarch64/loader/linux")
+      expect(spec.initrd_member == "boot/aarch64/loader/initrd")
+      expect(spec.cmdline.contains("root=live:CDLABEL=Fedora-WS-Live-45"))
+      expect(spec.cmdline.contains("rd.live.image"))
+      expect(!spec.cmdline.contains("quiet"))
+    }
+    None => expect(false)
+  }
 }
 
 fn bytes_from_ints(xs: List[Int]) -> Bytes {
