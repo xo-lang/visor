@@ -16,12 +16,12 @@ Extend Visor's VirtIO-GPU 3D stack with **Venus (Vulkan 1.4 on MoltenVK)**, **Vi
 
 1. **64-bit PCIe Prefetchable MMIO & Shared Memory BAR (`board/pcie.xo`, `board/fdt.xo`, `board/acpi.xo`, `hv/visor_hv.c`):**
    - Expose a 2 GiB 64-bit PCIe MMIO window at `0x0c_0000_0000 .. 0x0c_7fff_ffff` (48 GiB, safely above <= 32 GiB guest RAM and inside Apple Silicon's default 36-bit IPA range) in both FDT `ranges` (`0x03000000`, matching QEMU `virt` / EDK2 `FdtPciPcdProducerLib`) and ACPI `PCI0._CRS` (`QWordMemory` tag `0x8a`).
-   - Attach a 1 GiB 64-bit prefetchable BAR2/BAR3 and `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (type `8`, `bar = 2`, `shmid = 0`) to VirtIO-GPU slot 2 when Venus is active (<= 4 GiB so Windows `DxgkCbMapMemory` maps it cleanly).
+   - Attach a 1 GiB 64-bit prefetchable BAR2/BAR3 and `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (type `8`, `bar = 2`, `shmid = 1` / `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) to VirtIO-GPU slot 2 when Venus is active (<= 4 GiB so Windows `DxgkCbMapMemory` maps it cleanly).
    - Request `HV_IPA_GRANULE_4KB` dynamically via `dlsym("hv_vm_config_set_ipa_granule")` on macOS 26+ (falling back cleanly to default granule on macOS 15) so 4 KiB-aligned guest blob offsets map into Apple Silicon stage-2 page tables via `hv_vm_map` / `hv_vm_unmap`.
 
 2. **Pure-Xo VirtIO-GPU 1.2 Blobs, Context-Init, and Async Ring Fences (`virtio/gpu.xo`):**
    - Advertise `VIRTIO_GPU_F_RESOURCE_BLOB` (bit 3), `VIRTIO_GPU_F_CONTEXT_INIT` (bit 4), and `num_capsets = 3` (`VIRGL` id=1, `VIRGL2` id=2, `VENUS` id=4) when Venus is active.
-   - Implement `CTX_CREATE` with `context_init`, `RESOURCE_CREATE_BLOB` (`0x010b`), `RESOURCE_MAP_BLOB` (`0x0208` -> `RESP_OK_MAP_INFO 0x1105`), `RESOURCE_UNMAP_BLOB` (`0x0209`), and `SET_SCANOUT_BLOB` (`0x010c`).
+   - Implement `CTX_CREATE` with `context_init`, `RESOURCE_CREATE_BLOB` (`0x010c`), `RESOURCE_MAP_BLOB` (`0x0208` -> `RESP_OK_MAP_INFO 0x1106`), `RESOURCE_UNMAP_BLOB` (`0x0209`), and `SET_SCANOUT_BLOB` (`0x010d`).
    - Defer unretired per-context ring fences (`VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX`) into `VirtioGpu.pending_fences` and drain them from an event-driven `gpu_fence_task` fiber (`hv.virgl_wait_fence_event`) so Vulkan GPU work and timeline semaphores never stall `gpu_mu` or vCPUs.
 
 3. **In-Process Venus Render Server + Bundled `libMoltenVK.dylib` (`scripts/build-virgl-deps.sh`, `hv/visor_virgl.c`, `scripts/package-app.sh`):**

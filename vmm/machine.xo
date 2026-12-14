@@ -2550,10 +2550,12 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   // Event-driven zero-copy GPU present fiber: wakes in <0.1 ms on RESOURCE_FLUSH / SET_SCANOUT,
   // paces bursts without dropping the latest frame, presents 3D scanouts via zero-copy GPU-to-GPU
   // IOSurface blits completely outside gpu_mu, and sleeps at 0% CPU when idle.
-  let gpu_present_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock) {
+  let gpu_present_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !ucfg.gui || !has_gpu { return }
     var last_present_ms = 0
     var cursor_seeded = false
+    var last_fail_res: UInt32 = 0
+    var logged_3d_mode = false
     while !stopped.get() {
       match gpu_kick_ch.recv() {
         None => break
@@ -2630,11 +2632,22 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               // pure SHM/guest blobs (Venus swapchain, fbcon dumb buffers) return sid == 0 and read linearly.
               let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
               if sid != 0 {
+                if !logged_3d_mode {
+                  logged_3d_mode = true
+                  os.stdio.eprintln("visor: 3d scanout active (blob iosurface res=${rid} ${sw}x${sh} sid=${sid})")
+                }
                 ui.present_iosurface(sid, sw, sh).ignore_err("present blob iosurface")
               } else {
                 let pix = deps.virgl.read_blob_scanout(rid, sx, sy, sw, sh, stride, off)
                 if pix.len() == sw * sh * 4 {
+                  if !logged_3d_mode {
+                    logged_3d_mode = true
+                    os.stdio.eprintln("visor: 3d scanout active (blob linear res=${rid} ${sw}x${sh} stride=${stride} off=${off} bgra=${is_bgra})")
+                  }
                   ui.present(pix, sw, sh, is_bgra).ignore_err("present blob")
+                } else if rid != last_fail_res {
+                  last_fail_res = rid
+                  os.stdio.eprintln("visor: 3d blob scanout read empty (res=${rid} ${sw}x${sh} stride=${stride} off=${off} got=${pix.len()} need=${sw * sh * 4})")
                 }
               }
             }
@@ -2643,11 +2656,22 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 Some((rid, sx, sy, sw, sh)) => {
                   let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
                   if sid != 0 {
+                    if !logged_3d_mode {
+                      logged_3d_mode = true
+                      os.stdio.eprintln("visor: 3d scanout active (iosurface res=${rid} ${sw}x${sh} sid=${sid})")
+                    }
                     ui.present_iosurface(sid, sw, sh).ignore_err("present iosurface")
                   } else {
                     let pix = deps.virgl.read_scanout_rgba(rid, sx, sy, sw, sh)
                     if pix.len() == sw * sh * 4 {
+                      if !logged_3d_mode {
+                        logged_3d_mode = true
+                        os.stdio.eprintln("visor: 3d scanout active (rgba fallback res=${rid} ${sw}x${sh})")
+                      }
                       ui.present(pix, sw, sh, false).ignore_err("present 3d fallback")
+                    } else if rid != last_fail_res {
+                      last_fail_res = rid
+                      os.stdio.eprintln("visor: 3d scanout read empty (res=${rid} ${sw}x${sh} got=${pix.len()} need=${sw * sh * 4})")
                     }
                   }
                 }
