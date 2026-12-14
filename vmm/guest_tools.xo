@@ -20,6 +20,24 @@ pub fn find_visor_agent_exe(os: Os) -> Str? uses (env, fs.read) {
   None
 }
 
+pub fn find_visor_agent_linux(os: Os) -> Str? uses (env, fs.read) {
+  let prog = os.env.program()
+  let bin_dir = dir_of_path(prog)
+  let parent = dir_of_path(bin_dir)
+  let candidates = [
+    "${parent}/Resources/visor-agent-linux",
+    "${bin_dir}/visor-agent-linux",
+    "${parent}/bin/visor-agent-linux",
+    "./bin/visor-agent-linux",
+  ]
+  for c in candidates {
+    if c != "" && (os.fs.exists(c) ?? _ => false) {
+      return Some(c)
+    }
+  }
+  None
+}
+
 pub fn guest_tools_cmd_script() -> Str {
   "@echo off\r\n" +
   "setlocal\r\n" +
@@ -272,10 +290,123 @@ fn guest_tools_readme() -> Str {
   "When a Mac folder is shared in Visor, browse http://10.0.2.2:5501/ in Windows.\r\n"
 }
 
-// Generates a Joliet ISO-9660 image (`VISOR_TOOLS`) containing `Install-Visor-Tools.cmd`,
-// `Install-Visor-Tools.ps1`, `Update-Visor-Agent.cmd`, `Update-Visor-Agent.ps1`,
-// `Uninstall-Visor-Tools.cmd`, `Uninstall-Visor-Tools.ps1`, `README.txt`, and `visor-agent.exe`.
-pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs, proc, clock) {
+pub fn linux_guest_tools_install_sh() -> Str {
+  "#!/usr/bin/env bash\n" +
+  "set -euo pipefail\n\n" +
+  "echo '=== Visor Guest Tools Installer (Linux ARM64) ==='\n" +
+  "echo ''\n\n" +
+  "if [ \"$(id -u)\" -ne 0 ]; then\n" +
+  "  echo 'Please run with sudo: sudo bash install-visor-tools.sh'\n" +
+  "  exit 1\n" +
+  "fi\n\n" +
+  "SCRIPT_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n" +
+  "TARGET_USER=\"$" + "{SUDO_USER:-root}\"\n" +
+  "TARGET_HOME=\"$(getent passwd \"$TARGET_USER\" | cut -d: -f6)\"\n" +
+  "TARGET_UID=\"$(id -u \"$TARGET_USER\")\"\n" +
+  "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
+  "echo '[1/4] Installing /usr/local/bin/visor-agent...'\n" +
+  "pkill -x visor-agent 2>/dev/null || true\n" +
+  "sleep 0.2\n" +
+  "if [ ! -f \"$SCRIPT_DIR/visor-agent\" ]; then\n" +
+  "  echo 'ERROR: visor-agent binary not found on VISOR_TOOLS disc.'\n" +
+  "  exit 1\n" +
+  "fi\n" +
+  "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n\n" +
+  "echo '[2/4] Ensuring Wayland/X11 clipboard tools (wl-clipboard / xclip)...'\n" +
+  "if ! command -v wl-paste >/dev/null 2>&1; then\n" +
+  "  if command -v apt-get >/dev/null 2>&1; then\n" +
+  "    apt-get update -qq && apt-get install -y -qq wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "  elif command -v dnf >/dev/null 2>&1; then\n" +
+  "    dnf install -y -q wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "  elif command -v pacman >/dev/null 2>&1; then\n" +
+  "    pacman -Sy --noconfirm wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "  elif command -v apk >/dev/null 2>&1; then\n" +
+  "    apk add --no-cache wl-clipboard xclip python3 >/dev/null 2>&1 || true\n" +
+  "  fi\n" +
+  "fi\n\n" +
+  "echo '[3/4] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +
+  "AUTOSTART_DIR=\"$TARGET_HOME/.config/autostart\"\n" +
+  "mkdir -p \"$AUTOSTART_DIR\"\n" +
+  "cat > \"$AUTOSTART_DIR/visor-agent.desktop\" <<'EOF'\n" +
+  "[Desktop Entry]\n" +
+  "Type=Application\n" +
+  "Name=Visor Guest Agent\n" +
+  "Comment=Bidirectional Mac <-> Linux clipboard and drag-and-drop bridge\n" +
+  "Exec=/usr/local/bin/visor-agent\n" +
+  "Terminal=false\n" +
+  "X-GNOME-Autostart-enabled=true\n" +
+  "EOF\n" +
+  "chown -R \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/.config/autostart\"\n\n" +
+  "echo '[4/4] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
+  "mkdir -p /mnt/visor\n" +
+  "if ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
+  "  echo 'visor /mnt/visor virtiofs defaults,nofail,x-systemd.automount 0 0' >> /etc/fstab\n" +
+  "fi\n" +
+  "if mount -t virtiofs visor /mnt/visor 2>/dev/null; then\n" +
+  "  if [ ! -e \"$TARGET_HOME/Visor-Shared\" ]; then\n" +
+  "    ln -s /mnt/visor \"$TARGET_HOME/Visor-Shared\"\n" +
+  "    chown -h \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/Visor-Shared\"\n" +
+  "  fi\n" +
+  "  echo '  Mounted Mac shared folder at /mnt/visor (and ~/Visor-Shared).'\n" +
+  "else\n" +
+  "  echo '  No shared folder attached right now (will auto-mount at /mnt/visor when enabled).'\n" +
+  "fi\n\n" +
+  "# Start visor-agent immediately in the active desktop session (no reboot required).\n" +
+  "RUN_DIR=\"/run/user/$TARGET_UID\"\n" +
+  "WL_SOCK=\"\"\n" +
+  "for s in \"$RUN_DIR\"/wayland-*; do\n" +
+  "  if [ -S \"$s\" ]; then WL_SOCK=\"$(basename \"$s\")\"; break; fi\n" +
+  "done\n" +
+  "DISP_VAL=\"$" + "{DISPLAY:-:0}\"\n" +
+  "su - \"$TARGET_USER\" -c \"XDG_RUNTIME_DIR='$RUN_DIR' WAYLAND_DISPLAY='$WL_SOCK' DISPLAY='$DISP_VAL' nohup /usr/local/bin/visor-agent >/dev/null 2>&1 &\"\n\n" +
+  "echo ''\n" +
+  "echo 'Done! Visor Guest Agent is installed and running (no reboot needed).'\n" +
+  "echo '  - Mac <-> Linux clipboard & file copy/paste are now active.'\n" +
+  "echo '  - Drag files from Mac onto the VM window to copy them to ~/Desktop.'\n" +
+  "echo '  - Run: visor-agent open https://example.com  to open URLs on your Mac.'\n"
+}
+
+pub fn linux_guest_tools_uninstall_sh() -> Str {
+  "#!/usr/bin/env bash\n" +
+  "set -euo pipefail\n\n" +
+  "echo '=== Visor Guest Tools Uninstaller (Linux ARM64) ==='\n" +
+  "if [ \"$(id -u)\" -ne 0 ]; then\n" +
+  "  echo 'Please run with sudo: sudo bash uninstall-visor-tools.sh'\n" +
+  "  exit 1\n" +
+  "fi\n\n" +
+  "TARGET_USER=\"$" + "{SUDO_USER:-root}\"\n" +
+  "TARGET_HOME=\"$(getent passwd \"$TARGET_USER\" | cut -d: -f6)\"\n" +
+  "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
+  "pkill -x visor-agent 2>/dev/null || true\n" +
+  "rm -f /usr/local/bin/visor-agent\n" +
+  "rm -f \"$TARGET_HOME/.config/autostart/visor-agent.desktop\"\n" +
+  "rm -rf \"$TARGET_HOME/.cache/visor\"\n" +
+  "if [ -L \"$TARGET_HOME/Visor-Shared\" ]; then rm -f \"$TARGET_HOME/Visor-Shared\"; fi\n" +
+  "umount /mnt/visor 2>/dev/null || true\n" +
+  "if [ -f /etc/fstab ]; then\n" +
+  "  sed -i '\\|^[[:space:]]*visor[[:space:]]\\+/mnt/visor[[:space:]]\\+virtiofs|d' /etc/fstab || true\n" +
+  "fi\n" +
+  "echo 'Done! Visor Guest Tools removed.'\n"
+}
+
+pub fn linux_guest_tools_readme() -> Str {
+  "Visor Guest Tools (Linux ARM64)\n" +
+  "===============================\n\n" +
+  "Mainline ARM64 Linux already includes all VirtIO, USB, GPU, audio, and network drivers.\n" +
+  "This disc installs the lightweight Visor Guest Agent for seamless Mac integration:\n\n" +
+  "Install (no reboot required):\n" +
+  "  sudo bash install-visor-tools.sh\n\n" +
+  "What it enables:\n" +
+  "  - Two-way Mac <-> Linux text and file clipboard sync (Wayland + X11).\n" +
+  "  - Mac -> Linux drag-and-drop files straight onto ~/Desktop.\n" +
+  "  - Auto-mounted Mac shared folders at /mnt/visor (and ~/Visor-Shared).\n" +
+  "  - Open URLs on your Mac browser: visor-agent open https://example.com\n\n" +
+  "Uninstall:\n" +
+  "  sudo bash uninstall-visor-tools.sh\n"
+}
+
+// Generates a hybrid ISO-9660/Joliet/UDF image (`VISOR_TOOLS`) tailored for Windows or Linux.
+pub fn build_guest_tools_iso_for_os(os: Os, out_iso: Str, guest_os: Str) -> Str ! VmErr uses (env, fs, proc, clock) {
   let parent = dir_of_path(out_iso)
   if parent != "" && parent != "." {
     os.fs.create_dir_all(parent)
@@ -286,36 +417,57 @@ pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs,
     .map_err(fn(e) { VmErr.Io(msg: "mkdir ${stage}: ${e.display()}") })?
   defer { os.fs.remove_all(stage).ignore_err("cleanup guest tools stage") }
 
-  os.fs.write("${stage}/Install-Visor-Tools.cmd", guest_tools_cmd_script().bytes())
-    .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.cmd: ${e.display()}") })?
-  os.fs.write("${stage}/Install-Visor-Tools.ps1", guest_tools_ps1_script().bytes())
-    .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.ps1: ${e.display()}") })?
-  os.fs.write("${stage}/Update-Visor-Agent.cmd", guest_tools_update_agent_cmd_script().bytes())
-    .map_err(fn(e) { VmErr.Io(msg: "write Update-Visor-Agent.cmd: ${e.display()}") })?
-  os.fs.write("${stage}/Update-Visor-Agent.ps1", guest_tools_update_agent_ps1_script().bytes())
-    .map_err(fn(e) { VmErr.Io(msg: "write Update-Visor-Agent.ps1: ${e.display()}") })?
-  os.fs.write("${stage}/Uninstall-Visor-Tools.cmd", guest_tools_uninstall_cmd_script().bytes())
-    .map_err(fn(e) { VmErr.Io(msg: "write Uninstall-Visor-Tools.cmd: ${e.display()}") })?
-  os.fs.write("${stage}/Uninstall-Visor-Tools.ps1", guest_tools_uninstall_ps1_script().bytes())
-    .map_err(fn(e) { VmErr.Io(msg: "write Uninstall-Visor-Tools.ps1: ${e.display()}") })?
-  os.fs.write("${stage}/README.txt", guest_tools_readme().bytes())
-    .map_err(fn(e) { VmErr.Io(msg: "write README.txt: ${e.display()}") })?
-
-  match find_visor_agent_exe(os) {
-    Some(agent_path) => {
-      let cp_out = os.proc.cmd("/bin/cp", ["-p", agent_path, "${stage}/visor-agent.exe"]).output()
-        .map_err(fn(e) { VmErr.Io(msg: "copy visor-agent.exe: ${e.display()}") })?
-      if cp_out.code != 0 {
-        return Err(VmErr.Io(msg: "failed to copy visor-agent.exe into guest tools stage"))
+  if guest_os == "linux" {
+    os.fs.write("${stage}/install-visor-tools.sh", linux_guest_tools_install_sh().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write install-visor-tools.sh: ${e.display()}") })?
+    os.fs.write("${stage}/uninstall-visor-tools.sh", linux_guest_tools_uninstall_sh().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write uninstall-visor-tools.sh: ${e.display()}") })?
+    os.fs.write("${stage}/README.txt", linux_guest_tools_readme().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write README.txt: ${e.display()}") })?
+    let _ = os.proc.cmd("/bin/chmod", ["0755", "${stage}/install-visor-tools.sh", "${stage}/uninstall-visor-tools.sh"]).output().ignore_err("chmod linux tools scripts")
+    match find_visor_agent_linux(os) {
+      Some(agent_path) => {
+        let cp_out = os.proc.cmd("/bin/cp", ["-p", agent_path, "${stage}/visor-agent"]).output()
+          .map_err(fn(e) { VmErr.Io(msg: "copy visor-agent-linux: ${e.display()}") })?
+        if cp_out.code != 0 {
+          return Err(VmErr.Io(msg: "failed to copy visor-agent-linux into guest tools stage"))
+        }
+        let _ = os.proc.cmd("/bin/chmod", ["0755", "${stage}/visor-agent"]).output().ignore_err("chmod visor-agent")
       }
+      None => {}
     }
-    None => {}
+  } else {
+    os.fs.write("${stage}/Install-Visor-Tools.cmd", guest_tools_cmd_script().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.cmd: ${e.display()}") })?
+    os.fs.write("${stage}/Install-Visor-Tools.ps1", guest_tools_ps1_script().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write Install-Visor-Tools.ps1: ${e.display()}") })?
+    os.fs.write("${stage}/Update-Visor-Agent.cmd", guest_tools_update_agent_cmd_script().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write Update-Visor-Agent.cmd: ${e.display()}") })?
+    os.fs.write("${stage}/Update-Visor-Agent.ps1", guest_tools_update_agent_ps1_script().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write Update-Visor-Agent.ps1: ${e.display()}") })?
+    os.fs.write("${stage}/Uninstall-Visor-Tools.cmd", guest_tools_uninstall_cmd_script().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write Uninstall-Visor-Tools.cmd: ${e.display()}") })?
+    os.fs.write("${stage}/Uninstall-Visor-Tools.ps1", guest_tools_uninstall_ps1_script().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write Uninstall-Visor-Tools.ps1: ${e.display()}") })?
+    os.fs.write("${stage}/README.txt", guest_tools_readme().bytes())
+      .map_err(fn(e) { VmErr.Io(msg: "write README.txt: ${e.display()}") })?
+
+    match find_visor_agent_exe(os) {
+      Some(agent_path) => {
+        let cp_out = os.proc.cmd("/bin/cp", ["-p", agent_path, "${stage}/visor-agent.exe"]).output()
+          .map_err(fn(e) { VmErr.Io(msg: "copy visor-agent.exe: ${e.display()}") })?
+        if cp_out.code != 0 {
+          return Err(VmErr.Io(msg: "failed to copy visor-agent.exe into guest tools stage"))
+        }
+      }
+      None => {}
+    }
   }
 
   let tmp_iso = "${out_iso}.tmp.iso"
   os.fs.remove(tmp_iso).ignore_err("clear tmp iso")
   let hd = os.proc.cmd("/usr/bin/hdiutil", [
-    "makehybrid", "-iso", "-joliet",
+    "makehybrid", "-iso", "-joliet", "-udf",
     "-default-volume-name", "VISOR_TOOLS",
     "-o", tmp_iso, stage,
   ]).output().map_err(fn(e) { VmErr.Io(msg: "hdiutil makehybrid: ${e.display()}") })?
@@ -327,4 +479,8 @@ pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs,
   os.fs.rename(tmp_iso, out_iso)
     .map_err(fn(e) { VmErr.Io(msg: "install ${out_iso}: ${e.display()}") })?
   Ok(out_iso)
+}
+
+pub fn build_guest_tools_iso(os: Os, out_iso: Str) -> Str ! VmErr uses (env, fs, proc, clock) {
+  build_guest_tools_iso_for_os(os, out_iso, "windows")
 }

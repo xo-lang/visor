@@ -36,6 +36,14 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(upd_ps1.contains("visor-agent.exe"))
   expect(upd_ps1.contains("Launch-Visor-Agent.vbs"))
   expect(!upd_ps1.contains("Restart-Computer"))
+
+  let lin_sh = linux_guest_tools_install_sh()
+  expect(lin_sh.contains("/usr/local/bin/visor-agent"))
+  expect(lin_sh.contains("wl-clipboard"))
+  expect(lin_sh.contains("visor-agent.desktop"))
+  expect(lin_sh.contains("virtiofs"))
+  let lin_un = linux_guest_tools_uninstall_sh()
+  expect(lin_un.contains("rm -f /usr/local/bin/visor-agent"))
 }
 
 test "VmConfig ramfb field defaults to true and round-trips false through JSON" {

@@ -248,6 +248,11 @@ Use **Linux (UEFI)** to install and run standard ARM64 Linux distributions from 
    - **CD-ROM ISO:** Click **Browse…** and select your downloaded ARM64 Linux `.iso`.
 4. Click **Create VM**, then click **Start VM** and walk through the Linux installer.
 5. After installation finishes, clear **CD-ROM ISO** on **Boot & Storage** and click **Save** so future boots launch directly from `disk.img`.
+6. *(Optional — Desktop integration)* Mainline ARM64 Linux already includes all VirtIO, USB, GPU, audio, and network drivers. For two-way Mac ↔ Linux text/file clipboard sync, drag-and-drop onto `~/Desktop`, and auto-mounted `/mnt/visor` shared folders, click **Devices → Mount Visor Guest Tools (Drive 1)** in the running VM window and run:
+   ```sh
+   sudo bash /media/*/VISOR_TOOLS/install-visor-tools.sh
+   ```
+   *(On Fedora, the disc mounts at `/run/media/$USER/VISOR_TOOLS/install-visor-tools.sh`. No reboot is required.)*
 
 #### CLI Equivalent
 
@@ -397,7 +402,7 @@ Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive lette
 When a VM runs in GUI mode (`bin/visor-ui`), its native macOS menu bar provides:
 - **Edit:** Copy, Paste, Select All (host ↔ guest).
 - **VM:** Pause / Resume (`⌥⌘P`), Save Snapshot (`⌥⌘S`), Restore Snapshot (`⌥⌘R`), Save Screenshot (`⌥⇧⌘S`), Send Start Key / Ctrl+Alt+Del, **Shut Down Guest**, **Restart Guest**, **Force Power Off…**, **Force Restart…**. Attempting to close or quit a running VM window displays a warning that unsaved work or disk data loss could occur, letting you trigger a graceful shutdown, cancel, or force power off.
-- **Devices:** Live-mount or eject ISOs independently in **Drive 1** (`D:`) and **Drive 2** (`E:`), with each drive's active ISO filename shown right in the menu (`Eject Drive 1: …`, `Eject Drive 2: …`, `Eject All CD-ROMs`). Ejecting unmounts the disc cleanly via SCSI MMC-3 Media Change Notification while leaving the empty CD-ROM drive tray intact in Windows. Click **Mount Visor Guest Tools (Drive 1)** to mount the `VISOR_TOOLS` installer CD (`Install-Visor-Tools.cmd`, `Update-Visor-Agent.cmd`, and `Uninstall-Visor-Tools.cmd`).
+- **Devices:** Live-mount or eject ISOs independently in **Drive 1** (`D:`) and **Drive 2** (`E:`), with each drive's active ISO filename shown right in the menu (`Eject Drive 1: …`, `Eject Drive 2: …`, `Eject All CD-ROMs`). Ejecting unmounts the disc cleanly via SCSI MMC-3 Media Change Notification while leaving the empty CD-ROM drive tray intact in Windows. Click **Mount Visor Guest Tools (Drive 1)** to mount the OS-tailored `VISOR_TOOLS` installer CD (`Install-Visor-Tools.cmd` / `Update-Visor-Agent.cmd` / `Uninstall-Visor-Tools.cmd` on Windows, or `install-visor-tools.sh` / `uninstall-visor-tools.sh` + `visor-agent` on Linux).
 - **View:** 16 live display resolution presets with aspect ratios (`1024×768 (4:3)` through `3840×2160 (16:9 4K UHD)`, including `14"`/`16"` MacBook Pro & Retina) with aspect-ratio-locked window resizing.
 
 ### Networking & Egress Filtering

@@ -1,0 +1,16 @@
+use github.com/xo-lang/visor/guest/proto
+
+test "visor-agent-linux handles Ping and embeds valid Wayland/X11 clipboard helper" {
+  let py = clip_helper_py_script()
+  expect(py.contains("wl-paste"))
+  expect(py.contains("wl-copy"))
+  expect(py.contains("text/uri-list"))
+  expect(py.contains("xclip"))
+  expect(py.contains("CLIPFILE "))
+
+  let frame = proto.encode_frame(proto.AgentMsg.Ping(seq: 7))
+  match proto.decode_frame(frame) {
+    Some(proto.AgentMsg.Ping(seq)) => expect(seq == 7)
+    _ => expect(false)
+  }
+}

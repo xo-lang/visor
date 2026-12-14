@@ -2647,11 +2647,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             let _ = mount_cdrom_drive(deps, 2, ev.path, os)
           } else if ev.code == ui.MENU_MOUNT_GUEST_TOOLS {
             let out_dir = if ucfg.bundle_dir != "" { ucfg.bundle_dir } else { default_library_dir(os) }
-            let iso_path = "${out_dir}/visor-guest-tools.iso"
-            match build_guest_tools_iso(os, iso_path) {
+            let iso_name = if ucfg.guest_os == "linux" { "visor-guest-tools-linux.iso" } else { "visor-guest-tools.iso" }
+            let iso_path = "${out_dir}/${iso_name}"
+            match build_guest_tools_iso_for_os(os, iso_path, ucfg.guest_os) {
               Ok(built_iso) => {
                 if mount_cdrom_drive(deps, 1, built_iso, os) {
-                  os.stdio.eprintln("visor: Visor Guest Tools ready on Drive 1 — run Install-Visor-Tools.cmd or Update-Visor-Agent.cmd in Windows")
+                  if ucfg.guest_os == "linux" {
+                    os.stdio.eprintln("visor: Visor Guest Tools (Linux) ready on Drive 1 — run: sudo bash /media/*/VISOR_TOOLS/install-visor-tools.sh")
+                  } else {
+                    os.stdio.eprintln("visor: Visor Guest Tools ready on Drive 1 — run Install-Visor-Tools.cmd or Update-Visor-Agent.cmd in Windows")
+                  }
                 }
               }
               Err(e) => os.stdio.eprintln("visor: build guest tools ISO failed: ${e.display()}")
