@@ -153,6 +153,57 @@ pub fn (b: AgentTcpBridge) close() uses sync {
   }
 }
 
+// Unified host-side agent transport: prefers VirtIO-VSOCK (CID 3 -> host CID 2 port 5500)
+// and falls back to the optional TCP bridge only when VISOR_AGENT_TCP_COMPAT=1 is enabled.
+pub struct AgentChannel {
+  pub vsock_connected: Atomic[Bool]
+  pub vsock_tx_ch: Chan[Bytes]
+  pub tcp_bridge: AgentTcpBridge
+  closed: Atomic[Bool]
+}
+
+pub fn agent_channel_new(tcp_bridge: AgentTcpBridge) -> AgentChannel {
+  AgentChannel{
+    vsock_connected: Atomic.new(false),
+    vsock_tx_ch: Chan.new(64),
+    tcp_bridge: tcp_bridge,
+    closed: Atomic.new(false),
+  }
+}
+
+pub fn (c: AgentChannel) is_connected() -> Bool uses sync {
+  c.vsock_connected.get() || c.tcp_bridge.connected.get()
+}
+
+pub fn (c: AgentChannel) send_msg(msg: proto.AgentMsg) -> Bool uses sync {
+  if c.closed.get() { return false }
+  if c.vsock_connected.get() {
+    return c.vsock_tx_ch.try_send(proto.encode_frame(msg))
+  }
+  c.tcp_bridge.send_msg(msg)
+}
+
+pub fn (c: AgentChannel) send_msg_blocking(os: Os, msg: proto.AgentMsg) -> Bool uses (clock, sync) {
+  if c.closed.get() { return false }
+  if c.vsock_connected.get() {
+    let frame = proto.encode_frame(msg)
+    while !c.closed.get() && c.vsock_connected.get() {
+      if c.vsock_tx_ch.try_send(frame) { return true }
+      os.clock.sleep(2ms)
+    }
+    return false
+  }
+  c.tcp_bridge.send_msg_blocking(msg)
+}
+
+pub fn (c: AgentChannel) close() uses sync {
+  if !c.closed.swap(true) {
+    c.vsock_connected.set(false)
+    c.vsock_tx_ch.close()
+    c.tcp_bridge.close()
+  }
+}
+
 // --- Shared Mac Folder HTTP + WebDAV Server (10.0.2.2:5501) ---
 
 pub struct ShareHttpServer {

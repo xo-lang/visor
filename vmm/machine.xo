@@ -32,7 +32,7 @@ fn calc_xfer_pct(done: Int, total: Int) -> Int {
   if p < 0 { 0 } else if p > 100 { 100 } else { p }
 }
 
-fn stream_host_file_to_guest(os: Os, bridge: AgentTcpBridge, id: Int, path: Str, purpose: Str, show_hud: Bool) uses (ffi, fs.read, stdio, sync) {
+fn stream_host_file_to_guest(os: Os, agent_ch: AgentChannel, id: Int, path: Str, purpose: Str, show_hud: Bool) uses (clock, ffi, fs.read, stdio, sync) {
   let size = match os.fs.stat(path) {
     Ok(Some(fi)) => {
       if fi.is_dir { return }
@@ -51,7 +51,7 @@ fn stream_host_file_to_guest(os: Os, bridge: AgentTcpBridge, id: Int, path: Str,
   match os.fs.open(path) {
     Ok(rf) => {
       defer { rf.close().ignore_err("close host xfer file") }
-      if !bridge.send_msg_blocking(proto.AgentMsg.FileBegin(id: id, name: safe_name, size: size, purpose: purpose)) {
+      if !agent_ch.send_msg_blocking(os, proto.AgentMsg.FileBegin(id: id, name: safe_name, size: size, purpose: purpose)) {
         if show_hud { let _ = ui.set_transfer_progress(-1, "") }
         return
       }
@@ -61,7 +61,7 @@ fn stream_host_file_to_guest(os: Os, bridge: AgentTcpBridge, id: Int, path: Str,
         match rf.read(proto.FILE_CHUNK_BYTES) {
           Ok(Some(chunk)) => {
             if chunk.len() == 0 { break }
-            if !bridge.send_msg_blocking(proto.AgentMsg.FileChunk(id: id, data_b64: base64.encode(chunk))) {
+            if !agent_ch.send_msg_blocking(os, proto.AgentMsg.FileChunk(id: id, data_b64: base64.encode(chunk))) {
               if show_hud { let _ = ui.set_transfer_progress(-1, "") }
               return
             }
@@ -78,7 +78,7 @@ fn stream_host_file_to_guest(os: Os, bridge: AgentTcpBridge, id: Int, path: Str,
           Err(_) => break
         }
       }
-      if bridge.send_msg_blocking(proto.AgentMsg.FileEnd(id: id)) {
+      if agent_ch.send_msg_blocking(os, proto.AgentMsg.FileEnd(id: id)) {
         if show_hud {
           let _ = ui.set_transfer_progress(100, "Sent ${safe_name}")
         }
@@ -627,7 +627,7 @@ fn pump_vsock_host(
 ) -> List[virtio.VsockPacket] uses (ffi, sync) {
   bus_mu.with(fn(var st) {
     let drained = st.vsock.drain_tx()
-    if out_pkts.len() > 0 {
+    if out_pkts.len() > 0 || st.vsock.rx_head < st.vsock.rx_pending.len() {
       for pkt in out_pkts { st.vsock.enqueue_rx(pkt) }
       let _ = st.vsock.flush_rx(deps.gmem)
       set_slot_irq(deps.spi_high, st.vsock.pci_slot, st.vsock.transport.irq_level())
@@ -1924,7 +1924,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let balloon = virtio.virtio_balloon_new(4)
   let kbd = virtio.virtio_input_new(5, "Visor Keyboard", false)
   let tablet = virtio.virtio_input_new(6, "Visor Tablet", true)
-  let vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
+  var vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
+  vsock.allowed_host_port = if ucfg.disable_host_agent { UInt32(0) } else { UInt32(proto.AGENT_VSOCK_PORT) }
   let rng_dev = virtio.virtio_rng_new(12)
   var xhci = usb.xhci_new(9)
   if !has_scsi {
@@ -2004,14 +2005,19 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       None => return Err(VmErr.Io(msg: "invalid --host-forward spec '${spec}' (expected GUEST_PORT:HOST_PORT or GUEST_PORT:HOST_ADDR:HOST_PORT)"))
     }
   }
-  let agent_bridge = if has_net && !ucfg.disable_host_agent {
+  let agent_tcp_compat = match os.env.get("VISOR_AGENT_TCP_COMPAT") {
+    Some(v) => v == "1" || v == "true"
+    None => false
+  }
+  let agent_bridge = if has_net && !ucfg.disable_host_agent && agent_tcp_compat {
     let ab = agent_tcp_bridge_start(os)?
     host_fwds.put(AGENT_TCP_GUEST_PORT, ab.host_port)
     ab
   } else {
     agent_tcp_bridge_none()
   }
-  defer { agent_bridge.close() }
+  let agent_ch = agent_channel_new(agent_bridge)
+  defer { agent_ch.close() }
   let share_http = if has_net && has_fs && !ucfg.disable_host_agent {
     let sh = share_http_server_start(ucfg.share_dir, ucfg.share_ro, os)?
     host_fwds.put(SHARE_HTTP_GUEST_PORT, sh.host_port)
@@ -2049,12 +2055,21 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       }
       if ucfg.disable_host_agent {
         os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}, forwards=${host_fwd_addrs.len()})")
-      } else if has_fs {
-        os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port}) + Mac share (http://10.0.2.2:5501/ -> 127.0.0.1:${share_http.host_port})")
       } else {
-        os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port})")
+        let agent_desc = if agent_tcp_compat {
+          "agent (vsock CID 2:${proto.AGENT_VSOCK_PORT} + compat TCP 10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port})"
+        } else {
+          "agent (vsock CID 2:${proto.AGENT_VSOCK_PORT})"
+        }
+        if has_fs {
+          os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}) + ${agent_desc} + Mac share (http://10.0.2.2:5501/ -> 127.0.0.1:${share_http.host_port})")
+        } else {
+          os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}) + ${agent_desc}")
+        }
       }
     }
+  } else if !ucfg.disable_host_agent && !ucfg.quiet_serial {
+    os.stdio.eprintln("visor: attached virtio-vsock guest agent (CID 3 -> host CID 2:${proto.AGENT_VSOCK_PORT})")
   }
 
   let has_audio = ucfg.enable_audio
@@ -2830,7 +2845,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 req.reply_ch.send("{\"ok\":true,\"bytes\":${text.bytes().len()}}")
               }
               ControlCmd.Stats => {
-                req.reply_ch.send(query_stats_json(bus_mu, deps, frozen.get(), agent_host.connected || agent_bridge.connected.get()))
+                req.reply_ch.send(query_stats_json(bus_mu, deps, frozen.get(), agent_ch.is_connected()))
               }
               ControlCmd.PowerButton => {
                 os.stdio.eprintln("visor: asserting ACPI GED power button (SPI ${board.GED_SPI_INTID})")
@@ -2876,10 +2891,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             g.resize_display(ev.x, ev.y)
             set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
           })
-          match agent_host.make_resize_pkt(ev.x, ev.y, ev.code) {
-            Some(pkt) => vsock_out_pkts.push(pkt)
-            None => {}
-          }
+          let _ = agent_ch.send_msg(proto.AgentMsg.ResizeDisplay(width: ev.x, height: ev.y, dpi: ev.code))
           continue
         }
         if ev.kind == ui.EV_MENU {
@@ -2889,24 +2901,15 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             pending_keys.push((0x08, false))
             pending_keys.push((0x3b, false))
           } else if ev.code == ui.MENU_PASTE {
-            // Sync latest Mac clipboard when a guest agent is connected (Windows), or type
+            // Sync latest Mac clipboard when a guest agent is connected (Windows/Linux), or type
             // clipboard text directly as keyboard events when no agent is present (Linux TTY,
             // Alpine, UEFI Shell, Windows Setup) so Cmd+V works with zero guest drivers.
             let txt = ui.get_clipboard()
-            let has_agent = agent_bridge.connected.get() || agent_host.connected
-            if has_agent {
+            if agent_ch.is_connected() {
               if txt != "" {
                 agent_host.last_clip_text = txt
                 agent_host.last_clip_change_count = ui.clipboard_change_count()
-                if agent_bridge.connected.get() {
-                  let _ = agent_bridge.send_msg(proto.AgentMsg.SetClipboard(text: txt))
-                }
-                if agent_host.connected {
-                  match agent_host.make_send_pkt(proto.AgentMsg.SetClipboard(text: txt)) {
-                    Some(pkt) => vsock_out_pkts.push(pkt)
-                    None => {}
-                  }
-                }
+                let _ = agent_ch.send_msg(proto.AgentMsg.SetClipboard(text: txt))
               }
               pending_keys.push((0x3b, true))
               pending_keys.push((0x09, true))
@@ -2950,9 +2953,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
             shutdown_requested.set(true)
-            if ucfg.guest_os == "linux" && agent_bridge.connected.get() {
+            if ucfg.guest_os == "linux" && agent_ch.is_connected() {
               os.stdio.eprintln("visor: requesting graceful Linux shutdown via Visor Guest Agent")
-              let _ = agent_bridge.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
+              let _ = agent_ch.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
             } else if is_direct_linux {
               os.stdio.eprintln("visor: requesting graceful Linux shutdown (KEY_POWER + Ctrl+Alt+Del)")
               bus_mu.with(fn(var st) {
@@ -2980,9 +2983,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             }
           } else if ev.code == ui.MENU_RESTART {
             shutdown_requested.set(false)
-            if agent_bridge.connected.get() {
+            if agent_ch.is_connected() {
               os.stdio.eprintln("visor: requesting graceful guest restart via Visor Guest Agent")
-              let _ = agent_bridge.send_msg(proto.AgentMsg.PowerAction(action: "restart"))
+              let _ = agent_ch.send_msg(proto.AgentMsg.PowerAction(action: "restart"))
             } else if is_direct_linux || ucfg.guest_os == "linux" {
               os.stdio.eprintln("visor: requesting graceful Linux restart (Ctrl+Alt+Del)")
               pending_keys.push((0x3b, true))
@@ -3086,19 +3089,19 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             })
             os.stdio.eprintln("visor: requested guest display resolution ${ev.x}x${ev.y}")
           } else if ev.code == ui.MENU_DROP_FILE && ev.path != "" {
-            if agent_bridge.connected.get() {
+            if agent_ch.is_connected() {
               let drop_path = ev.path
               let xid = host_xfer_id.add(1)
               let show_hud = ucfg.gui
-              let _ = os.tasks.spawn_background(fn() uses (ffi, fs.read, stdio, sync) {
-                stream_host_file_to_guest(os, agent_bridge, xid, drop_path, "drop", show_hud)
+              let _ = os.tasks.spawn_background(fn() uses (clock, ffi, fs.read, stdio, sync) {
+                stream_host_file_to_guest(os, agent_ch, xid, drop_path, "drop", show_hud)
               })
             } else {
               os.stdio.eprintln("visor: drag-and-drop requires Visor Guest Tools (Devices -> Mount Visor Guest Tools)")
             }
           } else if ev.code == ui.MENU_DRAG_QUERY {
-            if agent_bridge.connected.get() {
-              let _ = agent_bridge.send_msg(proto.AgentMsg.QueryDragFile(seq: ev.x))
+            if agent_ch.is_connected() {
+              let _ = agent_ch.send_msg(proto.AgentMsg.QueryDragFile(seq: ev.x))
             }
           } else if ev.code == ui.MENU_DRAG_OUT_START {
             // Cleanly cancel the in-guest drag when macOS takes over the NSDraggingSession.
@@ -3106,10 +3109,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             pending_keys.push((0x35, true))  // Escape down
             pending_keys.push((0x35, false)) // Escape up
           } else if ev.code == ui.MENU_DRAG_OUT_PULL && ev.path != "" {
-            if pending_drag_path != "" && agent_bridge.connected.get() {
+            if pending_drag_path != "" && agent_ch.is_connected() {
               let xid = host_xfer_id.add(1)
               drag_pull_targets.put(xid, (ev.x, ev.path))
-              let _ = agent_bridge.send_msg(proto.AgentMsg.PullDragFile(id: xid, path: pending_drag_path))
+              let _ = agent_ch.send_msg(proto.AgentMsg.PullDragFile(id: xid, path: pending_drag_path))
             } else {
               let _ = ui.notify_drag_done(ev.x, false)
             }
@@ -3126,13 +3129,12 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
         }
       }
       clip_poll_ctr = (clip_poll_ctr + 1) % 30
-      let any_agent = agent_host.connected || agent_bridge.connected.get()
-      if clip_poll_ctr == 0 && any_agent {
+      if clip_poll_ctr == 0 && agent_ch.is_connected() {
         let cc = ui.clipboard_change_count()
         if cc != agent_host.last_clip_change_count {
           agent_host.last_clip_change_count = cc
           let clip_files = ui.get_clipboard_files()
-          if clip_files.len() > 0 && agent_bridge.connected.get() {
+          if clip_files.len() > 0 {
             for fp in clip_files {
               if fp.starts_with(host_clip_stage_dir) || fp == last_host_clip_file {
                 continue
@@ -3142,8 +3144,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               let send_fp = fp
               let xid = host_xfer_id.add(1)
               let show_hud = ucfg.gui
-              let _ = os.tasks.spawn_background(fn() uses (ffi, fs.read, stdio, sync) {
-                stream_host_file_to_guest(os, agent_bridge, xid, send_fp, "clip", show_hud)
+              let _ = os.tasks.spawn_background(fn() uses (clock, ffi, fs.read, stdio, sync) {
+                stream_host_file_to_guest(os, agent_ch, xid, send_fp, "clip", show_hud)
               })
             }
           } else {
@@ -3151,15 +3153,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             if txt != "" && txt != agent_host.last_clip_text {
               agent_host.last_clip_text = txt
               last_host_clip_file = ""
-              if agent_host.connected {
-                match agent_host.make_send_pkt(proto.AgentMsg.SetClipboard(text: txt)) {
-                  Some(pkt) => vsock_out_pkts.push(pkt)
-                  None => {}
-                }
-              }
-              if agent_bridge.connected.get() {
-                let _ = agent_bridge.send_msg(proto.AgentMsg.SetClipboard(text: txt))
-              }
+              let _ = agent_ch.send_msg(proto.AgentMsg.SetClipboard(text: txt))
             }
           }
         }
@@ -3171,74 +3165,100 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       }
     }
 
-    // Drain guest messages from TCP agent bridge (10.0.2.2:5500).
+    // Drain queued host -> guest vsock frames (backpressured so RX queue never grows unboundedly).
+    var vsock_drain = 0
+    while vsock_drain < 16 {
+      match agent_ch.vsock_tx_ch.try_recv() {
+        None => break
+        Some(frame) => {
+          vsock_drain = vsock_drain + 1
+          match agent_host.make_raw_pkt(frame) {
+            Some(pkt) => vsock_out_pkts.push(pkt)
+            None => {}
+          }
+        }
+      }
+    }
+
+    // Pump VirtIO-VSOCK (primary guest agent transport, CID 3 -> host CID 2:5500)
+    // and optional TCP compat bridge (VISOR_AGENT_TCP_COMPAT=1), then handle all frames uniformly.
+    var inbound_msgs: List[proto.AgentMsg] = []
+    let vsock_tx = pump_vsock_host(bus_mu, deps, vsock_out_pkts)
+    if vsock_tx.len() > 0 {
+      for m in agent_host.process_vsock_tx_msgs(vsock_tx) {
+        inbound_msgs.push(m)
+      }
+      agent_ch.vsock_connected.set(agent_host.connected)
+    }
     while true {
       match agent_bridge.rx_ch.try_recv() {
         None => break
-        Some(m) => {
-          match m {
-            proto.AgentMsg.Ping(seq) => {
-              let _ = agent_bridge.send_msg(proto.AgentMsg.Pong(seq: seq))
-            }
-            proto.AgentMsg.SetClipboard(text) => {
-              if text != agent_host.last_clip_text {
-                agent_host.last_clip_text = text
-                last_host_clip_file = ""
-                let cc = ui.set_clipboard(text)
-                if cc >= 0 { agent_host.last_clip_change_count = cc }
+        Some(m) => inbound_msgs.push(m)
+      }
+    }
+
+    for m in inbound_msgs {
+      match m {
+        proto.AgentMsg.Ping(seq) => {
+          let _ = agent_ch.send_msg(proto.AgentMsg.Pong(seq: seq))
+        }
+        proto.AgentMsg.Pong(seq) => {
+          if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent pong seq=${seq}") }
+        }
+        proto.AgentMsg.ExecResp(id, exit_code, _, _) => {
+          if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent exec #${id} exit=${exit_code}") }
+        }
+        proto.AgentMsg.SetClipboard(text) => {
+          if ucfg.gui && text != agent_host.last_clip_text {
+            agent_host.last_clip_text = text
+            last_host_clip_file = ""
+            let cc = ui.set_clipboard(text)
+            if cc >= 0 { agent_host.last_clip_change_count = cc }
+          }
+        }
+        proto.AgentMsg.DragFileReady(_seq, path, name, _size) => {
+          pending_drag_path = path
+          if ucfg.gui {
+            let _ = ui.set_drag_ready(name)
+          }
+        }
+        proto.AgentMsg.FileBegin(id, name, size, purpose) => {
+          let safe_name = proto.sanitize_transfer_filename(name)
+          var final_path = "${host_clip_stage_dir}/${safe_name}"
+          var pull_req_id = 0
+          if purpose == "dragout" {
+            match drag_pull_targets.get(id) {
+              Some((rid, dest)) => {
+                pull_req_id = rid
+                final_path = dest
               }
+              None => {}
             }
-            proto.AgentMsg.DragFileReady(_seq, path, name, _size) => {
-              pending_drag_path = path
-              if ucfg.gui {
-                let _ = ui.set_drag_ready(name)
-              }
-            }
-            proto.AgentMsg.FileBegin(id, name, size, purpose) => {
-              let safe_name = proto.sanitize_transfer_filename(name)
-              var final_path = "${host_clip_stage_dir}/${safe_name}"
-              var pull_req_id = 0
-              if purpose == "dragout" {
-                match drag_pull_targets.get(id) {
-                  Some((rid, dest)) => {
-                    pull_req_id = rid
-                    final_path = dest
-                  }
-                  None => {}
-                }
-              } else {
-                os.fs.create_dir_all(host_clip_stage_dir).ignore_err("mkdir host clip stage")
-              }
-              let tmp_path = "${final_path}.visor-part"
-              match os.fs.write(tmp_path, "".bytes()) {
-                Ok(_) => {
-                  match os.fs.open_rw(tmp_path) {
-                    Ok(wf) => {
-                      host_incoming.put(id, IncomingHostFile{
-                        tmp_path: tmp_path,
-                        final_path: final_path,
-                        safe_name: safe_name,
-                        purpose: purpose,
-                        total_size: size,
-                        received: 0,
-                        last_pct: 0,
-                        pull_req_id: pull_req_id,
-                        file: wf,
-                      })
-                      if ucfg.gui {
-                        let _ = ui.set_transfer_progress(0, "Receiving ${safe_name}… 0%")
-                      }
-                    }
-                    Err(_) => {
-                      os.fs.remove(tmp_path).ignore_err("rm host tmp")
-                      if pull_req_id > 0 {
-                        let _ = drag_pull_targets.remove(id)
-                        let _ = ui.notify_drag_done(pull_req_id, false)
-                      }
-                    }
+          } else {
+            os.fs.create_dir_all(host_clip_stage_dir).ignore_err("mkdir host clip stage")
+          }
+          let tmp_path = "${final_path}.visor-part"
+          match os.fs.write(tmp_path, "".bytes()) {
+            Ok(_) => {
+              match os.fs.open_rw(tmp_path) {
+                Ok(wf) => {
+                  host_incoming.put(id, IncomingHostFile{
+                    tmp_path: tmp_path,
+                    final_path: final_path,
+                    safe_name: safe_name,
+                    purpose: purpose,
+                    total_size: size,
+                    received: 0,
+                    last_pct: 0,
+                    pull_req_id: pull_req_id,
+                    file: wf,
+                  })
+                  if ucfg.gui {
+                    let _ = ui.set_transfer_progress(0, "Receiving ${safe_name}… 0%")
                   }
                 }
                 Err(_) => {
+                  os.fs.remove(tmp_path).ignore_err("rm host tmp")
                   if pull_req_id > 0 {
                     let _ = drag_pull_targets.remove(id)
                     let _ = ui.notify_drag_done(pull_req_id, false)
@@ -3246,106 +3266,88 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 }
               }
             }
-            proto.AgentMsg.FileChunk(id, data_b64) => {
-              match host_incoming.get(id) {
-                Some(inf0) => {
-                  var inf = inf0
-                  match base64.decode(data_b64) {
-                    Ok(raw) => {
-                      inf.file.write(raw).ignore_err("write host chunk")
-                      inf.received = inf.received + raw.len()
-                      if ucfg.gui {
-                        let pct = calc_xfer_pct(inf.received, inf.total_size)
-                        if pct >= inf.last_pct + 2 || pct == 100 {
-                          inf.last_pct = pct
-                          let _ = ui.set_transfer_progress(pct, "Receiving ${inf.safe_name}… ${pct}%")
-                        }
-                      }
-                      host_incoming.put(id, inf)
+            Err(_) => {
+              if pull_req_id > 0 {
+                let _ = drag_pull_targets.remove(id)
+                let _ = ui.notify_drag_done(pull_req_id, false)
+              }
+            }
+          }
+        }
+        proto.AgentMsg.FileChunk(id, data_b64) => {
+          match host_incoming.get(id) {
+            Some(inf0) => {
+              var inf = inf0
+              match base64.decode(data_b64) {
+                Ok(raw) => {
+                  inf.file.write(raw).ignore_err("write host chunk")
+                  inf.received = inf.received + raw.len()
+                  if ucfg.gui {
+                    let pct = calc_xfer_pct(inf.received, inf.total_size)
+                    if pct >= inf.last_pct + 2 || pct == 100 {
+                      inf.last_pct = pct
+                      let _ = ui.set_transfer_progress(pct, "Receiving ${inf.safe_name}… ${pct}%")
                     }
-                    Err(_) => {}
+                  }
+                  host_incoming.put(id, inf)
+                }
+                Err(_) => {}
+              }
+            }
+            None => {}
+          }
+        }
+        proto.AgentMsg.FileEnd(id) => {
+          match host_incoming.remove(id) {
+            Some(inf) => {
+              inf.file.close().ignore_err("close host file")
+              os.fs.remove(inf.final_path).ignore_err("replace host file")
+              match os.fs.rename(inf.tmp_path, inf.final_path) {
+                Ok(_) => {
+                  if inf.purpose == "dragout" && inf.pull_req_id > 0 {
+                    let _ = drag_pull_targets.remove(id)
+                    let _ = ui.notify_drag_done(inf.pull_req_id, true)
+                    if ucfg.gui {
+                      let _ = ui.set_transfer_progress(100, "Copied ${inf.safe_name}")
+                    }
+                    os.stdio.eprintln("visor: dragged file ${inf.safe_name} from guest -> ${inf.final_path}")
+                  } else {
+                    last_host_clip_file = inf.final_path
+                    agent_host.last_clip_text = ""
+                    let cc = ui.set_clipboard_files([inf.final_path])
+                    if cc >= 0 { agent_host.last_clip_change_count = cc }
+                    if ucfg.gui {
+                      let _ = ui.set_transfer_progress(100, "Copied ${inf.safe_name}")
+                    }
+                    os.stdio.eprintln("visor: received file ${inf.safe_name} from guest (ready to Cmd+V on Mac)")
                   }
                 }
+                Err(_) => {
+                  os.fs.remove(inf.tmp_path).ignore_err("cleanup failed host rename")
+                  if inf.purpose == "dragout" && inf.pull_req_id > 0 {
+                    let _ = drag_pull_targets.remove(id)
+                    let _ = ui.notify_drag_done(inf.pull_req_id, false)
+                  }
+                  if ucfg.gui {
+                    let _ = ui.set_transfer_progress(-1, "")
+                  }
+                }
+              }
+            }
+            None => {
+              match drag_pull_targets.remove(id) {
+                Some((rid, _)) => { let _ = ui.notify_drag_done(rid, false) }
                 None => {}
               }
             }
-            proto.AgentMsg.FileEnd(id) => {
-              match host_incoming.remove(id) {
-                Some(inf) => {
-                  inf.file.close().ignore_err("close host file")
-                  os.fs.remove(inf.final_path).ignore_err("replace host file")
-                  match os.fs.rename(inf.tmp_path, inf.final_path) {
-                    Ok(_) => {
-                      if inf.purpose == "dragout" && inf.pull_req_id > 0 {
-                        let _ = drag_pull_targets.remove(id)
-                        let _ = ui.notify_drag_done(inf.pull_req_id, true)
-                        if ucfg.gui {
-                          let _ = ui.set_transfer_progress(100, "Copied ${inf.safe_name}")
-                        }
-                        os.stdio.eprintln("visor: dragged file ${inf.safe_name} from guest -> ${inf.final_path}")
-                      } else {
-                        last_host_clip_file = inf.final_path
-                        agent_host.last_clip_text = ""
-                        let cc = ui.set_clipboard_files([inf.final_path])
-                        if cc >= 0 { agent_host.last_clip_change_count = cc }
-                        if ucfg.gui {
-                          let _ = ui.set_transfer_progress(100, "Copied ${inf.safe_name}")
-                        }
-                        os.stdio.eprintln("visor: received file ${inf.safe_name} from guest (ready to Cmd+V on Mac)")
-                      }
-                    }
-                    Err(_) => {
-                      os.fs.remove(inf.tmp_path).ignore_err("cleanup failed host rename")
-                      if inf.purpose == "dragout" && inf.pull_req_id > 0 {
-                        let _ = drag_pull_targets.remove(id)
-                        let _ = ui.notify_drag_done(inf.pull_req_id, false)
-                      }
-                      if ucfg.gui {
-                        let _ = ui.set_transfer_progress(-1, "")
-                      }
-                    }
-                  }
-                }
-                None => {
-                  match drag_pull_targets.remove(id) {
-                    Some((rid, _)) => { let _ = ui.notify_drag_done(rid, false) }
-                    None => {}
-                  }
-                }
-              }
-            }
-            proto.AgentMsg.OpenUrl(url) => {
-              if proto.is_safe_open_url(url) {
-                let _ = ui.open_url(url)
-              }
-            }
-            _ => {}
           }
         }
-      }
-    }
-
-    let vsock_tx = pump_vsock_host(bus_mu, deps, vsock_out_pkts)
-    if vsock_tx.len() > 0 {
-      let actions = agent_host.process_vsock_tx(vsock_tx)
-      for act in actions {
-        match act {
-          HostAction.SetHostClipboard(text) => {
-            if ucfg.gui {
-              let cc = ui.set_clipboard(text)
-              if cc >= 0 { agent_host.last_clip_change_count = cc }
-            }
-          }
-          HostAction.OpenHostUrl(url) => {
-            if ucfg.gui { let _ = ui.open_url(url) }
-          }
-          HostAction.GuestPong(seq) => {
-            if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent pong seq=${seq}") }
-          }
-          HostAction.GuestExecResp(id, exit_code, _, _) => {
-            if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent exec #${id} exit=${exit_code}") }
+        proto.AgentMsg.OpenUrl(url) => {
+          if ucfg.gui && proto.is_safe_open_url(url) {
+            let _ = ui.open_url(url)
           }
         }
+        _ => {}
       }
     }
 

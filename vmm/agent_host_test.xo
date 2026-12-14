@@ -85,3 +85,36 @@ test "share HTTP path sanitizer blocks traversal and decodes spaces" {
     None => expect(true)
   }
 }
+
+test "agent host preserves daemon session during concurrent open-url vsock connection" {
+  var host = agent_host_new()
+  // 1. Daemon connects on port 42000 and sends Ping(1).
+  let d_req = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500, op: virtio.VSOCK_OP_REQUEST, flags: 0, payload: "".bytes()}
+  let d_ping = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500, op: virtio.VSOCK_OP_RW, flags: 0, payload: proto.encode_frame(proto.AgentMsg.Ping(seq: 1))}
+  let msgs1 = host.process_vsock_tx_msgs([d_req, d_ping])
+  expect(msgs1.len() == 1)
+  expect(host.connected && host.guest_port == 42000)
+
+  // 2. Concurrent short-lived `visor-agent open` connects on port 42001, sends OpenUrl, and shuts down.
+  let o_req = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42001, dst_port: 5500, op: virtio.VSOCK_OP_REQUEST, flags: 0, payload: "".bytes()}
+  let o_url = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42001, dst_port: 5500, op: virtio.VSOCK_OP_RW, flags: 0, payload: proto.encode_frame(proto.AgentMsg.OpenUrl(url: "https://xo-lang.org"))}
+  let o_fin = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42001, dst_port: 5500, op: virtio.VSOCK_OP_SHUTDOWN, flags: 3, payload: "".bytes()}
+  let msgs2 = host.process_vsock_tx_msgs([o_req, o_url, o_fin])
+  expect(msgs2.len() == 1)
+  match msgs2[0] {
+    proto.AgentMsg.OpenUrl(u) => expect(u == "https://xo-lang.org")
+    _ => expect(false)
+  }
+  // Daemon session on port 42000 must still be connected and addressable via make_raw_pkt.
+  expect(host.connected && host.guest_port == 42000)
+  match host.make_raw_pkt(proto.encode_frame(proto.AgentMsg.Pong(seq: 1))) {
+    Some(pkt) => expect(pkt.dst_port == 42000)
+    None => expect(false)
+  }
+
+  // 3. Daemon sends FileBegin + FileChunk + FileEnd on port 42000.
+  let f_beg = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500, op: virtio.VSOCK_OP_RW, flags: 0, payload: proto.encode_frame(proto.AgentMsg.FileBegin(id: 7, name: "hello.txt", size: 5, purpose: "clip"))}
+  let f_end = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500, op: virtio.VSOCK_OP_RW, flags: 0, payload: proto.encode_frame(proto.AgentMsg.FileEnd(id: 7))}
+  let msgs3 = host.process_vsock_tx_msgs([f_beg, f_end])
+  expect(msgs3.len() == 2)
+}

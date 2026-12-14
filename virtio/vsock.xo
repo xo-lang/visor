@@ -17,7 +17,9 @@ pub const VSOCK_OP_CREDIT_UPDATE: UInt16 = 6
 pub const VSOCK_OP_CREDIT_REQUEST: UInt16 = 7
 
 const VSOCK_HDR_LEN: Int = 44
-const VSOCK_BUF_ALLOC: UInt32 = 65536
+const VSOCK_BUF_ALLOC: UInt32 = 262144
+const VSOCK_CREDIT_STEP: UInt32 = 65536
+const VSOCK_MAX_RX_PAYLOAD: Int = 4000
 
 pub struct VsockPacket {
   pub src_cid: UInt64
@@ -38,6 +40,9 @@ pub struct VirtioVsock {
   pub rx_head: Int
   pub tx_received: List[VsockPacket]
   pub host_fwd_cnt: UInt32
+  pub allowed_host_port: UInt32 = 5500
+  conn_fwd_cnt: Map[UInt32, UInt32]
+  conn_last_credit: Map[UInt32, UInt32]
 }
 
 pub fn virtio_vsock_new(pci_slot: Int, guest_cid: UInt64) -> VirtioVsock {
@@ -53,10 +58,32 @@ pub fn virtio_vsock_new(pci_slot: Int, guest_cid: UInt64) -> VirtioVsock {
     rx_head: 0,
     tx_received: [],
     host_fwd_cnt: 0,
+    allowed_host_port: 5500,
+    conn_fwd_cnt: {},
+    conn_last_credit: {},
   }
 }
 
 pub fn (var v: VirtioVsock) enqueue_rx(pkt: VsockPacket) {
+  // Linux virtio_vsock posts 4 KiB RX descriptors (44-byte header + <= 4052 payload);
+  // split larger RW payloads into <= 4000-byte chunks so no descriptor ever truncates.
+  if pkt.op == VSOCK_OP_RW && pkt.payload.len() > VSOCK_MAX_RX_PAYLOAD {
+    var off = 0
+    while off < pkt.payload.len() {
+      let end = if off + VSOCK_MAX_RX_PAYLOAD < pkt.payload.len() { off + VSOCK_MAX_RX_PAYLOAD } else { pkt.payload.len() }
+      v.rx_pending.push(VsockPacket{
+        src_cid: pkt.src_cid,
+        dst_cid: pkt.dst_cid,
+        src_port: pkt.src_port,
+        dst_port: pkt.dst_port,
+        op: pkt.op,
+        flags: pkt.flags,
+        payload: pkt.payload[off..end].clone(),
+      })
+      off = end
+    }
+    return
+  }
   v.rx_pending.push(pkt)
 }
 
@@ -141,8 +168,12 @@ pub fn (var v: VirtioVsock) flush_rx(mem: GuestMem) -> Bool uses ffi {
         let pkt = v.rx_pending[v.rx_head]
         v.rx_head = v.rx_head + 1
 
+        let fwd = match v.conn_fwd_cnt.get(pkt.dst_port) {
+          Some(c) => c
+          None => v.host_fwd_cnt
+        }
         var full = BytesBuilder.with_capacity(VSOCK_HDR_LEN + pkt.payload.len())
-        full.write(encode_vsock_hdr(pkt, v.host_fwd_cnt))
+        full.write(encode_vsock_hdr(pkt, fwd))
         if pkt.payload.len() > 0 { full.write(pkt.payload) }
         let frame = full.freeze()
 
@@ -204,6 +235,22 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
 
           if op == VSOCK_OP_RW {
             v.host_fwd_cnt = v.host_fwd_cnt + UInt32(payload.len())
+            let prev_fwd = v.conn_fwd_cnt.get(src_port) ?? UInt32(0)
+            let new_fwd = prev_fwd + UInt32(payload.len())
+            v.conn_fwd_cnt.put(src_port, new_fwd)
+            let last_cred = v.conn_last_credit.get(src_port) ?? UInt32(0)
+            if new_fwd - last_cred >= VSOCK_CREDIT_STEP {
+              v.conn_last_credit.put(src_port, new_fwd)
+              v.enqueue_rx(VsockPacket{
+                src_cid: VSOCK_CID_HOST,
+                dst_cid: v.guest_cid,
+                src_port: dst_port,
+                dst_port: src_port,
+                op: VSOCK_OP_CREDIT_UPDATE,
+                flags: 0,
+                payload: "".bytes(),
+              })
+            }
             v.tx_received.push(VsockPacket{
               src_cid: src_cid,
               dst_cid: dst_cid,
@@ -214,6 +261,8 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               payload: payload,
             })
           } else if op == VSOCK_OP_CREDIT_REQUEST {
+            let cur_fwd = v.conn_fwd_cnt.get(src_port) ?? UInt32(0)
+            v.conn_last_credit.put(src_port, cur_fwd)
             v.enqueue_rx(VsockPacket{
               src_cid: VSOCK_CID_HOST,
               dst_cid: v.guest_cid,
@@ -224,16 +273,65 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               payload: "".bytes(),
             })
           } else if op == VSOCK_OP_REQUEST {
-            // Auto-accept guest connections to host listener ports and notify host layer.
-            v.enqueue_rx(VsockPacket{
-              src_cid: VSOCK_CID_HOST,
-              dst_cid: v.guest_cid,
-              src_port: dst_port,
-              dst_port: src_port,
-              op: VSOCK_OP_RESPONSE,
-              flags: 0,
-              payload: "".bytes(),
+            if v.allowed_host_port != 0 && dst_port == v.allowed_host_port {
+              // Accept guest connections to the configured host agent port only.
+              v.conn_fwd_cnt.put(src_port, 0)
+              v.conn_last_credit.put(src_port, 0)
+              v.enqueue_rx(VsockPacket{
+                src_cid: VSOCK_CID_HOST,
+                dst_cid: v.guest_cid,
+                src_port: dst_port,
+                dst_port: src_port,
+                op: VSOCK_OP_RESPONSE,
+                flags: 0,
+                payload: "".bytes(),
+              })
+              v.tx_received.push(VsockPacket{
+                src_cid: src_cid,
+                dst_cid: dst_cid,
+                src_port: src_port,
+                dst_port: dst_port,
+                op: op,
+                flags: flags,
+                payload: payload,
+              })
+            } else {
+              v.enqueue_rx(VsockPacket{
+                src_cid: VSOCK_CID_HOST,
+                dst_cid: v.guest_cid,
+                src_port: dst_port,
+                dst_port: src_port,
+                op: VSOCK_OP_RST,
+                flags: 0,
+                payload: "".bytes(),
+              })
+            }
+          } else if op == VSOCK_OP_SHUTDOWN {
+            if (flags & 3) == 3 {
+              let _ = v.conn_fwd_cnt.remove(src_port)
+              let _ = v.conn_last_credit.remove(src_port)
+              v.enqueue_rx(VsockPacket{
+                src_cid: VSOCK_CID_HOST,
+                dst_cid: v.guest_cid,
+                src_port: dst_port,
+                dst_port: src_port,
+                op: VSOCK_OP_RST,
+                flags: 0,
+                payload: "".bytes(),
+              })
+            }
+            v.tx_received.push(VsockPacket{
+              src_cid: src_cid,
+              dst_cid: dst_cid,
+              src_port: src_port,
+              dst_port: dst_port,
+              op: op,
+              flags: flags,
+              payload: payload,
             })
+          } else if op == VSOCK_OP_RST {
+            let _ = v.conn_fwd_cnt.remove(src_port)
+            let _ = v.conn_last_credit.remove(src_port)
             v.tx_received.push(VsockPacket{
               src_cid: src_cid,
               dst_cid: dst_cid,

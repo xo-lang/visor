@@ -2,6 +2,7 @@
 # Builds lean arm64 macOS dylibs for VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal + Neptune D3D11/DXGI on Metal):
 #   work/virgl/lib/libEGL.dylib
 #   work/virgl/lib/libGLESv2.dylib
+#   work/virgl/lib/libvulkan_kosmickrisp.dylib
 #   work/virgl/lib/libMoltenVK.dylib
 #   work/virgl/lib/libdxmt-native.dylib
 #   work/virgl/lib/libepoxy.0.dylib
@@ -11,6 +12,7 @@
 # Visor.app/Contents/Frameworks/ by scripts/package-app.sh.
 #
 # Prerequisites: Full Xcode (for Metal shader compiler), cmake (for cached LLVM 15 static libs),
+# Homebrew llvm/libclc/spirv-llvm-translator (build-only for KosmicKrisp; zero runtime deps),
 # meson, ninja, python3, curl, git, lipo.
 set -eu
 
@@ -23,6 +25,8 @@ ANGLE_TAG="chromium-7151_rev1"
 ANGLE_URL="https://github.com/kivy/angle-builder/releases/download/${ANGLE_TAG}/angle-macos-arm64.tar.gz"
 MOLTENVK_TAG="v1.4.2"
 MOLTENVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
+MESA_TAG="mesa-26.3.2"
+MESA_REPO="https://gitlab.freedesktop.org/mesa/mesa.git"
 EPOXY_TAG="1.5.10"
 LLVM15_VER="15.0.7"
 LLVM15_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM15_VER}/llvm-project-${LLVM15_VER}.src.tar.xz"
@@ -245,7 +249,62 @@ if [ ! -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" ] || [ "${VISOR_REBUILD_DX
   unset DEVELOPER_DIR DXMT_DEV_DIR
 fi
 
-# 5. Clone & build macOS-enabled virglrenderer (VirGL on ANGLE Metal + in-process Venus on MoltenVK + Neptune on DXMT).
+# 4c. Build Mesa KosmicKrisp (native Vulkan 1.4 on Metal 4 ICD, macOS 26+, supports nullDescriptor for Zink).
+if [ ! -d "$deps/mesa/.git" ]; then
+  echo "==> Cloning Mesa (${MESA_TAG}) for KosmicKrisp..."
+  git clone --depth 1 --branch "$MESA_TAG" "$MESA_REPO" "$deps/mesa"
+fi
+if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib" ] || [ "${VISOR_REBUILD_KOSMICKRISP:-0}" = "1" ]; then
+  if [ ! -x "/opt/homebrew/opt/llvm/bin/llvm-config" ]; then
+    echo "error: Homebrew llvm/libclc/spirv-llvm-translator required to build KosmicKrisp (brew install llvm libclc spirv-llvm-translator)" >&2
+    exit 1
+  fi
+  "$deps/.venv/bin/pip" install --quiet mako packaging pyyaml
+  git -C "$deps/mesa" checkout -- src/compiler/spirv/meson.build
+  # Omit optional SPIRV-Tools debug disassembler from libvtn so libvulkan_kosmickrisp.dylib has zero Homebrew runtime deps.
+  python3 - "$deps/mesa/src/compiler/spirv/meson.build" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace(
+    "c_args : [c_msvc_compat_args, soong_compat_c_args, no_override_init_args],",
+    "c_args : [c_msvc_compat_args, soong_compat_c_args, no_override_init_args, '-UHAVE_SPIRV_TOOLS'],",
+    1,
+)
+s = s.replace("dependencies : [dep_spirv_tools, idep_nir, dep_valgrind],", "dependencies : [idep_nir, dep_valgrind],", 1)
+s = s.replace("dependencies : [dep_spirv_tools, idep_nir, idep_mesautil],", "dependencies : [idep_nir, idep_mesautil],", 1)
+open(p, "w").write(s)
+PY
+  echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_TAG} Vulkan 1.4 on Metal 4)..."
+  rm -rf "$deps/build-kosmickrisp"
+  PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \
+  PKG_CONFIG_PATH="/opt/homebrew/opt/spirv-llvm-translator/lib/pkgconfig:/opt/homebrew/opt/libclc/share/pkgconfig:/opt/homebrew/lib/pkgconfig:${PKG_CONFIG_PATH:-}" \
+  CMAKE_PREFIX_PATH="/opt/homebrew/opt/llvm" \
+    meson setup "$deps/build-kosmickrisp" "$deps/mesa" \
+      --buildtype=release \
+      -Dplatforms=macos \
+      -Dvulkan-drivers=kosmickrisp \
+      -Dgallium-drivers= \
+      -Dopengl=false \
+      -Dglx=disabled \
+      -Degl=disabled \
+      -Dgles1=disabled \
+      -Dgles2=disabled \
+      -Dllvm=enabled \
+      -Dshared-llvm=enabled \
+      -Dzstd=disabled \
+      -Dxmlconfig=disabled \
+      -Dc_args="-mmacosx-version-min=15.0" \
+      -Dcpp_args="-mmacosx-version-min=15.0" \
+      -Dobjc_args="-mmacosx-version-min=15.0" \
+      -Dobjcpp_args="-mmacosx-version-min=15.0" \
+      -Dc_link_args="-mmacosx-version-min=15.0 -L/opt/homebrew/lib -Wl,-headerpad_max_install_names" \
+      -Dcpp_link_args="-mmacosx-version-min=15.0 -L/opt/homebrew/lib -Wl,-headerpad_max_install_names"
+  PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \
+    ninja -C "$deps/build-kosmickrisp" src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib
+fi
+
+# 5. Clone & build macOS-enabled virglrenderer (VirGL on ANGLE Metal + in-process Venus on KosmicKrisp/MoltenVK + Neptune on DXMT).
 VIRGL_DIR="$deps/virglrenderer-venus"
 if [ ! -d "$VIRGL_DIR/.git" ]; then
   echo "==> Cloning virglrenderer (${VIRGL_COMMIT})..."
@@ -268,12 +327,18 @@ git -C "$VIRGL_DIR" checkout -- src/vrend/vrend_renderer.c src/vrend/vrend_forma
 #      - only rewrite GL_EXT_shader_texture_lod -> GL_ARB_shader_texture_lod on desktop GL, never GLES
 #      - keep host_feature_check_version=23 on ANGLE (downgrading to 4 caused Mesa to assume 64 KiB UBOs
 #        on ANGLE's 16 KiB limit, ignore supported_multisample_formats, and black out KDE Plasma 6 / Qt6)
-#      - report ANGLE's honest GL_MAX_VERTEX_UNIFORM_BLOCKS (12, not 14; reporting 13 unlocks
-#        Mesa OpenGL ES 3.0 which currently black-screens KDE Plasma 6 / Qt6 on ANGLE Metal)
+#      - report max_uniform_blocks = max + 1 (13 on ANGLE) so Mesa unlocks OpenGL ES 3.0 / OpenGL 3.x
+#        (Mesa subtracts 1 for its default uniform block and needs >= 12 user UBOs)
+#      - disable caps->v1.bset.timer_query on ANGLE Metal: ANGLE advertises GL_EXT_disjoint_timer_query
+#        but GL_QUERY_RESULT_AVAILABLE never signals on offscreen pbuffer contexts, deadlocking KWin 6
+#      - call glFlush() before re-checking pending queries in vrend_get_one_query_result so ANGLE Metal
+#        commits the command buffer for occlusion and other queries
 #  (b) Venus vkr_device_memory.c handles MoltenVK / Apple Silicon unified memory for WSI swapchain
 #      exports (promote DEVICE_LOCAL-only memType 0 -> host-importable memType 1 for SHM import, and
 #      support SHM-backed resource import/query under emulated dma_buf)
-#  (c) Venus vkr_library.c prefers bundled @rpath/libMoltenVK.dylib on macOS
+#  (c) Venus vkr_library.c prefers bundled @rpath/libvulkan_kosmickrisp.dylib on macOS 26+ (Metal 4,
+#      supports nullDescriptor for Zink OpenGL 4.6), falling back to @rpath/libMoltenVK.dylib, and
+#      resolves vk_icdGetInstanceProcAddr when vkGetInstanceProcAddr is absent.
 python3 - "$VIRGL_DIR/src/vrend/vrend_renderer.c" "$VIRGL_DIR/src/venus/vkr_library.c" "$VIRGL_DIR/src/venus/vkr_device_memory.c" <<'PY'
 import sys
 
@@ -306,10 +371,35 @@ replacements = [
       } else {
          caps->v1.max_uniform_blocks = max + 1;''',
         '''      if (is_angle_local) {
-         caps->v1.max_uniform_blocks = max;
+         caps->v1.max_uniform_blocks = max + 1;
       } else {
          caps->v1.max_uniform_blocks = max + 1;''',
-        "honest ANGLE max_uniform_blocks",
+        "ANGLE max_uniform_blocks=max+1 for ES 3.0",
+    ),
+    (
+        '''   if (has_feature(feat_timer_query)) {
+      caps->v1.bset.timer_query = 1;
+   }''',
+        '''   if (has_feature(feat_timer_query) && !is_angle) {
+      caps->v1.bset.timer_query = 1;
+   }''',
+        "disable broken ANGLE Metal timer_query",
+    ),
+    (
+        '''   glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
+
+   if (!ready)
+      return false;''',
+        '''   ready = 0;
+   glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
+   if (!ready) {
+      glFlush();
+      glGetQueryObjectuiv(query_id, GL_QUERY_RESULT_AVAILABLE_ARB, &ready);
+   }
+
+   if (!ready)
+      return false;''',
+        "glFlush pending GLES queries on ANGLE Metal",
     ),
 ]
 
@@ -323,7 +413,8 @@ with open(r_path, "w") as f:
     f.write(r)
 print("patched virglrenderer vrend_renderer.c for ANGLE Metal GLES 3.0")
 
-# Patch vkr_library.c so macOS loads bundled @rpath/libMoltenVK.dylib directly
+# Patch vkr_library.c so macOS prefers KosmicKrisp (macOS 26+ Metal 4) with MoltenVK fallback
+# and resolves vk_icdGetInstanceProcAddr for direct Vulkan ICD dylibs.
 v_path = sys.argv[2]
 with open(v_path, "r") as f:
     vc = f.read()
@@ -336,22 +427,57 @@ v_old = '''#ifdef __APPLE__
       lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);'''
 
 v_new = '''#ifdef __APPLE__
-   lib->handle = dlopen("@rpath/libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+   const char *visor_icd = getenv("VISOR_VENUS_ICD");
+   bool try_kk = (!visor_icd || strcmp(visor_icd, "moltenvk") != 0);
+   if (try_kk) {
+      (void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
+      typedef void *(*pfn_objc_getClass)(const char *);
+      pfn_objc_getClass get_cls = (pfn_objc_getClass)dlsym(RTLD_DEFAULT, "objc_getClass");
+      if (get_cls && get_cls("MTL4CompilerDescriptor") != NULL) {
+         lib->handle = dlopen("@rpath/libvulkan_kosmickrisp.dylib", RTLD_NOW | RTLD_LOCAL);
+         if (lib->handle == NULL)
+            lib->handle = dlopen("libvulkan_kosmickrisp.dylib", RTLD_NOW | RTLD_LOCAL);
+      }
+   }
+   if (lib->handle == NULL)
+      lib->handle = dlopen("@rpath/libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
    if (lib->handle == NULL)
       lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
    if (lib->handle == NULL)
       lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);'''
 
-if v_new in vc:
-    print("virglrenderer vkr_library.c already patched for @rpath/libMoltenVK.dylib")
-elif v_old in vc:
-    vc = vc.replace(v_old, v_new, 1)
-    with open(v_path, "w") as f:
-        f.write(vc)
-    print("patched virglrenderer vkr_library.c for @rpath/libMoltenVK.dylib")
-else:
-    sys.stderr.write("error: unexpected __APPLE__ block in vkr_library.c\n")
+v_sym_old = '''   lib->GetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vkGetInstanceProcAddr");
+#pragma GCC diagnostic pop
+
+   char *error = dlerror();
+   if (error != NULL) {
+      vkr_log("dlerror: %s", error);
+      goto fail;
+   }'''
+
+v_sym_new = '''   lib->GetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vkGetInstanceProcAddr");
+   if (lib->GetInstanceProcAddr == NULL) {
+      (void)dlerror();
+      lib->GetInstanceProcAddr =
+         (PFN_vkGetInstanceProcAddr)dlsym(lib->handle, "vk_icdGetInstanceProcAddr");
+   }
+#pragma GCC diagnostic pop
+
+   char *error = dlerror();
+   if (error != NULL && lib->GetInstanceProcAddr == NULL) {
+      vkr_log("dlerror: %s", error);
+      goto fail;
+   }'''
+
+if v_old not in vc or v_sym_old not in vc:
+    sys.stderr.write("error: unexpected block in vkr_library.c\n")
     sys.exit(1)
+vc = vc.replace(v_old, v_new, 1).replace(v_sym_old, v_sym_new, 1)
+with open(v_path, "w") as f:
+    f.write(vc)
+print("patched virglrenderer vkr_library.c for KosmicKrisp + MoltenVK ICD loading")
 
 # Patch vkr_device_memory.c for MoltenVK / Apple Silicon SHM-backed WSI swapchain export & import
 m_path = sys.argv[3]
@@ -516,9 +642,10 @@ PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
 ninja -C "$deps/build-virgl"
 ninja -C "$deps/build-virgl" install
 
-# 6. Copy ANGLE + MoltenVK + DXMT dylibs and headers into work/virgl/.
+# 6. Copy ANGLE + KosmicKrisp + MoltenVK + DXMT dylibs and headers into work/virgl/.
 cp -f "$deps/angle/libEGL.dylib" "$out/lib/libEGL.dylib"
 cp -f "$deps/angle/libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
+cp -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib" "$out/lib/libvulkan_kosmickrisp.dylib"
 cp -f "$deps/moltenvk/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
 cp -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" "$out/lib/libdxmt-native.dylib"
 cp -R "$deps/angle/include/EGL" "$out/include/"
@@ -526,22 +653,24 @@ cp -R "$deps/angle/include/GLES2" "$out/include/"
 cp -R "$deps/angle/include/GLES3" "$out/include/"
 cp -R "$deps/angle/include/KHR" "$out/include/"
 
-# 7. Normalize install names & rpaths so all 6 dylibs are relocatable (@rpath + @loader_path).
+# 7. Normalize install names & rpaths so all 7 dylibs are relocatable (@rpath + @loader_path).
 echo "==> Normalizing Mach-O install names..."
 chmod u+w "$out/lib/libEGL.dylib" "$out/lib/libGLESv2.dylib" \
-          "$out/lib/libMoltenVK.dylib" "$out/lib/libdxmt-native.dylib" \
+          "$out/lib/libvulkan_kosmickrisp.dylib" "$out/lib/libMoltenVK.dylib" \
+          "$out/lib/libdxmt-native.dylib" \
           "$out/lib/libepoxy.0.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
 # Prebuilt ANGLE dylibs have tight Mach-O header pads; keep their short IDs (they are dlopen'd).
 install_name_tool -id "libEGL.dylib" "$out/lib/libEGL.dylib"
 install_name_tool -id "libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
+install_name_tool -id "@rpath/libvulkan_kosmickrisp.dylib" "$out/lib/libvulkan_kosmickrisp.dylib"
 install_name_tool -id "@rpath/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
 install_name_tool -id "@rpath/libdxmt-native.dylib" "$out/lib/libdxmt-native.dylib"
 install_name_tool -id "@rpath/libepoxy.0.dylib" "$out/lib/libepoxy.0.dylib"
 install_name_tool -id "@rpath/libvirglrenderer.1.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
 # Rewrite any non-@rpath references between our built libraries.
-for lib in libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libvulkan_kosmickrisp.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   path="$out/lib/$lib"
   for dep in $(otool -L "$path" | tail -n +2 | awk '{print $1}'); do
     case "$dep" in
@@ -564,14 +693,14 @@ for lib in libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   fi
 done
 
-for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libvulkan_kosmickrisp.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   codesign --force --sign - "$out/lib/$lib" >/dev/null 2>&1
 done
 
 # 8. Verify zero Homebrew or absolute workspace dependencies remain.
 echo "==> Verifying dependencies:"
 bad=0
-for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libvulkan_kosmickrisp.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   echo "  $lib ($(du -h "$out/lib/$lib" | awk '{print $1}')):"
   otool -L "$out/lib/$lib" | tail -n +2 | sed 's/^/    /'
   if otool -L "$out/lib/$lib" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|work/virgl' >/dev/null; then
@@ -581,4 +710,4 @@ for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libdxmt-native.dylib l
 done
 [ "$bad" -eq 0 ]
 
-echo "OK: VirGL + Venus + Neptune (ANGLE + MoltenVK + DXMT) dylibs ready in $out/lib/"
+echo "OK: VirGL + Venus + Neptune (ANGLE + KosmicKrisp + MoltenVK + DXMT) dylibs ready in $out/lib/"

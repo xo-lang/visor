@@ -412,6 +412,76 @@ test "virtio-vsock host to guest rx and guest to host tx" {
   expect(pkts[0].payload.to_str_lossy() == "PONG!")
 }
 
+fn vsock_push_tx(var vs: VirtioVsock, mem: FakeMem, tx_idx: UInt16, pkt: VsockPacket) -> UInt16 uses ffi {
+  let hdr = encode_vsock_hdr(pkt, 0)
+  let base: UInt64 = 0x10000
+  let _ = mem.write_bytes(base, hdr)
+  if pkt.payload.len() > 0 { let _ = mem.write_bytes(base + 44, pkt.payload) }
+  let d_off: UInt64 = 0x4000 + UInt64(tx_idx % 16) * 16
+  let _ = mem.write_u32(d_off, UInt32(base))
+  let _ = mem.write_u32(d_off + 8, UInt32(44 + pkt.payload.len()))
+  let _ = mem.write_u16(0x5004 + UInt64(tx_idx % 16) * 2, tx_idx % 16)
+  let next_idx = tx_idx + 1
+  let _ = mem.write_u16(0x5002, next_idx)
+  let _ = vs.mmio_write(0x1004, 1, mem)
+  next_idx
+}
+
+test "virtio-vsock chunks large RX payloads, gates host port, and updates per-conn credit" {
+  let mem = fake_mem_new(0x40000)
+  var vs = virtio_vsock_new(6, VSOCK_CID_GUEST)
+
+  // Configure txq (queue 1)
+  let _ = vs.mmio_write(0x16, 1, mem)
+  let _ = vs.mmio_write(0x18, 16, mem)
+  let _ = vs.mmio_write(0x20, 0x4000, mem)
+  let _ = vs.mmio_write(0x28, 0x5000, mem)
+  let _ = vs.mmio_write(0x30, 0x6000, mem)
+  let _ = vs.mmio_write(0x1c, 1, mem)
+
+  // 1. Large RX payload (9000 bytes) splits into 4000 + 4000 + 1000 chunks so Linux 4 KiB RX buffers never truncate.
+  var big_b = BytesBuilder.with_capacity(9000)
+  for i in 0..9000 { big_b.write_le(i & 0xff, 1) }
+  vs.host_send(5500, 41000, big_b.freeze())
+  expect(vs.rx_pending.len() == 3)
+  expect(vs.rx_pending[0].payload.len() == 4000)
+  expect(vs.rx_pending[1].payload.len() == 4000)
+  expect(vs.rx_pending[2].payload.len() == 1000)
+  vs.rx_pending = []
+
+  var tx_idx: UInt16 = 0
+
+  // 2. Allowed port (5500) responds with VSOCK_OP_RESPONSE; disallowed port (9999) responds with VSOCK_OP_RST.
+  tx_idx = vsock_push_tx(vs, mem, tx_idx, VsockPacket{src_cid: 3, dst_cid: 2, src_port: 41001, dst_port: 5500, op: VSOCK_OP_REQUEST, flags: 0, payload: "".bytes()})
+  expect(vs.rx_pending.len() == 1)
+  expect(vs.rx_pending[0].op == VSOCK_OP_RESPONSE)
+  expect(vs.rx_pending[0].dst_port == 41001)
+  vs.rx_pending = []
+
+  tx_idx = vsock_push_tx(vs, mem, tx_idx, VsockPacket{src_cid: 3, dst_cid: 2, src_port: 41002, dst_port: 9999, op: VSOCK_OP_REQUEST, flags: 0, payload: "".bytes()})
+  expect(vs.rx_pending.len() == 1)
+  expect(vs.rx_pending[0].op == VSOCK_OP_RST)
+  expect(vs.rx_pending[0].dst_port == 41002)
+  vs.rx_pending = []
+
+  // 3. Sending >= 65536 bytes on TX emits an automatic VSOCK_OP_CREDIT_UPDATE.
+  var chunk32k_b = BytesBuilder.with_capacity(32768)
+  for _ in 0..32768 { chunk32k_b.write_le(0x41, 1) }
+  let chunk32k = chunk32k_b.freeze()
+  tx_idx = vsock_push_tx(vs, mem, tx_idx, VsockPacket{src_cid: 3, dst_cid: 2, src_port: 41001, dst_port: 5500, op: VSOCK_OP_RW, flags: 0, payload: chunk32k})
+  expect(vs.rx_pending.len() == 0)
+  tx_idx = vsock_push_tx(vs, mem, tx_idx, VsockPacket{src_cid: 3, dst_cid: 2, src_port: 41001, dst_port: 5500, op: VSOCK_OP_RW, flags: 0, payload: chunk32k})
+  expect(vs.rx_pending.len() == 1)
+  expect(vs.rx_pending[0].op == VSOCK_OP_CREDIT_UPDATE)
+  expect(vs.rx_pending[0].dst_port == 41001)
+  vs.rx_pending = []
+
+  // 4. Full shutdown (flags=3) replies with VSOCK_OP_RST to tear down cleanly.
+  let _ = vsock_push_tx(vs, mem, tx_idx, VsockPacket{src_cid: 3, dst_cid: 2, src_port: 41001, dst_port: 5500, op: VSOCK_OP_SHUTDOWN, flags: 3, payload: "".bytes()})
+  expect(vs.rx_pending.len() == 1)
+  expect(vs.rx_pending[0].op == VSOCK_OP_RST)
+}
+
 fn write_fuse_hdr(var b: BytesBuilder, total_len: Int, opcode: UInt32, unique: UInt64, nodeid: UInt64) {
   b.write_le(total_len, 4)
   b.write_le(Int(opcode), 4)

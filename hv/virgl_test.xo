@@ -22,10 +22,11 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
 
   // Regression guard for ANGLE Metal ES 3.0 caps (prevents KDE Plasma 6 / Qt6 black screen)
   // and external EGL/Metal winsys (required for Venus WSI SHM-to-Metal zero-copy import):
+  //   bset.timer_query (0x1000 @ 260) == 0 (ANGLE Metal pbuffer timer queries stall KWin 6)
   //   bset.texture_multisample (0x4000 @ 260) == 0 (ES 3.0 lacks sampler2DMS / #version 310 es)
   //   glsl_level (@ 264) >= 130 (OpenGL ES 3.0)
   //   max_samples (@ 284) == 1 (triggers Mesa fake_sw_msaa cleanly)
-  //   max_uniform_blocks (@ 296) == 12 (honest ANGLE limit; 13 breaks KWin/Qt6 on ANGLE Metal)
+  //   max_uniform_blocks (@ 296) >= 13 (12+1 unlocks Mesa GLES 3.0 / OpenGL 3.x on ANGLE Metal)
   //   host_feature_check_version (@ 556) >= 23 (never downgraded to 4 on ANGLE)
   //   capability_bits_v2 (@ 688) & 0x2 (VIRGL_CAP_V2_UNTYPED_RESOURCE via external EGL winsys)
   let bset = read_u32_le(caps2, 260)
@@ -34,10 +35,11 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
   let max_ubos = read_u32_le(caps2, 296)
   let hfcv = read_u32_le(caps2, 556)
   let cap_bits_v2 = read_u32_le(caps2, 688)
+  expect((bset & 0x1000) == 0)
   expect((bset & 0x4000) == 0)
   expect(glsl_level >= 130)
   expect(max_samples == 1)
-  expect(max_ubos >= 12 && max_ubos <= 16)
+  expect(max_ubos >= 13 && max_ubos <= 16)
   expect(hfcv >= 23)
   expect((cap_bits_v2 & 0x2) != 0)
 

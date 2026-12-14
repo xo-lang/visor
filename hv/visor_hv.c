@@ -16,13 +16,39 @@
 #include <sys/clonefile.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 #define MAX_MEM_REGIONS 64
-#define MAX_SHM_MAPS 1024
+#define MAX_SHM_MAPS 4096
 #define MAX_VCPUS 64
+
+// macOS LaunchServices launches .app bundles with RLIMIT_NOFILE=256, which Neptune (shared D3D11
+// SHM textures + event pipes/kqueues), virtio-fs, and NAT sockets exhaust quickly. Raise the soft
+// limit at library load time so both GUI and CLI sessions have ample file descriptors.
+__attribute__((constructor))
+static void vhv_raise_nofile_limit(void) {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+  rlim_t target = 65536;
+  int max_per_proc = 0;
+  size_t sz = sizeof(max_per_proc);
+  if (sysctlbyname("kern.maxfilesperproc", &max_per_proc, &sz, NULL, 0) == 0 && max_per_proc > 0) {
+    if ((rlim_t)max_per_proc < target) target = (rlim_t)max_per_proc;
+  }
+  if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) {
+    target = rl.rlim_max;
+  }
+  if (rl.rlim_cur < target) {
+    rl.rlim_cur = target;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0 && target > 10240) {
+      rl.rlim_cur = 10240;
+      (void)setrlimit(RLIMIT_NOFILE, &rl);
+    }
+  }
+}
 
 typedef struct {
   int used;

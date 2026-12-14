@@ -245,7 +245,7 @@ typedef struct blob_map_entry {
   uint64_t size;
 } blob_map_entry;
 
-#define MAX_BLOB_MAPS 1024
+#define MAX_BLOB_MAPS 4096
 
 typedef struct ctx_fence_entry {
   bool used;
@@ -454,7 +454,7 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
 // ---- Library discovery & dynamic loading ----
 
 static bool try_load_from_dir(const char *dir) {
-  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_mvk[PATH_MAX], p_dxmt[PATH_MAX], p_virgl[PATH_MAX];
+  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_kk[PATH_MAX], p_mvk[PATH_MAX], p_dxmt[PATH_MAX], p_virgl[PATH_MAX];
   char resolved_dxmt[PATH_MAX];
   resolved_dxmt[0] = '\0';
   bool found_dxmt = false;
@@ -463,6 +463,7 @@ static bool try_load_from_dir(const char *dir) {
     snprintf(p_gles, sizeof(p_gles), "%s/libGLESv2.dylib", dir);
     snprintf(p_egl, sizeof(p_egl), "%s/libEGL.dylib", dir);
     snprintf(p_epoxy, sizeof(p_epoxy), "%s/libepoxy.0.dylib", dir);
+    snprintf(p_kk, sizeof(p_kk), "%s/libvulkan_kosmickrisp.dylib", dir);
     snprintf(p_mvk, sizeof(p_mvk), "%s/libMoltenVK.dylib", dir);
     snprintf(p_dxmt, sizeof(p_dxmt), "%s/libdxmt-native.dylib", dir);
     snprintf(p_virgl, sizeof(p_virgl), "%s/libvirglrenderer.1.dylib", dir);
@@ -477,6 +478,7 @@ static bool try_load_from_dir(const char *dir) {
     snprintf(p_gles, sizeof(p_gles), "@rpath/libGLESv2.dylib");
     snprintf(p_egl, sizeof(p_egl), "@rpath/libEGL.dylib");
     snprintf(p_epoxy, sizeof(p_epoxy), "@rpath/libepoxy.0.dylib");
+    snprintf(p_kk, sizeof(p_kk), "@rpath/libvulkan_kosmickrisp.dylib");
     snprintf(p_mvk, sizeof(p_mvk), "@rpath/libMoltenVK.dylib");
     snprintf(p_dxmt, sizeof(p_dxmt), "@rpath/libdxmt-native.dylib");
     snprintf(p_virgl, sizeof(p_virgl), "@rpath/libvirglrenderer.1.dylib");
@@ -488,7 +490,22 @@ static bool try_load_from_dir(const char *dir) {
   if (!he) return false;
   void *hep = dlopen(p_epoxy, RTLD_LAZY | RTLD_GLOBAL);
   if (!hep) return false;
-  void *hmvk = dlopen(p_mvk, RTLD_LAZY | RTLD_GLOBAL); // Optional: enables Venus Vulkan on Metal
+  // Prefer KosmicKrisp (Mesa Vulkan 1.4 on Metal 4, macOS 26+, supports nullDescriptor for Zink)
+  // when Metal 4 is present and VISOR_VENUS_ICD != "moltenvk"; fall back to MoltenVK on macOS 15.
+  void *hvk = NULL;
+  const char *icd_env = getenv("VISOR_VENUS_ICD");
+  bool want_kk = (!icd_env || strcmp(icd_env, "moltenvk") != 0);
+  if (want_kk) {
+    (void)dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
+    typedef void *(*pfn_objc_getClass)(const char *);
+    pfn_objc_getClass get_cls = (pfn_objc_getClass)dlsym(RTLD_DEFAULT, "objc_getClass");
+    if (get_cls && get_cls("MTL4CompilerDescriptor") != NULL) {
+      hvk = dlopen(p_kk, RTLD_LAZY | RTLD_GLOBAL);
+    }
+  }
+  if (!hvk) {
+    hvk = dlopen(p_mvk, RTLD_LAZY | RTLD_GLOBAL);
+  }
   void *hv = dlopen(p_virgl, RTLD_LAZY | RTLD_LOCAL);
   if (!hv) return false;
 
@@ -510,7 +527,7 @@ static bool try_load_from_dir(const char *dir) {
   g_v.h_gles = hg;
   g_v.h_egl = he;
   g_v.h_epoxy = hep;
-  g_v.h_moltenvk = hmvk;
+  g_v.h_moltenvk = hvk;
   g_v.h_virgl = hv;
   g_v.has_dxmt = found_dxmt;
   snprintf(g_v.dxmt_path, sizeof(g_v.dxmt_path), "%s", resolved_dxmt);
@@ -1836,6 +1853,10 @@ static void worker_exec(virgl_req *req) {
     }
     case VOP_XFER_FROM_3D: {
       if (!g_virgl_ready) { req->rc = -1; break; }
+      // Pump pending VirGL queries (vrend_renderer_check_queries) before readback so Mesa's
+      // virgl_get_query_result() loop on PIPE_BIND_CUSTOM buffers sees completed queries even when
+      // commands use per-context ring fences instead of legacy vr_poll().
+      g_v.vr_poll();
       struct virgl_box box = {req->u5, req->u6, req->u7, req->u8, req->u9, req->u10};
       req->rc = g_v.vr_xfer_read(req->u0, req->u1, req->u2, req->u3, req->u4,
                                  &box, req->off, NULL, 0);

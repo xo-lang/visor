@@ -257,7 +257,7 @@ pub fn guest_tools_update_agent_ps1_script() -> Str {
   "New-Item -ItemType Directory -Force -Path $destDir | Out-Null\r\n" +
   "Write-Host '[1/3] Stopping running Visor Guest Agent...' -ForegroundColor Yellow\r\n" +
   "Get-Process -Name 'visor-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n" +
-  "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*visor-clip-helper.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\r\n" +
+  "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*visor-clip-helper.ps1*' -or $_.CommandLine -like '*visor-vsock-bridge.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\r\n" +
   "Start-Sleep -Milliseconds 400\r\n" +
   "Write-Host '[2/3] Installing updated visor-agent.exe...' -ForegroundColor Yellow\r\n" +
   "$destExe = Join-Path $destDir 'visor-agent.exe'\r\n" +

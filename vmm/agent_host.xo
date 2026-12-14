@@ -19,7 +19,7 @@ pub struct AgentHost {
   pub last_clip_change_count: Int
   pub frames_rx: Int
   pub frames_tx: Int
-  stream: proto.FrameStream
+  streams: Map[UInt32, proto.FrameStream]
 }
 
 pub fn agent_host_new() -> AgentHost {
@@ -31,71 +31,117 @@ pub fn agent_host_new() -> AgentHost {
     last_clip_change_count: -1,
     frames_rx: 0,
     frames_tx: 0,
-    stream: proto.frame_stream_new(),
+    streams: {},
   }
 }
 
-pub fn (var h: AgentHost) process_vsock_tx(pkts: List[virtio.VsockPacket]) -> List[HostAction] {
-  var actions: List[HostAction] = []
+// Processes inbound vsock packets and returns all decoded guest AgentMsg frames.
+pub fn (var h: AgentHost) process_vsock_tx_msgs(pkts: List[virtio.VsockPacket]) -> List[proto.AgentMsg] {
+  var out: List[proto.AgentMsg] = []
   let agent_port = UInt32(proto.AGENT_VSOCK_PORT)
   for pkt in pkts {
     if pkt.op == virtio.VSOCK_OP_REQUEST && pkt.dst_port == agent_port {
-      h.connected = true
-      h.guest_port = pkt.src_port
-      h.host_port = pkt.dst_port
-      h.stream = proto.frame_stream_new()
-    } else if pkt.op == virtio.VSOCK_OP_RESPONSE && pkt.src_port == agent_port {
-      h.connected = true
-      h.guest_port = pkt.src_port
-      h.host_port = pkt.dst_port
-      h.stream = proto.frame_stream_new()
-    } else if pkt.op == virtio.VSOCK_OP_RST || pkt.op == virtio.VSOCK_OP_SHUTDOWN {
-      if pkt.src_port == h.guest_port {
-        h.connected = false
-      }
-    } else if pkt.op == virtio.VSOCK_OP_RW {
-      if !h.connected && (pkt.dst_port == agent_port || pkt.src_port == agent_port) {
+      h.streams.put(pkt.src_port, proto.frame_stream_new())
+      if !h.connected {
         h.connected = true
         h.guest_port = pkt.src_port
         h.host_port = pkt.dst_port
       }
-      if h.connected && pkt.src_port == h.guest_port {
-        let msgs = h.stream.push(pkt.payload)
-        for m in msgs {
-          h.frames_rx = h.frames_rx + 1
-          match m {
-            proto.AgentMsg.SetClipboard(text) => {
-              if text != h.last_clip_text {
-                h.last_clip_text = text
-                actions.push(HostAction.SetHostClipboard(text: text))
-              }
-            }
-            proto.AgentMsg.OpenUrl(url) => {
-              if proto.is_safe_open_url(url) {
-                actions.push(HostAction.OpenHostUrl(url: url))
-              }
-            }
-            proto.AgentMsg.Pong(seq) => {
-              actions.push(HostAction.GuestPong(seq: seq))
-            }
-            proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr) => {
-              actions.push(HostAction.GuestExecResp(
-                id: id,
-                exit_code: exit_code,
-                stdout: stdout,
-                stderr: stderr,
-              ))
-            }
-            _ => {}
-          }
+    } else if pkt.op == virtio.VSOCK_OP_RESPONSE && pkt.src_port == agent_port {
+      h.streams.put(pkt.src_port, proto.frame_stream_new())
+      h.connected = true
+      h.guest_port = pkt.src_port
+      h.host_port = pkt.dst_port
+    } else if pkt.op == virtio.VSOCK_OP_RST || pkt.op == virtio.VSOCK_OP_SHUTDOWN {
+      let _ = h.streams.remove(pkt.src_port)
+      if pkt.src_port == h.guest_port {
+        var next_port: UInt32 = 0
+        var found = false
+        for (p, _) in h.streams {
+          next_port = p
+          found = true
+          break
+        }
+        if found {
+          h.guest_port = next_port
+          h.connected = true
+        } else {
+          h.connected = false
         }
       }
+    } else if pkt.op == virtio.VSOCK_OP_RW {
+      let has_stream = match h.streams.get(pkt.src_port) {
+        Some(_) => true
+        None => false
+      }
+      if !has_stream && (pkt.dst_port == agent_port || pkt.src_port == agent_port) {
+        h.streams.put(pkt.src_port, proto.frame_stream_new())
+        if !h.connected {
+          h.connected = true
+          h.guest_port = pkt.src_port
+          h.host_port = pkt.dst_port
+        }
+      }
+      match h.streams.get(pkt.src_port) {
+        Some(st0) => {
+          var st = st0
+          let msgs = st.push(pkt.payload)
+          h.streams.put(pkt.src_port, st)
+          for m in msgs {
+            h.frames_rx = h.frames_rx + 1
+            // A daemon reconnect always sends Ping(1); promote it to the active session port.
+            match m {
+              proto.AgentMsg.Ping(_) => {
+                h.connected = true
+                h.guest_port = pkt.src_port
+                if pkt.dst_port == agent_port { h.host_port = pkt.dst_port }
+              }
+              _ => {}
+            }
+            out.push(m)
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  out
+}
+
+pub fn (var h: AgentHost) process_vsock_tx(pkts: List[virtio.VsockPacket]) -> List[HostAction] {
+  var actions: List[HostAction] = []
+  let msgs = h.process_vsock_tx_msgs(pkts)
+  for m in msgs {
+    match m {
+      proto.AgentMsg.SetClipboard(text) => {
+        if text != h.last_clip_text {
+          h.last_clip_text = text
+          actions.push(HostAction.SetHostClipboard(text: text))
+        }
+      }
+      proto.AgentMsg.OpenUrl(url) => {
+        if proto.is_safe_open_url(url) {
+          actions.push(HostAction.OpenHostUrl(url: url))
+        }
+      }
+      proto.AgentMsg.Pong(seq) => {
+        actions.push(HostAction.GuestPong(seq: seq))
+      }
+      proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr) => {
+        actions.push(HostAction.GuestExecResp(
+          id: id,
+          exit_code: exit_code,
+          stdout: stdout,
+          stderr: stderr,
+        ))
+      }
+      _ => {}
     }
   }
   actions
 }
 
-pub fn (var h: AgentHost) make_send_pkt(msg: proto.AgentMsg) -> virtio.VsockPacket? {
+pub fn (var h: AgentHost) make_raw_pkt(frame: Bytes) -> virtio.VsockPacket? {
   if !h.connected { return None }
   h.frames_tx = h.frames_tx + 1
   Some(virtio.VsockPacket{
@@ -105,8 +151,12 @@ pub fn (var h: AgentHost) make_send_pkt(msg: proto.AgentMsg) -> virtio.VsockPack
     dst_port: h.guest_port,
     op: virtio.VSOCK_OP_RW,
     flags: 0,
-    payload: proto.encode_frame(msg),
+    payload: frame,
   })
+}
+
+pub fn (var h: AgentHost) make_send_pkt(msg: proto.AgentMsg) -> virtio.VsockPacket? {
+  h.make_raw_pkt(proto.encode_frame(msg))
 }
 
 pub fn (var h: AgentHost) make_resize_pkt(width: Int, height: Int, dpi: Int) -> virtio.VsockPacket? {
