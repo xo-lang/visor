@@ -154,6 +154,7 @@ pub struct BoardConfig {
   pub flash0_size: UInt64
   pub flash1_base: UInt64
   pub flash1_size: UInt64
+  pub enable_tpm: Bool = true
 }
 
 pub fn default_board_config(ram_mb: Int) -> BoardConfig {

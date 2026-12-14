@@ -263,6 +263,10 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     // duplicate VirtIO-SCSI CD-ROM targets so ISOs never show up twice in File Explorer.
     enable_virtio_snd: cfg.os_preset != "windows11",
     enable_virtio_scsi: cfg.os_preset != "windows11",
+    // Expose SoftTpm2 CRB ACPI tables only for Windows 11; Linux 6.10+ (CONFIG_TCG_TPM2_HMAC)
+    // aborts tpm_crb when CreatePrimary returns TPM_RC_COMMAND_CODE and triggers a 90s systemd
+    // timeout waiting for dev-tpmrm0.device on Fedora.
+    enable_tpm: cfg.os_preset == "windows11",
   }
 }
 

@@ -229,6 +229,7 @@ pub struct UefiConfig {
   pub enable_audio: Bool = false
   pub enable_virtio_snd: Bool = true
   pub enable_virtio_scsi: Bool = true
+  pub enable_tpm: Bool = true
   pub save_snapshot_dir: Str = ""
   pub restore_snapshot_dir: Str = ""
   pub control_addr: Str = ""
@@ -1506,6 +1507,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
   var bcfg = board.default_board_config(ucfg.ram_mb)
   bcfg.num_vcpus = ncpus
+  bcfg.enable_tpm = ucfg.enable_tpm
 
   hv.vm_create().map_err(fn(e) { VmErr.Hv(err: e) })?
   defer { hv.vm_destroy().ignore_err("teardown") }

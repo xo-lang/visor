@@ -337,3 +337,24 @@ test "acpi DSDT exposes PWRB (PNP0C0C) and GED0 (ACPI0013) with valid checksum" 
   expect(txt.contains("ESEL"))
   expect(txt.contains("_EVT"))
 }
+
+test "acpi omits TPM2 table and TPM0 DSDT device when enable_tpm is false" {
+  var cfg_on = default_board_config(4096)
+  cfg_on.enable_tpm = true
+  let acpi_on = build_acpi_bundle(cfg_on)
+  let txt_on = acpi_on.tables.to_str_lossy()
+  expect(txt_on.contains("TPM2"))
+  expect(txt_on.contains("MSFT0101"))
+
+  var cfg_off = default_board_config(4096)
+  cfg_off.enable_tpm = false
+  let dsdt_off = build_dsdt(cfg_off)
+  var sum = 0
+  for i in 0..dsdt_off.len() { sum = (sum + Int(dsdt_off[i])) & 0xff }
+  expect(sum == 0)
+  let acpi_off = build_acpi_bundle(cfg_off)
+  let txt_off = acpi_off.tables.to_str_lossy()
+  expect(!txt_off.contains("TPM2"))
+  expect(!txt_off.contains("MSFT0101"))
+  expect(txt_off.contains("PPTT"))
+}

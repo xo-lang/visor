@@ -107,6 +107,9 @@ In `vmm/machine.xo`, `bus_mu`, `gpu_mu`, `blk_mu`, `net_mu`, `xhci_mu`, and `cdr
 - **Linux UEFI black screen with `_` cursor after GRUB:**
   - Often normal while `quiet` boots systemd until GDM/Anaconda starts; check `vm.log` (`ttyAMA0`) to verify boot progress.
   - If `vm.log` reaches a login prompt (`ttyAMA0`) without starting the desktop, check guest RAM (desktop live ISOs like Fedora Workstation need `>= 4096 MiB`).
+- **90-second Linux UEFI boot hang waiting for `dev-tpm0.device` / `dev-tpmrm0.device`:**
+  - Cause: Linux 6.10+ kernels with `CONFIG_TCG_TPM2_HMAC=y` (such as Fedora) call `TPM2_CC_CreatePrimary` on probe; `SoftTpm2` returns `TPM_RC_COMMAND_CODE (323)` so `tpm_crb` aborts registration while systemd waits 90s for `/dev/tpmrm0`.
+  - Rule: Keep `enable_tpm` enabled only for Windows 11 (`cfg.os_preset == "windows11"` in `vmm/vmconfig.xo`), omitting ACPI `TPM2` and DSDT `TPM0` (`MSFT0101`) for Linux presets.
 - **Stale boot order / boot loop:**
   - UEFI boot entries persist in `<VM>.visorvm/vars.fd`. Removing `vars.fd` resets NVRAM cleanly on next start.
 

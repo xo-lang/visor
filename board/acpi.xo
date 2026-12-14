@@ -270,22 +270,24 @@ fn build_dsdt(cfg: BoardConfig) -> Bytes {
   pci0.write(aml_name("_PRT", aml_package(prt_entries)))
   sb.write(aml_device("PCI0", pci0.freeze()))
 
-  // TPM0 (vTPM 2.0 CRB device: _HID = "MSFT0101", _CRS = 0x0903_0000 size 0x5000)
-  var tpm_crs = BytesBuilder.new()
-  tpm_crs.write_byte(0x86) // Memory32Fixed
-  tpm_crs.write_le(9, 2)
-  tpm_crs.write_byte(1)
-  tpm_crs.write_le(0x09030000, 4)
-  tpm_crs.write_le(0x5000, 4)
-  tpm_crs.write_byte(0x79)
-  tpm_crs.write_byte(0x00)
+  if cfg.enable_tpm {
+    // TPM0 (vTPM 2.0 CRB device: _HID = "MSFT0101", _CRS = 0x0903_0000 size 0x5000)
+    var tpm_crs = BytesBuilder.new()
+    tpm_crs.write_byte(0x86) // Memory32Fixed
+    tpm_crs.write_le(9, 2)
+    tpm_crs.write_byte(1)
+    tpm_crs.write_le(0x09030000, 4)
+    tpm_crs.write_le(0x5000, 4)
+    tpm_crs.write_byte(0x79)
+    tpm_crs.write_byte(0x00)
 
-  var tpm0 = BytesBuilder.new()
-  tpm0.write(aml_name("_HID", aml_str("MSFT0101")))
-  tpm0.write(aml_name("_CID", aml_str("MSFT0101")))
-  tpm0.write(aml_name("_UID", aml_int(1)))
-  tpm0.write(aml_name("_CRS", aml_buffer(tpm_crs.freeze())))
-  sb.write(aml_device("TPM0", tpm0.freeze()))
+    var tpm0 = BytesBuilder.new()
+    tpm0.write(aml_name("_HID", aml_str("MSFT0101")))
+    tpm0.write(aml_name("_CID", aml_str("MSFT0101")))
+    tpm0.write(aml_name("_UID", aml_int(1)))
+    tpm0.write(aml_name("_CRS", aml_buffer(tpm_crs.freeze())))
+    sb.write(aml_device("TPM0", tpm0.freeze()))
+  }
 
   // PWRB (ACPI Control Method Power Button: PNP0C0C)
   var pwrb = BytesBuilder.new()
@@ -691,21 +693,26 @@ pub fn build_acpi_bundle(cfg: BoardConfig) -> AcpiBundle {
   tbl.write(spcr)
   pad8(tbl)
 
-  // 6b. TPM2 (vTPM 2.0 CRB)
-  let tpm2_off = tbl.len()
-  let tpm2 = build_tpm2()
-  tbl.write(tpm2)
-  pad8(tbl)
+  // 6b. TPM2 (vTPM 2.0 CRB — enabled for Windows 11; omitted for Linux so CONFIG_TCG_TPM2_HMAC
+  // doesn't fail NULL primary key creation on SoftTpm2 and trigger a 90s systemd dev-tpmrm0 wait).
+  var entry_offs: List[Int] = [fadt_off, madt_off, gtdt_off, mcfg_off, spcr_off]
+  if cfg.enable_tpm {
+    let tpm2_off = tbl.len()
+    let tpm2 = build_tpm2()
+    tbl.write(tpm2)
+    pad8(tbl)
+    entry_offs.push(tpm2_off)
+  }
 
   // 6c. PPTT (Processor Properties Topology Table: 1 socket x N cores + L1/L2 caches)
   let pptt_off = tbl.len()
   let pptt = build_pptt(cfg)
   tbl.write(pptt)
   pad8(tbl)
+  entry_offs.push(pptt_off)
 
-  // 7. XSDT (entries = FADT, MADT, GTDT, MCFG, SPCR, TPM2, PPTT)
+  // 7. XSDT (entries = FADT, MADT, GTDT, MCFG, SPCR, [TPM2], PPTT)
   let xsdt_off = tbl.len()
-  let entry_offs: List[Int] = [fadt_off, madt_off, gtdt_off, mcfg_off, spcr_off, tpm2_off, pptt_off]
   let xsdt_len = 36 + entry_offs.len() * 8
   var xsdt_b = BytesBuilder.with_capacity(xsdt_len)
   write_acpi_hdr(xsdt_b, "XSDT", xsdt_len, 1)
