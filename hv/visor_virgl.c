@@ -88,6 +88,7 @@ typedef unsigned char GLubyte;
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_COLOR_BUFFER_BIT 0x00004000
 #define GL_NEAREST 0x2600
+#define GL_LINEAR 0x2601
 #define GL_RGBA 0x1908
 #define GL_BGRA_EXT 0x80E1
 #define GL_UNSIGNED_BYTE 0x1401
@@ -191,6 +192,7 @@ typedef const GLubyte *(*pfn_glGetString)(GLenum);
 typedef void (*pfn_glGenTextures)(GLsizei, GLuint *);
 typedef void (*pfn_glDeleteTextures)(GLsizei, const GLuint *);
 typedef void (*pfn_glBindTexture)(GLenum, GLuint);
+typedef void (*pfn_glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
 typedef void (*pfn_glGenFramebuffers)(GLsizei, GLuint *);
 typedef void (*pfn_glBindFramebuffer)(GLenum, GLuint);
 typedef void (*pfn_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
@@ -300,6 +302,7 @@ static struct {
   pfn_glGenTextures glGenTextures;
   pfn_glDeleteTextures glDeleteTextures;
   pfn_glBindTexture glBindTexture;
+  pfn_glTexImage2D glTexImage2D;
   pfn_glGenFramebuffers glGenFramebuffers;
   pfn_glBindFramebuffer glBindFramebuffer;
   pfn_glFramebufferTexture2D glFramebufferTexture2D;
@@ -347,6 +350,8 @@ static struct {
   EGLContext root_ctx;
   EGLSurface pbuf;
   GLuint scanout_fbo;
+  GLuint probe_fbo;
+  GLuint probe_tex;
   iosurf_slot iosurfs[IOSURF_SLOTS];
   int iosurf_next;
   char renderer_name[256];
@@ -559,6 +564,7 @@ static bool load_virgl_libs(void) {
   LOAD_SYM(g_v.h_gles, glGenTextures, "glGenTextures");
   LOAD_SYM(g_v.h_gles, glDeleteTextures, "glDeleteTextures");
   LOAD_SYM(g_v.h_gles, glBindTexture, "glBindTexture");
+  LOAD_SYM(g_v.h_gles, glTexImage2D, "glTexImage2D");
   LOAD_SYM(g_v.h_gles, glGenFramebuffers, "glGenFramebuffers");
   LOAD_SYM(g_v.h_gles, glBindFramebuffer, "glBindFramebuffer");
   LOAD_SYM(g_v.h_gles, glFramebufferTexture2D, "glFramebufferTexture2D");
@@ -1019,6 +1025,14 @@ static void worker_do_destroy(void) {
     for (int i = 0; i < IOSURF_SLOTS; i++) {
       iosurf_slot_destroy(&g_v.iosurfs[i]);
     }
+    if (g_v.probe_fbo != 0) {
+      g_v.glDeleteFramebuffers(1, &g_v.probe_fbo);
+      g_v.probe_fbo = 0;
+    }
+    if (g_v.probe_tex != 0) {
+      g_v.glDeleteTextures(1, &g_v.probe_tex);
+      g_v.probe_tex = 0;
+    }
     if (g_v.scanout_fbo != 0) {
       g_v.glDeleteFramebuffers(1, &g_v.scanout_fbo);
       g_v.scanout_fbo = 0;
@@ -1041,7 +1055,12 @@ static void worker_do_destroy(void) {
 }
 
 static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
-  if (!g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
+  static int iosurf_disabled = -1;
+  if (iosurf_disabled < 0) {
+    const char *e = getenv("VISOR_NO_IOSURFACE");
+    iosurf_disabled = (e && e[0] != '\0' && strcmp(e, "0") != 0) ? 1 : 0;
+  }
+  if (iosurf_disabled || !g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
 
   struct virgl_renderer_resource_info info;
   memset(&info, 0, sizeof(info));
@@ -1121,26 +1140,47 @@ static int64_t worker_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t s
     g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
   }
 
+  if (g_v.probe_fbo == 0) {
+    g_v.glGenTextures(1, &g_v.probe_tex);
+    g_v.glBindTexture(GL_TEXTURE_2D, g_v.probe_tex);
+    g_v.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    g_v.glBindTexture(GL_TEXTURE_2D, 0);
+    g_v.glGenFramebuffers(1, &g_v.probe_fbo);
+    g_v.glBindFramebuffer(GL_FRAMEBUFFER, g_v.probe_fbo);
+    g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_v.probe_tex, 0);
+    g_v.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+
   bool y_0_top = (info.flags & VIRGL_RESOURCE_Y_0_TOP) != 0;
+  GLint src_y0 = y_0_top ? (GLint)((int64_t)info.height - sy - sh) : (GLint)sy;
+  GLint src_y1 = src_y0 + (GLint)sh;
   int64_t found = 0;
-  g_v.glBindFramebuffer(GL_FRAMEBUFFER, g_v.scanout_fbo);
-  g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
-  if (g_v.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
-    g_v.glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    int64_t step_y = (sh >= 16) ? (sh / 16) : 1;
-    int64_t step_x = (sw >= 16) ? (sw / 16) : 1;
-    for (int64_t dy = 0; dy < sh && !found; dy += step_y) {
-      int64_t gy = y_0_top ? ((int64_t)info.height - 1 - (sy + dy)) : (sy + dy);
-      for (int64_t dx = 0; dx < sw && !found; dx += step_x) {
-        unsigned char px[4] = {0, 0, 0, 0};
-        g_v.glReadPixels((GLint)(sx + dx), (GLint)gy, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-        if (px[0] != 0 || px[1] != 0 || px[2] != 0) {
+
+  // Single 16x16 GPU downsample blit + single 1 KiB glReadPixels (avoids 256 GPU pipeline stalls!).
+  while (g_v.glGetError() != 0) {}
+  g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_v.scanout_fbo);
+  g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
+  if (g_v.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+    g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_v.probe_fbo);
+    g_v.glBlitFramebuffer((GLint)sx, src_y0, (GLint)(sx + sw), src_y1,
+                          0, 0, 16, 16, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    if (g_v.glGetError() == 0) {
+      unsigned char buf[16 * 16 * 4];
+      memset(buf, 0, sizeof(buf));
+      g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_v.probe_fbo);
+      g_v.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+      g_v.glReadPixels(0, 0, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+      for (int i = 0; i < 16 * 16 * 4; i += 4) {
+        if (buf[i] != 0 || buf[i + 1] != 0 || buf[i + 2] != 0) {
           found = 1;
+          break;
         }
       }
     }
+    g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   }
-  g_v.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+  g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, g_v.scanout_fbo);
+  g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
   g_v.glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
   if (prev && prev != g_v.root_ctx) {

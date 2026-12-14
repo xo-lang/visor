@@ -951,7 +951,14 @@ fn dispatch_mmio_write(
             set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
             let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
             let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
-            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, g.has_visible_os_scanout_3d(deps.gmem, deps.virgl), g.pending_fences.len() > 0)
+            let os_vis = if deps.os_display_active.get() {
+              true
+            } else if d || g.cursor_res_id != 0 {
+              g.has_visible_os_scanout_3d(deps.gmem, deps.virgl)
+            } else {
+              false
+            }
+            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, os_vis, g.pending_fences.len() > 0)
           })
           if has_fences {
             let _ = deps.fence_kick_ch.try_send(1)
