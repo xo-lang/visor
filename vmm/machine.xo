@@ -2601,6 +2601,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let gpu_present_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !ucfg.gui || !has_gpu { return }
     var last_present_ms = 0
+    var last_was_3d_scanout = false
     var cursor_seeded = false
     var last_fail_res: UInt32 = 0
     var logged_3d_mode = false
@@ -2611,7 +2612,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           if stopped.get() { break }
           let now_ms = os.clock.now().unix_millis()
           let dt = now_ms - last_present_ms
-          let min_frame_ms = if virgl_active && deps.os_display_active.get() { 0 } else { 8 }
+          // Only skip pacing for actual 3D/blob zero-copy IOSurface scanouts; keep 8 ms coalescing
+          // for 2D scanouts (including EDK2/GRUB per-glyph flushes) so vui_present_shm never
+          // contends with the vCPU copying 4 MB per character.
+          let min_frame_ms = if last_was_3d_scanout { 0 } else { 8 }
           if last_present_ms > 0 && dt >= 0 && dt < min_frame_ms {
             let wait_ms = min_frame_ms - dt
             if wait_ms >= 6 {
@@ -2679,6 +2683,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           }
           match blob_opt {
             Some((rid, sx, sy, sw, sh, stride, off, is_bgra)) => {
+              last_was_3d_scanout = true
               // GL-textured VirGL blobs blit GPU-to-GPU into an IOSurface; Neptune/Venus linear SHM blobs
               // copy once from their cached mmap straight into an IOSurface (zero per-frame mmap/IPC copies).
               let sid = hv.virgl_present_blob_iosurface(rid, sx, sy, sw, sh, stride, off, is_bgra)
@@ -2705,6 +2710,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             None => {
               match rect_3d_opt {
                 Some((rid, sx, sy, sw, sh)) => {
+                  last_was_3d_scanout = true
                   let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
                   if sid != 0 {
                     if !logged_3d_mode {
@@ -2727,6 +2733,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                   }
                 }
                 None => {
+                  last_was_3d_scanout = false
                   match fast_opt {
                     Some((fw, fh, fbgra, fpix)) => {
                       ui.present(fpix, fw, fh, fbgra).ignore_err("present fast flip")

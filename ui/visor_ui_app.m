@@ -1568,7 +1568,7 @@ static void visor_apply_app_icon(NSString *badgeKind) {
   g_layer.device = g_device;
   g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   g_layer.framebufferOnly = NO;
-  g_layer.maximumDrawableCount = 2;
+  g_layer.maximumDrawableCount = 3;
   g_layer.displaySyncEnabled = NO;
   g_layer.presentsWithTransaction = NO;
   g_layer.contentsScale = 1.0;
