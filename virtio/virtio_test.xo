@@ -1927,7 +1927,8 @@ test "virtio-gpu 3D (VirGL) capsets, contexts, resources, submit_3d, fences, sca
   expect(evs[2] == "ctx_attach:7:10")
   expect(evs[3] == "submit3d:7:16:1")
   expect(mock.fences.with(fn(fs) { fs.len() == 1 && fs[0] == 42 }))
-  expect(mock.polls.with(fn(p) { p == 1 }))
+  // Legacy vrend fences poll inline inside VOP_CREATE_FENCE (single RPC, no separate virgl.poll()).
+  expect(mock.polls.with(fn(p) { p == 0 }))
   expect(mock.resets.with(fn(r) { r == 1 }))
 }
 

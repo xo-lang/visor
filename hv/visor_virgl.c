@@ -535,6 +535,9 @@ static bool try_load_from_dir(const char *dir) {
     typedef void *(*pfn_objc_getClass)(const char *);
     pfn_objc_getClass get_cls = (pfn_objc_getClass)dlsym(RTLD_DEFAULT, "objc_getClass");
     if (get_cls && get_cls("MTL4CompilerDescriptor") != NULL) {
+      // Enable KosmicKrisp's custom border color lowering so Zink gets VK_EXT_custom_border_color
+      // (zero cost for Vulkan apps that do not enable the feature; user env still overrides).
+      setenv("MESA_KK_EXPERIMENTAL", "custom_border", 0);
       hvk = dlopen(p_kk, RTLD_LAZY | RTLD_GLOBAL);
     }
   }
@@ -1356,7 +1359,10 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
     GLenum blit_err = g_v.glGetError();
     g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     if (blit_err == 0) {
-      g_v.glFinish();
+      // Flush (commit) ANGLE's Metal command buffer without stalling the CPU on glFinish().
+      // IOSURF_SLOTS triple-buffers the surfaces and Metal orders cross-process IOSurface
+      // reads in visor-ui after committed writes, avoiding 8 ms pipeline-drain stalls in VirGL.
+      g_v.glFlush();
       out_id = (uint32_t)slot->id;
     } else {
       static bool logged_blit_err = false;
@@ -2064,6 +2070,7 @@ static void worker_exec(virgl_req *req) {
     case VOP_CREATE_FENCE:
       if (g_virgl_ready) {
         g_v.vr_create_fence((int)req->u0, req->u1);
+        g_v.vr_poll();
       }
       break;
     case VOP_CTX_CREATE_FENCE:

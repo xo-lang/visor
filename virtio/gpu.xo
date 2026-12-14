@@ -1659,8 +1659,8 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
               }
             }
           } else {
+            // VOP_CREATE_FENCE polls retired vrend fences inline in the same RPC.
             virgl.create_fence(UInt32(fence_id & 0xffffffff), ctx_id)
-            virgl.poll()
           }
         }
 
