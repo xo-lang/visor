@@ -170,6 +170,12 @@ if [ "$(git -C "$deps/dxmt" rev-parse HEAD)" != "$DXMT_COMMIT" ]; then
 fi
 
 if [ ! -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" ] || [ "${VISOR_REBUILD_DXMT:-0}" = "1" ]; then
+  git -C "$deps/dxmt" checkout -- src/d3d11/d3d11_inspection.cpp src/d3d11/d3d11_texture_device.cpp
+  # Avoid deferred GPU zero-clear racing peer contexts on native SHM shared textures
+  # (fixes disappearing WinUI 3 / Direct2D text in Windows 11 File Explorer & Start Menu),
+  # and advertise D3D11_SHARED_RESOURCE_TIER_3 (matching upstream 3Shain/dxmt 7ef898c2 & faa73e4a).
+  git -C "$deps/dxmt" apply "$root/patches/dxmt-macos-shared-tex-init.patch"
+  echo "applied patches/dxmt-macos-shared-tex-init.patch"
   DXMT_DEV_DIR="${DEVELOPER_DIR:-}"
   if ! xcrun -sdk macosx -f metal >/dev/null 2>&1; then
     if [ -d "/Applications/Xcode.app/Contents/Developer" ] && \

@@ -1,0 +1,34 @@
+diff --git a/src/d3d11/d3d11_inspection.cpp b/src/d3d11/d3d11_inspection.cpp
+index 8f2bd34..1151817 100644
+--- a/src/d3d11/d3d11_inspection.cpp
++++ b/src/d3d11/d3d11_inspection.cpp
+@@ -61,7 +61,7 @@ MTLD3D11Inspection::MTLD3D11Inspection(WMT::Device pDevice)
+ 
+   m_d3d11Options3.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer = TRUE;
+ 
+-  m_d3d11Options5.SharedResourceTier = D3D11_SHARED_RESOURCE_TIER_0; // TODO
++  m_d3d11Options5.SharedResourceTier = D3D11_SHARED_RESOURCE_TIER_3;
+ 
+   // use dxvk values
+   m_gpuVirtualAddress.MaxGPUVirtualAddressBitsPerProcess = 40;
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 85ae23e..ad629b8 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -439,7 +439,15 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+       if (FAILED(hr))
+         return hr;
+       texture = std::move(shm_texture);
+-      initialize(std::move(shm_allocation));
++      if (pInitialData) {
++        initialize(std::move(shm_allocation));
++        initializer.wait(initializer.flushToWait());
++      } else {
++        /* Fresh anonymous shm from dxn_shm_create() is already zero-filled by
++         * the OS; avoid queueing a deferred GPU clear that can race with a
++         * peer device opening and rendering into the shared texture. */
++        texture->rename(std::move(shm_allocation));
++      }
+       *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+           ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod, pDevice))
+       );
