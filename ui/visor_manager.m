@@ -405,7 +405,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.gpuCheck = make_checkbox(@"Enable VirtIO-GPU display (--gpu)", NSMakeRect(fx, ly, 380, 22));
   [lower addSubview:self.gpuCheck];
   ly += 28;
-  self.gpu3dCheck = make_checkbox(@"Enable 3D Acceleration (VirGL on Metal, Linux only)", NSMakeRect(fx, ly, 380, 22));
+  self.gpu3dCheck = make_checkbox(@"Enable 3D Acceleration (VirGL + Venus Vulkan on Metal)", NSMakeRect(fx, ly, 400, 22));
+  self.gpu3dCheck.toolTip = @"Enables VirtIO-GPU VirGL (OpenGL ES 3.0) + Venus (Vulkan 1.4 on MoltenVK) + 1 GiB host-visible SHM BAR. Works out of the box on Linux; Windows 11 requires viogpu3d.sys (UTM/virtio-win 3D WDDM driver).";
   [lower addSubview:self.gpu3dCheck];
   ly += 28;
   self.audioCheck = make_checkbox(@"Enable Audio output (CoreAudio / USB Audio)", NSMakeRect(fx, ly, 380, 22));
@@ -940,10 +941,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.uefiSection.hidden = isLinuxDirect;
   self.linuxSection.hidden = !isLinuxDirect;
   self.virtioRow.hidden = !isWindows;
-  self.gpu3dCheck.enabled = !isWindows;
-  if (isWindows) {
-    self.gpu3dCheck.state = NSControlStateValueOff;
-  }
+  self.gpu3dCheck.enabled = YES;
 
   // Keep Disks & Media at the top and reflow whichever boot section is visible right below it.
   CGFloat disksH = isWindows ? 142.0 : 110.0;
@@ -1002,9 +1000,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [self syncResPopupToWidth:dispW height:dispH];
   self.guiCheck.state = json_bool(cfg, @"gui", YES) ? NSControlStateValueOn : NSControlStateValueOff;
   self.gpuCheck.state = json_bool(cfg, @"enable_gpu", YES) ? NSControlStateValueOn : NSControlStateValueOff;
-  BOOL isWin = [json_str(cfg, @"os_preset", @"linux-uefi") isEqualToString:@"windows11"];
-  self.gpu3dCheck.state = (!isWin && json_bool(cfg, @"gpu_3d", NO)) ? NSControlStateValueOn : NSControlStateValueOff;
-  self.gpu3dCheck.enabled = !isWin;
+  self.gpu3dCheck.state = json_bool(cfg, @"gpu_3d", NO) ? NSControlStateValueOn : NSControlStateValueOff;
+  self.gpu3dCheck.enabled = YES;
   self.audioCheck.state = json_bool(cfg, @"audio", YES) ? NSControlStateValueOn : NSControlStateValueOff;
 
   self.fwField.stringValue = json_str(cfg, @"fw_path", @"");
@@ -1068,7 +1065,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     @"ram_mb": @(ramMb),
     @"gui": (self.guiCheck.state == NSControlStateValueOn) ? @YES : @NO,
     @"enable_gpu": (self.gpuCheck.state == NSControlStateValueOn) ? @YES : @NO,
-    @"gpu_3d": (![preset isEqualToString:@"windows11"] && self.gpu3dCheck.state == NSControlStateValueOn) ? @YES : @NO,
+    @"gpu_3d": (self.gpu3dCheck.state == NSControlStateValueOn) ? @YES : @NO,
     @"ramfb": [preset isEqualToString:@"windows11"] ? @YES : @NO,
     @"width": @(w),
     @"height": @(h),

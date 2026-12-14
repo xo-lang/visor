@@ -522,6 +522,10 @@ pub fn virgl_init() -> Bool uses ffi {
   raw.vhv_virgl_init() == 0
 }
 
+pub fn virgl_venus_available() -> Bool uses ffi {
+  raw.vhv_virgl_venus_available() != 0
+}
+
 pub fn virgl_destroy() uses ffi {
   raw.vhv_virgl_destroy()
 }
@@ -543,6 +547,10 @@ pub fn virgl_get_capset(capset_id: UInt32, version: UInt32, max_size: UInt32) ->
 
 pub fn virgl_ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi {
   Int(raw.vhv_virgl_ctx_create(ctx_id, name))
+}
+
+pub fn virgl_ctx_create_with_flags(ctx_id: UInt32, ctx_flags: UInt32, name: Bytes) -> Int uses ffi {
+  Int(raw.vhv_virgl_ctx_create_with_flags(ctx_id, ctx_flags, name))
 }
 
 pub fn virgl_ctx_destroy(ctx_id: UInt32) uses ffi {
@@ -575,6 +583,28 @@ pub fn virgl_res_create_3d(
   flags: UInt32,
 ) -> Int uses ffi {
   Int(raw.vhv_virgl_res_create_3d(res_id, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags))
+}
+
+pub fn virgl_res_create_blob(
+  res_id: UInt32,
+  ctx_id: UInt32,
+  blob_mem: UInt32,
+  blob_flags: UInt32,
+  blob_id: UInt64,
+  size: UInt64,
+  entries_raw: Bytes,
+) -> Int uses ffi {
+  Int(raw.vhv_virgl_res_create_blob(res_id, ctx_id, blob_mem, blob_flags, blob_id, size, entries_raw))
+}
+
+pub fn virgl_res_map_blob(res_id: UInt32, ipa: UInt64) -> (Int, UInt32) uses ffi {
+  let r = Int(raw.vhv_virgl_res_map_blob(res_id, ipa))
+  if r < 0 { return (r, 0) }
+  (0, UInt32(r))
+}
+
+pub fn virgl_res_unmap_blob(res_id: UInt32) -> Int uses ffi {
+  Int(raw.vhv_virgl_res_unmap_blob(res_id))
 }
 
 pub fn virgl_res_unref(res_id: UInt32) uses ffi {
@@ -635,12 +665,32 @@ pub fn virgl_create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi {
   raw.vhv_virgl_create_fence(fence_id, ctx_id)
 }
 
+pub fn virgl_ctx_create_fence(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Int uses ffi {
+  Int(raw.vhv_virgl_ctx_create_fence(ctx_id, ring_idx, fence_id))
+}
+
+pub fn virgl_ctx_poll(ctx_id: UInt32) uses ffi {
+  raw.vhv_virgl_ctx_poll(ctx_id)
+}
+
+pub fn virgl_is_ctx_fence_done(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Bool uses ffi {
+  raw.vhv_virgl_is_ctx_fence_done(ctx_id, ring_idx, fence_id) != 0
+}
+
+pub fn virgl_wait_fence_event(last_seq: UInt64, timeout_ms: Int) -> UInt64 uses ffi {
+  raw.vhv_virgl_wait_fence_event(last_seq, timeout_ms)
+}
+
 pub fn virgl_poll() uses ffi {
   raw.vhv_virgl_poll()
 }
 
 pub fn virgl_read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
   raw.vhv_virgl_read_scanout_rgba(res_id, sx, sy, sw, sh)
+}
+
+pub fn virgl_read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bytes uses ffi {
+  raw.vhv_virgl_read_blob_scanout(res_id, sx, sy, sw, sh, stride, offset)
 }
 
 pub fn virgl_present_iosurface(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> UInt32 uses ffi {

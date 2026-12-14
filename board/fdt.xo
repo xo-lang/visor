@@ -331,6 +331,10 @@ pub fn build_virt_fdt_linux(cfg: BoardConfig, boot: LinuxBootFdt) -> Bytes {
     0x01000000, 0, 0,  0, UInt32(PCIE_PIO_BASE),  0, UInt32(PCIE_PIO_SIZE),
     // 32-bit non-prefetchable MMIO window (0x0200_0000), identity mapped
     0x02000000, 0, UInt32(PCIE_MMIO_BASE),  0, UInt32(PCIE_MMIO_BASE),  0, UInt32(PCIE_MMIO_SIZE),
+    // 64-bit MMIO window (0x0300_0000, matches QEMU virt FDT_PCI_RANGE_MMIO_64BIT for EDK2 FdtPciPcdProducerLib)
+    0x03000000, UInt32(PCIE_MMIO64_BASE >> 32), UInt32(PCIE_MMIO64_BASE & 0xffffffff),
+      UInt32(PCIE_MMIO64_BASE >> 32), UInt32(PCIE_MMIO64_BASE & 0xffffffff),
+      UInt32(PCIE_MMIO64_SIZE >> 32), UInt32(PCIE_MMIO64_SIZE & 0xffffffff),
   ])
   // interrupt-map-mask: match dev[4:0] (bits 15:11 of addr_hi = 0xf800), ignore pin.
   f.prop_u32_list("interrupt-map-mask", [0xf800, 0, 0, 0])

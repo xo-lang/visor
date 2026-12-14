@@ -1556,6 +1556,7 @@ struct MockVirglBackend {
   fences: Mutex[List[UInt32]]
   polls: Mutex[Int]
   resets: Mutex[Int]
+  fence_done_flag: Mutex[Bool]
 }
 
 fn mock_virgl_new() -> MockVirglBackend {
@@ -1564,12 +1565,13 @@ fn mock_virgl_new() -> MockVirglBackend {
     fences: Mutex.new([]),
     polls: Mutex.new(0),
     resets: Mutex.new(0),
+    fence_done_flag: Mutex.new(true),
   }
 }
 
 fn (m: MockVirglBackend) is_active() -> Bool { true }
 fn (m: MockVirglBackend) get_capset_info(capset_id: UInt32) -> (UInt32, UInt32) uses ffi {
-  if capset_id == 1 { (1, 308) } else if capset_id == 2 { (2, 1408) } else { (0, 0) }
+  if capset_id == 1 { (1, 308) } else if capset_id == 2 { (2, 1408) } else if capset_id == 4 { (0, 160) } else { (0, 0) }
 }
 fn (m: MockVirglBackend) get_capset(capset_id: UInt32, version: UInt32, max_size: UInt32) -> Bytes uses ffi {
   let _ = version
@@ -1580,6 +1582,10 @@ fn (m: MockVirglBackend) get_capset(capset_id: UInt32, version: UInt32, max_size
 }
 fn (m: MockVirglBackend) ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi {
   m.events.with(fn(var ev) { ev.push("ctx_create:${ctx_id}:${name.to_str_lossy()}") })
+  0
+}
+fn (m: MockVirglBackend) ctx_create_with_flags(ctx_id: UInt32, ctx_flags: UInt32, name: Bytes) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("ctx_create_flags:${ctx_id}:${ctx_flags}:${name.to_str_lossy()}") })
   0
 }
 fn (m: MockVirglBackend) ctx_destroy(ctx_id: UInt32) uses ffi {
@@ -1598,6 +1604,18 @@ fn (m: MockVirglBackend) resource_create_2d(res_id: UInt32, format: UInt32, widt
 }
 fn (m: MockVirglBackend) resource_create_3d(args: VirglRes3dArgs) -> Int uses ffi {
   m.events.with(fn(var ev) { ev.push("res3d:${args.res_id}:${args.width}x${args.height}") })
+  0
+}
+fn (m: MockVirglBackend) resource_create_blob(args: VirglBlobArgs) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("blob:${args.res_id}:ctx=${args.ctx_id}:mem=${args.blob_mem}:id=${args.blob_id}:sz=${args.size}") })
+  0
+}
+fn (m: MockVirglBackend) resource_map_blob(res_id: UInt32, ipa: UInt64) -> (Int, UInt32) uses ffi {
+  m.events.with(fn(var ev) { ev.push("map_blob:${res_id}:${ipa}") })
+  (0, 1)
+}
+fn (m: MockVirglBackend) resource_unmap_blob(res_id: UInt32) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("unmap_blob:${res_id}") })
   0
 }
 fn (m: MockVirglBackend) resource_unref(res_id: UInt32) uses ffi {
@@ -1632,6 +1650,18 @@ fn (m: MockVirglBackend) create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi
   let _ = ctx_id
   m.fences.with(fn(var fs) { fs.push(fence_id) })
 }
+fn (m: MockVirglBackend) context_create_fence(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Int uses ffi {
+  m.events.with(fn(var ev) { ev.push("ctx_fence:${ctx_id}:${ring_idx}:${fence_id}") })
+  0
+}
+fn (m: MockVirglBackend) context_poll(ctx_id: UInt32) uses ffi {
+  let _ = ctx_id
+  m.polls.with(fn(var p) { p = p + 1 })
+}
+fn (m: MockVirglBackend) is_context_fence_done(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Bool uses ffi {
+  let _ = ctx_id; let _ = ring_idx; let _ = fence_id
+  m.fence_done_flag.with(fn(v) { v })
+}
 fn (m: MockVirglBackend) poll() uses ffi {
   m.polls.with(fn(var p) { p = p + 1 })
 }
@@ -1645,6 +1675,17 @@ fn (m: MockVirglBackend) read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw:
     b.write_byte(0x11)
     b.write_byte(0x22)
     b.write_byte(0x33)
+    b.write_byte(0xff)
+  }
+  b.freeze()
+}
+fn (m: MockVirglBackend) read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bytes uses ffi {
+  let _ = res_id; let _ = sx; let _ = sy; let _ = stride; let _ = offset
+  var b = BytesBuilder.with_capacity(sw * sh * 4)
+  for _ in 0..(sw * sh) {
+    b.write_byte(0x44)
+    b.write_byte(0x55)
+    b.write_byte(0x66)
     b.write_byte(0xff)
   }
   b.freeze()
@@ -1791,4 +1832,123 @@ test "virtio-gpu 3D (VirGL) capsets, contexts, resources, submit_3d, fences, sca
   expect(mock.fences.with(fn(fs) { fs.len() == 1 && fs[0] == 42 }))
   expect(mock.polls.with(fn(p) { p == 1 }))
   expect(mock.resets.with(fn(r) { r == 1 }))
+}
+
+test "virtio-gpu Venus capset, context_init, blobs, SHM map/unmap, scanout_blob, and async ring fences" {
+  let mem = fake_mem_new(0x10000)
+  let mock = mock_virgl_new()
+  var gpu = virtio_gpu_new_3d_venus(2, 1280, 800, true, true)
+  gpu.set_shm_bar(0x0c00000000, 0x40000000)
+
+  // Advertises VIRGL | EDID | RESOURCE_BLOB | CONTEXT_INIT (bits 0,1,3,4 = 0x1b) and 3 capsets.
+  expect((gpu.transport.device_features & UInt64(0x1b)) == UInt64(0x1b))
+  expect(gpu.mmio_read(0x300c, 4) == 3)
+
+  // Negotiate all 4 features and set up ctrlq.
+  let _ = gpu.mmio_write_3d(0x08, 0, mem, mock)
+  let _ = gpu.mmio_write_3d(0x0c, 0x1b, mem, mock)
+  expect(gpu.is_virgl_active() && gpu.is_blob_active() && gpu.is_context_init_active())
+
+  let _ = gpu.mmio_write_3d(0x16, 0, mem, mock)
+  let _ = gpu.mmio_write_3d(0x18, 256, mem, mock)
+  let _ = gpu.mmio_write_3d(0x20, 0x1000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x28, 0x2000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x30, 0x3000, mem, mock)
+  let _ = gpu.mmio_write_3d(0x1c, 1, mem, mock)
+
+  var seq: UInt16 = 0
+
+  // 1. GET_CAPSET_INFO index 2 -> VENUS (capset_id = 4, size = 160)
+  var r1 = BytesBuilder.new()
+  r1.write_le(0x0108, 4); r1.write_le(0, 4); r1.write_le(0, 8); r1.write_le(0, 8)
+  r1.write_le(2, 4); r1.write_le(0, 4)
+  let (_, resp1) = gpu_send_ctrl(gpu, mem, mock, seq, r1.freeze(), 40); seq = seq + 1
+  expect(read_u32_le(resp1, 0) == 0x1102)
+  expect(read_u32_le(resp1, 24) == 4)
+  expect(read_u32_le(resp1, 32) == 160)
+
+  // 2. CTX_CREATE with context_init = 4 (CAPSET_VENUS)
+  var r2 = BytesBuilder.new()
+  r2.write_le(0x0200, 4); r2.write_le(0, 4); r2.write_le(0, 8); r2.write_le(9, 4); r2.write_le(0, 4)
+  r2.write_le(5, 4); r2.write_le(4, 4) // nlen=5, context_init=4
+  r2.write("venus".bytes())
+  for _ in 0..59 { r2.write_byte(0) }
+  let (_, resp2) = gpu_send_ctrl(gpu, mem, mock, seq, r2.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp2, 0) == 0x1100)
+
+  // 3. RESOURCE_CREATE_BLOB (res_id=20, blob_mem=2 HOST3D, blob_flags=1 MAPPABLE, blob_id=77, size=65536)
+  var r3 = BytesBuilder.new()
+  r3.write_le(0x010b, 4); r3.write_le(0, 4); r3.write_le(0, 8); r3.write_le(9, 4); r3.write_le(0, 4)
+  r3.write_le(20, 4); r3.write_le(2, 4); r3.write_le(1, 4); r3.write_le(0, 4)
+  r3.write_le(77, 8); r3.write_le(65536, 8)
+  let (_, resp3) = gpu_send_ctrl(gpu, mem, mock, seq, r3.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp3, 0) == 0x1100)
+
+  // 4. RESOURCE_MAP_BLOB (res_id=20, offset=0x10000) -> RESP_OK_MAP_INFO (0x1105), map_info=1
+  var r4 = BytesBuilder.new()
+  r4.write_le(0x0208, 4); r4.write_le(0, 4); r4.write_le(0, 8); r4.write_le(9, 4); r4.write_le(0, 4)
+  r4.write_le(20, 4); r4.write_le(0, 4); r4.write_le(0x10000, 8)
+  let (_, resp4) = gpu_send_ctrl(gpu, mem, mock, seq, r4.freeze(), 32); seq = seq + 1
+  expect(read_u32_le(resp4, 0) == 0x1105)
+  expect(read_u32_le(resp4, 24) == 1)
+
+  // 5. SET_SCANOUT_BLOB (res_id=20, 4x4 BGRA, stride=16, offset=0)
+  var r5 = BytesBuilder.new()
+  r5.write_le(0x010c, 4); r5.write_le(0, 4); r5.write_le(0, 8); r5.write_le(0, 8)
+  r5.write_le(0, 4); r5.write_le(0, 4); r5.write_le(4, 4); r5.write_le(4, 4) // rect
+  r5.write_le(0, 4); r5.write_le(20, 4) // scanout_id=0, res_id=20
+  r5.write_le(4, 4); r5.write_le(4, 4); r5.write_le(1, 4); r5.write_le(0, 4) // w, h, BGRA, pad
+  r5.write_le(16, 4); r5.write_le(0, 4); r5.write_le(0, 4); r5.write_le(0, 4) // strides[4]
+  r5.write_le(0, 4); r5.write_le(0, 4); r5.write_le(0, 4); r5.write_le(0, 4) // offsets[4]
+  let (_, resp5) = gpu_send_ctrl(gpu, mem, mock, seq, r5.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp5, 0) == 0x1100)
+  match gpu.scanout_blob_rect() {
+    Some((rid, sx, sy, sw, sh, stride, off, is_bgra)) => {
+      expect(rid == 20 && sx == 0 && sy == 0 && sw == 4 && sh == 4 && stride == 16 && off == 0 && is_bgra)
+    }
+    None => expect(false)
+  }
+  match gpu.take_scanout_fast_frame_3d(mem, mock) {
+    Some((w, h, is_bgra, pix)) => {
+      expect(w == 4 && h == 4 && is_bgra && pix.len() == 64 && pix[0] == 0x44)
+    }
+    None => expect(false)
+  }
+
+  // 6. Async per-context ring fence: SUBMIT_3D with flags = FENCE | INFO_RING_IDX (3), ring_idx = 2, fence = 99
+  mock.fence_done_flag.with(fn(var v) { v = false })
+  let used_before = mem.read_u16(0x3002)
+  var r6 = BytesBuilder.new()
+  r6.write_le(0x0207, 4); r6.write_le(3, 4); r6.write_le(99, 8); r6.write_le(9, 4)
+  r6.write_byte(2); r6.write_byte(0); r6.write_byte(0); r6.write_byte(0) // ring_idx=2
+  r6.write_le(0, 4); r6.write_le(0, 4) // empty fence-only submit
+  let _ = gpu_send_ctrl(gpu, mem, mock, seq, r6.freeze(), 24); seq = seq + 1
+  // Descriptor must still be pending (not completed yet).
+  expect(mem.read_u16(0x3002) == used_before)
+  expect(gpu.pending_fences.len() == 1)
+
+  // Retire fence and drain -> completes descriptor with ring_idx=2 and fence_id=99 echoed!
+  mock.fence_done_flag.with(fn(var v) { v = true })
+  expect(gpu.drain_completed_fences(mem, mock))
+  expect(gpu.pending_fences.len() == 0)
+  expect(mem.read_u16(0x3002) == used_before + 1)
+  let r6_out = mem.read_bytes(0x7000, 24)
+  expect(read_u32_le(r6_out, 0) == 0x1100)
+  expect(read_u32_le(r6_out, 4) == 3)
+  expect(read_u32_le(r6_out, 8) == 99)
+  expect(r6_out[20] == 2)
+
+  // 7. RESOURCE_UNMAP_BLOB (res_id=20)
+  var r7 = BytesBuilder.new()
+  r7.write_le(0x0209, 4); r7.write_le(0, 4); r7.write_le(0, 8); r7.write_le(0, 8)
+  r7.write_le(20, 4); r7.write_le(0, 4)
+  let (_, resp7) = gpu_send_ctrl(gpu, mem, mock, seq, r7.freeze(), 24); seq = seq + 1
+  expect(read_u32_le(resp7, 0) == 0x1100)
+
+  let evs = mock.events.with(fn(xs) { xs })
+  expect(evs[0] == "ctx_create_flags:9:4:venus")
+  expect(evs[1] == "blob:20:ctx=9:mem=2:id=77:sz=65536")
+  expect(evs[2] == "map_blob:20:51539673088") // 0x0c00010000
+  expect(evs[3] == "ctx_fence:9:2:99")
+  expect(evs[4] == "unmap_blob:20")
 }

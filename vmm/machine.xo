@@ -158,6 +158,10 @@ fn (v: HvVirglBackend) ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi {
   if !v.active { return -1 }
   hv.virgl_ctx_create(ctx_id, name)
 }
+fn (v: HvVirglBackend) ctx_create_with_flags(ctx_id: UInt32, ctx_flags: UInt32, name: Bytes) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_ctx_create_with_flags(ctx_id, ctx_flags, name)
+}
 fn (v: HvVirglBackend) ctx_destroy(ctx_id: UInt32) uses ffi {
   if v.active { hv.virgl_ctx_destroy(ctx_id) }
 }
@@ -174,6 +178,18 @@ fn (v: HvVirglBackend) resource_create_2d(res_id: UInt32, format: UInt32, width:
 fn (v: HvVirglBackend) resource_create_3d(args: virtio.VirglRes3dArgs) -> Int uses ffi {
   if !v.active { return -1 }
   hv.virgl_res_create_3d(args.res_id, args.target, args.format, args.bind, args.width, args.height, args.depth, args.array_size, args.last_level, args.nr_samples, args.flags)
+}
+fn (v: HvVirglBackend) resource_create_blob(args: virtio.VirglBlobArgs) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_res_create_blob(args.res_id, args.ctx_id, args.blob_mem, args.blob_flags, args.blob_id, args.size, args.entries_raw)
+}
+fn (v: HvVirglBackend) resource_map_blob(res_id: UInt32, ipa: UInt64) -> (Int, UInt32) uses ffi {
+  if !v.active { return (-1, 0) }
+  hv.virgl_res_map_blob(res_id, ipa)
+}
+fn (v: HvVirglBackend) resource_unmap_blob(res_id: UInt32) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_res_unmap_blob(res_id)
 }
 fn (v: HvVirglBackend) resource_unref(res_id: UInt32) uses ffi {
   if v.active { hv.virgl_res_unref(res_id) }
@@ -204,6 +220,17 @@ fn (v: HvVirglBackend) submit_3d(ctx_id: UInt32, cmd_buf: Bytes) -> Int uses ffi
 fn (v: HvVirglBackend) create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi {
   if v.active { hv.virgl_create_fence(fence_id, ctx_id) }
 }
+fn (v: HvVirglBackend) context_create_fence(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Int uses ffi {
+  if !v.active { return -1 }
+  hv.virgl_ctx_create_fence(ctx_id, ring_idx, fence_id)
+}
+fn (v: HvVirglBackend) context_poll(ctx_id: UInt32) uses ffi {
+  if v.active { hv.virgl_ctx_poll(ctx_id) }
+}
+fn (v: HvVirglBackend) is_context_fence_done(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Bool uses ffi {
+  if !v.active { return true }
+  hv.virgl_is_ctx_fence_done(ctx_id, ring_idx, fence_id)
+}
 fn (v: HvVirglBackend) poll() uses ffi {
   if v.active { hv.virgl_poll() }
 }
@@ -213,6 +240,10 @@ fn (v: HvVirglBackend) reset() uses ffi {
 fn (v: HvVirglBackend) read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi {
   if !v.active { return "".bytes() }
   hv.virgl_read_scanout_rgba(res_id, sx, sy, sw, sh)
+}
+fn (v: HvVirglBackend) read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bytes uses ffi {
+  if !v.active { return "".bytes() }
+  hv.virgl_read_blob_scanout(res_id, sx, sy, sw, sh, stride, offset)
 }
 fn (v: HvVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi {
   if !v.active { return (0, 0, "".bytes()) }
@@ -1044,12 +1075,23 @@ fn dispatch_mmio_write(
   if pa >= board.PCIE_ECAM_BASE && pa < board.PCIE_ECAM_BASE + board.PCIE_ECAM_SIZE {
     let ecam_off = pa - board.PCIE_ECAM_BASE
     let slot = Int((ecam_off >> 15) & 0x1f)
-    let bar0_val = deps.pcie_mu.with(fn(var p) {
+    let (bar0_val, shm_base, shm_size) = deps.pcie_mu.with(fn(var p) {
       p.ecam_write(ecam_off, size, wval)
-      p.slot_fast_bar0(slot)
+      let b0 = p.slot_fast_bar0(slot)
+      if slot == 2 {
+        let (sb, ss) = p.slot_bar_region(2, 2)
+        (b0, sb, ss)
+      } else {
+        (b0, UInt64(0), UInt64(0))
+      }
     })
     if slot >= 1 && slot < deps.slot_bar0.len() {
       deps.slot_bar0[slot].set(Int(bar0_val))
+    }
+    if slot == 2 && deps.has_gpu {
+      deps.gpu_mu.with(fn(var g) {
+        g.set_shm_bar(shm_base, shm_size)
+      })
     }
     return (false, "".bytes())
   }
@@ -1781,21 +1823,28 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
   let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
   var virgl_active = false
-  if has_gpu && ucfg.enable_gpu_3d && ucfg.guest_os != "windows" {
+  var venus_active = false
+  if has_gpu && ucfg.enable_gpu_3d {
     if hv.virgl_available() && hv.virgl_init() {
       virgl_active = true
+      venus_active = hv.virgl_venus_available()
     } else {
       os.stdio.eprintln("visor: 3D VirGL libraries unavailable; falling back to virtio-gpu 2D")
     }
   }
   let virgl_backend = HvVirglBackend{active: virgl_active}
-  let gpu = virtio.virtio_gpu_new_3d(2, gw, gh, virgl_active)
+  let gpu = virtio.virtio_gpu_new_3d_venus(2, gw, gh, virgl_active, venus_active)
   if has_gpu {
-    pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
-    if virgl_active {
-      os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
+    if venus_active {
+      pcie.add_virtio_pci_shm(2, virtio.VIRTIO_ID_GPU, 0x038000, board.VIRTIO_GPU_SHM_SIZE, 0)
+      os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + Venus Vulkan on Metal, 1 GiB SHM BAR, ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
     } else {
-      os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh})")
+      pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
+      if virgl_active {
+        os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
+      } else {
+        os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh})")
+      }
     }
   }
 
@@ -2477,31 +2526,39 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           last_present_ms = os.clock.now().unix_millis()
           let rfb_active = deps.ramfb_active.get()
           let os_active = deps.os_display_active.get()
-          let (sync_rid, meta_opt, fast_opt, snap_opt, rect_3d_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
+          let (sync_rid, meta_opt, fast_opt, snap_opt, rect_3d_opt, blob_opt, cur_seed) = deps.gpu_mu.with(fn(var g) {
             if rfb_active && !os_active && !g.has_visible_os_scanout_mem(deps.gmem) {
-              return (UInt32(0), None, None, None, None, None)
+              return (UInt32(0), None, None, None, None, None, None)
             }
-            match g.scanout_3d_rect() {
-              Some(r3d) => {
-                // 3D scanout: capture rect under gpu_mu in <1 us, then release gpu_mu before
-                // running GPU-to-GPU IOSurface presentation so vCPUs never stall on display work.
+            match g.scanout_blob_rect() {
+              Some(rb) => {
                 let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
-                (UInt32(0), None, None, None, Some(r3d), cur_opt)
+                (UInt32(0), None, None, None, None, Some(rb), cur_opt)
               }
               None => {
-                match g.scanout_meta() {
-                  None => (UInt32(0), None, None, None, None, None)
-                  Some((rid, w, h, is_bgra, synced)) => {
-                    if synced {
-                      // Fast path: dirty rows already written straight into staged framebuffer!
-                      (UInt32(0), Some((w, h, is_bgra)), None, None, None, None)
-                    } else {
-                      // New scanout resource (e.g. Wayland/DRM double-buffer page flip):
-                      // prefer O(1) pre-gathered full_frame and avoid re-uploading unchanged cursor.
-                      let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
-                      match g.take_scanout_fast_frame_3d(deps.gmem, deps.virgl) {
-                        Some(ff) => (rid, Some((w, h, is_bgra)), Some(ff), None, None, cur_opt)
-                        None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot_3d(deps.gmem, deps.virgl), None, cur_opt)
+                match g.scanout_3d_rect() {
+                  Some(r3d) => {
+                    // 3D scanout: capture rect under gpu_mu in <1 us, then release gpu_mu before
+                    // running GPU-to-GPU IOSurface presentation so vCPUs never stall on display work.
+                    let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
+                    (UInt32(0), None, None, None, Some(r3d), None, cur_opt)
+                  }
+                  None => {
+                    match g.scanout_meta() {
+                      None => (UInt32(0), None, None, None, None, None, None)
+                      Some((rid, w, h, is_bgra, synced)) => {
+                        if synced {
+                          // Fast path: dirty rows already written straight into staged framebuffer!
+                          (UInt32(0), Some((w, h, is_bgra)), None, None, None, None, None)
+                        } else {
+                          // New scanout resource (e.g. Wayland/DRM double-buffer page flip):
+                          // prefer O(1) pre-gathered full_frame and avoid re-uploading unchanged cursor.
+                          let cur_opt = if !cursor_seeded { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
+                          match g.take_scanout_fast_frame_3d(deps.gmem, deps.virgl) {
+                            Some(ff) => (rid, Some((w, h, is_bgra)), Some(ff), None, None, None, cur_opt)
+                            None => (rid, Some((w, h, is_bgra)), None, g.take_scanout_snapshot_3d(deps.gmem, deps.virgl), None, None, cur_opt)
+                          }
+                        }
                       }
                     }
                   }
@@ -2518,35 +2575,45 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             }
             None => {}
           }
-          match rect_3d_opt {
-            Some((rid, sx, sy, sw, sh)) => {
-              let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
-              if sid != 0 {
-                ui.present_iosurface(sid, sw, sh).ignore_err("present iosurface")
-              } else {
-                let pix = deps.virgl.read_scanout_rgba(rid, sx, sy, sw, sh)
-                if pix.len() == sw * sh * 4 {
-                  ui.present(pix, sw, sh, false).ignore_err("present 3d fallback")
-                }
+          match blob_opt {
+            Some((rid, sx, sy, sw, sh, stride, off, is_bgra)) => {
+              let pix = deps.virgl.read_blob_scanout(rid, sx, sy, sw, sh, stride, off)
+              if pix.len() == sw * sh * 4 {
+                ui.present(pix, sw, sh, is_bgra).ignore_err("present blob")
               }
             }
             None => {
-              match fast_opt {
-                Some((fw, fh, fbgra, fpix)) => {
-                  ui.present(fpix, fw, fh, fbgra).ignore_err("present fast flip")
+              match rect_3d_opt {
+                Some((rid, sx, sy, sw, sh)) => {
+                  let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
+                  if sid != 0 {
+                    ui.present_iosurface(sid, sw, sh).ignore_err("present iosurface")
+                  } else {
+                    let pix = deps.virgl.read_scanout_rgba(rid, sx, sy, sw, sh)
+                    if pix.len() == sw * sh * 4 {
+                      ui.present(pix, sw, sh, false).ignore_err("present 3d fallback")
+                    }
+                  }
                 }
                 None => {
-                  match snap_opt {
-                    Some(snap) => {
-                      let pix = virtio.snapshot_flat_nocursor(snap)
-                      ui.present(pix, snap.width, snap.height, snap.is_bgra).ignore_err("present seed")
+                  match fast_opt {
+                    Some((fw, fh, fbgra, fpix)) => {
+                      ui.present(fpix, fw, fh, fbgra).ignore_err("present fast flip")
                     }
                     None => {
-                      match meta_opt {
-                        Some((w, h, is_bgra)) => {
-                          ui.present_shm(w, h, is_bgra).ignore_err("present shm")
+                      match snap_opt {
+                        Some(snap) => {
+                          let pix = virtio.snapshot_flat_nocursor(snap)
+                          ui.present(pix, snap.width, snap.height, snap.is_bgra).ignore_err("present seed")
                         }
-                        None => {}
+                        None => {
+                          match meta_opt {
+                            Some((w, h, is_bgra)) => {
+                              ui.present_shm(w, h, is_bgra).ignore_err("present shm")
+                            }
+                            None => {}
+                          }
+                        }
                       }
                     }
                   }
@@ -2563,6 +2630,26 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           }
         }
       }
+    }
+  })
+
+  // Async Venus per-context ring fence completion fiber: sleeps at 0% CPU on g_fence_cv
+  // and drains retired Vulkan context fences back into ctrlq without ever stalling gpu_mu.
+  let gpu_fence_task = os.tasks.spawn(fn() -> () uses (ffi, sync) {
+    if !venus_active { return }
+    var last_seq: UInt64 = 0
+    while !stopped.get() {
+      let next_seq = hv.virgl_wait_fence_event(last_seq, 25)
+      if stopped.get() { break }
+      last_seq = next_seq
+      let _ = deps.gpu_mu.with(fn(var g) {
+        if g.pending_fences.len() == 0 { return false }
+        let done = g.drain_completed_fences(deps.gmem, deps.virgl)
+        if done {
+          set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+        }
+        done
+      })
     }
   })
 
@@ -3210,6 +3297,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   audio_task.await
   input_task.await
   gpu_present_task.await
+  gpu_fence_task.await
   for sch in start_chs { sch.close() }
   for wch in wake_chs { wch.close() }
   for c in cpus { c.exit_now().ignore_err("shutdown") }

@@ -13,6 +13,8 @@ const GPU_CMD_RESOURCE_DETACH_BACKING: UInt32 = 0x0107
 const GPU_CMD_GET_CAPSET_INFO: UInt32 = 0x0108
 const GPU_CMD_GET_CAPSET: UInt32 = 0x0109
 const GPU_CMD_GET_EDID: UInt32 = 0x010a
+const GPU_CMD_RESOURCE_CREATE_BLOB: UInt32 = 0x010b
+const GPU_CMD_SET_SCANOUT_BLOB: UInt32 = 0x010c
 const GPU_CMD_CTX_CREATE: UInt32 = 0x0200
 const GPU_CMD_CTX_DESTROY: UInt32 = 0x0201
 const GPU_CMD_CTX_ATTACH_RESOURCE: UInt32 = 0x0202
@@ -21,6 +23,8 @@ const GPU_CMD_RESOURCE_CREATE_3D: UInt32 = 0x0204
 const GPU_CMD_TRANSFER_TO_HOST_3D: UInt32 = 0x0205
 const GPU_CMD_TRANSFER_FROM_HOST_3D: UInt32 = 0x0206
 const GPU_CMD_SUBMIT_3D: UInt32 = 0x0207
+const GPU_CMD_RESOURCE_MAP_BLOB: UInt32 = 0x0208
+const GPU_CMD_RESOURCE_UNMAP_BLOB: UInt32 = 0x0209
 const GPU_CMD_UPDATE_CURSOR: UInt32 = 0x0300
 const GPU_CMD_MOVE_CURSOR: UInt32 = 0x0301
 
@@ -29,16 +33,22 @@ const GPU_RESP_OK_DISPLAY_INFO: UInt32 = 0x1101
 const GPU_RESP_OK_CAPSET_INFO: UInt32 = 0x1102
 const GPU_RESP_OK_CAPSET: UInt32 = 0x1103
 const GPU_RESP_OK_EDID: UInt32 = 0x1104
+const GPU_RESP_OK_MAP_INFO: UInt32 = 0x1105
 const GPU_RESP_ERR_UNSPEC: UInt32 = 0x1200
 
 const VIRTIO_GPU_F_VIRGL: UInt64 = UInt64(1) << 0
 const VIRTIO_GPU_F_EDID: UInt64 = UInt64(1) << 1
+const VIRTIO_GPU_F_RESOURCE_BLOB: UInt64 = UInt64(1) << 3
+const VIRTIO_GPU_F_CONTEXT_INIT: UInt64 = UInt64(1) << 4
+const GPU_FLAG_FENCE: UInt32 = 1
+const GPU_FLAG_INFO_RING_IDX: UInt32 = 2
 const GPU_RESP_ERR_INVALID_RESOURCE_ID: UInt32 = 0x1202
 const GPU_RESP_ERR_INVALID_CONTEXT_ID: UInt32 = 0x1203
 const GPU_RESP_ERR_INVALID_PARAMETER: UInt32 = 0x1205
 
 const GPU_CAPSET_VIRGL: UInt32 = 1
 const GPU_CAPSET_VIRGL2: UInt32 = 2
+const GPU_CAPSET_VENUS: UInt32 = 4
 
 // VirtIO-GPU 2D formats.
 pub const GPU_FMT_B8G8R8A8: UInt32 = 1
@@ -77,18 +87,32 @@ pub struct VirglTransfer3dArgs {
   pub offset: UInt64
 }
 
-// Pluggable 3D (VirGL) renderer backend so VirtIO-GPU 3D protocol logic stays pure Xo
-// and unit-testable with a mock backend, while real VMs bind to libvirglrenderer + ANGLE Metal.
+pub struct VirglBlobArgs {
+  pub res_id: UInt32
+  pub ctx_id: UInt32
+  pub blob_mem: UInt32
+  pub blob_flags: UInt32
+  pub blob_id: UInt64
+  pub size: UInt64
+  pub entries_raw: Bytes
+}
+
+// Pluggable 3D (VirGL + Venus) renderer backend so VirtIO-GPU 3D protocol logic stays pure Xo
+// and unit-testable with a mock backend, while real VMs bind to libvirglrenderer + ANGLE/MoltenVK.
 pub interface VirglBackend {
   fn is_active(self) -> Bool
   fn get_capset_info(self, capset_id: UInt32) -> (UInt32, UInt32) uses ffi
   fn get_capset(self, capset_id: UInt32, version: UInt32, max_size: UInt32) -> Bytes uses ffi
   fn ctx_create(self, ctx_id: UInt32, name: Bytes) -> Int uses ffi
+  fn ctx_create_with_flags(self, ctx_id: UInt32, ctx_flags: UInt32, name: Bytes) -> Int uses ffi
   fn ctx_destroy(self, ctx_id: UInt32) uses ffi
   fn ctx_attach_resource(self, ctx_id: UInt32, res_id: UInt32) uses ffi
   fn ctx_detach_resource(self, ctx_id: UInt32, res_id: UInt32) uses ffi
   fn resource_create_2d(self, res_id: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int uses ffi
   fn resource_create_3d(self, args: VirglRes3dArgs) -> Int uses ffi
+  fn resource_create_blob(self, args: VirglBlobArgs) -> Int uses ffi
+  fn resource_map_blob(self, res_id: UInt32, ipa: UInt64) -> (Int, UInt32) uses ffi
+  fn resource_unmap_blob(self, res_id: UInt32) -> Int uses ffi
   fn resource_unref(self, res_id: UInt32) uses ffi
   fn resource_attach_backing(self, res_id: UInt32, entries_raw: Bytes) -> Int uses ffi
   fn resource_detach_backing(self, res_id: UInt32) uses ffi
@@ -97,9 +121,13 @@ pub interface VirglBackend {
   fn transfer_from_host_3d(self, args: VirglTransfer3dArgs) -> Int uses ffi
   fn submit_3d(self, ctx_id: UInt32, cmd_buf: Bytes) -> Int uses ffi
   fn create_fence(self, fence_id: UInt32, ctx_id: UInt32) uses ffi
+  fn context_create_fence(self, ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Int uses ffi
+  fn context_poll(self, ctx_id: UInt32) uses ffi
+  fn is_context_fence_done(self, ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Bool uses ffi
   fn poll(self) uses ffi
   fn reset(self) uses ffi
   fn read_scanout_rgba(self, res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi
+  fn read_blob_scanout(self, res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bytes uses ffi
   fn read_cursor_rgba(self, res_id: UInt32) -> (Int, Int, Bytes) uses ffi
 }
 
@@ -109,11 +137,15 @@ fn (b: NullVirglBackend) is_active() -> Bool { false }
 fn (b: NullVirglBackend) get_capset_info(capset_id: UInt32) -> (UInt32, UInt32) uses ffi { let _ = capset_id; (0, 0) }
 fn (b: NullVirglBackend) get_capset(capset_id: UInt32, version: UInt32, max_size: UInt32) -> Bytes uses ffi { let _ = capset_id; let _ = version; let _ = max_size; "".bytes() }
 fn (b: NullVirglBackend) ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi { let _ = ctx_id; let _ = name; -1 }
+fn (b: NullVirglBackend) ctx_create_with_flags(ctx_id: UInt32, ctx_flags: UInt32, name: Bytes) -> Int uses ffi { let _ = ctx_id; let _ = ctx_flags; let _ = name; -1 }
 fn (b: NullVirglBackend) ctx_destroy(ctx_id: UInt32) uses ffi { let _ = ctx_id }
 fn (b: NullVirglBackend) ctx_attach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi { let _ = ctx_id; let _ = res_id }
 fn (b: NullVirglBackend) ctx_detach_resource(ctx_id: UInt32, res_id: UInt32) uses ffi { let _ = ctx_id; let _ = res_id }
 fn (b: NullVirglBackend) resource_create_2d(res_id: UInt32, format: UInt32, width: UInt32, height: UInt32) -> Int uses ffi { let _ = res_id; let _ = format; let _ = width; let _ = height; -1 }
 fn (b: NullVirglBackend) resource_create_3d(args: VirglRes3dArgs) -> Int uses ffi { let _ = args; -1 }
+fn (b: NullVirglBackend) resource_create_blob(args: VirglBlobArgs) -> Int uses ffi { let _ = args; -1 }
+fn (b: NullVirglBackend) resource_map_blob(res_id: UInt32, ipa: UInt64) -> (Int, UInt32) uses ffi { let _ = res_id; let _ = ipa; (-1, 0) }
+fn (b: NullVirglBackend) resource_unmap_blob(res_id: UInt32) -> Int uses ffi { let _ = res_id; -1 }
 fn (b: NullVirglBackend) resource_unref(res_id: UInt32) uses ffi { let _ = res_id }
 fn (b: NullVirglBackend) resource_attach_backing(res_id: UInt32, entries_raw: Bytes) -> Int uses ffi { let _ = res_id; let _ = entries_raw; -1 }
 fn (b: NullVirglBackend) resource_detach_backing(res_id: UInt32) uses ffi { let _ = res_id }
@@ -122,9 +154,13 @@ fn (b: NullVirglBackend) transfer_to_host_3d(args: VirglTransfer3dArgs) -> Int u
 fn (b: NullVirglBackend) transfer_from_host_3d(args: VirglTransfer3dArgs) -> Int uses ffi { let _ = args; -1 }
 fn (b: NullVirglBackend) submit_3d(ctx_id: UInt32, cmd_buf: Bytes) -> Int uses ffi { let _ = ctx_id; let _ = cmd_buf; -1 }
 fn (b: NullVirglBackend) create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi { let _ = fence_id; let _ = ctx_id }
+fn (b: NullVirglBackend) context_create_fence(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Int uses ffi { let _ = ctx_id; let _ = ring_idx; let _ = fence_id; -1 }
+fn (b: NullVirglBackend) context_poll(ctx_id: UInt32) uses ffi { let _ = ctx_id }
+fn (b: NullVirglBackend) is_context_fence_done(ctx_id: UInt32, ring_idx: UInt32, fence_id: UInt64) -> Bool uses ffi { let _ = ctx_id; let _ = ring_idx; let _ = fence_id; true }
 fn (b: NullVirglBackend) poll() uses ffi {}
 fn (b: NullVirglBackend) reset() uses ffi {}
 fn (b: NullVirglBackend) read_scanout_rgba(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi { let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh; "".bytes() }
+fn (b: NullVirglBackend) read_blob_scanout(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int) -> Bytes uses ffi { let _ = res_id; let _ = sx; let _ = sy; let _ = sw; let _ = sh; let _ = stride; let _ = offset; "".bytes() }
 fn (b: NullVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) uses ffi { let _ = res_id; (0, 0, "".bytes()) }
 
 pub struct GpuMemEntry {
@@ -139,11 +175,27 @@ pub struct GpuResource {
   pub height: Int
   pub surf_id: Int = -1
   pub is_3d: Bool = false
+  pub is_blob: Bool = false
+  pub blob_size: UInt64 = 0
+  pub blob_mem: UInt32 = 0
+  pub blob_mapped: Bool = false
+  pub blob_map_offset: UInt64 = 0
+  pub blob_stride: Int = 0
+  pub blob_offset: Int = 0
   pub backing: List[GpuMemEntry]
   pub backing_raw: Bytes
   pub full_frame: Bytes // contiguous W*full_frame_h*4 frame (O(1) Wayland page flip)
   pub full_frame_h: Int
   pub rows: List[Bytes] // height scanlines of width * 4 bytes (avoids 4-8 MiB CoW copies under Mutex)
+}
+
+pub struct PendingGpuFence {
+  pub head: UInt16
+  pub resp_descs: List[VringDesc]
+  pub resp: Bytes
+  pub ctx_id: UInt32
+  pub ring_idx: UInt32
+  pub fence_id: UInt64
 }
 
 // Allocates a GPU resource partitioned into per-scanline Bytes chunks.
@@ -276,6 +328,10 @@ pub struct VirtioGpu {
   pub cursor_img_seq: Int = 0
   pub cursor_pos_seq: Int = 0
   pub virgl_enabled: Bool = false
+  pub venus_enabled: Bool = false
+  pub shm_bar_base: UInt64 = 0
+  pub shm_bar_size: UInt64 = 0
+  pub pending_fences: List[PendingGpuFence] = []
 }
 
 fn gpu_zero_bytes(n: Int) -> Bytes {
@@ -314,27 +370,49 @@ pub fn virtio_gpu_new(pci_slot: Int, width: Int, height: Int) -> VirtioGpu {
 }
 
 pub fn virtio_gpu_new_3d(pci_slot: Int, width: Int, height: Int, enable_3d: Bool) -> VirtioGpu {
+  virtio_gpu_new_3d_venus(pci_slot, width, height, enable_3d, false)
+}
+
+pub fn virtio_gpu_new_3d_venus(pci_slot: Int, width: Int, height: Int, enable_3d: Bool, enable_venus: Bool) -> VirtioGpu {
   if !enable_3d {
     return virtio_gpu_new(pci_slot, width, height)
   }
   var cfg = gpu_zero_bytes(16)
   cfg.put_le(0x08, 1, 4) // 1 scanout
-  cfg.put_le(0x0c, 2, 4) // 2 capsets: VIRGL (1) and VIRGL2 (2)
+  cfg.put_le(0x0c, if enable_venus { 3 } else { 2 }, 4) // VIRGL (1), VIRGL2 (2), [VENUS (4)]
+  var feats = VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_EDID
+  if enable_venus {
+    feats = feats | VIRTIO_GPU_F_RESOURCE_BLOB | VIRTIO_GPU_F_CONTEXT_INIT
+  }
   VirtioGpu{
     pci_slot: pci_slot,
     display_width: width,
     display_height: height,
-    transport: transport_new(VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_EDID, 2, 256),
+    transport: transport_new(feats, 2, 256),
     config: cfg,
     resources: {},
     scanout_res_id: 0,
     flush_count: 0,
     virgl_enabled: true,
+    venus_enabled: enable_venus,
   }
+}
+
+pub fn (var g: VirtioGpu) set_shm_bar(base: UInt64, size: UInt64) {
+  g.shm_bar_base = base
+  g.shm_bar_size = size
 }
 
 pub fn (g: VirtioGpu) is_virgl_active() -> Bool {
   g.virgl_enabled && (g.transport.driver_features & VIRTIO_GPU_F_VIRGL) != 0
+}
+
+pub fn (g: VirtioGpu) is_context_init_active() -> Bool {
+  g.venus_enabled && (g.transport.driver_features & VIRTIO_GPU_F_CONTEXT_INIT) != 0
+}
+
+pub fn (g: VirtioGpu) is_blob_active() -> Bool {
+  g.venus_enabled && (g.transport.driver_features & VIRTIO_GPU_F_RESOURCE_BLOB) != 0
 }
 
 pub const GPU_EVENT_DISPLAY: Int = 1
@@ -538,6 +616,17 @@ pub fn (var g: VirtioGpu) mmio_write_sink_3d(bar_off: UInt64, val: UInt64, mem: 
     g.scanout_synced_res = 0
     g.cursor_res_id = 0
     g.cursor_pos_seq = g.cursor_pos_seq + 1
+    g.pending_fences = []
+    if g.virgl_enabled && virgl.is_active() {
+      if g.active_res_id != 0 && g.active_res.blob_mapped {
+        let _ = virgl.resource_unmap_blob(g.active_res_id)
+      }
+      for (rid, r) in g.resources {
+        if r.blob_mapped {
+          let _ = virgl.resource_unmap_blob(rid)
+        }
+      }
+    }
     g.destroy_surfaces(mem)
     if g.virgl_enabled && virgl.is_active() {
       virgl.reset()
@@ -578,15 +667,22 @@ fn read_u64_le(b: Bytes, off: Int) -> UInt64 {
   UInt64(read_u32_le(b, off)) | (UInt64(read_u32_le(b, off + 4)) << 32)
 }
 
-fn make_ctrl_hdr(resp_type: UInt32, flags: UInt32, fence_id: UInt64, ctx_id: UInt32) -> Bytes {
+fn make_ctrl_hdr_ring(resp_type: UInt32, flags: UInt32, fence_id: UInt64, ctx_id: UInt32, ring_idx: UInt32) -> Bytes {
   var b = BytesBuilder.with_capacity(24)
   b.write_le(Int(resp_type), 4)
   b.write_le(Int(flags), 4)
   b.write_le(Int(fence_id & 0xffffffff), 4)
   b.write_le(Int((fence_id >> 32) & 0xffffffff), 4)
   b.write_le(Int(ctx_id), 4)
-  b.write_le(0, 4)
+  b.write_byte(UInt8(ring_idx & 0xff))
+  b.write_byte(0)
+  b.write_byte(0)
+  b.write_byte(0)
   b.freeze()
+}
+
+fn make_ctrl_hdr(resp_type: UInt32, flags: UInt32, fence_id: UInt64, ctx_id: UInt32) -> Bytes {
+  make_ctrl_hdr_ring(resp_type, flags, fence_id, ctx_id, 0)
 }
 
 // Reads `len` bytes from scatter-gather `backing` starting at `src_off` using cursor `(start_idx, start_pos)`.
@@ -709,18 +805,25 @@ pub fn build_edid_128(raw_w: Int, raw_h: Int) -> Bytes {
   e
 }
 
-// Handles VirGL 3D control commands (0x0108, 0x0109, 0x0200..0x0207).
+// Handles VirGL + Venus 3D control commands (0x0108, 0x0109, 0x010b, 0x0200..0x0209).
 // Returns Some(resp) if handled, or None if `cmd_type` is a 2D/common command.
-fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: UInt32, fence_id: UInt64, ctx_id: UInt32, use_3d: Bool, virgl: VirglBackend) -> Bytes? uses ffi {
+fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: UInt32, fence_id: UInt64, ctx_id: UInt32, ring_idx: UInt32, use_3d: Bool, virgl: VirglBackend) -> Bytes? uses ffi {
   if cmd_type == GPU_CMD_GET_CAPSET_INFO {
     let capset_index = read_u32_le(req, 24)
-    if !g.virgl_enabled || !virgl.is_active() || capset_index > 1 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id))
+    let max_idx: UInt32 = if g.venus_enabled { 2 } else { 1 }
+    if !g.virgl_enabled || !virgl.is_active() || capset_index > max_idx {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
     }
-    let capset_id = if capset_index == 0 { GPU_CAPSET_VIRGL } else { GPU_CAPSET_VIRGL2 }
+    let capset_id = if capset_index == 0 {
+      GPU_CAPSET_VIRGL
+    } else if capset_index == 1 {
+      GPU_CAPSET_VIRGL2
+    } else {
+      GPU_CAPSET_VENUS
+    }
     let (max_ver, max_size) = virgl.get_capset_info(capset_id)
     var b = BytesBuilder.with_capacity(40)
-    b.write(make_ctrl_hdr(GPU_RESP_OK_CAPSET_INFO, resp_flags, fence_id, ctx_id))
+    b.write(make_ctrl_hdr_ring(GPU_RESP_OK_CAPSET_INFO, resp_flags, fence_id, ctx_id, ring_idx))
     b.write_le(Int(capset_id), 4)
     b.write_le(Int(max_ver), 4)
     b.write_le(Int(max_size), 4)
@@ -731,43 +834,157 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
     let capset_id = read_u32_le(req, 24)
     let capset_ver = read_u32_le(req, 28)
     if !g.virgl_enabled || !virgl.is_active() {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
     }
     let (_, max_size) = virgl.get_capset_info(capset_id)
     let caps_data = virgl.get_capset(capset_id, capset_ver, max_size)
     var b = BytesBuilder.with_capacity(24 + caps_data.len())
-    b.write(make_ctrl_hdr(GPU_RESP_OK_CAPSET, resp_flags, fence_id, ctx_id))
+    b.write(make_ctrl_hdr_ring(GPU_RESP_OK_CAPSET, resp_flags, fence_id, ctx_id, ring_idx))
     b.write(caps_data)
     return Some(b.freeze())
   }
   if cmd_type == GPU_CMD_CTX_CREATE {
     if !use_3d || ctx_id == 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_flags, fence_id, ctx_id, ring_idx))
     }
     let nlen_raw = Int(read_u32_le(req, 24))
+    let context_init = read_u32_le(req, 28)
     let nlen = if nlen_raw < 0 { 0 } else if nlen_raw > 64 { 64 } else { nlen_raw }
     let name = if nlen > 0 && req.len() >= 32 + nlen { req[32..(32 + nlen)] } else { "".bytes() }
-    if virgl.ctx_create(ctx_id, name) != 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id))
+    let rc = if g.is_context_init_active() || context_init != 0 {
+      virgl.ctx_create_with_flags(ctx_id, context_init, name)
+    } else {
+      virgl.ctx_create(ctx_id, name)
     }
-    return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
+    if rc != 0 {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
   }
   if cmd_type == GPU_CMD_CTX_DESTROY {
     if use_3d && ctx_id != 0 { virgl.ctx_destroy(ctx_id) }
-    return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
   }
   if cmd_type == GPU_CMD_CTX_ATTACH_RESOURCE {
     let res_id = read_u32_le(req, 24)
     if !use_3d || ctx_id == 0 || res_id == 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
     }
     virgl.ctx_attach_resource(ctx_id, res_id)
-    return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
   }
   if cmd_type == GPU_CMD_CTX_DETACH_RESOURCE {
     let res_id = read_u32_le(req, 24)
     if use_3d && ctx_id != 0 && res_id != 0 { virgl.ctx_detach_resource(ctx_id, res_id) }
-    return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
+  }
+  if cmd_type == GPU_CMD_RESOURCE_CREATE_BLOB {
+    // virtio_gpu_resource_create_blob: 24-byte hdr + res_id(24) + blob_mem(28) + blob_flags(32)
+    // + nr_entries(36) + blob_id(40..48) + size(48..56) + mem_entries[nr_entries](56..).
+    let res_id = read_u32_le(req, 24)
+    let blob_mem = read_u32_le(req, 28)
+    let blob_flags = read_u32_le(req, 32)
+    let nr_entries = Int(read_u32_le(req, 36))
+    let blob_id = read_u64_le(req, 40)
+    let blob_size = read_u64_le(req, 48)
+    if !use_3d || !g.is_blob_active() || res_id == 0 || blob_size == 0 {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    var entries: List[GpuMemEntry] = []
+    for i in 0..nr_entries {
+      let eo = 56 + i * 16
+      if eo + 12 <= req.len() {
+        let eaddr = read_u64_le(req, eo)
+        let elen = read_u32_le(req, eo + 8)
+        let ecnt = entries.len()
+        if ecnt > 0 && elen > 0 {
+          var prev = entries[ecnt - 1]
+          if prev.addr + UInt64(prev.len) == eaddr && UInt64(prev.len) + UInt64(elen) <= 0x40000000 {
+            prev.len = prev.len + elen
+            entries[ecnt - 1] = prev
+            continue
+          }
+        }
+        entries.push(GpuMemEntry{addr: eaddr, len: elen})
+      }
+    }
+    let packed = pack_backing_entries(entries)
+    let bargs = VirglBlobArgs{
+      res_id: res_id,
+      ctx_id: ctx_id,
+      blob_mem: blob_mem,
+      blob_flags: blob_flags,
+      blob_id: blob_id,
+      size: blob_size,
+      entries_raw: packed,
+    }
+    if virgl.resource_create_blob(bargs) != 0 {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    if g.active_res_id == res_id {
+      g.active_res_id = 0
+      g.active_res = gpu_resource_empty()
+    } else {
+      let _ = g.resources.remove(res_id)
+    }
+    g.resources.put(res_id, GpuResource{
+      id: res_id,
+      format: GPU_FMT_B8G8R8A8,
+      width: 0,
+      height: 0,
+      surf_id: -1,
+      is_3d: true,
+      is_blob: true,
+      blob_size: blob_size,
+      blob_mem: blob_mem,
+      backing: entries,
+      backing_raw: packed,
+      full_frame: "".bytes(),
+      full_frame_h: 0,
+      rows: [],
+    })
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
+  }
+  if cmd_type == GPU_CMD_RESOURCE_MAP_BLOB {
+    // virtio_gpu_resource_map_blob: 24-byte hdr + res_id(24) + padding(28) + offset(32..40).
+    let res_id = read_u32_le(req, 24)
+    let offset = read_u64_le(req, 32)
+    if !use_3d || !g.is_blob_active() || res_id == 0 || g.shm_bar_base == 0 || offset >= g.shm_bar_size {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    if !g.activate_resource(res_id) || !g.active_res.is_blob {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    if offset + g.active_res.blob_size > g.shm_bar_size {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    let ipa = g.shm_bar_base + offset
+    let (rc, map_info) = virgl.resource_map_blob(res_id, ipa)
+    if rc != 0 {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    g.active_res.blob_mapped = true
+    g.active_res.blob_map_offset = offset
+    var b = BytesBuilder.with_capacity(32)
+    b.write(make_ctrl_hdr_ring(GPU_RESP_OK_MAP_INFO, resp_flags, fence_id, ctx_id, ring_idx))
+    b.write_le(Int(map_info), 4)
+    b.write_le(0, 4)
+    return Some(b.freeze())
+  }
+  if cmd_type == GPU_CMD_RESOURCE_UNMAP_BLOB {
+    let res_id = read_u32_le(req, 24)
+    if !use_3d || res_id == 0 {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    if !g.activate_resource(res_id) {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id, ring_idx))
+    }
+    if g.active_res.blob_mapped {
+      let _ = virgl.resource_unmap_blob(res_id)
+      g.active_res.blob_mapped = false
+      g.active_res.blob_map_offset = 0
+    }
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
   }
   if cmd_type == GPU_CMD_RESOURCE_CREATE_3D {
     let args = VirglRes3dArgs{
@@ -784,10 +1001,10 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       flags: read_u32_le(req, 64),
     }
     if !use_3d || args.res_id == 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
     }
     if virgl.resource_create_3d(args) != 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
     }
     if g.active_res_id == args.res_id {
       g.active_res_id = 0
@@ -808,7 +1025,7 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       full_frame_h: 0,
       rows: [],
     })
-    return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
   }
   if cmd_type == GPU_CMD_TRANSFER_TO_HOST_3D || cmd_type == GPU_CMD_TRANSFER_FROM_HOST_3D {
     let args = VirglTransfer3dArgs{
@@ -826,7 +1043,7 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       offset: read_u64_le(req, 48),
     }
     if !use_3d || args.res_id == 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id, ring_idx))
     }
     let rc = if cmd_type == GPU_CMD_TRANSFER_TO_HOST_3D {
       virgl.transfer_to_host_3d(args)
@@ -834,25 +1051,25 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       virgl.transfer_from_host_3d(args)
     }
     if rc != 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
     }
     if cmd_type == GPU_CMD_TRANSFER_TO_HOST_3D && args.res_id == g.cursor_res_id && args.res_id != 0 {
       g.cursor_img_seq = g.cursor_img_seq + 1
     }
-    return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
   }
   if cmd_type == GPU_CMD_SUBMIT_3D {
     // virtio_gpu_cmd_submit: 24-byte hdr + u32 size (24..28) + u32 padding (28..32) + cmd_buf[size] (32..).
     let sz = Int(read_u32_le(req, 24))
     if !use_3d || ctx_id == 0 {
-      return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_flags, fence_id, ctx_id))
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_flags, fence_id, ctx_id, ring_idx))
     }
     if sz > 0 && req.len() >= 32 + sz {
       if virgl.submit_3d(ctx_id, req[32..(32 + sz)]) != 0 {
-        return Some(make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id))
+        return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
       }
     }
-    return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
+    return Some(make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx))
   }
   None
 }
@@ -893,12 +1110,13 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
         let cmd_flags = read_u32_le(req, 4)
         let fence_id = read_u64_le(req, 8)
         let ctx_id = read_u32_le(req, 16)
-        let resp_flags: UInt32 = if (cmd_flags & 1) != 0 { 1 } else { 0 }
+        let ring_idx: UInt32 = if req.len() > 20 { UInt32(req[20]) } else { 0 }
+        let resp_flags: UInt32 = cmd_flags & (GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX)
         let use_3d = g.is_virgl_active() && virgl.is_active()
 
-        var resp = make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id)
+        var resp = make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx)
         var handled_3d = false
-        match g.handle_ctrl_3d(cmd_type, req, resp_flags, fence_id, ctx_id, use_3d, virgl) {
+        match g.handle_ctrl_3d(cmd_type, req, resp_flags, fence_id, ctx_id, ring_idx, use_3d, virgl) {
           Some(r3d) => {
             resp = r3d
             handled_3d = true
@@ -999,6 +1217,7 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
             g.cursor_pos_seq = g.cursor_pos_seq + 1
           }
           if g.active_res_id == res_id {
+            if g.active_res.blob_mapped { let _ = virgl.resource_unmap_blob(res_id) }
             if g.active_res.is_3d { virgl.resource_unref(res_id) }
             if g.active_res.surf_id >= 0 { mem.surf_destroy(g.active_res.surf_id) }
             g.active_res_id = 0
@@ -1006,6 +1225,7 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
           }
           match g.resources.remove(res_id) {
             Some(old_r) => {
+              if old_r.blob_mapped { let _ = virgl.resource_unmap_blob(res_id) }
               if old_r.is_3d { virgl.resource_unref(res_id) }
               if old_r.surf_id >= 0 { mem.surf_destroy(old_r.surf_id) }
             }
@@ -1030,6 +1250,46 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
             g.scanout_w = sw
             g.scanout_h = sh
             if res_id != 0 { flushed = true }
+          }
+        } else if cmd_type == GPU_CMD_SET_SCANOUT_BLOB {
+          // virtio_gpu_set_scanout_blob: 24-byte hdr + rect(24..40) + scanout_id(40) + res_id(44)
+          // + width(48) + height(52) + format(56) + padding(60) + strides[4](64..80) + offsets[4](80..96).
+          let sx = Int(read_u32_le(req, 24))
+          let sy = Int(read_u32_le(req, 28))
+          let sw = Int(read_u32_le(req, 32))
+          let sh = Int(read_u32_le(req, 36))
+          let scanout_id = read_u32_le(req, 40)
+          let res_id = read_u32_le(req, 44)
+          let bw = Int(read_u32_le(req, 48))
+          let bh = Int(read_u32_le(req, 52))
+          let bfmt = read_u32_le(req, 56)
+          let bstride = Int(read_u32_le(req, 64))
+          let boffset = Int(read_u32_le(req, 80))
+          if scanout_id == 0 {
+            if res_id == 0 {
+              g.scanout_res_id = 0
+              g.scanout_x = 0
+              g.scanout_y = 0
+              g.scanout_w = 0
+              g.scanout_h = 0
+              g.scanout_synced_res = 0
+              g.os_content_seen = false
+            } else if g.activate_resource(res_id) {
+              g.active_res.width = if bw > 0 { bw } else { sw }
+              g.active_res.height = if bh > 0 { bh } else { sh }
+              g.active_res.format = bfmt
+              g.active_res.blob_stride = if bstride > 0 { bstride } else { g.active_res.width * 4 }
+              g.active_res.blob_offset = boffset
+              g.scanout_res_id = res_id
+              g.scanout_x = sx
+              g.scanout_y = sy
+              g.scanout_w = if sw > 0 { sw } else { g.active_res.width }
+              g.scanout_h = if sh > 0 { sh } else { g.active_res.height }
+              g.scanout_synced_res = 0
+              flushed = true
+            } else {
+              resp = make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id, ring_idx)
+            }
           }
         } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
           let res_id = read_u32_le(req, 24)
@@ -1284,9 +1544,25 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
           resp = make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id)
         }
 
-        if use_3d && (cmd_flags & 1) != 0 {
-          virgl.create_fence(UInt32(fence_id & 0xffffffff), ctx_id)
-          virgl.poll()
+        if use_3d && (cmd_flags & GPU_FLAG_FENCE) != 0 {
+          if (cmd_flags & GPU_FLAG_INFO_RING_IDX) != 0 && ctx_id != 0 {
+            let frc = virgl.context_create_fence(ctx_id, ring_idx, fence_id)
+            virgl.context_poll(ctx_id)
+            if frc == 0 && !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
+              g.pending_fences.push(PendingGpuFence{
+                head: head,
+                resp_descs: resp_descs,
+                resp: resp,
+                ctx_id: ctx_id,
+                ring_idx: ring_idx,
+                fence_id: fence_id,
+              })
+              continue
+            }
+          } else {
+            virgl.create_fence(UInt32(fence_id & 0xffffffff), ctx_id)
+            virgl.poll()
+          }
         }
 
         var written: UInt32 = 0
@@ -1312,6 +1588,42 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
     g.transport.raise_irq()
   }
   flushed
+}
+
+// Completes any deferred per-context/ring fences whose host Vulkan/VirGL work has retired.
+// Returns true if one or more ctrlq descriptors were completed and IRQ was raised.
+pub fn (var g: VirtioGpu) drain_completed_fences(mem: GuestMem, virgl: VirglBackend) -> Bool uses ffi {
+  if g.pending_fences.len() == 0 { return false }
+  var q = g.transport.queues[0]
+  var remaining: List[PendingGpuFence] = []
+  var completed = false
+  for pf in g.pending_fences {
+    virgl.context_poll(pf.ctx_id)
+    if virgl.is_context_fence_done(pf.ctx_id, pf.ring_idx, pf.fence_id) {
+      var written: UInt32 = 0
+      var r_off = 0
+      for rd in pf.resp_descs {
+        if r_off >= pf.resp.len() { break }
+        let cap = Int(rd.len)
+        if cap <= 0 { continue }
+        let rem = pf.resp.len() - r_off
+        let take = if rem < cap { rem } else { cap }
+        let _ = mem.write_bytes(rd.addr, pf.resp[r_off..(r_off + take)])
+        r_off = r_off + take
+        written = written + UInt32(take)
+      }
+      q.push_used(mem, pf.head, written)
+      completed = true
+    } else {
+      remaining.push(pf)
+    }
+  }
+  g.pending_fences = remaining
+  g.transport.queues[0] = q
+  if completed {
+    g.transport.raise_irq()
+  }
+  completed
 }
 
 fn (var g: VirtioGpu) process_cursorq(mem: GuestMem) -> Bool uses ffi {
@@ -1538,16 +1850,32 @@ pub fn (g: VirtioGpu) scanout_meta() -> (UInt32, Int, Int, Bool, Bool)? {
   }
 }
 
-// Returns (res_id, sx, sy, sw, sh) when the active scanout is a 3D resource so the
+// Returns (res_id, sx, sy, sw, sh) when the active scanout is a 3D GL resource so the
 // display fiber can release gpu_mu before invoking GPU-to-GPU IOSurface presentation.
 pub fn (g: VirtioGpu) scanout_3d_rect() -> (UInt32, Int, Int, Int, Int)? {
   match g.scanout_resource() {
     None => None
     Some(r) => {
-      if !r.is_3d { return None }
+      if !r.is_3d || r.is_blob { return None }
       let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
       if sw <= 0 || sh <= 0 { return None }
       Some((r.id, sx, sy, sw, sh))
+    }
+  }
+}
+
+// Returns (res_id, sx, sy, sw, sh, stride, offset, is_bgra) when the active scanout is a
+// SET_SCANOUT_BLOB resource (e.g. Venus Vulkan / Windows viogpu3d SHM swapchain).
+pub fn (g: VirtioGpu) scanout_blob_rect() -> (UInt32, Int, Int, Int, Int, Int, Int, Bool)? {
+  match g.scanout_resource() {
+    None => None
+    Some(r) => {
+      if !r.is_blob { return None }
+      let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+      if sw <= 0 || sh <= 0 { return None }
+      let stride = if r.blob_stride > 0 { r.blob_stride } else { r.width * 4 }
+      let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
+      Some((r.id, sx, sy, sw, sh, stride, r.blob_offset, is_bgra))
     }
   }
 }
@@ -1662,6 +1990,17 @@ pub fn (g: VirtioGpu) take_scanout_fast_frame_3d(mem: GuestMem, virgl: VirglBack
   match g.scanout_resource() {
     None => None
     Some(r) => {
+      if r.is_blob {
+        let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
+        if sw <= 0 || sh <= 0 { return None }
+        let stride = if r.blob_stride > 0 { r.blob_stride } else { r.width * 4 }
+        let pix = virgl.read_blob_scanout(r.id, sx, sy, sw, sh, stride, r.blob_offset)
+        if pix.len() == sw * sh * 4 {
+          let is_bgra = r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8
+          return Some((sw, sh, is_bgra, pix))
+        }
+        return None
+      }
       if r.is_3d {
         let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
         if sw <= 0 || sh <= 0 { return None }
@@ -1725,9 +2064,12 @@ pub fn (g: VirtioGpu) take_scanout_snapshot_3d(mem: GuestMem, virgl: VirglBacken
     None => None
     Some(r) => {
       if !r.is_3d && r.surf_id < 0 { return g.take_scanout_snapshot() }
-      let is_bgra = if r.is_3d { false } else { r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8 }
+      let is_bgra = if r.is_3d && !r.is_blob { false } else { r.format == GPU_FMT_B8G8R8A8 || r.format == GPU_FMT_B8G8R8X8 }
       let (sx, sy, sw, sh) = g.effective_scanout_rect(r)
-      let pix = if r.is_3d {
+      let pix = if r.is_blob {
+        let stride = if r.blob_stride > 0 { r.blob_stride } else { r.width * 4 }
+        virgl.read_blob_scanout(r.id, sx, sy, sw, sh, stride, r.blob_offset)
+      } else if r.is_3d {
         virgl.read_scanout_rgba(r.id, sx, sy, sw, sh)
       } else {
         mem.surf_read_rect(r.surf_id, sx, sy, sw, sh)

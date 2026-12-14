@@ -7,6 +7,12 @@ pub const PCIE_PIO_BASE: UInt64 = 0x2f000000
 pub const PCIE_PIO_SIZE: UInt64 = 0x00010000  // 64 KiB
 pub const PCIE_ECAM_BASE: UInt64 = 0x30000000
 pub const PCIE_ECAM_SIZE: UInt64 = 0x10000000 // 256 MiB (256 buses)
+// 64-bit prefetchable PCIe MMIO window for VirtIO-GPU host-visible SHM BARs.
+// Placed at 48 GiB so it sits well above <= 32 GiB guest RAM while staying inside
+// Apple Silicon's default 36-bit (64 GiB) IPA space.
+pub const PCIE_MMIO64_BASE: UInt64 = 0x0c00000000
+pub const PCIE_MMIO64_SIZE: UInt64 = 0x0080000000 // 2 GiB (0x0c_0000_0000 .. 0x0c_7fff_ffff)
+pub const VIRTIO_GPU_SHM_SIZE: UInt64 = 0x40000000 // 1 GiB (<= 4 GiB Windows DxgkCbMapMemory limit)
 
 // PCI INTx lines map 1:1 to dedicated GIC SPIs 3..17 (INTIDs 35..49) for slots 1..15.
 pub const PCIE_SPI_BASE_INTID: UInt32 = 35
@@ -151,6 +157,32 @@ pub fn (var b: PcieBus) add_virtio_pci(slot: Int, virtio_dev_id: Int, class_code
   }
 }
 
+// Registers a Modern VirtIO-PCI 1.0+ device with an additional 64-bit prefetchable
+// Shared Memory BAR (BAR2/BAR3) and VIRTIO_PCI_CAP_SHARED_MEMORY_CFG (type 8)
+// capability for host-visible VirtIO-GPU blob mappings (Venus / viogpu3d).
+pub fn (var b: PcieBus) add_virtio_pci_shm(slot: Int, virtio_dev_id: Int, class_code: Int, shm_size: UInt64, shm_id: Int) {
+  b.add_virtio_pci(slot, virtio_dev_id, class_code)
+  var dev = b.devs[slot]
+  // BAR2 (offset 0x18) + BAR3 (offset 0x1c): 64-bit prefetchable memory BAR.
+  dev.bars[2] = PciBar{size: shm_size, base: 0, is_64: true, prefetch: true}
+  dev.cfg.put_le(0x18, 0x0c, 4) // 64-bit (bit 2) + Prefetchable (bit 3)
+  dev.cfg.put_le(0x1c, 0x00, 4)
+
+  // Chain Cap 5 @ 0x84 (len 24, next 0x00): VIRTIO_PCI_CAP_SHARED_MEMORY_CFG (type 8)
+  dev.cfg.put_le(0x75, 0x84, 1) // Cap 4 (DEVICE_CFG) cap_next -> 0x84
+  dev.cfg.put_le(0x84, 0x09, 1) // cap_vndr = Vendor-Specific
+  dev.cfg.put_le(0x85, 0x00, 1) // cap_next = end of list
+  dev.cfg.put_le(0x86, 24, 1)   // cap_len = 24 (virtio_pci_cap64)
+  dev.cfg.put_le(0x87, 8, 1)    // cfg_type = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+  dev.cfg.put_le(0x88, 2, 1)    // bar = 2 (64-bit BAR2/BAR3)
+  dev.cfg.put_le(0x89, shm_id & 0xff, 1) // id = shm_id (0 = VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
+  dev.cfg.put_le(0x8c, 0, 4)    // offset (lo)
+  dev.cfg.put_le(0x90, Int(shm_size & UInt64(0xffffffff)), 4) // length (lo)
+  dev.cfg.put_le(0x94, 0, 4)    // offset_hi
+  dev.cfg.put_le(0x98, Int((shm_size >> 32) & UInt64(0xffffffff)), 4) // length_hi
+  b.devs[slot] = dev
+}
+
 // Registers an xHCI USB 3.0 Host Controller (PCI class 0x0c0330) at `slot`.
 // Uses BAR0 (16 KiB 32-bit MMIO) matching standard xHCI Cap/Op/Runtime/Doorbell layout.
 pub fn (var b: PcieBus) add_xhci_pci(slot: Int) {
@@ -236,23 +268,56 @@ pub fn (var b: PcieBus) ecam_write(offset: UInt64, width: Int, val: UInt64) {
     b.devs[slot] = dev
     return
   }
-  // BAR0..BAR5 (0x10..0x27), 32-bit aligned writes
+  // BAR0..BAR5 (0x10..0x27), 32-bit aligned writes (supports 32-bit and 64-bit BARs)
   if reg >= 0x10 && reg < 0x28 && (reg & 3) == 0 && width == 4 {
     let bar_idx = (reg - 0x10) / 4
+    // Upper 32 bits of a 64-bit BAR declared at bar_idx - 1
+    if bar_idx > 0 && dev.bars[bar_idx - 1].is_64 && dev.bars[bar_idx - 1].size > 0 {
+      var lo_bar = dev.bars[bar_idx - 1]
+      let size_hi: UInt64 = (lo_bar.size - 1) >> 32
+      let mask_hi: UInt64 = (UInt64(0xffffffff) ^ size_hi) & UInt64(0xffffffff)
+      let hi = val & mask_hi
+      lo_bar.base = (lo_bar.base & UInt64(0xffffffff)) | (hi << 32)
+      dev.bars[bar_idx - 1] = lo_bar
+      dev.cfg.put_le(reg, Int(hi), 4)
+      b.devs[slot] = dev
+      return
+    }
     var bar = dev.bars[bar_idx]
     if bar.size == 0 {
       dev.cfg.put_le(reg, 0, 4)
     } else {
-      let mask: UInt64 = (UInt64(0xffffffff) ^ (bar.size - 1)) & UInt64(0xffffffff)
+      let mask_lo: UInt64 = (UInt64(0xffffffff) ^ ((bar.size - 1) & UInt64(0xffffffff))) & UInt64(0xffffffff)
       let type_bits: UInt64 = (if bar.is_64 { UInt64(0x4) } else { UInt64(0x0) }) | (if bar.prefetch { UInt64(0x8) } else { UInt64(0x0) })
-      let programmed = (val & mask) | type_bits
-      bar.base = programmed & mask
+      let programmed = (val & mask_lo) | type_bits
+      if bar.is_64 {
+        let hi_mask: UInt64 = UInt64(0xffffffff) << 32
+        bar.base = (bar.base & hi_mask) | (programmed & mask_lo)
+      } else {
+        bar.base = programmed & mask_lo
+      }
       dev.bars[bar_idx] = bar
       dev.cfg.put_le(reg, Int(programmed & 0xffffffff), 4)
     }
     b.devs[slot] = dev
     return
   }
+}
+
+// Returns (base, size) for an enabled BAR on `slot` (or (0, 0) if unprogrammed/disabled).
+pub fn (b: PcieBus) slot_bar_region(slot: Int, bar_idx: Int) -> (UInt64, UInt64) {
+  if slot < 1 || slot >= b.devs.len() || bar_idx < 0 || bar_idx >= 6 { return (0, 0) }
+  let dev = b.devs[slot]
+  if !dev.present { return (0, 0) }
+  let cmd = read_cfg_le(dev.cfg, 0x04, 2)
+  if (cmd & 0x2) == 0 { return (0, 0) }
+  let bar = dev.bars[bar_idx]
+  if bar.size == 0 || bar.base == 0 { return (0, 0) }
+  // Guard against BAR size-probing transient all-1s values.
+  if (bar.base & UInt64(0xffffffff)) == ((UInt64(0xffffffff) ^ ((bar.size - 1) & UInt64(0xffffffff))) & UInt64(0xffffffff)) && (!bar.is_64 || (bar.base >> 32) == 0xffffffff) {
+    return (0, 0)
+  }
+  (bar.base, bar.size)
 }
 
 // Returns (slot, fast_bar0_base) when slot has MSE enabled and a single 0x4000-byte BAR0,

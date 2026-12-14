@@ -242,6 +242,18 @@ fn build_dsdt(cfg: BoardConfig) -> Bytes {
   pci_crs.write_le(0, 4)   // Translation
   pci_crs.write_le(Int(PCIE_MMIO_SIZE), 4) // Length
 
+  // QWordMemory (tag 0x8a, len 43): 64-bit prefetchable MMIO window 0x0c_0000_0000 .. 0x0c_7fff_ffff
+  pci_crs.write_byte(0x8a)
+  pci_crs.write_le(43, 2)
+  pci_crs.write_byte(0)    // Memory range
+  pci_crs.write_byte(0x0c) // MinFixed | MaxFixed
+  pci_crs.write_byte(0x03) // ReadWrite + Cacheable (prefetchable 64-bit window)
+  write_u64_le(pci_crs, 0) // Granularity
+  write_u64_le(pci_crs, PCIE_MMIO64_BASE) // Min
+  write_u64_le(pci_crs, PCIE_MMIO64_BASE + PCIE_MMIO64_SIZE - 1) // Max
+  write_u64_le(pci_crs, 0) // Translation
+  write_u64_le(pci_crs, PCIE_MMIO64_SIZE) // Length
+
   // EndTag
   pci_crs.write_byte(0x79)
   pci_crs.write_byte(0x00)

@@ -2,6 +2,7 @@
 
 #include <Hypervisor/Hypervisor.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <os/object.h>
@@ -20,6 +21,7 @@
 #include <unistd.h>
 
 #define MAX_MEM_REGIONS 64
+#define MAX_SHM_MAPS 1024
 #define MAX_VCPUS 64
 
 typedef struct {
@@ -29,6 +31,13 @@ typedef struct {
   uint64_t size;
   uint32_t flags;
 } mem_region;
+
+typedef struct {
+  int used;
+  void *host;
+  uint64_t ipa;
+  uint64_t size;
+} shm_map_entry;
 
 typedef enum {
   VCPU_OP_NONE = 0,
@@ -74,6 +83,8 @@ static void *g_gic_state_buf = NULL;
 static size_t g_gic_state_cap = 0;
 
 static mem_region g_mem[MAX_MEM_REGIONS];
+static shm_map_entry g_shm_maps[MAX_SHM_MAPS];
+static pthread_mutex_t g_shm_map_mu = PTHREAD_MUTEX_INITIALIZER;
 static vcpu_slot g_vcpu[MAX_VCPUS];
 static pthread_mutex_t g_vcpu_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local char g_err[256];
@@ -115,7 +126,20 @@ int64_t vhv_vm_max_vcpus(void) {
 
 int64_t vhv_vm_create(void) {
   g_err[0] = '\0';
-  hv_return_t rc = hv_vm_create(NULL);
+  hv_vm_config_t cfg = hv_vm_config_create();
+  if (cfg) {
+    // Request 4 KiB IPA granule when supported (macOS 26+) so 4 KiB-aligned
+    // VirtIO-GPU blob offsets map into Apple Silicon stage-2 tables cleanly.
+    typedef hv_return_t (*set_granule_fn)(hv_vm_config_t, uint32_t);
+    set_granule_fn p_set_granule = (set_granule_fn)dlsym(RTLD_DEFAULT, "hv_vm_config_set_ipa_granule");
+    if (p_set_granule) {
+      (void)p_set_granule(cfg, 0 /* HV_IPA_GRANULE_4KB */);
+    }
+  }
+  hv_return_t rc = hv_vm_create(cfg);
+  if (cfg) {
+    os_release(cfg);
+  }
   if (rc != HV_SUCCESS) {
     set_err("hv_vm_create", rc);
     return -1;
@@ -123,7 +147,67 @@ int64_t vhv_vm_create(void) {
   return 0;
 }
 
+void vhv_shm_unmap_all(void) {
+  pthread_mutex_lock(&g_shm_map_mu);
+  for (int i = 0; i < MAX_SHM_MAPS; i++) {
+    if (g_shm_maps[i].used) {
+      (void)hv_vm_unmap(g_shm_maps[i].ipa, (size_t)g_shm_maps[i].size);
+      memset(&g_shm_maps[i], 0, sizeof(g_shm_maps[i]));
+    }
+  }
+  pthread_mutex_unlock(&g_shm_map_mu);
+}
+
+int64_t vhv_shm_map_ptr(uint64_t ipa, void *host_ptr, uint64_t size, int read_write) {
+  if (!host_ptr || size == 0) return -1;
+  hv_memory_flags_t flags = HV_MEMORY_READ | (read_write ? HV_MEMORY_WRITE : 0);
+  pthread_mutex_lock(&g_shm_map_mu);
+  int slot = -1;
+  for (int i = 0; i < MAX_SHM_MAPS; i++) {
+    if (!g_shm_maps[i].used) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    pthread_mutex_unlock(&g_shm_map_mu);
+    snprintf(g_err, sizeof(g_err), "vhv_shm_map_ptr: MAX_SHM_MAPS reached");
+    return -1;
+  }
+  hv_return_t rc = hv_vm_map(host_ptr, ipa, (size_t)size, flags);
+  if (rc != HV_SUCCESS) {
+    pthread_mutex_unlock(&g_shm_map_mu);
+    set_err("hv_vm_map(shm)", rc);
+    return -1;
+  }
+  g_shm_maps[slot].used = 1;
+  g_shm_maps[slot].host = host_ptr;
+  g_shm_maps[slot].ipa = ipa;
+  g_shm_maps[slot].size = size;
+  pthread_mutex_unlock(&g_shm_map_mu);
+  return 0;
+}
+
+int64_t vhv_shm_unmap_ipa(uint64_t ipa, uint64_t size) {
+  if (size == 0) return 0;
+  pthread_mutex_lock(&g_shm_map_mu);
+  hv_return_t rc = hv_vm_unmap(ipa, (size_t)size);
+  for (int i = 0; i < MAX_SHM_MAPS; i++) {
+    if (g_shm_maps[i].used && g_shm_maps[i].ipa == ipa && g_shm_maps[i].size == size) {
+      memset(&g_shm_maps[i], 0, sizeof(g_shm_maps[i]));
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_shm_map_mu);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vm_unmap(shm)", rc);
+    return -1;
+  }
+  return 0;
+}
+
 int64_t vhv_vm_destroy(void) {
+  vhv_shm_unmap_all();
   hv_return_t rc = hv_vm_destroy();
   // Always release any mapped guest memory regions belonging to the destroyed VM so
   // in-process reboots (PSCI SYSTEM_RESET) never leak RAM or leave stale g_mem[] slots
@@ -517,6 +601,17 @@ static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
       return (unsigned char *)r->host + (ipa - r->ipa);
     }
   }
+  pthread_mutex_lock(&g_shm_map_mu);
+  for (int i = 0; i < MAX_SHM_MAPS; i++) {
+    shm_map_entry *s = &g_shm_maps[i];
+    if (!s->used) continue;
+    if (ipa >= s->ipa && len <= s->size && (ipa - s->ipa) <= s->size - len) {
+      unsigned char *p = (unsigned char *)s->host + (ipa - s->ipa);
+      pthread_mutex_unlock(&g_shm_map_mu);
+      return p;
+    }
+  }
+  pthread_mutex_unlock(&g_shm_map_mu);
   return NULL;
 }
 

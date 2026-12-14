@@ -16,10 +16,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 extern unsigned char *vhv_resolve_gpa_ptr(uint64_t ipa, uint64_t len);
+extern int64_t vhv_shm_map_ptr(uint64_t ipa, void *host_ptr, uint64_t size, int read_write);
+extern int64_t vhv_shm_unmap_ipa(uint64_t ipa, uint64_t size);
+extern void vhv_shm_unmap_all(void);
 
 // ---- Minimal EGL / GLES3 / virglrenderer ABI definitions (no external headers needed) ----
 
@@ -87,7 +93,13 @@ typedef unsigned char GLubyte;
 #define GL_UNSIGNED_BYTE 0x1401
 #define GL_PACK_ALIGNMENT 0x0D05
 
+#define VIRGL_RENDERER_THREAD_SYNC (1 << 1)
 #define VIRGL_RENDERER_USE_GLES (1 << 4)
+#define VIRGL_RENDERER_VENUS (1 << 6)
+#define VIRGL_RENDERER_ASYNC_FENCE_CB (1 << 8)
+#define VIRGL_RENDERER_RENDER_SERVER (1 << 9)
+#define VIRGL_CAPSET_VENUS 4
+#define VIRGL_RENDERER_BLOB_FD_TYPE_SHM 3
 #define VIRGL_RESOURCE_Y_0_TOP (1 << 0)
 #define VIRGL_RES_BIND_RENDER_TARGET (1 << 1)
 #define VIRGL_RES_BIND_SAMPLER_VIEW (1 << 3)
@@ -114,6 +126,20 @@ struct virgl_renderer_callbacks {
                                                  struct virgl_renderer_gl_ctx_param *param);
   void (*destroy_gl_context)(void *cookie, virgl_renderer_gl_context ctx);
   int (*make_current)(void *cookie, int scanout_idx, virgl_renderer_gl_context ctx);
+  int (*get_drm_fd)(void *cookie);
+  void (*write_context_fence)(void *cookie, uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id);
+  int (*get_server_fd)(void *cookie, uint32_t version);
+};
+
+struct virgl_renderer_resource_create_blob_args {
+  uint32_t res_handle;
+  uint32_t ctx_id;
+  uint32_t blob_mem;
+  uint32_t blob_flags;
+  uint64_t blob_id;
+  uint64_t size;
+  const struct iovec *iovecs;
+  uint32_t num_iovs;
 };
 
 struct virgl_renderer_resource_create_args {
@@ -182,10 +208,16 @@ typedef void (*pfn_vr_poll)(void);
 typedef void (*pfn_vr_get_cap_set)(uint32_t, uint32_t *, uint32_t *);
 typedef void (*pfn_vr_fill_caps)(uint32_t, uint32_t, void *);
 typedef int (*pfn_vr_ctx_create)(uint32_t, uint32_t, const char *);
+typedef int (*pfn_vr_ctx_create_flags)(uint32_t, uint32_t, uint32_t, const char *);
 typedef void (*pfn_vr_ctx_destroy)(uint32_t);
 typedef void (*pfn_vr_ctx_attach)(int, int);
 typedef void (*pfn_vr_ctx_detach)(int, int);
 typedef int (*pfn_vr_res_create)(struct virgl_renderer_resource_create_args *, struct iovec *, uint32_t);
+typedef int (*pfn_vr_res_create_blob)(const struct virgl_renderer_resource_create_blob_args *);
+typedef int (*pfn_vr_res_map)(uint32_t, void **, uint64_t *);
+typedef int (*pfn_vr_res_unmap)(uint32_t);
+typedef int (*pfn_vr_res_get_map_info)(uint32_t, uint32_t *);
+typedef int (*pfn_vr_res_export_blob)(uint32_t, uint32_t *, int *);
 typedef void (*pfn_vr_res_unref)(uint32_t);
 typedef int (*pfn_vr_res_attach_iov)(int, struct iovec *, int);
 typedef void (*pfn_vr_res_detach_iov)(int, struct iovec **, int *);
@@ -193,8 +225,28 @@ typedef int (*pfn_vr_xfer_write)(uint32_t, uint32_t, int, uint32_t, uint32_t, st
 typedef int (*pfn_vr_xfer_read)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, struct virgl_box *, uint64_t, struct iovec *, int);
 typedef int (*pfn_vr_submit_cmd)(void *, int, int);
 typedef int (*pfn_vr_create_fence)(int, uint32_t);
+typedef int (*pfn_vr_ctx_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t);
+typedef void (*pfn_vr_ctx_poll)(uint32_t);
 typedef int (*pfn_vr_res_get_info)(int, struct virgl_renderer_resource_info *);
 typedef void *(*pfn_vr_get_cursor_data)(uint32_t, uint32_t *, uint32_t *);
+
+typedef struct blob_map_entry {
+  uint32_t res_id;
+  uint64_t ipa;
+  void *host_ptr;
+  uint64_t size;
+} blob_map_entry;
+
+#define MAX_BLOB_MAPS 1024
+
+typedef struct ctx_fence_entry {
+  bool used;
+  uint32_t ctx_id;
+  uint32_t ring_idx;
+  uint64_t last_fence;
+} ctx_fence_entry;
+
+#define MAX_CTX_FENCES 256
 
 typedef struct iosurf_slot {
   IOSurfaceRef surf;
@@ -222,7 +274,9 @@ static struct {
   void *h_gles;
   void *h_egl;
   void *h_epoxy;
+  void *h_moltenvk;
   void *h_virgl;
+  bool venus_ready;
 
   pfn_eglGetPlatformDisplay eglGetPlatformDisplay;
   pfn_eglInitialize eglInitialize;
@@ -261,10 +315,16 @@ static struct {
   pfn_vr_get_cap_set vr_get_cap_set;
   pfn_vr_fill_caps vr_fill_caps;
   pfn_vr_ctx_create vr_ctx_create;
+  pfn_vr_ctx_create_flags vr_ctx_create_flags;
   pfn_vr_ctx_destroy vr_ctx_destroy;
   pfn_vr_ctx_attach vr_ctx_attach;
   pfn_vr_ctx_detach vr_ctx_detach;
   pfn_vr_res_create vr_res_create;
+  pfn_vr_res_create_blob vr_res_create_blob;
+  pfn_vr_res_map vr_res_map;
+  pfn_vr_res_unmap vr_res_unmap;
+  pfn_vr_res_get_map_info vr_res_get_map_info;
+  pfn_vr_res_export_blob vr_res_export_blob;
   pfn_vr_res_unref vr_res_unref;
   pfn_vr_res_attach_iov vr_res_attach_iov;
   pfn_vr_res_detach_iov vr_res_detach_iov;
@@ -272,6 +332,8 @@ static struct {
   pfn_vr_xfer_read vr_xfer_read;
   pfn_vr_submit_cmd vr_submit_cmd;
   pfn_vr_create_fence vr_create_fence;
+  pfn_vr_ctx_create_fence vr_ctx_create_fence;
+  pfn_vr_ctx_poll vr_ctx_poll;
   pfn_vr_res_get_info vr_res_get_info;
   pfn_vr_get_cursor_data vr_get_cursor_data;
 
@@ -285,26 +347,70 @@ static struct {
   char renderer_name[256];
 
   iov_entry iovs[MAX_IOV_ENTRIES];
+  blob_map_entry blobs[MAX_BLOB_MAPS];
   unsigned char *cmd_scratch;
   size_t cmd_scratch_cap;
   unsigned char *worker_buf;
   size_t worker_buf_cap;
 } g_v;
 
+// Per-context async fence tracker (touched ONLY under g_fence_mu; never nests g_call_mu/g_rpc_mu).
+static pthread_mutex_t g_fence_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_fence_cv = PTHREAD_COND_INITIALIZER;
+static ctx_fence_entry g_ctx_fences[MAX_CTX_FENCES];
+static uint64_t g_fence_seq = 0;
+
+static void ctx_fence_reset_all(void) {
+  pthread_mutex_lock(&g_fence_mu);
+  memset(g_ctx_fences, 0, sizeof(g_ctx_fences));
+  g_fence_seq++;
+  pthread_cond_broadcast(&g_fence_cv);
+  pthread_mutex_unlock(&g_fence_mu);
+}
+
+static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id) {
+  (void)cookie;
+  pthread_mutex_lock(&g_fence_mu);
+  int empty = -1;
+  int found = -1;
+  for (int i = 0; i < MAX_CTX_FENCES; i++) {
+    if (g_ctx_fences[i].used && g_ctx_fences[i].ctx_id == ctx_id && g_ctx_fences[i].ring_idx == ring_idx) {
+      found = i;
+      break;
+    }
+    if (!g_ctx_fences[i].used && empty < 0) empty = i;
+  }
+  if (found >= 0) {
+    if (fence_id > g_ctx_fences[found].last_fence) {
+      g_ctx_fences[found].last_fence = fence_id;
+    }
+  } else if (empty >= 0) {
+    g_ctx_fences[empty].used = true;
+    g_ctx_fences[empty].ctx_id = ctx_id;
+    g_ctx_fences[empty].ring_idx = ring_idx;
+    g_ctx_fences[empty].last_fence = fence_id;
+  }
+  g_fence_seq++;
+  pthread_cond_broadcast(&g_fence_cv);
+  pthread_mutex_unlock(&g_fence_mu);
+}
+
 // ---- Library discovery & dynamic loading ----
 
 static bool try_load_from_dir(const char *dir) {
-  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_virgl[PATH_MAX];
+  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_mvk[PATH_MAX], p_virgl[PATH_MAX];
   if (dir && dir[0] != '\0') {
     snprintf(p_gles, sizeof(p_gles), "%s/libGLESv2.dylib", dir);
     snprintf(p_egl, sizeof(p_egl), "%s/libEGL.dylib", dir);
     snprintf(p_epoxy, sizeof(p_epoxy), "%s/libepoxy.0.dylib", dir);
+    snprintf(p_mvk, sizeof(p_mvk), "%s/libMoltenVK.dylib", dir);
     snprintf(p_virgl, sizeof(p_virgl), "%s/libvirglrenderer.1.dylib", dir);
     if (access(p_virgl, R_OK) != 0 || access(p_egl, R_OK) != 0) return false;
   } else {
     snprintf(p_gles, sizeof(p_gles), "@rpath/libGLESv2.dylib");
     snprintf(p_egl, sizeof(p_egl), "@rpath/libEGL.dylib");
     snprintf(p_epoxy, sizeof(p_epoxy), "@rpath/libepoxy.0.dylib");
+    snprintf(p_mvk, sizeof(p_mvk), "@rpath/libMoltenVK.dylib");
     snprintf(p_virgl, sizeof(p_virgl), "@rpath/libvirglrenderer.1.dylib");
   }
 
@@ -314,12 +420,14 @@ static bool try_load_from_dir(const char *dir) {
   if (!he) return false;
   void *hep = dlopen(p_epoxy, RTLD_LAZY | RTLD_GLOBAL);
   if (!hep) return false;
+  void *hmvk = dlopen(p_mvk, RTLD_LAZY | RTLD_GLOBAL); // Optional: enables Venus Vulkan on Metal
   void *hv = dlopen(p_virgl, RTLD_LAZY | RTLD_LOCAL);
   if (!hv) return false;
 
   g_v.h_gles = hg;
   g_v.h_egl = he;
   g_v.h_epoxy = hep;
+  g_v.h_moltenvk = hmvk;
   g_v.h_virgl = hv;
   return true;
 }
@@ -439,6 +547,16 @@ static bool load_virgl_libs(void) {
   LOAD_SYM(g_v.h_virgl, vr_get_cursor_data, "virgl_renderer_get_cursor_data");
 #undef LOAD_SYM
 
+  // Optional Venus / blob symbols (non-fatal if using a VirGL-only dylib).
+  g_v.vr_ctx_create_flags = (pfn_vr_ctx_create_flags)dlsym(g_v.h_virgl, "virgl_renderer_context_create_with_flags");
+  g_v.vr_res_create_blob = (pfn_vr_res_create_blob)dlsym(g_v.h_virgl, "virgl_renderer_resource_create_blob");
+  g_v.vr_res_map = (pfn_vr_res_map)dlsym(g_v.h_virgl, "virgl_renderer_resource_map");
+  g_v.vr_res_unmap = (pfn_vr_res_unmap)dlsym(g_v.h_virgl, "virgl_renderer_resource_unmap");
+  g_v.vr_res_get_map_info = (pfn_vr_res_get_map_info)dlsym(g_v.h_virgl, "virgl_renderer_resource_get_map_info");
+  g_v.vr_res_export_blob = (pfn_vr_res_export_blob)dlsym(g_v.h_virgl, "virgl_renderer_resource_export_blob");
+  g_v.vr_ctx_create_fence = (pfn_vr_ctx_create_fence)dlsym(g_v.h_virgl, "virgl_renderer_context_create_fence");
+  g_v.vr_ctx_poll = (pfn_vr_ctx_poll)dlsym(g_v.h_virgl, "virgl_renderer_context_poll");
+
   g_v.libs_loaded = true;
   return true;
 }
@@ -524,6 +642,50 @@ static unsigned char *ensure_worker_buf(size_t need) {
   return g_v.worker_buf;
 }
 
+static void blob_track_unmap(uint32_t res_id) {
+  for (int i = 0; i < MAX_BLOB_MAPS; i++) {
+    if (g_v.blobs[i].res_id == res_id) {
+      if (g_v.blobs[i].ipa != 0 && g_v.blobs[i].size > 0) {
+        (void)vhv_shm_unmap_ipa(g_v.blobs[i].ipa, g_v.blobs[i].size);
+      }
+      if (g_v.vr_res_unmap) {
+        (void)g_v.vr_res_unmap(res_id);
+      }
+      memset(&g_v.blobs[i], 0, sizeof(g_v.blobs[i]));
+      return;
+    }
+  }
+}
+
+static void blob_track_unmap_all(void) {
+  for (int i = 0; i < MAX_BLOB_MAPS; i++) {
+    if (g_v.blobs[i].res_id != 0) {
+      if (g_v.blobs[i].ipa != 0 && g_v.blobs[i].size > 0) {
+        (void)vhv_shm_unmap_ipa(g_v.blobs[i].ipa, g_v.blobs[i].size);
+      }
+      if (g_v.vr_res_unmap) {
+        (void)g_v.vr_res_unmap(g_v.blobs[i].res_id);
+      }
+      memset(&g_v.blobs[i], 0, sizeof(g_v.blobs[i]));
+    }
+  }
+  vhv_shm_unmap_all();
+}
+
+static blob_map_entry *blob_track_find(uint32_t res_id) {
+  for (int i = 0; i < MAX_BLOB_MAPS; i++) {
+    if (g_v.blobs[i].res_id == res_id) return &g_v.blobs[i];
+  }
+  return NULL;
+}
+
+static iov_entry *iov_track_find(uint32_t res_id) {
+  for (int i = 0; i < MAX_IOV_ENTRIES; i++) {
+    if (g_v.iovs[i].res_id == res_id) return &g_v.iovs[i];
+  }
+  return NULL;
+}
+
 // ---- Dedicated VirGL renderer thread RPC ----
 
 typedef enum virgl_op {
@@ -534,11 +696,15 @@ typedef enum virgl_op {
   VOP_GET_CAPSET_INFO,
   VOP_GET_CAPSET,
   VOP_CTX_CREATE,
+  VOP_CTX_CREATE_FLAGS,
   VOP_CTX_DESTROY,
   VOP_CTX_ATTACH,
   VOP_CTX_DETACH,
   VOP_RES_CREATE_2D,
   VOP_RES_CREATE_3D,
+  VOP_RES_CREATE_BLOB,
+  VOP_RES_MAP_BLOB,
+  VOP_RES_UNMAP_BLOB,
   VOP_RES_UNREF,
   VOP_RES_ATTACH_BACKING,
   VOP_RES_DETACH_BACKING,
@@ -547,8 +713,11 @@ typedef enum virgl_op {
   VOP_XFER_FROM_3D,
   VOP_SUBMIT_3D,
   VOP_CREATE_FENCE,
+  VOP_CTX_CREATE_FENCE,
+  VOP_CTX_POLL,
   VOP_POLL,
   VOP_READ_SCANOUT,
+  VOP_READ_BLOB_SCANOUT,
   VOP_PRESENT_IOSURFACE,
   VOP_READ_CURSOR,
 } virgl_op;
@@ -557,7 +726,8 @@ typedef struct virgl_req {
   virgl_op op;
   uint32_t u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10;
   uint64_t off;
-  int64_t i0, i1, i2, i3;
+  uint64_t u64_in;
+  int64_t i0, i1, i2, i3, i4, i5;
   const unsigned char *in_ptr;
   int64_t in_len;
 
@@ -644,13 +814,34 @@ static int64_t worker_do_init(void) {
 
   static struct virgl_renderer_callbacks cbs;
   memset(&cbs, 0, sizeof(cbs));
-  cbs.version = 1;
   cbs.write_fence = cb_write_fence;
   cbs.create_gl_context = cb_create_ctx;
   cbs.destroy_gl_context = cb_destroy_ctx;
   cbs.make_current = cb_make_current;
+  cbs.write_context_fence = cb_write_context_fence;
 
-  if (g_v.vr_init(&g_v, VIRGL_RENDERER_USE_GLES, &cbs) != 0) {
+  ctx_fence_reset_all();
+  g_v.venus_ready = false;
+
+  int init_rc = -1;
+  bool try_venus = (g_v.h_moltenvk != NULL && g_v.vr_res_create_blob != NULL && g_v.vr_ctx_create_flags != NULL);
+  if (try_venus) {
+    cbs.version = 3;
+    int vflags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER |
+                 VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB;
+    init_rc = g_v.vr_init(&g_v, vflags, &cbs);
+    if (init_rc == 0) {
+      uint32_t vver = 0, vsz = 0;
+      g_v.vr_get_cap_set(VIRGL_CAPSET_VENUS, &vver, &vsz);
+      g_v.venus_ready = (vsz > 0);
+    }
+  }
+  if (init_rc != 0) {
+    cbs.version = 1;
+    cbs.write_context_fence = NULL;
+    init_rc = g_v.vr_init(&g_v, VIRGL_RENDERER_USE_GLES, &cbs);
+  }
+  if (init_rc != 0) {
     g_v.glDeleteFramebuffers(1, &g_v.scanout_fbo);
     g_v.scanout_fbo = 0;
     g_v.eglMakeCurrent(g_v.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -766,6 +957,8 @@ static bool iosurf_slot_ensure(iosurf_slot *s, int64_t w, int64_t h) {
 
 static void worker_do_destroy(void) {
   if (!g_virgl_ready) return;
+  blob_track_unmap_all();
+  ctx_fence_reset_all();
   EGLContext prev = g_v.eglGetCurrentContext();
   if (g_v.root_ctx != EGL_NO_CONTEXT) {
     g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
@@ -789,6 +982,7 @@ static void worker_do_destroy(void) {
   g_v.root_ctx = EGL_NO_CONTEXT;
   g_v.pbuf = EGL_NO_SURFACE;
   g_v.dpy = EGL_NO_DISPLAY;
+  g_v.venus_ready = false;
   g_virgl_ready = false;
 }
 
@@ -934,6 +1128,104 @@ static void worker_read_tex_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_
   req->out_len = (int64_t)(hdr_bytes + pix_bytes);
 }
 
+static bool copy_linear_rect(const unsigned char *base, size_t total_size,
+                             int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                             int64_t stride, int64_t offset, virgl_req *req) {
+  if (!base || sw <= 0 || sh <= 0 || sx < 0 || sy < 0 || stride <= 0 || offset < 0) return false;
+  size_t row_bytes = (size_t)sw * 4;
+  if ((size_t)sx * 4 + row_bytes > (size_t)stride) return false;
+  uint64_t last_end = (uint64_t)offset + (uint64_t)(sy + sh - 1) * (uint64_t)stride +
+                      (uint64_t)sx * 4 + (uint64_t)row_bytes;
+  if (last_end > (uint64_t)total_size) return false;
+  size_t out_bytes = row_bytes * (size_t)sh;
+  unsigned char *dst = ensure_worker_buf(out_bytes);
+  if (!dst) return false;
+  for (int64_t r = 0; r < sh; r++) {
+    const unsigned char *src = base + (size_t)offset + (size_t)(sy + r) * (size_t)stride + (size_t)sx * 4;
+    memcpy(dst + (size_t)r * row_bytes, src, row_bytes);
+  }
+  req->out_ptr = dst;
+  req->out_len = (int64_t)out_bytes;
+  return true;
+}
+
+static void worker_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                     int64_t stride, int64_t offset, virgl_req *req) {
+  req->out_ptr = NULL;
+  req->out_len = 0;
+  if (!g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return;
+  if (stride <= 0) stride = sw * 4;
+
+  // 1. Already host-mapped SHM/Vulkan blob (fast path for RESOURCE_MAP_BLOB resources).
+  blob_map_entry *bm = blob_track_find(res_id);
+  if (bm && bm->host_ptr && bm->size > 0) {
+    if (copy_linear_rect((const unsigned char *)bm->host_ptr, (size_t)bm->size,
+                         sx, sy, sw, sh, stride, offset, req)) {
+      return;
+    }
+  }
+
+  // 2. Guest-backed blob (BLOB_MEM_GUEST iovecs).
+  iov_entry *ie = iov_track_find(res_id);
+  if (ie && ie->iov && ie->count > 0) {
+    size_t row_bytes = (size_t)sw * 4;
+    size_t out_bytes = row_bytes * (size_t)sh;
+    unsigned char *dst = ensure_worker_buf(out_bytes);
+    if (dst) {
+      bool ok = true;
+      for (int64_t r = 0; r < sh && ok; r++) {
+        uint64_t need_off = (uint64_t)offset + (uint64_t)(sy + r) * (uint64_t)stride + (uint64_t)sx * 4;
+        size_t left = row_bytes;
+        unsigned char *dp = dst + (size_t)r * row_bytes;
+        uint64_t pos = 0;
+        for (int i = 0; i < ie->count && left > 0; i++) {
+          uint64_t elen = (uint64_t)ie->iov[i].iov_len;
+          if (need_off < pos + elen) {
+            uint64_t in_e = need_off - pos;
+            uint64_t avail = elen - in_e;
+            size_t take = (left < (size_t)avail) ? left : (size_t)avail;
+            memcpy(dp, (const unsigned char *)ie->iov[i].iov_base + in_e, take);
+            dp += take;
+            need_off += take;
+            left -= take;
+          }
+          pos += elen;
+        }
+        if (left > 0) ok = false;
+      }
+      if (ok) {
+        req->out_ptr = dst;
+        req->out_len = (int64_t)out_bytes;
+        return;
+      }
+    }
+  }
+
+  // 3. Exportable SHM blob (Venus VK_EXT_external_memory_host swapchain image not guest-mapped).
+  if (g_v.vr_res_export_blob) {
+    uint32_t fd_type = 0;
+    int fd = -1;
+    if (g_v.vr_res_export_blob(res_id, &fd_type, &fd) == 0 && fd >= 0) {
+      if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+          void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+          if (m && m != MAP_FAILED) {
+            (void)copy_linear_rect((const unsigned char *)m, (size_t)st.st_size,
+                                   sx, sy, sw, sh, stride, offset, req);
+            munmap(m, (size_t)st.st_size);
+          }
+        }
+      }
+      close(fd);
+      if (req->out_len > 0) return;
+    }
+  }
+
+  // 4. Fallback to GL texture readback if blob wraps a GL texture.
+  worker_read_tex_rgba(res_id, sx, sy, sw, sh, false, req);
+}
+
 static void worker_exec(virgl_req *req) {
   req->rc = 0;
   req->u64_out = 0;
@@ -949,6 +1241,8 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_RESET:
       if (g_virgl_ready) {
+        blob_track_unmap_all();
+        ctx_fence_reset_all();
         g_v.vr_reset();
         iov_track_free_all();
       }
@@ -974,6 +1268,14 @@ static void worker_exec(virgl_req *req) {
     case VOP_CTX_CREATE:
       if (!g_virgl_ready) { req->rc = -1; break; }
       req->rc = g_v.vr_ctx_create(req->u0, (uint32_t)req->in_len, (const char *)req->in_ptr);
+      break;
+    case VOP_CTX_CREATE_FLAGS:
+      if (!g_virgl_ready) { req->rc = -1; break; }
+      if (g_v.vr_ctx_create_flags) {
+        req->rc = g_v.vr_ctx_create_flags(req->u0, req->u1, (uint32_t)req->in_len, (const char *)req->in_ptr);
+      } else {
+        req->rc = g_v.vr_ctx_create(req->u0, (uint32_t)req->in_len, (const char *)req->in_ptr);
+      }
       break;
     case VOP_CTX_DESTROY:
       if (g_virgl_ready) g_v.vr_ctx_destroy(req->u0);
@@ -1019,8 +1321,99 @@ static void worker_exec(virgl_req *req) {
       req->rc = g_v.vr_res_create(&a, NULL, 0);
       break;
     }
+    case VOP_RES_CREATE_BLOB: {
+      if (!g_virgl_ready || !g_v.vr_res_create_blob) { req->rc = -1; break; }
+      struct iovec *iov = NULL;
+      int valid = 0;
+      if (req->in_ptr && req->in_len >= 16) {
+        int64_t count = req->in_len / 16;
+        if (count > 65536) { req->rc = -1; break; }
+        iov = (struct iovec *)calloc((size_t)count, sizeof(struct iovec));
+        if (!iov) { req->rc = -1; break; }
+        for (int64_t i = 0; i < count; i++) {
+          uint64_t eaddr = 0;
+          uint32_t elen = 0;
+          memcpy(&eaddr, req->in_ptr + i * 16, 8);
+          memcpy(&elen, req->in_ptr + i * 16 + 8, 4);
+          if (elen == 0) continue;
+          unsigned char *p = vhv_resolve_gpa_ptr(eaddr, (uint64_t)elen);
+          if (!p) {
+            free(iov);
+            req->rc = -1;
+            goto blob_create_done;
+          }
+          iov[valid].iov_base = p;
+          iov[valid].iov_len = (size_t)elen;
+          valid++;
+        }
+      }
+      struct virgl_renderer_resource_create_blob_args ba;
+      memset(&ba, 0, sizeof(ba));
+      ba.res_handle = req->u0;
+      ba.ctx_id = req->u1;
+      ba.blob_mem = req->u2;
+      ba.blob_flags = req->u3;
+      ba.blob_id = req->off;
+      ba.size = req->u64_in;
+      ba.iovecs = iov;
+      ba.num_iovs = (uint32_t)valid;
+      int rc = g_v.vr_res_create_blob(&ba);
+      if (rc != 0) {
+        if (iov) free(iov);
+        req->rc = rc;
+      } else {
+        if (iov) iov_track_set(req->u0, iov, valid);
+        req->rc = 0;
+      }
+    blob_create_done:
+      break;
+    }
+    case VOP_RES_MAP_BLOB: {
+      if (!g_virgl_ready || !g_v.vr_res_map) { req->rc = -1; break; }
+      void *host_ptr = NULL;
+      uint64_t map_size = 0;
+      int rc = g_v.vr_res_map(req->u0, &host_ptr, &map_size);
+      if (rc != 0 || !host_ptr || map_size == 0) {
+        req->rc = (rc != 0) ? rc : -1;
+        break;
+      }
+      uint32_t map_info = 1; // VIRGL_RENDERER_MAP_CACHE_CACHED
+      if (g_v.vr_res_get_map_info) {
+        uint32_t mi = 0;
+        if (g_v.vr_res_get_map_info(req->u0, &mi) == 0 && (mi & 0x0f) != 0) {
+          map_info = mi & 0x0f;
+        }
+      }
+      if (vhv_shm_map_ptr(req->off, host_ptr, map_size, 1) != 0) {
+        if (g_v.vr_res_unmap) (void)g_v.vr_res_unmap(req->u0);
+        req->rc = -2;
+        break;
+      }
+      int slot = -1;
+      for (int i = 0; i < MAX_BLOB_MAPS; i++) {
+        if (g_v.blobs[i].res_id == 0) { slot = i; break; }
+      }
+      if (slot < 0) {
+        (void)vhv_shm_unmap_ipa(req->off, map_size);
+        if (g_v.vr_res_unmap) (void)g_v.vr_res_unmap(req->u0);
+        req->rc = -3;
+        break;
+      }
+      g_v.blobs[slot].res_id = req->u0;
+      g_v.blobs[slot].ipa = req->off;
+      g_v.blobs[slot].host_ptr = host_ptr;
+      g_v.blobs[slot].size = map_size;
+      req->rc = (int64_t)map_info;
+      break;
+    }
+    case VOP_RES_UNMAP_BLOB:
+      if (g_virgl_ready) {
+        blob_track_unmap(req->u0);
+      }
+      break;
     case VOP_RES_UNREF:
       if (g_virgl_ready) {
+        blob_track_unmap(req->u0);
         struct iovec *old_iov = NULL;
         int old_cnt = 0;
         g_v.vr_res_detach_iov((int)req->u0, &old_iov, &old_cnt);
@@ -1116,6 +1509,18 @@ static void worker_exec(virgl_req *req) {
         g_v.vr_create_fence((int)req->u0, req->u1);
       }
       break;
+    case VOP_CTX_CREATE_FENCE:
+      if (g_virgl_ready && g_v.vr_ctx_create_fence) {
+        req->rc = g_v.vr_ctx_create_fence(req->u0, 0, req->u1, req->off);
+      } else {
+        req->rc = -1;
+      }
+      break;
+    case VOP_CTX_POLL:
+      if (g_virgl_ready && g_v.vr_ctx_poll) {
+        g_v.vr_ctx_poll(req->u0);
+      }
+      break;
     case VOP_POLL:
       if (g_virgl_ready) {
         g_v.vr_poll();
@@ -1123,6 +1528,9 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_READ_SCANOUT:
       worker_read_tex_rgba(req->u0, req->i0, req->i1, req->i2, req->i3, false, req);
+      break;
+    case VOP_READ_BLOB_SCANOUT:
+      worker_read_blob_scanout(req->u0, req->i0, req->i1, req->i2, req->i3, req->i4, req->i5, req);
       break;
     case VOP_PRESENT_IOSURFACE:
       req->u64_out = (uint64_t)worker_present_iosurface(req->u0, req->i0, req->i1, req->i2, req->i3);
@@ -1197,6 +1605,10 @@ int64_t vhv_virgl_init(void) {
   return req.rc;
 }
 
+int64_t vhv_virgl_venus_available(void) {
+  return (g_virgl_ready && g_v.venus_ready) ? 1 : 0;
+}
+
 void vhv_virgl_destroy(void) {
   virgl_req req;
   memset(&req, 0, sizeof(req));
@@ -1237,6 +1649,18 @@ int64_t vhv_virgl_ctx_create(uint32_t ctx_id, const unsigned char *data, int64_t
   memset(&req, 0, sizeof(req));
   req.op = VOP_CTX_CREATE;
   req.u0 = ctx_id;
+  req.in_ptr = data;
+  req.in_len = n;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_ctx_create_with_flags(uint32_t ctx_id, uint32_t ctx_flags, const unsigned char *data, int64_t n) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CTX_CREATE_FLAGS;
+  req.u0 = ctx_id;
+  req.u1 = ctx_flags;
   req.in_ptr = data;
   req.in_len = n;
   run_rpc(&req, NULL);
@@ -1299,6 +1723,42 @@ int64_t vhv_virgl_res_create_3d(uint32_t res_id, uint32_t target, uint32_t forma
   req.u8 = last_level;
   req.u9 = nr_samples;
   req.u10 = flags;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_res_create_blob(uint32_t res_id, uint32_t ctx_id, uint32_t blob_mem, uint32_t blob_flags,
+                                  uint64_t blob_id, uint64_t size, const unsigned char *entries, int64_t entries_len) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_CREATE_BLOB;
+  req.u0 = res_id;
+  req.u1 = ctx_id;
+  req.u2 = blob_mem;
+  req.u3 = blob_flags;
+  req.off = blob_id;
+  req.u64_in = size;
+  req.in_ptr = entries;
+  req.in_len = entries_len;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_res_map_blob(uint32_t res_id, uint64_t ipa) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_MAP_BLOB;
+  req.u0 = res_id;
+  req.off = ipa;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+int64_t vhv_virgl_res_unmap_blob(uint32_t res_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_RES_UNMAP_BLOB;
+  req.u0 = res_id;
   run_rpc(&req, NULL);
   return req.rc;
 }
@@ -1411,6 +1871,54 @@ void vhv_virgl_create_fence(uint32_t fence_id, uint32_t ctx_id) {
   run_rpc(&req, NULL);
 }
 
+int64_t vhv_virgl_ctx_create_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CTX_CREATE_FENCE;
+  req.u0 = ctx_id;
+  req.u1 = ring_idx;
+  req.off = fence_id;
+  run_rpc(&req, NULL);
+  return req.rc;
+}
+
+void vhv_virgl_ctx_poll(uint32_t ctx_id) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_CTX_POLL;
+  req.u0 = ctx_id;
+  run_rpc(&req, NULL);
+}
+
+int64_t vhv_virgl_is_ctx_fence_done(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id) {
+  int64_t done = 0;
+  pthread_mutex_lock(&g_fence_mu);
+  for (int i = 0; i < MAX_CTX_FENCES; i++) {
+    if (g_ctx_fences[i].used && g_ctx_fences[i].ctx_id == ctx_id && g_ctx_fences[i].ring_idx == ring_idx) {
+      if (g_ctx_fences[i].last_fence >= fence_id) done = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_fence_mu);
+  return done;
+}
+
+uint64_t vhv_virgl_wait_fence_event(uint64_t last_seq, int64_t timeout_ms) {
+  pthread_mutex_lock(&g_fence_mu);
+  if (g_fence_seq == last_seq && timeout_ms > 0) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    uint64_t ns = (uint64_t)tv.tv_usec * 1000ull + (uint64_t)timeout_ms * 1000000ull;
+    struct timespec ts;
+    ts.tv_sec = tv.tv_sec + (time_t)(ns / 1000000000ull);
+    ts.tv_nsec = (long)(ns % 1000000000ull);
+    (void)pthread_cond_timedwait(&g_fence_cv, &g_fence_mu, &ts);
+  }
+  uint64_t cur = g_fence_seq;
+  pthread_mutex_unlock(&g_fence_mu);
+  return cur;
+}
+
 void vhv_virgl_poll(void) {
   virgl_req req;
   memset(&req, 0, sizeof(req));
@@ -1427,6 +1935,23 @@ vhv_bytes vhv_virgl_read_scanout_rgba(uint32_t res_id, int64_t sx, int64_t sy, i
   req.i1 = sy;
   req.i2 = sw;
   req.i3 = sh;
+  vhv_bytes out = {NULL, 0};
+  run_rpc(&req, &out);
+  return out;
+}
+
+vhv_bytes vhv_virgl_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                      int64_t stride, int64_t offset) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_READ_BLOB_SCANOUT;
+  req.u0 = res_id;
+  req.i0 = sx;
+  req.i1 = sy;
+  req.i2 = sw;
+  req.i3 = sh;
+  req.i4 = stride;
+  req.i5 = offset;
   vhv_bytes out = {NULL, 0};
   run_rpc(&req, &out);
   return out;

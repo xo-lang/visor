@@ -1,0 +1,39 @@
+# 0012: VirtIO-GPU Venus (Vulkan), Host-Visible Blobs, and Windows 11 3D Path
+
+- **Status:** Accepted (2026-12-14)
+- **Updates:** [0011-virtio-gpu-3d-virgl-angle-metal.md](0011-virtio-gpu-3d-virgl-angle-metal.md)
+
+## Context
+
+ADR 0011 introduced VirtIO-GPU 3D (VirGL + ANGLE on Metal) for Linux ARM64 guests, giving OpenGL ES 3.0 acceleration with zero-copy `IOSurface` presentation. Two gaps remained:
+
+1. **Linux Vulkan & OpenGL 4.6 (Zink):** VirGL over ANGLE Metal caps at OpenGL ES 3.0 and does not accelerate Vulkan (`vulkaninfo` falls back to CPU `llvmpipe`).
+2. **Windows 11 ARM64 3D (`viogpu3d.sys` + Triton/Neptune + Mesa Venus):** Open-source Windows WDDM 3D drivers for VirtIO-GPU (`utmapp/viogpu-wddm`, `PCI\VEN_1AF4&DEV_1050`) require `VIRTIO_GPU_F_VIRGL`, `VIRTIO_GPU_F_RESOURCE_BLOB`, `VIRTIO_GPU_F_CONTEXT_INIT`, `CAPSET_VENUS` (`id = 4`), and a host-visible PCI Shared Memory BAR (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`).
+
+## Decision
+
+Extend Visor's VirtIO-GPU 3D stack with **Venus (Vulkan 1.4 on MoltenVK)**, **VirtIO-GPU blob resources**, **per-context async ring fences**, and a **1 GiB 64-bit host-visible PCI Shared Memory BAR**:
+
+1. **64-bit PCIe Prefetchable MMIO & Shared Memory BAR (`board/pcie.xo`, `board/fdt.xo`, `board/acpi.xo`, `hv/visor_hv.c`):**
+   - Expose a 2 GiB 64-bit PCIe MMIO window at `0x0c_0000_0000 .. 0x0c_7fff_ffff` (48 GiB, safely above <= 32 GiB guest RAM and inside Apple Silicon's default 36-bit IPA range) in both FDT `ranges` (`0x03000000`, matching QEMU `virt` / EDK2 `FdtPciPcdProducerLib`) and ACPI `PCI0._CRS` (`QWordMemory` tag `0x8a`).
+   - Attach a 1 GiB 64-bit prefetchable BAR2/BAR3 and `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (type `8`, `bar = 2`, `shmid = 0`) to VirtIO-GPU slot 2 when Venus is active (<= 4 GiB so Windows `DxgkCbMapMemory` maps it cleanly).
+   - Request `HV_IPA_GRANULE_4KB` dynamically via `dlsym("hv_vm_config_set_ipa_granule")` on macOS 26+ (falling back cleanly to default granule on macOS 15) so 4 KiB-aligned guest blob offsets map into Apple Silicon stage-2 page tables via `hv_vm_map` / `hv_vm_unmap`.
+
+2. **Pure-Xo VirtIO-GPU 1.2 Blobs, Context-Init, and Async Ring Fences (`virtio/gpu.xo`):**
+   - Advertise `VIRTIO_GPU_F_RESOURCE_BLOB` (bit 3), `VIRTIO_GPU_F_CONTEXT_INIT` (bit 4), and `num_capsets = 3` (`VIRGL` id=1, `VIRGL2` id=2, `VENUS` id=4) when Venus is active.
+   - Implement `CTX_CREATE` with `context_init`, `RESOURCE_CREATE_BLOB` (`0x010b`), `RESOURCE_MAP_BLOB` (`0x0208` -> `RESP_OK_MAP_INFO 0x1105`), `RESOURCE_UNMAP_BLOB` (`0x0209`), and `SET_SCANOUT_BLOB` (`0x010c`).
+   - Defer unretired per-context ring fences (`VIRTIO_GPU_FLAG_FENCE | VIRTIO_GPU_FLAG_INFO_RING_IDX`) into `VirtioGpu.pending_fences` and drain them from an event-driven `gpu_fence_task` fiber (`hv.virgl_wait_fence_event`) so Vulkan GPU work and timeline semaphores never stall `gpu_mu` or vCPUs.
+
+3. **In-Process Venus Render Server + Bundled `libMoltenVK.dylib` (`scripts/build-virgl-deps.sh`, `hv/visor_virgl.c`, `scripts/package-app.sh`):**
+   - Build `utmapp/virglrenderer` (pinned commit) with `-Dvenus=true -Dvulkan-dload=true -Drender-server-mode=thread -Drender-server-worker=thread`, keeping the Venus render server in-process (zero extra helper daemon) while retaining our `GL_ANGLE_texture_multisample` ES 3.0 MSAA patch.
+   - Bundle arm64-thinned Khronos `libMoltenVK.dylib` (~5.0 MB, zero Homebrew/third-party dependencies) into `Visor.app/Contents/Frameworks/` alongside ANGLE, `libepoxy`, and `libvirglrenderer`.
+   - `hv/visor_virgl.c` initializes `virglrenderer` with `VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_VENUS | VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_THREAD_SYNC | VIRGL_RENDERER_ASYNC_FENCE_CB` (`cbs.version = 3`), maps blobs directly into guest SHM BAR IPA via `vhv_shm_map_ptr`, and supports linear `SET_SCANOUT_BLOB` readback from mapped SHM, guest iovecs, or exported SHM fds.
+
+4. **Windows 11 Opt-In 3D Toggle (`ui/visor_manager.m`, `vmm/machine.xo`):**
+   - Keep `gpu_3d = false` by default on new Windows 11 presets so stock `viogpudo.sys` 2D installs work unchanged, while enabling the 3D checkbox and `--gpu-3d` CLI flag for Windows 11 VMs using `viogpu3d.sys` + Triton/Neptune.
+
+## Consequences
+
+- Linux ARM64 guests gain hardware-accelerated Vulkan 1.4 (`Virtio-GPU Venus` on Apple Silicon Metal via MoltenVK) alongside VirGL OpenGL ES 3.0, plus host-visible blob resources.
+- Windows 11 ARM64 VMs can enable full VirtIO-GPU 3D (VirGL + Venus + Blobs + 1 GiB SHM BAR) to pair with signed `viogpu3d.sys` / Mesa Venus guest drivers.
+- `Visor.app` grows by ~5.0 MB (`libMoltenVK.dylib` + Venus support in `libvirglrenderer.1.dylib`) while remaining 100% self-contained, zero-LLVM, and Hardened-Runtime notarizable.

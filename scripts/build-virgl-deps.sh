@@ -1,14 +1,15 @@
 #!/bin/sh
-# Builds lean, zero-LLVM arm64 macOS dylibs for VirtIO-GPU 3D (VirGL + ANGLE Metal):
+# Builds lean, zero-LLVM arm64 macOS dylibs for VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal):
 #   work/virgl/lib/libEGL.dylib
 #   work/virgl/lib/libGLESv2.dylib
 #   work/virgl/lib/libepoxy.0.dylib
+#   work/virgl/lib/libMoltenVK.dylib
 #   work/virgl/lib/libvirglrenderer.1.dylib
 #
 # All outputs stay inside gitignored work/virgl/ and are bundled into
 # Visor.app/Contents/Frameworks/ by scripts/package-app.sh.
 #
-# Prerequisites: Xcode Command Line Tools (or Xcode), meson, ninja, python3, curl, git.
+# Prerequisites: Xcode Command Line Tools (or Xcode), meson, ninja, python3, curl, git, lipo.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,10 +19,13 @@ export MACOSX_DEPLOYMENT_TARGET=15.0
 
 ANGLE_TAG="chromium-7151_rev1"
 ANGLE_URL="https://github.com/kivy/angle-builder/releases/download/${ANGLE_TAG}/angle-macos-arm64.tar.gz"
+MOLTENVK_TAG="v1.4.2"
+MOLTENVK_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/${MOLTENVK_TAG}/MoltenVK-macos.tar"
 EPOXY_TAG="1.5.10"
-VIRGL_TAG="1.3.0"
+VIRGL_REPO="https://github.com/utmapp/virglrenderer.git"
+VIRGL_COMMIT="dd0652b13e589c4c124ea79123a3adcd85173f4f"
 
-for tool in clang meson ninja python3 curl git install_name_tool otool; do
+for tool in clang meson ninja python3 curl git lipo install_name_tool otool; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "error: required tool '$tool' not found on PATH" >&2
     exit 1
@@ -36,6 +40,19 @@ if [ ! -f "$deps/angle/libEGL.dylib" ] || [ ! -f "$deps/angle/libGLESv2.dylib" ]
   mkdir -p "$deps/angle"
   curl -fL -o "$deps/angle-macos-arm64.tar.gz" "$ANGLE_URL"
   tar -xzf "$deps/angle-macos-arm64.tar.gz" -C "$deps/angle"
+fi
+
+# 1b. Fetch prebuilt Khronos MoltenVK (Vulkan-on-Metal ICD, zero third-party deps) and thin to arm64.
+if [ ! -f "$deps/moltenvk/libMoltenVK.dylib" ]; then
+  echo "==> Downloading MoltenVK (${MOLTENVK_TAG}, macos)..."
+  mkdir -p "$deps/moltenvk"
+  if [ ! -f "$deps/MoltenVK-macos.tar" ]; then
+    curl -fL -o "$deps/MoltenVK-macos.tar" "$MOLTENVK_URL"
+  fi
+  tar -xf "$deps/MoltenVK-macos.tar" -C "$deps/moltenvk" MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
+  lipo -thin arm64 \
+    "$deps/moltenvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" \
+    -output "$deps/moltenvk/libMoltenVK.dylib"
 fi
 
 # 2. Create local Python venv with PyYAML for virglrenderer's code generator.
@@ -146,16 +163,18 @@ PKG_CONFIG_PATH="$deps/pkgconfig" \
 ninja -C "$deps/build-epoxy"
 ninja -C "$deps/build-epoxy" install
 
-# 5. Clone & build virglrenderer (headless/platform-agnostic; Visor supplies EGL callbacks).
-if [ ! -d "$deps/virglrenderer/.git" ]; then
-  echo "==> Cloning virglrenderer ${VIRGL_TAG}..."
-  git clone --depth 1 --branch "$VIRGL_TAG" https://gitlab.freedesktop.org/virgl/virglrenderer.git "$deps/virglrenderer"
+# 5. Clone & build macOS-enabled virglrenderer (VirGL on ANGLE Metal + in-process Venus on MoltenVK).
+VIRGL_DIR="$deps/virglrenderer-venus"
+if [ ! -d "$VIRGL_DIR/.git" ]; then
+  echo "==> Cloning virglrenderer (${VIRGL_COMMIT})..."
+  git clone --filter=blob:none "$VIRGL_REPO" "$VIRGL_DIR"
+  git -C "$VIRGL_DIR" checkout "$VIRGL_COMMIT"
 fi
 
-# Patch virglrenderer so ANGLE Metal's GL_ANGLE_texture_multisample enables MSAA textures
-# (supported_multisample_formats + MaxSamples >= 4), allowing Linux Mesa guests to expose
-# OpenGL ES 3.0 (required for Firefox WebRender and modern Wayland apps) instead of ES 2.0.
-python3 - "$deps/virglrenderer/src/vrend/vrend_renderer.c" "$deps/virglrenderer/src/vrend/vrend_formats.c" <<'PY'
+# Patch virglrenderer so:
+#  (a) ANGLE Metal's GL_ANGLE_texture_multisample enables MSAA textures (OpenGL ES 3.0 / WebRender)
+#  (b) Venus vkr_library.c prefers bundled @loader_path/libMoltenVK.dylib on macOS
+python3 - "$VIRGL_DIR/src/vrend/vrend_renderer.c" "$VIRGL_DIR/src/vrend/vrend_formats.c" "$VIRGL_DIR/src/venus/vkr_library.c" <<'PY'
 import sys
 
 # Patch vrend_renderer.c
@@ -248,17 +267,51 @@ if "GL_ANGLE_texture_multisample" not in fc:
     print("patched virglrenderer vrend_formats.c for GL_ANGLE_texture_multisample")
 else:
     print("virglrenderer vrend_formats.c already patched")
+
+# Patch vkr_library.c so macOS loads bundled @rpath/libMoltenVK.dylib directly
+v_path = sys.argv[3]
+with open(v_path, "r") as f:
+    vc = f.read()
+
+v_old = '''#ifdef __APPLE__
+   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+   if (lib->handle == NULL)
+      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
+   if (lib->handle == NULL)
+      lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);'''
+
+v_new = '''#ifdef __APPLE__
+   lib->handle = dlopen("@rpath/libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+   if (lib->handle == NULL)
+      lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+   if (lib->handle == NULL)
+      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);'''
+
+if v_new in vc:
+    print("virglrenderer vkr_library.c already patched for @rpath/libMoltenVK.dylib")
+elif v_old in vc:
+    vc = vc.replace(v_old, v_new, 1)
+    with open(v_path, "w") as f:
+        f.write(vc)
+    print("patched virglrenderer vkr_library.c for @rpath/libMoltenVK.dylib")
+else:
+    sys.stderr.write("error: unexpected __APPLE__ block in vkr_library.c\n")
+    sys.exit(1)
 PY
 
-echo "==> Building virglrenderer ${VIRGL_TAG}..."
+echo "==> Building virglrenderer (VirGL + Venus in-process thread server)..."
 rm -rf "$deps/build-virgl"
 PATH="$deps/.venv/bin:$PATH" \
 PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
-  meson setup "$deps/build-virgl" "$deps/virglrenderer" \
+  meson setup "$deps/build-virgl" "$VIRGL_DIR" \
     --prefix="$out" \
     --buildtype=release \
     -Dplatforms= \
-    -Dvenus=false \
+    -Dvenus=true \
+    -Dneptune=false \
+    -Dvulkan-dload=true \
+    -Drender-server-mode=thread \
+    -Drender-server-worker=thread \
     -Dtests=false \
     -Dvalgrind=false \
     -Dcheck-gl-errors=false \
@@ -267,22 +320,25 @@ PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
 ninja -C "$deps/build-virgl"
 ninja -C "$deps/build-virgl" install
 
-# 6. Copy ANGLE dylibs and headers into work/virgl/.
+# 6. Copy ANGLE + MoltenVK dylibs and headers into work/virgl/.
 cp -f "$deps/angle/libEGL.dylib" "$out/lib/libEGL.dylib"
 cp -f "$deps/angle/libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
+cp -f "$deps/moltenvk/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
 cp -R "$deps/angle/include/EGL" "$out/include/"
 cp -R "$deps/angle/include/GLES2" "$out/include/"
 cp -R "$deps/angle/include/GLES3" "$out/include/"
 cp -R "$deps/angle/include/KHR" "$out/include/"
 
-# 7. Normalize install names & rpaths so all 4 dylibs are relocatable (@rpath + @loader_path).
+# 7. Normalize install names & rpaths so all 5 dylibs are relocatable (@rpath + @loader_path).
 echo "==> Normalizing Mach-O install names..."
 chmod u+w "$out/lib/libEGL.dylib" "$out/lib/libGLESv2.dylib" \
+          "$out/lib/libMoltenVK.dylib" \
           "$out/lib/libepoxy.0.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
 # Prebuilt ANGLE dylibs have tight Mach-O header pads; keep their short IDs (they are dlopen'd).
 install_name_tool -id "libEGL.dylib" "$out/lib/libEGL.dylib"
 install_name_tool -id "libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
+install_name_tool -id "@rpath/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
 install_name_tool -id "@rpath/libepoxy.0.dylib" "$out/lib/libepoxy.0.dylib"
 install_name_tool -id "@rpath/libvirglrenderer.1.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
@@ -310,14 +366,14 @@ for lib in libepoxy.0.dylib libvirglrenderer.1.dylib; do
   fi
 done
 
-for lib in libEGL.dylib libGLESv2.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   codesign --force --sign - "$out/lib/$lib" >/dev/null 2>&1
 done
 
 # 8. Verify zero Homebrew or absolute workspace dependencies remain.
 echo "==> Verifying dependencies:"
 bad=0
-for lib in libEGL.dylib libGLESv2.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libMoltenVK.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   echo "  $lib ($(du -h "$out/lib/$lib" | awk '{print $1}')):"
   otool -L "$out/lib/$lib" | tail -n +2 | sed 's/^/    /'
   if otool -L "$out/lib/$lib" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|work/virgl' >/dev/null; then
@@ -327,4 +383,4 @@ for lib in libEGL.dylib libGLESv2.dylib libepoxy.0.dylib libvirglrenderer.1.dyli
 done
 [ "$bad" -eq 0 ]
 
-echo "OK: VirGL + ANGLE dylibs ready in $out/lib/"
+echo "OK: VirGL + Venus (ANGLE + MoltenVK) dylibs ready in $out/lib/"

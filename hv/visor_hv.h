@@ -171,16 +171,18 @@ vhv_bytes vhv_surf_transfer_2d(int64_t surf_id, const unsigned char *entries, in
 vhv_bytes vhv_surf_read_rect(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 int64_t vhv_surf_has_nonzero(int64_t surf_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 
-// VirtIO-GPU 3D (VirGL + ANGLE on Metal) runtime-loaded backend.
+// VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal) runtime-loaded backend.
 // All GL/EGL/virglrenderer calls execute on a dedicated renderer pthread.
 int64_t vhv_virgl_available(void);
 int64_t vhv_virgl_init(void);
+int64_t vhv_virgl_venus_available(void);
 void vhv_virgl_destroy(void);
 void vhv_virgl_reset(void);
 // Returns ((max_ver << 32) | max_size), or 0 if unavailable.
 uint64_t vhv_virgl_get_capset_info(uint32_t capset_id);
 vhv_bytes vhv_virgl_get_capset(uint32_t capset_id, uint32_t version, uint32_t max_size);
 int64_t vhv_virgl_ctx_create(uint32_t ctx_id, const unsigned char *data, int64_t n);
+int64_t vhv_virgl_ctx_create_with_flags(uint32_t ctx_id, uint32_t ctx_flags, const unsigned char *data, int64_t n);
 void vhv_virgl_ctx_destroy(uint32_t ctx_id);
 void vhv_virgl_ctx_attach_resource(uint32_t ctx_id, uint32_t res_id);
 void vhv_virgl_ctx_detach_resource(uint32_t ctx_id, uint32_t res_id);
@@ -189,6 +191,11 @@ int64_t vhv_virgl_res_create_3d(uint32_t res_id, uint32_t target, uint32_t forma
                                 uint32_t width, uint32_t height, uint32_t depth,
                                 uint32_t array_size, uint32_t last_level,
                                 uint32_t nr_samples, uint32_t flags);
+int64_t vhv_virgl_res_create_blob(uint32_t res_id, uint32_t ctx_id, uint32_t blob_mem, uint32_t blob_flags,
+                                  uint64_t blob_id, uint64_t size, const unsigned char *entries, int64_t entries_len);
+// Maps blob into guest IPA via hv_vm_map; returns map_info (>= 1) on success or negative error.
+int64_t vhv_virgl_res_map_blob(uint32_t res_id, uint64_t ipa);
+int64_t vhv_virgl_res_unmap_blob(uint32_t res_id);
 void vhv_virgl_res_unref(uint32_t res_id);
 int64_t vhv_virgl_res_attach_backing(uint32_t res_id, const unsigned char *entries, int64_t entries_len);
 void vhv_virgl_res_detach_backing(uint32_t res_id);
@@ -204,8 +211,14 @@ int64_t vhv_virgl_transfer_from_host_3d(uint32_t res_id, uint32_t ctx_id,
                                         uint32_t w, uint32_t h, uint32_t d, uint64_t offset);
 int64_t vhv_virgl_submit_3d(uint32_t ctx_id, const unsigned char *cmd_buf, int64_t cmd_len);
 void vhv_virgl_create_fence(uint32_t fence_id, uint32_t ctx_id);
+int64_t vhv_virgl_ctx_create_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id);
+void vhv_virgl_ctx_poll(uint32_t ctx_id);
+int64_t vhv_virgl_is_ctx_fence_done(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id);
+uint64_t vhv_virgl_wait_fence_event(uint64_t last_seq, int64_t timeout_ms);
 void vhv_virgl_poll(void);
 vhv_bytes vhv_virgl_read_scanout_rgba(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+vhv_bytes vhv_virgl_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                      int64_t stride, int64_t offset);
 // Zero-copy GPU-to-GPU blit from VirGL scanout texture into a double-buffered IOSurface.
 // Returns non-zero IOSurfaceID on success, or 0 on failure (caller falls back to read_scanout_rgba).
 uint32_t vhv_virgl_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
