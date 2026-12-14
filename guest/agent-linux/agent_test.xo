@@ -17,3 +17,20 @@ test "visor-agent-linux handles Ping and embeds valid Wayland/X11 clipboard help
     _ => expect(false)
   }
 }
+
+test "visor-agent-linux disables ExecReq by default" {
+  let req = proto.AgentMsg.ExecReq(id: 5, cmd: "echo", args: ["hi"])
+  match check_agent_msg_policy(req) {
+    Some(proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr)) => {
+      expect(id == 5)
+      expect(exit_code == -1)
+      expect(stdout == "")
+      expect(stderr.contains("--allow-exec"))
+    }
+    _ => expect(false)
+  }
+  match check_agent_msg_policy(req, true) {
+    None => expect(true)
+    Some(_) => expect(false)
+  }
+}

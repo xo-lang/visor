@@ -55,19 +55,8 @@ pub fn (var h: AgentHost) process_vsock_tx_msgs(pkts: List[virtio.VsockPacket]) 
     } else if pkt.op == virtio.VSOCK_OP_RST || pkt.op == virtio.VSOCK_OP_SHUTDOWN {
       let _ = h.streams.remove(pkt.src_port)
       if pkt.src_port == h.guest_port {
-        var next_port: UInt32 = 0
-        var found = false
-        for (p, _) in h.streams {
-          next_port = p
-          found = true
-          break
-        }
-        if found {
-          h.guest_port = next_port
-          h.connected = true
-        } else {
-          h.connected = false
-        }
+        h.connected = false
+        h.guest_port = 0
       }
     } else if pkt.op == virtio.VSOCK_OP_RW {
       let has_stream = match h.streams.get(pkt.src_port) {
@@ -87,18 +76,23 @@ pub fn (var h: AgentHost) process_vsock_tx_msgs(pkts: List[virtio.VsockPacket]) 
           var st = st0
           let msgs = st.push(pkt.payload)
           h.streams.put(pkt.src_port, st)
+          let is_primary = h.connected && pkt.src_port == h.guest_port
           for m in msgs {
-            h.frames_rx = h.frames_rx + 1
-            // A daemon reconnect always sends Ping(1); promote it to the active session port.
-            match m {
-              proto.AgentMsg.Ping(_) => {
-                h.connected = true
-                h.guest_port = pkt.src_port
-                if pkt.dst_port == agent_port { h.host_port = pkt.dst_port }
+            if is_primary {
+              h.frames_rx = h.frames_rx + 1
+              out.push(m)
+            } else {
+              // Secondary concurrent vsock connections (while a primary daemon is already
+              // connected) are restricted to short-lived `visor-agent open <url>` requests
+              // and cannot hijack the session or push clipboard/file frames to the host.
+              match m {
+                proto.AgentMsg.OpenUrl(_) => {
+                  h.frames_rx = h.frames_rx + 1
+                  out.push(m)
+                }
+                _ => {}
               }
-              _ => {}
             }
-            out.push(m)
           }
         }
         None => {}

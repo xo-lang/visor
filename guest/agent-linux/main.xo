@@ -6,9 +6,31 @@
 use std/base64
 use github.com/xo-lang/visor/guest/proto
 
-pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg) -> proto.AgentMsg? uses proc {
+pub fn check_agent_msg_policy(msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.AgentMsg? {
   match msg {
     proto.AgentMsg.Ping(seq) => Some(proto.AgentMsg.Pong(seq: seq))
+    proto.AgentMsg.ExecReq(id, _, _) => {
+      if !allow_exec {
+        Some(proto.AgentMsg.ExecResp(
+          id: id,
+          exit_code: -1,
+          stdout: "",
+          stderr: "host exec disabled (start visor-agent with --allow-exec to enable)",
+        ))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.AgentMsg? uses proc {
+  match check_agent_msg_policy(msg, allow_exec) {
+    Some(reply) => return Some(reply)
+    None => {}
+  }
+  match msg {
     proto.AgentMsg.ExecReq(id, cmd, args) => {
       match os.proc.run(cmd, args) {
         Ok(out) => Some(proto.AgentMsg.ExecResp(
@@ -513,14 +535,59 @@ struct DragQueryReply {
   path: Str
 }
 
-fn run_agent_loop(os: Os, addr: Str) uses (clock, env, fs, net, proc, sync) {
+fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net, proc, sync, stdio) {
+  let lock_dir = "${home_dir(os)}/.cache/visor"
+  os.fs.create_dir_all(lock_dir).ignore_err("mkdir lock dir")
+  let lock_path = "${lock_dir}/visor-agent.lock"
+  let lock_opt: FileLock? = match os.fs.try_lock(lock_path) {
+    Ok(Some(lk)) => Some(lk)
+    Ok(None) => {
+      os.stdio.eprintln("visor-agent: another instance is already running (${lock_path})")
+      return
+    }
+    Err(_) => None
+  }
+  defer {
+    match lock_opt {
+      Some(lk) => lk.unlock()
+      None => {}
+    }
+  }
+
   let shutting_down = Atomic.new(false)
+  let active_conn_mu: Mutex[AgentConn?] = Mutex.new(None)
+  let last_drag_mu: Mutex[Str] = Mutex.new("")
   let clip_out_ch: Chan[Str] = Chan.new(16)
   let clip_file_ch: Chan[Str] = Chan.new(16)
   let drag_reply_ch: Chan[DragQueryReply] = Chan.new(16)
   let helper_opt = spawn_clip_helper(os)
   let helper_mu = Mutex.new(0)
   let next_xfer_id = Atomic.new(1)
+
+  // Exit cleanly on SIGTERM/SIGINT/SIGHUP and reap child helper + vsock bridge immediately.
+  let sig_ch = os.proc.notify([Signal.Terminate, Signal.Interrupt, Signal.Hangup])
+  let _ = os.tasks.spawn_background(fn() uses (net, proc, sync) {
+    let _ = sig_ch.recv()
+    shutting_down.set(true)
+    match helper_opt {
+      Some(h) => {
+        h.close_stdin()
+        h.kill()
+        h.wait().ignore_err("reap clip helper on signal")
+      }
+      None => {}
+    }
+    let cur = active_conn_mu.with(fn(var slot) {
+      let prev = slot
+      slot = None
+      prev
+    })
+    match cur {
+      Some(c) => c.close()
+      None => {}
+    }
+    os.proc.exit(0)
+  })
 
   match helper_opt {
     Some(helper) => {
@@ -567,13 +634,16 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, env, fs, net, proc, sync) {
                     let sz = Int.parse(parts[1]) ?? 0
                     match base64.decode(parts[2]) {
                       Ok(raw) => {
-                        let _ = drag_reply_ch.try_send(DragQueryReply{seq: seq, size: sz, path: raw.to_str_lossy()})
+                        let p = raw.to_str_lossy()
+                        last_drag_mu.with(fn(var cur) { cur = p })
+                        let _ = drag_reply_ch.try_send(DragQueryReply{seq: seq, size: sz, path: p})
                       }
                       Err(_) => {}
                     }
                   }
                 } else if line.starts_with("DRAGNONE ") {
                   let seq = Int.parse(line[9..line.len()].trim()) ?? 0
+                  last_drag_mu.with(fn(var cur) { cur = "" })
                   let _ = drag_reply_ch.try_send(DragQueryReply{seq: seq, size: 0, path: ""})
                 }
               }
@@ -610,6 +680,7 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, env, fs, net, proc, sync) {
         os.clock.sleep(2s)
       }
       Some(conn) => {
+        active_conn_mu.with(fn(var slot) { slot = Some(conn) })
         let alive = Atomic.new(true)
         let write_mu = Mutex.new(0)
         let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.Ping(seq: 1))
@@ -698,9 +769,14 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, env, fs, net, proc, sync) {
                     proto.AgentMsg.PullDragFile(id, path) => {
                       let pull_id = id
                       let pull_path = path
-                      let _ = os.tasks.spawn_background(fn() uses (fs.read, net, proc, sync) {
-                        let _ = stream_guest_file_to_host(os, conn, write_mu, pull_id, pull_path, "dragout")
-                      })
+                      let allowed = last_drag_mu.with_read(fn(cur) { cur != "" && cur == pull_path })
+                      if allowed {
+                        let _ = os.tasks.spawn_background(fn() uses (fs.read, net, proc, sync) {
+                          let _ = stream_guest_file_to_host(os, conn, write_mu, pull_id, pull_path, "dragout")
+                        })
+                      } else {
+                        let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.FileEnd(id: pull_id))
+                      }
                     }
                     proto.AgentMsg.PowerAction(action) => {
                       if action == "shutdown" {
@@ -714,7 +790,7 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, env, fs, net, proc, sync) {
                       }
                     }
                     proto.AgentMsg.Ping(_) | proto.AgentMsg.ExecReq(_, _, _) => {
-                      match handle_agent_msg(os, m) {
+                      match handle_agent_msg(os, m, allow_exec) {
                         Some(reply) => {
                           let _ = send_frame_locked(conn, write_mu, reply)
                         }
@@ -768,6 +844,7 @@ fn run_agent_loop(os: Os, addr: Str) uses (clock, env, fs, net, proc, sync) {
             os.clock.sleep(20ms)
           }
         }
+        active_conn_mu.with(fn(var slot) { slot = None })
         conn.close()
         if shutting_down.get() { break }
         os.clock.sleep(1s)
@@ -800,14 +877,27 @@ fn main(os: Os) ! {
   }
 
   var addr = ""
-  if args.len() >= 2 && args[0] == "--addr" {
-    addr = args[1]
+  var allow_exec = false
+  var open_url = ""
+  var i = 0
+  while i < args.len() {
+    if args[i] == "--addr" && i + 1 < args.len() {
+      addr = args[i + 1]
+      i = i + 2
+    } else if args[i] == "--allow-exec" {
+      allow_exec = true
+      i = i + 1
+    } else if args[i] == "open" && i + 1 < args.len() {
+      open_url = args[i + 1]
+      i = i + 2
+    } else {
+      i = i + 1
+    }
   }
-  if args.len() >= 2 && args[0] == "open" {
-    let url = args[1]
+  if open_url != "" {
     match dial_agent(os, addr) {
       Some(conn) => {
-        let _ = conn.write_all(proto.encode_frame(proto.AgentMsg.OpenUrl(url: url)))
+        let _ = conn.write_all(proto.encode_frame(proto.AgentMsg.OpenUrl(url: open_url)))
         conn.close_graceful()
         return Ok(())
       }
@@ -817,6 +907,6 @@ fn main(os: Os) ! {
       }
     }
   }
-  run_agent_loop(os, addr)
+  run_agent_loop(os, addr, allow_exec)
   Ok(())
 }

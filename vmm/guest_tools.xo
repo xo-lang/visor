@@ -305,8 +305,16 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "TARGET_UID=\"$(id -u \"$TARGET_USER\")\"\n" +
   "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
   "echo '[1/4] Installing /usr/local/bin/visor-agent...'\n" +
-  "pkill -x visor-agent 2>/dev/null || true\n" +
-  "sleep 0.2\n" +
+  "pkill -TERM -x visor-agent 2>/dev/null || true\n" +
+  "for _ in 1 2 3 4 5; do\n" +
+  "  pgrep -x visor-agent >/dev/null 2>&1 || break\n" +
+  "  sleep 0.2\n" +
+  "done\n" +
+  "if pgrep -x visor-agent >/dev/null 2>&1; then\n" +
+  "  pkill -KILL -x visor-agent 2>/dev/null || true\n" +
+  "  sleep 0.1\n" +
+  "fi\n" +
+  "pkill -f 'visor-clip-helper\\.py' 2>/dev/null || true\n" +
   "if [ ! -f \"$SCRIPT_DIR/visor-agent\" ]; then\n" +
   "  echo 'ERROR: visor-agent binary not found on VISOR_TOOLS disc.'\n" +
   "  exit 1\n" +
@@ -399,7 +407,15 @@ pub fn linux_guest_tools_uninstall_sh() -> Str {
   "TARGET_USER=\"$" + "{SUDO_USER:-root}\"\n" +
   "TARGET_HOME=\"$(getent passwd \"$TARGET_USER\" | cut -d: -f6)\"\n" +
   "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
-  "pkill -x visor-agent 2>/dev/null || true\n" +
+  "pkill -TERM -x visor-agent 2>/dev/null || true\n" +
+  "for _ in 1 2 3 4 5; do\n" +
+  "  pgrep -x visor-agent >/dev/null 2>&1 || break\n" +
+  "  sleep 0.2\n" +
+  "done\n" +
+  "if pgrep -x visor-agent >/dev/null 2>&1; then\n" +
+  "  pkill -KILL -x visor-agent 2>/dev/null || true\n" +
+  "fi\n" +
+  "pkill -f 'visor-clip-helper\\.py' 2>/dev/null || true\n" +
   "rm -f /usr/local/bin/visor-agent\n" +
   "rm -f /etc/polkit-1/rules.d/50-visor-agent.rules\n" +
   "rm -f \"$TARGET_HOME/.config/autostart/visor-agent.desktop\"\n" +
@@ -419,11 +435,13 @@ pub fn linux_guest_tools_readme() -> Str {
   "This disc installs the lightweight Visor Guest Agent for seamless Mac integration:\n\n" +
   "Install (no reboot required):\n" +
   "  sudo bash install-visor-tools.sh\n\n" +
-  "What it enables:\n" +
-  "  - Two-way Mac <-> Linux text and file clipboard sync (Wayland + X11).\n" +
+  "What it enables (over VirtIO-VSOCK CID 2:5500, no network exposure):\n" +
+  "  - Two-way Mac <-> Linux text and file clipboard sync (files up to 100 MiB, Wayland + X11).\n" +
   "  - Mac -> Linux drag-and-drop files straight onto ~/Desktop.\n" +
   "  - Auto-mounted Mac shared folders at /mnt/visor (and ~/Visor-Shared).\n" +
-  "  - Open URLs on your Mac browser: visor-agent open https://example.com\n\n" +
+  "  - Open URLs on your Mac browser: visor-agent open https://example.com\n" +
+  "  - Graceful Shut Down / Restart from the Visor menu bar (via polkit rule for the installing user).\n" +
+  "  - Host command execution (ExecReq) is disabled by default; pass --allow-exec to opt in.\n\n" +
   "Uninstall:\n" +
   "  sudo bash uninstall-visor-tools.sh\n"
 }
