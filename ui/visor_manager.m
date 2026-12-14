@@ -181,6 +181,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, strong) NSView *diagSection;
 @property (nonatomic, strong) NSButton *traceMmioCheck;
 @property (nonatomic, strong) NSTextField *bundlePathField;
+@property (nonatomic, strong) NSButton *revealLogBtn;
+@property (nonatomic, strong) NSButton *openLogBtn;
 @end
 
 @implementation VisorManagerAppDelegate
@@ -603,14 +605,14 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [v addSubview:mbRow];
   y += rh + 16;
 
-  FlippedView *diag = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 120)];
+  FlippedView *diag = [[FlippedView alloc] initWithFrame:NSMakeRect(0, y, 680, 160)];
   CGFloat dy = 0;
   [diag addSubview:make_label(@"Diagnostics & Bundle", NSMakeRect(lx, dy, 300, 18), YES, [NSColor secondaryLabelColor])];
   dy += 24;
 
   self.traceMmioCheck = make_checkbox(@"Trace MMIO exits to stdout (--trace-mmio)", NSMakeRect(fx, dy, 360, 22));
   [diag addSubview:self.traceMmioCheck];
-  dy += 36;
+  dy += 34;
 
   [diag addSubview:make_label(@"Bundle Path:", NSMakeRect(lx, dy + 3, lw, 20), NO, nil)];
   self.bundlePathField = make_field(NSMakeRect(fx, dy, 450, 24), @"(Unsaved — click Save to create in ~/Visor)");
@@ -620,6 +622,15 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.bundlePathField.selectable = YES;
   self.bundlePathField.textColor = [NSColor secondaryLabelColor];
   [diag addSubview:self.bundlePathField];
+  dy += 32;
+
+  [diag addSubview:make_label(@"VM Log:", NSMakeRect(lx, dy + 3, lw, 20), NO, nil)];
+  self.revealLogBtn = make_button(@"Show Log in Finder", NSMakeRect(fx, dy - 1, 146, 26), self, @selector(revealVMLog:));
+  self.revealLogBtn.toolTip = @"Reveal vm.log (or the .visorvm bundle folder) in Finder";
+  [diag addSubview:self.revealLogBtn];
+  self.openLogBtn = make_button(@"Open Log", NSMakeRect(fx + 154, dy - 1, 94, 26), self, @selector(openVMLog:));
+  self.openLogBtn.toolTip = @"Open vm.log in your default log viewer";
+  [diag addSubview:self.openLogBtn];
   self.diagSection = diag;
   [v addSubview:diag];
 
@@ -883,6 +894,10 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.cloneBtn.enabled = hasSaved && !running;
   self.revealBtn.enabled = hasSaved;
   self.deleteBtn.enabled = hasSaved && !running;
+  BOOL hasLog = hasSaved && self.selectedBundleDir.length > 0 &&
+                [[NSFileManager defaultManager] fileExistsAtPath:[self.selectedBundleDir stringByAppendingPathComponent:@"vm.log"]];
+  self.revealLogBtn.enabled = hasSaved;
+  self.openLogBtn.enabled = hasLog;
   if (self.isCreatingNew) {
     self.saveBtn.title = @"Create VM";
   } else {
@@ -1433,6 +1448,28 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     @"disk_gb": @0,
     @"config": cfg,
   }];
+}
+
+- (void)revealVMLog:(id)sender {
+  (void)sender;
+  if (self.selectedBundleDir.length == 0) return;
+  NSString *logPath = [self.selectedBundleDir stringByAppendingPathComponent:@"vm.log"];
+  if ([[NSFileManager defaultManager] fileExistsAtPath:logPath]) {
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:logPath]]];
+  } else {
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:self.selectedBundleDir]];
+  }
+}
+
+- (void)openVMLog:(id)sender {
+  (void)sender;
+  if (self.selectedBundleDir.length == 0) return;
+  NSString *logPath = [self.selectedBundleDir stringByAppendingPathComponent:@"vm.log"];
+  if ([[NSFileManager defaultManager] fileExistsAtPath:logPath]) {
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:logPath]];
+  } else {
+    [self setStatus:@"No vm.log yet — start this VM once to generate a log." isError:NO];
+  }
 }
 
 - (void)toggleStartStop:(id)sender {
