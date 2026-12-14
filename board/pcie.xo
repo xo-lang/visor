@@ -13,6 +13,7 @@ pub const PCIE_ECAM_SIZE: UInt64 = 0x10000000 // 256 MiB (256 buses)
 pub const PCIE_MMIO64_BASE: UInt64 = 0x0c00000000
 pub const PCIE_MMIO64_SIZE: UInt64 = 0x0080000000 // 2 GiB (0x0c_0000_0000 .. 0x0c_7fff_ffff)
 pub const VIRTIO_GPU_SHM_SIZE: UInt64 = 0x40000000 // 1 GiB (<= 4 GiB Windows DxgkCbMapMemory limit)
+pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: Int = 1  // VirtIO 1.2 §5.7.6.10 (0 is UNDEFINED, 1 is HOST_VISIBLE)
 
 // PCI INTx lines map 1:1 to dedicated GIC SPIs 3..17 (INTIDs 35..49) for slots 1..15.
 pub const PCIE_SPI_BASE_INTID: UInt32 = 35
@@ -175,7 +176,7 @@ pub fn (var b: PcieBus) add_virtio_pci_shm(slot: Int, virtio_dev_id: Int, class_
   dev.cfg.put_le(0x86, 24, 1)   // cap_len = 24 (virtio_pci_cap64)
   dev.cfg.put_le(0x87, 8, 1)    // cfg_type = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
   dev.cfg.put_le(0x88, 2, 1)    // bar = 2 (64-bit BAR2/BAR3)
-  dev.cfg.put_le(0x89, shm_id & 0xff, 1) // id = shm_id (0 = VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
+  dev.cfg.put_le(0x89, shm_id & 0xff, 1) // id = shm_id (1 = VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
   dev.cfg.put_le(0x8c, 0, 4)    // offset (lo)
   dev.cfg.put_le(0x90, Int(shm_size & UInt64(0xffffffff)), 4) // length (lo)
   dev.cfg.put_le(0x94, 0, 4)    // offset_hi

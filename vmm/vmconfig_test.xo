@@ -171,6 +171,13 @@ test "VmConfig JSON round-trip, bundle sanitization, and path resolution" {
   expect(u.num_vcpus == 6)
   expect(u.ram_mb == 3072)
   expect(u.idle_freeze_ms == 5000)
+
+  // Regression: Windows 11 defaults to 2D (gpu_3d=false) but honors opt-in gpu_3d=true for viogpu3d.
+  var win = vm_preset_config("windows11", "Windows 11", defs)
+  expect(!win.gpu_3d)
+  expect(!bundle_to_uefi_config("/home/u/Visor/Win11.visorvm", "/home/u", win).enable_gpu_3d)
+  win.gpu_3d = true
+  expect(bundle_to_uefi_config("/home/u/Visor/Win11.visorvm", "/home/u", win).enable_gpu_3d)
 }
 
 test "parse_grub_cfg and normalize_direct_cmdline handle Alpine, Ubuntu, and Fedora ARM64 ISOs" {

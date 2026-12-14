@@ -375,16 +375,16 @@ test "fdt embeds chosen rng-seed and smbios advertises KVM-compatible product ve
 
 test "pcie 64-bit BAR2/BAR3 and VIRTIO_PCI_CAP_SHARED_MEMORY_CFG" {
   var bus = pcie_new()
-  bus.add_virtio_pci_shm(2, 16, 0x038000, VIRTIO_GPU_SHM_SIZE, 0)
+  bus.add_virtio_pci_shm(2, 16, 0x038000, VIRTIO_GPU_SHM_SIZE, VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
   let slot_off = UInt64(2) << 15
 
-  // Cap 4 @ 0x74 links to Cap 5 @ 0x84 (type=8, bar=2, id=0, len=1 GiB)
+  // Cap 4 @ 0x74 links to Cap 5 @ 0x84 (type=8, bar=2, id=1 HOST_VISIBLE, len=1 GiB)
   expect(bus.ecam_read(slot_off + 0x75, 1) == 0x84)
   expect(bus.ecam_read(slot_off + 0x84, 1) == 0x09)
   expect(bus.ecam_read(slot_off + 0x86, 1) == 24)
   expect(bus.ecam_read(slot_off + 0x87, 1) == 8)
   expect(bus.ecam_read(slot_off + 0x88, 1) == 2)
-  expect(bus.ecam_read(slot_off + 0x89, 1) == 0)
+  expect(bus.ecam_read(slot_off + 0x89, 1) == 1)
   expect(bus.ecam_read(slot_off + 0x90, 4) == VIRTIO_GPU_SHM_SIZE)
   expect(bus.ecam_read(slot_off + 0x98, 4) == 0)
 

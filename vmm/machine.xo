@@ -1836,7 +1836,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let gpu = virtio.virtio_gpu_new_3d_venus(2, gw, gh, virgl_active, venus_active)
   if has_gpu {
     if venus_active {
-      pcie.add_virtio_pci_shm(2, virtio.VIRTIO_ID_GPU, 0x038000, board.VIRTIO_GPU_SHM_SIZE, 0)
+      pcie.add_virtio_pci_shm(2, virtio.VIRTIO_ID_GPU, 0x038000, board.VIRTIO_GPU_SHM_SIZE, board.VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
       os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + Venus Vulkan on Metal, 1 GiB SHM BAR, ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
     } else {
       pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
