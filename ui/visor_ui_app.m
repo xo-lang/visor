@@ -533,6 +533,28 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   return NO;
 }
 
+static uint16_t g_cmd_pending_kc = 0;      // 55 (Left Cmd) or 54 (Right Cmd) deferred while held
+static BOOL g_cmd_sent_to_guest = NO;      // YES once flushed to guest for a non-menu key/click
+static BOOL g_cmd_consumed_by_menu = NO;   // YES once a Visor Cmd shortcut (e.g. Cmd+V) fired
+
+static void flush_pending_cmd_down(void) {
+  if (g_cmd_pending_kc != 0 && !g_cmd_sent_to_guest && !g_cmd_consumed_by_menu) {
+    vui_event ce = {1, (int32_t)g_cmd_pending_kc, 1, 0, 0};
+    send_ev(ce);
+    g_cmd_sent_to_guest = YES;
+  }
+}
+
+static void cancel_pending_cmd(void) {
+  if (g_cmd_sent_to_guest && g_cmd_pending_kc != 0) {
+    vui_event ce = {1, (int32_t)g_cmd_pending_kc, 0, 0, 0};
+    send_ev(ce);
+  }
+  g_cmd_pending_kc = 0;
+  g_cmd_sent_to_guest = NO;
+  g_cmd_consumed_by_menu = NO;
+}
+
 @interface VisorApplication : NSApplication
 @end
 
@@ -546,10 +568,19 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   NSEventType t = ev.type;
   if (t == NSEventTypeKeyDown || t == NSEventTypeKeyUp) {
     if (is_menu_shortcut(ev)) {
+      if (g_cmd_sent_to_guest && g_cmd_pending_kc != 0) {
+        vui_event ce = {1, (int32_t)g_cmd_pending_kc, 0, 0, 0};
+        send_ev(ce);
+        g_cmd_sent_to_guest = NO;
+      }
+      g_cmd_consumed_by_menu = YES;
       if (t == NSEventTypeKeyDown) {
         [super sendEvent:ev];
       }
       return;
+    }
+    if (t == NSEventTypeKeyDown) {
+      flush_pending_cmd_down();
     }
     vui_event e = {1, (int32_t)ev.keyCode, t == NSEventTypeKeyDown ? 1 : 0, 0, 0};
     send_ev(e);
@@ -565,7 +596,28 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
     } else if (kc == 58 || kc == 61) {
       down = (flags & NSEventModifierFlagOption) != 0 ? 1 : 0;
     } else if (kc == 55 || kc == 54) {
-      down = (flags & NSEventModifierFlagCommand) != 0 ? 1 : 0;
+      // Defer Command (Super/Win) until we know it is not a Visor menu shortcut (Cmd+V/C/A/Q/...).
+      // Prevents Cmd+V from holding Super while pasting text or popping open GNOME Activities / Windows Start.
+      BOOL isDown = (flags & NSEventModifierFlagCommand) != 0;
+      if (isDown) {
+        g_cmd_pending_kc = kc;
+        g_cmd_sent_to_guest = NO;
+        g_cmd_consumed_by_menu = NO;
+      } else {
+        uint16_t rel_kc = g_cmd_pending_kc != 0 ? g_cmd_pending_kc : kc;
+        if (g_cmd_sent_to_guest) {
+          vui_event eUp = {1, (int32_t)rel_kc, 0, 0, 0};
+          send_ev(eUp);
+        } else if (!g_cmd_consumed_by_menu && g_cmd_pending_kc != 0) {
+          vui_event eDown = {1, (int32_t)rel_kc, 1, 0, 0};
+          vui_event eUp = {1, (int32_t)rel_kc, 0, 0, 0};
+          send_ev(eDown);
+          send_ev(eUp);
+        }
+        g_cmd_pending_kc = 0;
+        g_cmd_sent_to_guest = NO;
+        g_cmd_consumed_by_menu = NO;
+      }
     } else if (kc == 57) {
       // Caps Lock on macOS emits FlagsChanged on toggle; send a clean momentary tap
       // (down + up) so the guest toggles Caps Lock without holding the key stuck down.
@@ -630,6 +682,9 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
     if (in_content || t == NSEventTypeLeftMouseUp || t == NSEventTypeRightMouseUp) {
       int32_t btn = (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) ? 1 : 0;
       int32_t down = (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown) ? 1 : 0;
+      if (down && in_content) {
+        flush_pending_cmd_down();
+      }
       vui_event e = {3, btn, down, 0, 0};
       send_ev(e);
     }
@@ -795,6 +850,9 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
 @end
 
 @implementation VisorAppDelegate
+
+- (void)windowDidResignKey:(NSNotification *)note { (void)note; cancel_pending_cmd(); }
+- (void)applicationDidResignActive:(NSNotification *)note { (void)note; cancel_pending_cmd(); }
 
 - (void)onMenuCopy:(id)sender { (void)sender; send_menu(VUI_MENU_COPY, 0, 0, nil); }
 - (void)onMenuPaste:(id)sender { (void)sender; send_menu(VUI_MENU_PASTE, 0, 0, nil); }
