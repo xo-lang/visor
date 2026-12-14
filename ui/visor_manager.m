@@ -389,61 +389,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   FlippedView *v = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, 680, 500)];
   CGFloat lx = 16, lw = 132, fx = 156, fw = 392, bx = 556, bw = 82, rh = 32;
 
-  // --- UEFI Boot Section (shown for Windows 11 & Linux UEFI) ---
-  FlippedView *uefi = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 14, 680, 94)];
-  CGFloat uy = 0;
-  [uefi addSubview:make_label(@"UEFI Boot", NSMakeRect(lx, uy, 200, 18), YES, [NSColor secondaryLabelColor])];
-  uy += 22;
-
-  [uefi addSubview:make_label(@"UEFI Firmware:", NSMakeRect(lx, uy + 3, lw, 20), NO, nil)];
-  self.fwField = make_field(NSMakeRect(fx, uy, fw - 102, 24), @"~/Visor/AAVMF_CODE.ms.fd (click Download… to fetch latest)");
-  [uefi addSubview:self.fwField];
-  self.downloadFwBtn = make_button(@"Download…", NSMakeRect(fx + fw - 96, uy - 1, 96, 26), self, @selector(downloadFirmware:));
-  [uefi addSubview:self.downloadFwBtn];
-  NSButton *bFw = make_button(@"Browse…", NSMakeRect(bx, uy - 1, bw, 26), self, @selector(browseFile:));
-  bFw.tag = 1;
-  [uefi addSubview:bFw];
-  uy += rh;
-
-  [uefi addSubview:make_label(@"UEFI Vars:", NSMakeRect(lx, uy + 3, lw, 20), NO, nil)];
-  self.varsField = make_field(NSMakeRect(fx, uy, fw, 24), @"vars.fd (relative to bundle or absolute path)");
-  [uefi addSubview:self.varsField];
-  NSButton *bVars = make_button(@"Browse…", NSMakeRect(bx, uy - 1, bw, 26), self, @selector(browseFile:));
-  bVars.tag = 2;
-  [uefi addSubview:bVars];
-  self.uefiSection = uefi;
-  [v addSubview:uefi];
-
-  // --- Direct Linux Kernel Boot Section (shown only for Linux Direct Kernel) ---
-  FlippedView *lin = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 14, 680, 126)];
-  CGFloat ly = 0;
-  [lin addSubview:make_label(@"Direct Linux Kernel Boot (no UEFI — all fields optional if CD-ROM ISO is set)", NSMakeRect(lx, ly, 560, 18), YES, [NSColor secondaryLabelColor])];
-  ly += 22;
-
-  [lin addSubview:make_label(@"Kernel Image:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
-  self.kernelField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional — auto-extracted from CD-ROM ISO if blank");
-  [lin addSubview:self.kernelField];
-  NSButton *bKernel = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
-  bKernel.tag = 3;
-  [lin addSubview:bKernel];
-  ly += rh;
-
-  [lin addSubview:make_label(@"Initrd / Initramfs:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
-  self.initrdField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional — auto-extracted from CD-ROM ISO if blank");
-  [lin addSubview:self.initrdField];
-  NSButton *bInitrd = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
-  bInitrd.tag = 4;
-  [lin addSubview:bInitrd];
-  ly += rh;
-
-  [lin addSubview:make_label(@"Kernel Cmdline:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
-  self.cmdlineField = make_field(NSMakeRect(fx, ly, fw + bw + 8, 24), @"Optional — auto-detected from ISO grub.cfg if blank");
-  [lin addSubview:self.cmdlineField];
-  self.linuxSection = lin;
-  [v addSubview:lin];
-
-  // --- Disks & Media Section (dynamically repositioned below active boot section) ---
-  FlippedView *disks = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 118, 680, 180)];
+  // --- Disks & Media Section (top of Boot & Storage for all presets) ---
+  FlippedView *disks = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 14, 680, 142)];
   CGFloat dy = 0;
   [disks addSubview:make_label(@"Disks & Media", NSMakeRect(lx, dy, 200, 18), YES, [NSColor secondaryLabelColor])];
   dy += 22;
@@ -483,6 +430,59 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 
   self.disksSection = disks;
   [v addSubview:disks];
+
+  // --- UEFI Boot Section (below Disks & Media; shown for Windows 11 & Linux UEFI) ---
+  FlippedView *uefi = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 170, 680, 94)];
+  CGFloat uy = 0;
+  [uefi addSubview:make_label(@"UEFI Boot", NSMakeRect(lx, uy, 200, 18), YES, [NSColor secondaryLabelColor])];
+  uy += 22;
+
+  [uefi addSubview:make_label(@"UEFI Firmware:", NSMakeRect(lx, uy + 3, lw, 20), NO, nil)];
+  self.fwField = make_field(NSMakeRect(fx, uy, fw - 102, 24), @"~/Visor/AAVMF_CODE.ms.fd (click Download… to fetch latest)");
+  [uefi addSubview:self.fwField];
+  self.downloadFwBtn = make_button(@"Download…", NSMakeRect(fx + fw - 96, uy - 1, 96, 26), self, @selector(downloadFirmware:));
+  [uefi addSubview:self.downloadFwBtn];
+  NSButton *bFw = make_button(@"Browse…", NSMakeRect(bx, uy - 1, bw, 26), self, @selector(browseFile:));
+  bFw.tag = 1;
+  [uefi addSubview:bFw];
+  uy += rh;
+
+  [uefi addSubview:make_label(@"UEFI Vars:", NSMakeRect(lx, uy + 3, lw, 20), NO, nil)];
+  self.varsField = make_field(NSMakeRect(fx, uy, fw, 24), @"vars.fd (relative to bundle or absolute path)");
+  [uefi addSubview:self.varsField];
+  NSButton *bVars = make_button(@"Browse…", NSMakeRect(bx, uy - 1, bw, 26), self, @selector(browseFile:));
+  bVars.tag = 2;
+  [uefi addSubview:bVars];
+  self.uefiSection = uefi;
+  [v addSubview:uefi];
+
+  // --- Direct Linux Kernel Boot Section (below Disks & Media; shown only for Linux Direct Kernel) ---
+  FlippedView *lin = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 138, 680, 126)];
+  CGFloat ly = 0;
+  [lin addSubview:make_label(@"Direct Linux Kernel Boot (no UEFI — all fields optional if CD-ROM ISO is set)", NSMakeRect(lx, ly, 560, 18), YES, [NSColor secondaryLabelColor])];
+  ly += 22;
+
+  [lin addSubview:make_label(@"Kernel Image:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.kernelField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional — auto-extracted from CD-ROM ISO if blank");
+  [lin addSubview:self.kernelField];
+  NSButton *bKernel = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
+  bKernel.tag = 3;
+  [lin addSubview:bKernel];
+  ly += rh;
+
+  [lin addSubview:make_label(@"Initrd / Initramfs:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.initrdField = make_field(NSMakeRect(fx, ly, fw, 24), @"Optional — auto-extracted from CD-ROM ISO if blank");
+  [lin addSubview:self.initrdField];
+  NSButton *bInitrd = make_button(@"Browse…", NSMakeRect(bx, ly - 1, bw, 26), self, @selector(browseFile:));
+  bInitrd.tag = 4;
+  [lin addSubview:bInitrd];
+  ly += rh;
+
+  [lin addSubview:make_label(@"Kernel Cmdline:", NSMakeRect(lx, ly + 3, lw, 20), NO, nil)];
+  self.cmdlineField = make_field(NSMakeRect(fx, ly, fw + bw + 8, 24), @"Optional — auto-detected from ISO grub.cfg if blank");
+  [lin addSubview:self.cmdlineField];
+  self.linuxSection = lin;
+  [v addSubview:lin];
 
   return v;
 }
@@ -877,11 +877,20 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.linuxSection.hidden = !isLinuxDirect;
   self.virtioRow.hidden = !isWindows;
 
-  // Reflow Disks & Media immediately below whichever boot section is visible.
-  CGFloat disksY = isLinuxDirect ? (14.0 + 126.0 + 10.0) : (14.0 + 94.0 + 10.0);
+  // Keep Disks & Media at the top and reflow whichever boot section is visible right below it.
+  CGFloat disksH = isWindows ? 142.0 : 110.0;
   NSRect df = self.disksSection.frame;
-  df.origin.y = disksY;
+  df.origin.y = 14.0;
+  df.size.height = disksH;
   self.disksSection.frame = df;
+
+  CGFloat bootY = 14.0 + disksH + 14.0;
+  NSRect uf = self.uefiSection.frame;
+  uf.origin.y = bootY;
+  self.uefiSection.frame = uf;
+  NSRect lf = self.linuxSection.frame;
+  lf.origin.y = bootY;
+  self.linuxSection.frame = lf;
 
   // Hide network host allow/deny lists when Network Mode is None (Airgapped).
   BOOL isAirgapped = (self.netModePopup.indexOfSelectedItem == 2);
