@@ -466,7 +466,7 @@ pub fn serve_sandbox_instance(
   inst_dir: Str,
   interactive_shell: Bool,
   quiet: Bool,
-) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   let cfg = load_sandbox_config(os.fs, inst_dir)?
   let lock_path = "${inst_dir}/vm.lock"
   let lock_opt = os.fs.try_lock(lock_path)

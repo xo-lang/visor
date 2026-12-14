@@ -155,6 +155,7 @@ pub struct BoardConfig {
   pub flash1_base: UInt64
   pub flash1_size: UInt64
   pub enable_tpm: Bool = true
+  pub rng_seed: Bytes = "".bytes()
 }
 
 pub fn default_board_config(ram_mb: Int) -> BoardConfig {
@@ -207,6 +208,9 @@ pub fn build_virt_fdt_linux(cfg: BoardConfig, boot: LinuxBootFdt) -> Bytes {
   if boot.initrd_end > boot.initrd_start {
     f.prop_u64_list("linux,initrd-start", [boot.initrd_start])
     f.prop_u64_list("linux,initrd-end", [boot.initrd_end])
+  }
+  if cfg.rng_seed.len() > 0 {
+    f.prop_bytes("rng-seed", cfg.rng_seed)
   }
   f.end_node()
 

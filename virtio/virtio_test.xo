@@ -1512,3 +1512,41 @@ test "virtio-scsi CD-ROM supports live 2-step media swap and guest-initiated eje
   let (st6, sk6, asc6, _) = run_scsi_cdb(s, mem, 1, tur, 0)
   expect(st6 == 2 && sk6 == 2 && asc6 == 0x3a)
 }
+
+struct FixedRand {}
+fn (r: FixedRand) int(lo: Int, hi: Int) -> Int { let _ = hi; lo }
+fn (r: FixedRand) float() -> Float { 0.5 }
+fn (r: FixedRand) bool() -> Bool { true }
+fn (r: FixedRand) bytes(n: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(n)
+  for i in 0..n { b.write_byte(UInt8((0xa0 + i) & 0xff)) }
+  b.freeze()
+}
+fn (r: FixedRand) shuffle[T](xs: List[T]) -> List[T] { xs }
+
+test "virtio-rng fills guest entropy buffers and raises IRQ" {
+  let mem = fake_mem_new(0x10000)
+  var rng = virtio_rng_new(12)
+  let src = FixedRand{}
+  let _ = rng.mmio_write(0x16, 0, mem, src)
+  let _ = rng.mmio_write(0x18, 16, mem, src)
+  let _ = rng.mmio_write(0x20, 0x1000, mem, src)
+  let _ = rng.mmio_write(0x28, 0x2000, mem, src)
+  let _ = rng.mmio_write(0x30, 0x3000, mem, src)
+  let _ = rng.mmio_write(0x1c, 1, mem, src)
+
+  // Post 32-byte writable entropy descriptor @ 0x4000.
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 32)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+
+  expect(rng.mmio_write(0x1000, 0, mem, src))
+  expect(rng.bytes_served == 32)
+  expect(rng.transport.irq_level())
+  expect(mem.read_u16(0x3002) == 1)
+  expect(mem.read_u32(0x3008) == 32)
+  let got = mem.read_bytes(0x4000, 32)
+  expect(got[0] == 0xa0 && got[31] == 0xbf)
+}

@@ -820,7 +820,7 @@ fn default_interactive_shell_cmd() -> List[Str] {
   ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi"]
 }
 
-fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   if args.len() >= 2 && (args[1] == "help" || args[1] == "-h" || args[1] == "--help") {
     print_sandbox_usage(os)
     return Ok(())

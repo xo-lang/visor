@@ -346,6 +346,7 @@ struct MachineBus {
   vsock: virtio.VirtioVsock
   fs: virtio.VirtioFs
   snd_dev: virtio.VirtioSnd
+  rng_dev: virtio.VirtioRng
   uart_irq_high: Bool
   online_mask: UInt64
   stop_reason: Str
@@ -806,7 +807,7 @@ fn dispatch_mmio_write(
   size: Int,
   wval: UInt64,
   pc: UInt64,
-) -> (Bool, Bytes) uses (ffi, fs, clock, stdio, sync, net) {
+) -> (Bool, Bytes) uses (ffi, fs, clock, stdio, sync, net, rand) {
   if pa >= board.PCIE_MMIO_BASE && pa < board.PCIE_MMIO_BASE + board.PCIE_MMIO_SIZE {
     match find_pcie_bar(deps, pa) {
       Some(hit) => {
@@ -935,6 +936,9 @@ fn dispatch_mmio_write(
           } else if deps.has_snd && hit.slot == st.snd_dev.pci_slot {
             let _ = st.snd_dev.mmio_write(hit.offset, wval, deps.gmem, deps.audio_sink)
             set_slot_irq(deps.spi_high, st.snd_dev.pci_slot, st.snd_dev.transport.irq_level())
+          } else if hit.slot == st.rng_dev.pci_slot {
+            let _ = st.rng_dev.mmio_write(hit.offset, wval, deps.gmem, os.rand)
+            set_slot_irq(deps.spi_high, st.rng_dev.pci_slot, st.rng_dev.transport.irq_level())
           }
           ej
         })
@@ -1137,6 +1141,10 @@ fn dispatch_mmio_read(
             let r = st.snd_dev.mmio_read(hit.offset, size)
             set_slot_irq(deps.spi_high, st.snd_dev.pci_slot, st.snd_dev.transport.irq_level())
             r
+          } else if hit.slot == st.rng_dev.pci_slot {
+            let r = st.rng_dev.mmio_read(hit.offset)
+            set_slot_irq(deps.spi_high, st.rng_dev.pci_slot, st.rng_dev.transport.irq_level())
+            r
           } else {
             UInt64(0)
           }
@@ -1208,7 +1216,7 @@ fn handle_vcpu_exit(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   os: Os,
-) -> StepOutcome uses (ffi, fs, clock, stdio, sync, net) {
+) -> StepOutcome uses (ffi, fs, clock, stdio, sync, net, rand) {
   if ex.reason == hv.EXIT_CANCELED {
     return step_cont()
   }
@@ -1445,14 +1453,14 @@ fn eject_cdrom_drive(bus_mu: Mutex[MachineBus], deps: MachineDeps, drive: Int, o
 }
 
 // Unified VM runner: boots either EDK2 ARM64 UEFI or Direct ARM64 Linux kernel.
-pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   boot_uefi(os, ucfg)
 }
 
 // Boots an EDK2 ARM64 UEFI image or direct ARM64 Linux kernel with 1..N pinned SMP vCPUs,
 // ACPI 2.0 / FDT, VirtIO-PCI devices, vTPM 2.0 CRB, and optional interactive Metal NSWindow UI.
 // Automatically reboots the VM cleanly in the same window when the guest invokes PSCI SYSTEM_RESET.
-pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
   let os_badge = if ucfg.guest_os != "" {
     ucfg.guest_os
@@ -1501,13 +1509,14 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   Ok(())
 }
 
-fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   let ncpus = if ucfg.num_vcpus > 0 { ucfg.num_vcpus } else { 1 }
   let is_direct_linux = ucfg.kernel_path != ""
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
   var bcfg = board.default_board_config(ucfg.ram_mb)
   bcfg.num_vcpus = ncpus
   bcfg.enable_tpm = ucfg.enable_tpm
+  bcfg.rng_seed = os.rand.bytes(64)
 
   hv.vm_create().map_err(fn(e) { VmErr.Hv(err: e) })?
   defer { hv.vm_destroy().ignore_err("teardown") }
@@ -1702,11 +1711,13 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   pcie.add_virtio_pci(6, virtio.VIRTIO_ID_INPUT, 0x098000)
   pcie.add_virtio_pci(7, virtio.VIRTIO_ID_VSOCK, 0x078000)
   pcie.add_xhci_pci(9)
+  pcie.add_virtio_pci(12, virtio.VIRTIO_ID_RNG, 0x00ff00)
   let reclaimer = HvPageReclaimer{ram: ram}
   let balloon = virtio.virtio_balloon_new(4)
   let kbd = virtio.virtio_input_new(5, "Visor Keyboard", false)
   let tablet = virtio.virtio_input_new(6, "Visor Tablet", true)
   let vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
+  let rng_dev = virtio.virtio_rng_new(12)
   var xhci = usb.xhci_new(9)
   if !has_scsi {
     match cdrom_opt {
@@ -1844,11 +1855,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let audio_sink = HvAudioSink{enabled: has_audio}
   defer { if has_audio { ui.audio_close() } }
   if has_audio {
-    xhci.attach_audio()
     if has_snd {
       pcie.add_virtio_pci(11, virtio.VIRTIO_ID_SND, 0x040100)
-      os.stdio.eprintln("visor: attached USB Audio 1.0 (xHCI Port 5) + virtio-snd CoreAudio output")
+      os.stdio.eprintln("visor: attached virtio-snd CoreAudio output")
     } else {
+      xhci.attach_audio()
       os.stdio.eprintln("visor: attached USB Audio 1.0 (xHCI Port 5) CoreAudio output")
     }
   }
@@ -1953,6 +1964,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     vsock: vsock,
     fs: fs_dev,
     snd_dev: snd_dev,
+    rng_dev: rng_dev,
     uart_irq_high: false,
     online_mask: 1,
     stop_reason: "",
@@ -2042,7 +2054,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     let sch = start_chs[id]
     let wch = wake_chs[id]
     let already_online = restored_online[id]
-    let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync, net) {
+    let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync, net, rand) {
       if id > 0 && !already_online {
         match sch.recv() {
           Some((entry, ctx)) => {

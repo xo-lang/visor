@@ -1,0 +1,75 @@
+// Modern VirtIO Entropy Device (virtio-rng, Device ID 4, PCI 0x1044) in pure Xo.
+// Spec: OASIS VirtIO 1.2, Section 5.4 (Entropy Device).
+// Feeds cryptographically secure host entropy (`os.rand`) to EDK2 VirtioRngDxe
+// (EFI_RNG_PROTOCOL for Linux KASLR) and Linux's `virtio_rng` driver (`/dev/hwrng`).
+
+pub struct VirtioRng {
+  pub pci_slot: Int
+  pub transport: VirtioTransport
+  pub bytes_served: Int = 0
+}
+
+pub fn virtio_rng_new(pci_slot: Int) -> VirtioRng {
+  VirtioRng{
+    pci_slot: pci_slot,
+    transport: transport_new(0, 1, 64), // queue 0 = requestq
+    bytes_served: 0,
+  }
+}
+
+pub fn (var r: VirtioRng) mmio_read(bar_off: UInt64) -> UInt64 {
+  r.transport.read_common_or_isr(bar_off)
+}
+
+pub fn (var r: VirtioRng) mmio_write[fx: Effects](
+  bar_off: UInt64,
+  val: UInt64,
+  mem: GuestMem,
+  rng: Rand[fx],
+) -> Bool uses (ffi, fx) {
+  match r.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 { return r.process_queue(mem, rng) }
+      false
+    }
+    None => false
+  }
+}
+
+fn (var r: VirtioRng) process_queue[fx: Effects](mem: GuestMem, rng: Rand[fx]) -> Bool uses (ffi, fx) {
+  var q = r.transport.queues[0]
+  var completed = false
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var idx = head
+        var guard = 0
+        var total: UInt32 = 0
+        while guard < 64 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
+            let take = if d.len > 65536 { 65536 } else { Int(d.len) }
+            let entropy = rng.bytes(take)
+            if entropy.len() > 0 && mem.write_bytes(d.addr, entropy) {
+              total = total + UInt32(entropy.len())
+              r.bytes_served = r.bytes_served + entropy.len()
+            }
+          }
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
+        }
+        q.push_used(mem, head, total)
+        completed = true
+      }
+    }
+  }
+
+  r.transport.queues[0] = q
+  if completed {
+    r.transport.raise_irq()
+  }
+  completed
+}

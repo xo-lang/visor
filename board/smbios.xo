@@ -126,7 +126,7 @@ fn build_type1_system(uuid: Bytes, serial: Str) -> Bytes {
   append_smbios_strings(b, [
     "Visor",
     "Visor ARM64 Virtual Machine",
-    "1.0",
+    "KVM-Visor-1.0",
     serial,
     "VISOR-ARM64",
     "Visor ARM64",

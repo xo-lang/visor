@@ -270,6 +270,23 @@ fn build_dsdt(cfg: BoardConfig) -> Bytes {
   pci0.write(aml_name("_PRT", aml_package(prt_entries)))
   sb.write(aml_device("PCI0", pci0.freeze()))
 
+  // RES0 (PNP0C02 Motherboard Resources): reserve PCIe ECAM window 0x3000_0000..0x3fff_ffff
+  // so Linux `pci_mcfg` does not log "[Firmware Bug]: ECAM area not reserved".
+  var ecam_crs = BytesBuilder.new()
+  ecam_crs.write_byte(0x86) // Memory32Fixed
+  ecam_crs.write_le(9, 2)
+  ecam_crs.write_byte(1)    // ReadWrite
+  ecam_crs.write_le(Int(PCIE_ECAM_BASE), 4)
+  ecam_crs.write_le(Int(PCIE_ECAM_SIZE), 4)
+  ecam_crs.write_byte(0x79) // EndTag
+  ecam_crs.write_byte(0x00)
+
+  var res0 = BytesBuilder.new()
+  res0.write(aml_name("_HID", aml_eisaid_pnp(0x0c02)))
+  res0.write(aml_name("_UID", aml_int(0)))
+  res0.write(aml_name("_CRS", aml_buffer(ecam_crs.freeze())))
+  sb.write(aml_device("RES0", res0.freeze()))
+
   if cfg.enable_tpm {
     // TPM0 (vTPM 2.0 CRB device: _HID = "MSFT0101", _CRS = 0x0903_0000 size 0x5000)
     var tpm_crs = BytesBuilder.new()

@@ -357,4 +357,18 @@ test "acpi omits TPM2 table and TPM0 DSDT device when enable_tpm is false" {
   expect(!txt_off.contains("TPM2"))
   expect(!txt_off.contains("MSFT0101"))
   expect(txt_off.contains("PPTT"))
+  // DSDT reserves PCIe ECAM window via PNP0C02 (RES0) to silence Linux pci_mcfg warning.
+  expect(txt_off.contains("RES0"))
+}
+
+test "fdt embeds chosen rng-seed and smbios advertises KVM-compatible product version" {
+  var cfg = default_board_config(512)
+  var seed_b = BytesBuilder.with_capacity(32)
+  for i in 0..32 { seed_b.write_byte(UInt8(0x41 + (i % 26))) }
+  cfg.rng_seed = seed_b.freeze()
+  let dtb = build_virt_fdt(cfg)
+  expect(dtb.to_str_lossy().contains("rng-seed"))
+
+  let sb = build_smbios_bundle(SmbiosConfig{vm_name: "Fedora", num_vcpus: 4, ram_mb: 4096})
+  expect(sb.tables.to_str_lossy().contains("KVM-Visor-1.0"))
 }

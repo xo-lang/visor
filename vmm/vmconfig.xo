@@ -258,10 +258,10 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     balloon_auto: cfg.balloon_auto,
     balloon_target_mb: if cfg.balloon_target_mb > 0 { cfg.balloon_target_mb } else { 0 },
     enable_audio: cfg.audio,
-    // Windows 11 ARM64 uses inbox-supported USB Audio 1.0 (xHCI Port 5) and hot-pluggable
-    // xHCI USB CD-ROMs (USBSTOR.SYS); omit PCI virtio-snd (no WHQL ARM64 driver) and
-    // duplicate VirtIO-SCSI CD-ROM targets so ISOs never show up twice in File Explorer.
-    enable_virtio_snd: cfg.os_preset != "windows11",
+    // Use inbox-supported USB Audio 1.0 (xHCI Port 5) as the single audio output on both
+    // Windows 11 and Linux (eliminates duplicate ALSA cards and virtio-snd setup warnings);
+    // omit duplicate VirtIO-SCSI CD-ROM targets on Windows 11.
+    enable_virtio_snd: false,
     enable_virtio_scsi: cfg.os_preset != "windows11",
     // Expose SoftTpm2 CRB ACPI tables only for Windows 11; Linux 6.10+ (CONFIG_TCG_TPM2_HMAC)
     // aborts tpm_crb when CreatePrimary returns TPM_RC_COMMAND_CODE and triggers a 90s systemd
@@ -484,7 +484,7 @@ pub fn run_vm_bundle(
   override_control_addr: Str,
   override_send: Str,
   override_prompt: Str,
-) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
+) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   let err_path = "${bundle_dir}/vm.err.txt"
   os.fs.remove(err_path).ignore_err("clear vm.err.txt")
 

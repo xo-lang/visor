@@ -440,6 +440,7 @@ fn dispatch_mcp_tool(
   cfg: McpConfig,
   tool_name: Str,
   args: json.Value,
+  var started_sandboxes: Set[Str],
 ) -> json.Value uses (ffi, fs, proc, stdio, net, clock, env, sync) {
   // --- Core sandbox tools ---
   if tool_name == "sandbox_exec" {
@@ -462,7 +463,10 @@ fn dispatch_mcp_tool(
     if timeout_ms > 600000 { timeout_ms = 600000 }
 
     let (_, rpc_addr) = match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
-      Ok(pair) => pair
+      Ok(pair) => {
+        started_sandboxes.add(target_name)
+        pair
+      }
       Err(e) => return mcp_text_result("failed to start sandbox '${target_name}': ${e.display()}", true)
     }
     let t0 = os.clock.now().unix_millis()
@@ -547,7 +551,10 @@ fn dispatch_mcp_tool(
     if tool_name == "sandbox_start" {
       let subdir = arg_str(args, "subdir", "")
       match ensure_mcp_sandbox_running(os, cfg, safe, subdir) {
-        Ok(_) => return mcp_text_result(sandbox_status_json(os, cfg, safe).encode(), false)
+        Ok(_) => {
+          started_sandboxes.add(safe)
+          return mcp_text_result(sandbox_status_json(os, cfg, safe).encode(), false)
+        }
         Err(e) => return mcp_text_result("sandbox_start failed: ${e.display()}", true)
       }
     }
@@ -559,7 +566,10 @@ fn dispatch_mcp_tool(
     }
     if tool_name == "sandbox_rm" {
       match vmm.remove_sandbox_instance(os, inst_dir) {
-        Ok(_) => return mcp_text_result(j_obj([("removed", j_str(safe))]).encode(), false)
+        Ok(_) => {
+          started_sandboxes.remove(safe)
+          return mcp_text_result(j_obj([("removed", j_str(safe))]).encode(), false)
+        }
         Err(e) => return mcp_text_result("sandbox_rm failed: ${e.display()}", true)
       }
     }
@@ -708,11 +718,27 @@ fn dispatch_mcp_tool(
   mcp_text_result("unknown MCP tool: ${tool_name}", true)
 }
 
+pub fn mcp_initialize_result(proto_ver: Str, server_ver: Str) -> json.Value {
+  let pv = if proto_ver != "" { proto_ver } else { "2025-03-26" }
+  let sv = if server_ver != "" { server_ver } else { "0.1.0" }
+  j_obj([
+    ("protocolVersion", j_str(pv)),
+    ("capabilities", j_obj([
+      ("tools", j_obj([("listChanged", j_bool(false))])),
+    ])),
+    ("serverInfo", j_obj([
+      ("name", j_str("visor")),
+      ("version", j_str(sv)),
+    ])),
+  ])
+}
+
 // Handles one JSON-RPC 2.0 request line; returns Some(json_line) for requests, None for notifications.
-pub fn mcp_handle_line(
+fn mcp_handle_line_session(
   os: Os,
   cfg: McpConfig,
   raw_line: Str,
+  var started_sandboxes: Set[Str],
 ) -> Str? uses (ffi, fs, proc, stdio, net, clock, env, sync) {
   let line = raw_line.trim()
   if line == "" { return None }
@@ -732,18 +758,8 @@ pub fn mcp_handle_line(
 
   if method == "initialize" {
     let client_ver = arg_str(params, "protocolVersion", "2025-03-26")
-    let proto_ver = if client_ver != "" { client_ver } else { "2025-03-26" }
-    let res = j_obj([
-      ("protocolVersion", j_str(proto_ver)),
-      ("capabilities", j_obj([
-        ("tools", j_obj([("listChanged", j_bool(false))])),
-      ])),
-      ("serverInfo", j_obj([
-        ("name", j_str("visor")),
-        ("version", j_str("0.3.2")),
-      ])),
-    ])
-    return Some(mcp_rpc_ok(id, res))
+    let srv_ver = vmm.detect_current_version(os)
+    return Some(mcp_rpc_ok(id, mcp_initialize_result(client_ver, srv_ver)))
   }
 
   if method == "ping" {
@@ -760,11 +776,21 @@ pub fn mcp_handle_line(
       return Some(mcp_rpc_err(id, -32602, "tools/call missing params.name"))
     }
     let targs = params.get("arguments") ?? j_obj([])
-    let result = dispatch_mcp_tool(os, cfg, tname, targs)
+    let result = dispatch_mcp_tool(os, cfg, tname, targs, started_sandboxes)
     return Some(mcp_rpc_ok(id, result))
   }
 
   Some(mcp_rpc_err(id, -32601, "method not found: ${method}"))
+}
+
+// Processes a single JSON-RPC 2.0 request line (stateless wrapper for unit tests).
+pub fn mcp_handle_line(
+  os: Os,
+  cfg: McpConfig,
+  raw_line: Str,
+) -> Str? uses (ffi, fs, proc, stdio, net, clock, env, sync) {
+  var started: Set[Str] = #{}
+  mcp_handle_line_session(os, cfg, raw_line, started)
 }
 
 // Runs the Visor MCP stdio JSON-RPC 2.0 server until stdin reaches EOF.
@@ -776,14 +802,21 @@ pub fn run_mcp_server(os: Os, cfg_in: McpConfig) -> () ! vmm.VmErr uses (ffi, fs
   } else {
     cfg.sandbox_name = vmm.sanitize_bundle_name(cfg.sandbox_name)
   }
+  var started_sandboxes: Set[Str] = #{}
 
   defer {
     if !cfg.keep_alive {
       let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
-      let inst_dir = "${vmm.sandbox_instances_dir(root)}/${cfg.sandbox_name}"
+      let inst_base = vmm.sandbox_instances_dir(root)
+      let inst_dir = "${inst_base}/${cfg.sandbox_name}"
       vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop mcp sandbox on exit")
       if ephemeral_default {
         os.fs.remove_all(inst_dir).ignore_err("cleanup ephemeral mcp sandbox")
+      }
+      for sname in started_sandboxes {
+        if sname != cfg.sandbox_name {
+          vmm.stop_sandbox_instance(os, "${inst_base}/${sname}").ignore_err("stop session sandbox on exit")
+        }
       }
     }
   }
@@ -791,7 +824,7 @@ pub fn run_mcp_server(os: Os, cfg_in: McpConfig) -> () ! vmm.VmErr uses (ffi, fs
   while true {
     match os.stdio.read_line() {
       Ok(Some(line)) => {
-        match mcp_handle_line(os, cfg, line) {
+        match mcp_handle_line_session(os, cfg, line, started_sandboxes) {
           Some(resp) => {
             os.stdio.write("${resp}\n".bytes())
               .map_err(fn(e) { vmm.VmErr.Io(msg: "mcp stdout write: ${e.display()}") })?

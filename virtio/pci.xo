@@ -3,6 +3,7 @@
 
 pub const VIRTIO_ID_NET: Int = 1
 pub const VIRTIO_ID_BLK: Int = 2
+pub const VIRTIO_ID_RNG: Int = 4
 pub const VIRTIO_ID_BALLOON: Int = 5
 pub const VIRTIO_ID_SCSI: Int = 8
 pub const VIRTIO_ID_GPU: Int = 16

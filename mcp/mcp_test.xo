@@ -55,3 +55,10 @@ test "mcp_tools_list exposes exact tool surface per policy flags" {
   expect(full_txt.contains("\"vm_snapshot_save\""))
   expect(full_txt.contains("\"vm_snapshot_restore\""))
 }
+
+test "mcp_initialize_result propagates detected Visor version dynamically" {
+  let res = mcp_initialize_result("2025-03-26", "0.3.29").encode()
+  expect(res.contains("\"name\":\"visor\""))
+  expect(res.contains("\"version\":\"0.3.29\""))
+  expect(!res.contains("\"version\":\"0.3.2\""))
+}
