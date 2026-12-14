@@ -29,20 +29,66 @@ pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg) -> proto.AgentMsg? uses pro
   }
 }
 
-// Embedded Python 3 clipboard helper supporting Wayland (event-driven wl-paste --watch / wl-copy)
-// and X11 (xclip / xsel) for both UTF-8 text and file URIs (text/uri-list).
+// Embedded Python 3 clipboard helper supporting:
+// - XWayland / X11 (`xclip` / `xsel`) — works natively on GNOME Wayland (Ubuntu/Fedora) via
+//   Mutter's built-in XWayland <-> Wayland clipboard bridge without needing wlr-data-control!
+// - Native Wayland (`wl-paste --watch` / `wl-copy`) on wlroots/KDE compositors that implement
+//   wlr-data-control / ext-data-control.
 pub fn clip_helper_py_script() -> Str {
   "#!/usr/bin/env python3\n" +
-  "import base64, os, shutil, subprocess, sys, threading, time\n" +
+  "import base64, glob, os, shutil, subprocess, sys, threading, time\n" +
   "from urllib.parse import quote, unquote, urlparse\n\n" +
   "MAX_AUTO_CLIP_BYTES = 104857600\n" +
   "lock = threading.Lock()\n" +
   "last_text = ''\n" +
   "last_file = ''\n" +
   "quitting = False\n\n" +
+  "def init_session_env():\n" +
+  "    run_dir = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'\n" +
+  "    if os.path.isdir(run_dir):\n" +
+  "        os.environ['XDG_RUNTIME_DIR'] = run_dir\n" +
+  "    if not os.environ.get('WAYLAND_DISPLAY') and os.path.isdir(run_dir):\n" +
+  "        for p in sorted(glob.glob(os.path.join(run_dir, 'wayland-*'))):\n" +
+  "            if not p.endswith('.lock'):\n" +
+  "                os.environ['WAYLAND_DISPLAY'] = os.path.basename(p)\n" +
+  "                break\n" +
+  "    if not os.environ.get('DISPLAY'):\n" +
+  "        xs = sorted(glob.glob('/tmp/.X11-unix/X*'))\n" +
+  "        if xs:\n" +
+  "            os.environ['DISPLAY'] = ':' + os.path.basename(xs[0])[1:]\n" +
+  "    if not os.environ.get('XAUTHORITY'):\n" +
+  "        cands = []\n" +
+  "        if os.path.isdir(run_dir):\n" +
+  "            cands += sorted(glob.glob(os.path.join(run_dir, '.mutter-Xwaylandauth.*')))\n" +
+  "            cands += sorted(glob.glob(os.path.join(run_dir, 'xauth_*')))\n" +
+  "            cands += [os.path.join(run_dir, 'gdm', 'Xauthority')]\n" +
+  "        cands.append(os.path.expanduser('~/.Xauthority'))\n" +
+  "        for c in cands:\n" +
+  "            if os.path.isfile(c):\n" +
+  "                os.environ['XAUTHORITY'] = c\n" +
+  "                break\n\n" +
+  "init_session_env()\n" +
   "has_wayland = bool(os.environ.get('WAYLAND_DISPLAY')) and bool(shutil.which('wl-paste')) and bool(shutil.which('wl-copy'))\n" +
   "has_xclip = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xclip'))\n" +
   "has_xsel = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xsel'))\n\n" +
+  "def probe_wl_watch():\n" +
+  "    if not has_wayland:\n" +
+  "        return False\n" +
+  "    try:\n" +
+  "        p = subprocess.Popen(['wl-paste', '--watch', 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
+  "        time.sleep(0.15)\n" +
+  "        rc = p.poll()\n" +
+  "        if rc is None:\n" +
+  "            p.terminate()\n" +
+  "            try:\n" +
+  "                p.wait(timeout=1)\n" +
+  "            except Exception:\n" +
+  "                p.kill()\n" +
+  "            return True\n" +
+  "        return False\n" +
+  "    except Exception:\n" +
+  "        return False\n\n" +
+  "use_wl_watch = probe_wl_watch()\n\n" +
   "def emit(line):\n" +
   "    try:\n" +
   "        sys.stdout.write(line + '\\n')\n" +
@@ -61,6 +107,14 @@ pub fn clip_helper_py_script() -> Str {
   "            if p and os.path.isfile(p):\n" +
   "                return p\n" +
   "    return ''\n\n" +
+  "def run_pipe_in(argv, data):\n" +
+  "    try:\n" +
+  "        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
+  "        p.stdin.write(data)\n" +
+  "        p.stdin.close()\n" +
+  "        return p.wait(timeout=2) == 0\n" +
+  "    except Exception:\n" +
+  "        return False\n\n" +
   "def set_clipboard_text(txt):\n" +
   "    global last_text, last_file\n" +
   "    with lock:\n" +
@@ -69,21 +123,14 @@ pub fn clip_helper_py_script() -> Str {
   "        last_text = txt\n" +
   "        last_file = ''\n" +
   "    data = txt.encode('utf-8', errors='replace')\n" +
-  "    try:\n" +
-  "        if has_wayland:\n" +
-  "            p = subprocess.Popen(['wl-copy'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
-  "            p.stdin.write(data)\n" +
-  "            p.stdin.close()\n" +
-  "        elif has_xclip:\n" +
-  "            p = subprocess.Popen(['xclip', '-selection', 'clipboard'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
-  "            p.stdin.write(data)\n" +
-  "            p.stdin.close()\n" +
-  "        elif has_xsel:\n" +
-  "            p = subprocess.Popen(['xsel', '--clipboard', '--input'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
-  "            p.stdin.write(data)\n" +
-  "            p.stdin.close()\n" +
-  "    except Exception:\n" +
-  "        pass\n\n" +
+  "    if use_wl_watch and run_pipe_in(['wl-copy'], data):\n" +
+  "        return\n" +
+  "    if has_xclip and run_pipe_in(['xclip', '-selection', 'clipboard', '-i'], data):\n" +
+  "        return\n" +
+  "    if has_xsel and run_pipe_in(['xsel', '--clipboard', '--input'], data):\n" +
+  "        return\n" +
+  "    if has_wayland:\n" +
+  "        run_pipe_in(['wl-copy'], data)\n\n" +
   "def set_clipboard_file(fp):\n" +
   "    global last_text, last_file\n" +
   "    if not fp or not os.path.isfile(fp):\n" +
@@ -92,21 +139,23 @@ pub fn clip_helper_py_script() -> Str {
   "        last_file = fp\n" +
   "        last_text = ''\n" +
   "    uri_bytes = file_uri_from_path(fp).encode('utf-8')\n" +
-  "    try:\n" +
-  "        if has_wayland:\n" +
-  "            p = subprocess.Popen(['wl-copy', '--type', 'text/uri-list'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
-  "            p.stdin.write(uri_bytes)\n" +
-  "            p.stdin.close()\n" +
-  "        elif has_xclip:\n" +
-  "            p = subprocess.Popen(['xclip', '-selection', 'clipboard', '-t', 'text/uri-list'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
-  "            p.stdin.write(uri_bytes)\n" +
-  "            p.stdin.close()\n" +
-  "    except Exception:\n" +
-  "        pass\n\n" +
+  "    if use_wl_watch and run_pipe_in(['wl-copy', '--type', 'text/uri-list'], uri_bytes):\n" +
+  "        return\n" +
+  "    if has_xclip and run_pipe_in(['xclip', '-selection', 'clipboard', '-t', 'text/uri-list', '-i'], uri_bytes):\n" +
+  "        return\n" +
+  "    if has_wayland:\n" +
+  "        run_pipe_in(['wl-copy', '--type', 'text/uri-list'], uri_bytes)\n\n" +
+  "def read_xclip_text():\n" +
+  "    for args in (['xclip', '-selection', 'clipboard', '-o', '-t', 'UTF8_STRING'], ['xclip', '-selection', 'clipboard', '-o']):\n" +
+  "        try:\n" +
+  "            return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
+  "        except Exception:\n" +
+  "            pass\n" +
+  "    return ''\n\n" +
   "def handle_clipboard_snapshot():\n" +
   "    global last_text, last_file\n" +
   "    try:\n" +
-  "        if has_wayland:\n" +
+  "        if use_wl_watch:\n" +
   "            types = subprocess.check_output(['wl-paste', '--list-types'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
   "            if 'text/uri-list' in types:\n" +
   "                raw = subprocess.check_output(['wl-paste', '--type', 'text/uri-list'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
@@ -123,7 +172,11 @@ pub fn clip_helper_py_script() -> Str {
   "                return\n" +
   "            txt = subprocess.check_output(['wl-paste', '--no-newline'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
   "        elif has_xclip:\n" +
-  "            targets = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o', '-t', 'TARGETS'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
+  "            targets = ''\n" +
+  "            try:\n" +
+  "                targets = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o', '-t', 'TARGETS'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
+  "            except Exception:\n" +
+  "                pass\n" +
   "            if 'text/uri-list' in targets:\n" +
   "                raw = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o', '-t', 'text/uri-list'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
   "                fp = parse_first_file_uri(raw)\n" +
@@ -137,7 +190,7 @@ pub fn clip_helper_py_script() -> Str {
   "                            last_text = ''\n" +
   "                        emit('CLIPFILE ' + base64.b64encode(fp.encode('utf-8')).decode('ascii'))\n" +
   "                return\n" +
-  "            txt = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
+  "            txt = read_xclip_text()\n" +
   "        elif has_xsel:\n" +
   "            txt = subprocess.check_output(['xsel', '--clipboard', '--output'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
   "        else:\n" +
@@ -152,8 +205,9 @@ pub fn clip_helper_py_script() -> Str {
   "    except Exception:\n" +
   "        pass\n\n" +
   "def watch_loop():\n" +
+  "    global has_xclip, has_xsel\n" +
   "    while not quitting:\n" +
-  "        if has_wayland:\n" +
+  "        if use_wl_watch:\n" +
   "            try:\n" +
   "                p = subprocess.Popen(['wl-paste', '--watch', 'echo', 'CHG'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n" +
   "                for _ in p.stdout:\n" +
@@ -168,7 +222,10 @@ pub fn clip_helper_py_script() -> Str {
   "            handle_clipboard_snapshot()\n" +
   "            time.sleep(0.25)\n" +
   "        else:\n" +
-  "            time.sleep(2.0)\n\n" +
+  "            init_session_env()\n" +
+  "            has_xclip = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xclip'))\n" +
+  "            has_xsel = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xsel'))\n" +
+  "            time.sleep(1.0)\n\n" +
   "t = threading.Thread(target=watch_loop, daemon=True)\n" +
   "t.start()\n\n" +
   "for raw_line in sys.stdin:\n" +

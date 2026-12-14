@@ -312,8 +312,8 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  exit 1\n" +
   "fi\n" +
   "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n\n" +
-  "echo '[2/4] Ensuring Wayland/X11 clipboard tools (wl-clipboard / xclip)...'\n" +
-  "if ! command -v wl-paste >/dev/null 2>&1; then\n" +
+  "echo '[2/4] Ensuring Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
+  "if ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
   "  if command -v apt-get >/dev/null 2>&1; then\n" +
   "    apt-get update -qq && apt-get install -y -qq wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v dnf >/dev/null 2>&1; then\n" +
@@ -368,8 +368,12 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "for s in \"$RUN_DIR\"/wayland-*; do\n" +
   "  if [ -S \"$s\" ]; then WL_SOCK=\"$(basename \"$s\")\"; break; fi\n" +
   "done\n" +
+  "XAUTH=\"\"\n" +
+  "for a in \"$RUN_DIR\"/.mutter-Xwaylandauth.* \"$RUN_DIR\"/xauth_* \"$TARGET_HOME\"/.Xauthority; do\n" +
+  "  if [ -f \"$a\" ]; then XAUTH=\"$a\"; break; fi\n" +
+  "done\n" +
   "DISP_VAL=\"$" + "{DISPLAY:-:0}\"\n" +
-  "su - \"$TARGET_USER\" -c \"XDG_RUNTIME_DIR='$RUN_DIR' WAYLAND_DISPLAY='$WL_SOCK' DISPLAY='$DISP_VAL' nohup /usr/local/bin/visor-agent >/dev/null 2>&1 &\"\n\n" +
+  "su - \"$TARGET_USER\" -c \"XDG_RUNTIME_DIR='$RUN_DIR' WAYLAND_DISPLAY='$WL_SOCK' DISPLAY='$DISP_VAL' XAUTHORITY='$XAUTH' nohup /usr/local/bin/visor-agent >/dev/null 2>&1 &\"\n\n" +
   "echo ''\n" +
   "echo 'Done! Visor Guest Agent is installed and running (no reboot needed).'\n" +
   "echo '  - Mac <-> Linux clipboard & file copy/paste are now active.'\n" +
