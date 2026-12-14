@@ -71,6 +71,22 @@ fn (m: FakeMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
   true
 }
 
+fn (m: FakeMem) fill_bytes(ipa: UInt64, n: Int, val: UInt8) -> Bool uses ffi {
+  if n <= 0 { return n == 0 }
+  let off = Int(ipa)
+  var fill_b = BytesBuilder.with_capacity(n)
+  for _ in 0..n { fill_b.write_byte(val) }
+  let chunk = fill_b.freeze()
+  m.buf.with(fn(var b) { b.put(off, chunk) })
+  true
+}
+
+fn (m: FakeMem) mut_bytes_opt(ipa: UInt64, n: Int) -> MutBytes? uses ffi {
+  let _ = ipa
+  let _ = n
+  None
+}
+
 fn (m: FakeMem) read_u16(ipa: UInt64) -> UInt16 uses ffi {
   let off = Int(ipa)
   m.buf.with_read(fn(b) { UInt16(b[off]) | (UInt16(b[off + 1]) << 8) })

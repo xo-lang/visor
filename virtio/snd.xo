@@ -196,31 +196,26 @@ fn (var s: VirtioSnd) process_ctrlq(mem: GuestMem, sink: AudioSink) -> Bool uses
   var q = s.transport.queues[0]
   var completed = false
 
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        var req_b = BytesBuilder.new()
-        var writable: List[VringDesc] = []
-        var idx = head
-        var guard = 0
-        while guard < 64 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          if (d.flags & VRING_DESC_F_WRITE) != 0 {
-            writable.push(d)
-          } else if d.len > 0 {
-            req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-          }
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
-        }
-        let resp = s.handle_ctrl_cmd(req_b.freeze(), sink)
-        let written = snd_write_resp(mem, writable, resp)
-        q.push_used(mem, head, written)
-        completed = true
+  while let Some(head) = q.pop_avail(mem) {
+    var req_b = BytesBuilder.new()
+    var writable: List[VringDesc] = []
+    var idx = head
+    var guard = 0
+    while guard < 64 {
+      guard = guard + 1
+      let d = q.read_desc(mem, idx)
+      if (d.flags & VRING_DESC_F_WRITE) != 0 {
+        writable.push(d)
+      } else if d.len > 0 {
+        req_b.write(mem.read_bytes(d.addr, Int(d.len)))
       }
+      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+      idx = d.next
     }
+    let resp = s.handle_ctrl_cmd(req_b.freeze(), sink)
+    let written = snd_write_resp(mem, writable, resp)
+    q.push_used(mem, head, written)
+    completed = true
   }
 
   s.transport.queues[0] = q
@@ -232,51 +227,46 @@ fn (var s: VirtioSnd) process_txq(mem: GuestMem, sink: AudioSink) -> Bool uses f
   var q = s.transport.queues[2]
   var completed = false
 
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        var raw_b = BytesBuilder.new()
-        var writable: List[VringDesc] = []
-        var idx = head
-        var guard = 0
-        while guard < 64 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          if (d.flags & VRING_DESC_F_WRITE) != 0 {
-            writable.push(d)
-          } else if d.len > 0 {
-            raw_b.write(mem.read_bytes(d.addr, Int(d.len)))
-          }
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
+  while let Some(head) = q.pop_avail(mem) {
+    var raw_b = BytesBuilder.new()
+    var writable: List[VringDesc] = []
+    var idx = head
+    var guard = 0
+    while guard < 64 {
+      guard = guard + 1
+      let d = q.read_desc(mem, idx)
+      if (d.flags & VRING_DESC_F_WRITE) != 0 {
+        writable.push(d)
+      } else if d.len > 0 {
+        raw_b.write(mem.read_bytes(d.addr, Int(d.len)))
+      }
+      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+      idx = d.next
+    }
+    let raw = raw_b.freeze()
+    var status = SND_S_OK
+    if raw.len() < 8 {
+      status = SND_S_BAD_MSG
+    } else {
+      let stream_id = snd_u32_le(raw, 0)
+      if stream_id != 0 {
+        status = SND_S_BAD_MSG
+      } else if raw.len() > 8 {
+        let pcm = raw[8..raw.len()].clone()
+        if s.running {
+          let _ = sink.write_pcm(pcm)
         }
-        let raw = raw_b.freeze()
-        var status = SND_S_OK
-        if raw.len() < 8 {
-          status = SND_S_BAD_MSG
-        } else {
-          let stream_id = snd_u32_le(raw, 0)
-          if stream_id != 0 {
-            status = SND_S_BAD_MSG
-          } else if raw.len() > 8 {
-            let pcm = raw[8..raw.len()].clone()
-            if s.running {
-              let _ = sink.write_pcm(pcm)
-            }
-            s.tx_packets = s.tx_packets + 1
-            s.tx_bytes_played = s.tx_bytes_played + pcm.len()
-          }
-        }
-        // virtio_snd_pcm_status (8 bytes): status(4) + latency_bytes(4)
-        var sb = BytesBuilder.with_capacity(8)
-        sb.write_le(Int(status), 4)
-        sb.write_le(0, 4)
-        let written = snd_write_resp(mem, writable, sb.freeze())
-        q.push_used(mem, head, written)
-        completed = true
+        s.tx_packets = s.tx_packets + 1
+        s.tx_bytes_played = s.tx_bytes_played + pcm.len()
       }
     }
+    // virtio_snd_pcm_status (8 bytes): status(4) + latency_bytes(4)
+    var sb = BytesBuilder.with_capacity(8)
+    sb.write_le(Int(status), 4)
+    sb.write_le(0, 4)
+    let written = snd_write_resp(mem, writable, sb.freeze())
+    q.push_used(mem, head, written)
+    completed = true
   }
 
   s.transport.queues[2] = q

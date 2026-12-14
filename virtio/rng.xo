@@ -40,31 +40,26 @@ fn (var r: VirtioRng) process_queue[fx: Effects](mem: GuestMem, rng: Rand[fx]) -
   var q = r.transport.queues[0]
   var completed = false
 
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        var idx = head
-        var guard = 0
-        var total: UInt32 = 0
-        while guard < 64 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
-            let take = if d.len > 65536 { 65536 } else { Int(d.len) }
-            let entropy = rng.bytes(take)
-            if entropy.len() > 0 && mem.write_bytes(d.addr, entropy) {
-              total = total + UInt32(entropy.len())
-              r.bytes_served = r.bytes_served + entropy.len()
-            }
-          }
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
+  while let Some(head) = q.pop_avail(mem) {
+    var idx = head
+    var guard = 0
+    var total: UInt32 = 0
+    while guard < 64 {
+      guard = guard + 1
+      let d = q.read_desc(mem, idx)
+      if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
+        let take = if d.len > 65536 { 65536 } else { Int(d.len) }
+        let entropy = rng.bytes(take)
+        if entropy.len() > 0 && mem.write_bytes(d.addr, entropy) {
+          total = total + UInt32(entropy.len())
+          r.bytes_served = r.bytes_served + entropy.len()
         }
-        q.push_used(mem, head, total)
-        completed = true
       }
+      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+      idx = d.next
     }
+    q.push_used(mem, head, total)
+    completed = true
   }
 
   r.transport.queues[0] = q

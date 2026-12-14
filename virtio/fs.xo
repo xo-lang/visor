@@ -707,7 +707,7 @@ fn write_reply_chain(descs: List[VringDesc], mem: GuestMem, reply: Bytes) -> UIn
       let cap = Int(d.len)
       let left = reply.len() - pos
       let take = if left < cap { left } else { cap }
-      let _ = mem.write_bytes(d.addr, reply[pos..pos + take].clone())
+      let _ = mem.write_bytes(d.addr, reply[pos..pos + take])
       pos = pos + take
     }
   }
@@ -731,15 +731,10 @@ fn pop_chain(var q: VirtQueue, mem: GuestMem, head: UInt16) -> List[VringDesc] u
 fn (var v: VirtioFs) process_hiprio(mem: GuestMem) -> Bool uses ffi {
   var q = v.transport.queues[0]
   var completed = false
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        // FORGET / BATCH_FORGET need no guest-visible reply payload.
-        q.push_used(mem, head, 0)
-        completed = true
-      }
-    }
+  while let Some(head) = q.pop_avail(mem) {
+    // FORGET / BATCH_FORGET need no guest-visible reply payload.
+    q.push_used(mem, head, 0)
+    completed = true
   }
   v.transport.queues[0] = q
   if completed { v.transport.raise_irq() }
@@ -1053,30 +1048,25 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
 fn (var v: VirtioFs) process_requests(mem: GuestMem, backend: FsBackend) -> Bool uses (ffi, fs) {
   var q = v.transport.queues[1]
   var completed = false
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        let descs = pop_chain(q, mem, head)
-        let req = read_request_chain(descs, mem)
-        let op = if req.len() >= 8 { Int(fs_u32(req, 4)) } else { 0 }
-        let uniq = if req.len() >= 16 { fs_u64(req, 8) } else { UInt64(0) }
-        let written: UInt32 = match v.handle_fuse_req(req, backend) {
-          Some(reply) => {
-            let err_v = if reply.len() >= 8 { Int(fs_u32(reply, 4)) } else { 0 }
-            let wr = write_reply_chain(descs, mem, reply)
-            v.last_debug = "op=${op} uniq=${uniq} reqLen=${req.len()} repLen=${reply.len()} err=${err_v} wr=${wr}"
-            wr
-          }
-          None => {
-            v.last_debug = "op=${op} uniq=${uniq} reqLen=${req.len()} none"
-            0
-          }
-        }
-        q.push_used(mem, head, written)
-        completed = true
+  while let Some(head) = q.pop_avail(mem) {
+    let descs = pop_chain(q, mem, head)
+    let req = read_request_chain(descs, mem)
+    let op = if req.len() >= 8 { Int(fs_u32(req, 4)) } else { 0 }
+    let uniq = if req.len() >= 16 { fs_u64(req, 8) } else { UInt64(0) }
+    let written: UInt32 = match v.handle_fuse_req(req, backend) {
+      Some(reply) => {
+        let err_v = if reply.len() >= 8 { Int(fs_u32(reply, 4)) } else { 0 }
+        let wr = write_reply_chain(descs, mem, reply)
+        v.last_debug = "op=${op} uniq=${uniq} reqLen=${req.len()} repLen=${reply.len()} err=${err_v} wr=${wr}"
+        wr
+      }
+      None => {
+        v.last_debug = "op=${op} uniq=${uniq} reqLen=${req.len()} none"
+        0
       }
     }
+    q.push_used(mem, head, written)
+    completed = true
   }
   v.transport.queues[1] = q
   if completed { v.transport.raise_irq() }

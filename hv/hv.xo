@@ -213,10 +213,41 @@ pub fn (m: MemRegion) load_file(offset: UInt64, path: Str) -> Int ! HvErr uses f
   Ok(n)
 }
 
+pub fn (m: MemRegion) mut_bytes(offset: UInt64, n: Int) -> MutBytes uses ffi {
+  raw.vhv_mem_mut_bytes(m.handle, offset, n)
+}
+
 pub fn (m: MemRegion) write_bytes(offset: UInt64, data: Bytes) -> () ! HvErr uses ffi {
-  if raw.vhv_mem_write_bytes(m.handle, offset, data) < 0 {
-    return Err(last_err("vhv_mem_write_bytes failed"))
+  let n = data.len()
+  if n == 0 {
+    if offset > m.size {
+      return Err(HvErr.Failed(msg: "mem_write_bytes: out of bounds"))
+    }
+    return Ok(())
   }
+  let dst = raw.vhv_mem_mut_bytes(m.handle, offset, n)
+  if dst.len() != n {
+    return Err(HvErr.Failed(msg: "mem_write_bytes: out of bounds"))
+  }
+  let _ = dst.copy_from(data)
+  Ok(())
+}
+
+pub fn (m: MemRegion) fill(offset: UInt64, n: Int, val: UInt8) -> () ! HvErr uses ffi {
+  if n < 0 {
+    return Err(HvErr.Failed(msg: "mem_fill: negative length"))
+  }
+  if n == 0 {
+    if offset > m.size {
+      return Err(HvErr.Failed(msg: "mem_fill: out of bounds"))
+    }
+    return Ok(())
+  }
+  let dst = raw.vhv_mem_mut_bytes(m.handle, offset, n)
+  if dst.len() != n {
+    return Err(HvErr.Failed(msg: "mem_fill: out of bounds"))
+  }
+  dst.fill(Int(val))
   Ok(())
 }
 
@@ -225,25 +256,59 @@ pub fn (m: MemRegion) read_bytes(offset: UInt64, n: Int) -> Bytes uses ffi {
 }
 
 pub fn (m: MemRegion) write_u32(offset: UInt64, val: UInt32) -> () ! HvErr uses ffi {
-  if raw.vhv_mem_write_u32(m.handle, offset, val) != 0 {
-    return Err(HvErr.Failed(msg: "vhv_mem_write_u32 out of bounds"))
+  let w = raw.vhv_mem_mut_bytes(m.handle, offset, 4)
+  if w.len() != 4 {
+    return Err(HvErr.Failed(msg: "mem_write_u32 out of bounds"))
+  }
+  if (offset & 3) == 0 {
+    w.store_relaxed_u32(0, Int(val))
+  } else {
+    w.store_relaxed_u8(0, Int(val & 0xff))
+    w.store_relaxed_u8(1, Int((val >> 8) & 0xff))
+    w.store_relaxed_u8(2, Int((val >> 16) & 0xff))
+    w.store_relaxed_u8(3, Int((val >> 24) & 0xff))
   }
   Ok(())
 }
 
 pub fn (m: MemRegion) read_u32(offset: UInt64) -> UInt32 uses ffi {
-  raw.vhv_mem_read_u32(m.handle, offset)
+  let w = raw.vhv_mem_mut_bytes(m.handle, offset, 4)
+  if w.len() != 4 { return 0 }
+  if (offset & 3) == 0 {
+    return UInt32(w.load_relaxed_u32(0))
+  }
+  UInt32(w.load_relaxed_u8(0)) |
+    (UInt32(w.load_relaxed_u8(1)) << 8) |
+    (UInt32(w.load_relaxed_u8(2)) << 16) |
+    (UInt32(w.load_relaxed_u8(3)) << 24)
 }
 
 pub fn (m: MemRegion) write_u64(offset: UInt64, val: UInt64) -> () ! HvErr uses ffi {
-  if raw.vhv_mem_write_u64(m.handle, offset, val) != 0 {
-    return Err(HvErr.Failed(msg: "vhv_mem_write_u64 out of bounds"))
+  let w = raw.vhv_mem_mut_bytes(m.handle, offset, 8)
+  if w.len() != 8 {
+    return Err(HvErr.Failed(msg: "mem_write_u64 out of bounds"))
+  }
+  if (offset & 7) == 0 {
+    w.store_relaxed_u64(0, val)
+  } else {
+    for i in 0..8 {
+      w.store_relaxed_u8(i, Int((val >> UInt64(i * 8)) & 0xff))
+    }
   }
   Ok(())
 }
 
 pub fn (m: MemRegion) read_u64(offset: UInt64) -> UInt64 uses ffi {
-  raw.vhv_mem_read_u64(m.handle, offset)
+  let w = raw.vhv_mem_mut_bytes(m.handle, offset, 8)
+  if w.len() != 8 { return 0 }
+  if (offset & 7) == 0 {
+    return w.load_relaxed_u64(0)
+  }
+  var out: UInt64 = 0
+  for i in 0..8 {
+    out = out | (UInt64(w.load_relaxed_u8(i)) << UInt64(i * 8))
+  }
+  out
 }
 
 pub fn (m: MemRegion) madvise_dontneed(offset: UInt64, len: UInt64) -> () ! HvErr uses ffi {
@@ -304,41 +369,122 @@ pub fn gpa_mut_bytes(ipa: UInt64, n: Int) -> MutBytes uses ffi {
 }
 
 pub fn gpa_write(ipa: UInt64, data: Bytes) -> () ! HvErr uses ffi {
-  if raw.vhv_gpa_write(ipa, data) < 0 {
-    return Err(last_err("vhv_gpa_write failed"))
+  let n = data.len()
+  if n == 0 { return Ok(()) }
+  let dst = raw.vhv_gpa_mut_bytes(ipa, n)
+  if dst.len() != n {
+    return Err(HvErr.Failed(msg: "gpa_write: unmapped GPA 0x${ipa:x} len=${n}"))
   }
+  let _ = dst.copy_from(data)
+  Ok(())
+}
+
+pub fn gpa_fill(ipa: UInt64, n: Int, val: UInt8) -> () ! HvErr uses ffi {
+  if n < 0 {
+    return Err(HvErr.Failed(msg: "gpa_fill: negative length"))
+  }
+  if n == 0 { return Ok(()) }
+  let dst = raw.vhv_gpa_mut_bytes(ipa, n)
+  if dst.len() != n {
+    return Err(HvErr.Failed(msg: "gpa_fill: unmapped GPA 0x${ipa:x} len=${n}"))
+  }
+  dst.fill(Int(val))
+  Ok(())
+}
+
+pub fn gpa_copy(dst_ipa: UInt64, src_ipa: UInt64, n: Int) -> () ! HvErr uses ffi {
+  if n < 0 {
+    return Err(HvErr.Failed(msg: "gpa_copy: negative length"))
+  }
+  if n == 0 { return Ok(()) }
+  let dst = raw.vhv_gpa_mut_bytes(dst_ipa, n)
+  if dst.len() != n {
+    return Err(HvErr.Failed(msg: "gpa_copy: unmapped dst GPA 0x${dst_ipa:x} len=${n}"))
+  }
+  let src = raw.vhv_gpa_mut_bytes(src_ipa, n)
+  if src.len() != n {
+    return Err(HvErr.Failed(msg: "gpa_copy: unmapped src GPA 0x${src_ipa:x} len=${n}"))
+  }
+  let _ = dst.copy_from_mut(src)
   Ok(())
 }
 
 pub fn gpa_read_u16(ipa: UInt64) -> UInt16 uses ffi {
-  raw.vhv_gpa_read_u16(ipa)
+  let w = raw.vhv_gpa_mut_bytes(ipa, 2)
+  if w.len() != 2 { return 0 }
+  if (ipa & 1) == 0 {
+    return UInt16(w.load_acquire_u16(0))
+  }
+  let v = UInt16(w.load_relaxed_u8(0)) | (UInt16(w.load_relaxed_u8(1)) << 8)
+  MutBytes.fence()
+  v
 }
 
 pub fn gpa_read_u32(ipa: UInt64) -> UInt32 uses ffi {
-  raw.vhv_gpa_read_u32(ipa)
+  let w = raw.vhv_gpa_mut_bytes(ipa, 4)
+  if w.len() != 4 { return 0 }
+  if (ipa & 3) == 0 {
+    return UInt32(w.load_relaxed_u32(0))
+  }
+  UInt32(w.load_relaxed_u8(0)) |
+    (UInt32(w.load_relaxed_u8(1)) << 8) |
+    (UInt32(w.load_relaxed_u8(2)) << 16) |
+    (UInt32(w.load_relaxed_u8(3)) << 24)
 }
 
 pub fn gpa_read_u64(ipa: UInt64) -> UInt64 uses ffi {
-  raw.vhv_gpa_read_u64(ipa)
+  let w = raw.vhv_gpa_mut_bytes(ipa, 8)
+  if w.len() != 8 { return 0 }
+  if (ipa & 7) == 0 {
+    return w.load_relaxed_u64(0)
+  }
+  var out: UInt64 = 0
+  for i in 0..8 {
+    out = out | (UInt64(w.load_relaxed_u8(i)) << UInt64(i * 8))
+  }
+  out
 }
 
 pub fn gpa_write_u8(ipa: UInt64, val: UInt8) -> () ! HvErr uses ffi {
-  if raw.vhv_gpa_write_u8(ipa, val) != 0 {
-    return Err(HvErr.Failed(msg: "vhv_gpa_write_u8 unmapped GPA"))
+  let w = raw.vhv_gpa_mut_bytes(ipa, 1)
+  if w.len() != 1 {
+    return Err(HvErr.Failed(msg: "gpa_write_u8 unmapped GPA"))
   }
+  w.store_relaxed_u8(0, Int(val))
   Ok(())
 }
 
 pub fn gpa_write_u16(ipa: UInt64, val: UInt16) -> () ! HvErr uses ffi {
-  if raw.vhv_gpa_write_u16(ipa, val) != 0 {
-    return Err(HvErr.Failed(msg: "vhv_gpa_write_u16 unmapped GPA"))
+  let w = raw.vhv_gpa_mut_bytes(ipa, 2)
+  if w.len() != 2 {
+    return Err(HvErr.Failed(msg: "gpa_write_u16 unmapped GPA"))
+  }
+  // Release store + full fence orders prior ring/payload writes before used->idx and
+  // orders used->idx before a subsequent avail->flags read (VirtIO 1.2 section 2.7.7.1).
+  if (ipa & 1) == 0 {
+    w.store_release_u16(0, Int(val))
+    MutBytes.fence()
+  } else {
+    MutBytes.fence()
+    w.store_relaxed_u8(0, Int(val & 0xff))
+    w.store_relaxed_u8(1, Int((val >> 8) & 0xff))
+    MutBytes.fence()
   }
   Ok(())
 }
 
 pub fn gpa_write_u32(ipa: UInt64, val: UInt32) -> () ! HvErr uses ffi {
-  if raw.vhv_gpa_write_u32(ipa, val) != 0 {
-    return Err(HvErr.Failed(msg: "vhv_gpa_write_u32 unmapped GPA"))
+  let w = raw.vhv_gpa_mut_bytes(ipa, 4)
+  if w.len() != 4 {
+    return Err(HvErr.Failed(msg: "gpa_write_u32 unmapped GPA"))
+  }
+  if (ipa & 3) == 0 {
+    w.store_relaxed_u32(0, Int(val))
+  } else {
+    w.store_relaxed_u8(0, Int(val & 0xff))
+    w.store_relaxed_u8(1, Int((val >> 8) & 0xff))
+    w.store_relaxed_u8(2, Int((val >> 16) & 0xff))
+    w.store_relaxed_u8(3, Int((val >> 24) & 0xff))
   }
   Ok(())
 }

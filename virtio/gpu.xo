@@ -1666,51 +1666,46 @@ fn (var g: VirtioGpu) process_cursorq(mem: GuestMem) -> Bool uses ffi {
   var q = g.transport.queues[1]
   var completed = false
   var dirty = false
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        var req_b = BytesBuilder.new()
-        var idx = head
-        var guard = 0
-        while guard < 16 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
-            req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-          }
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
+  while let Some(head) = q.pop_avail(mem) {
+    var req_b = BytesBuilder.new()
+    var idx = head
+    var guard = 0
+    while guard < 16 {
+      guard = guard + 1
+      let d = q.read_desc(mem, idx)
+      if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+        req_b.write(mem.read_bytes(d.addr, Int(d.len)))
+      }
+      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+      idx = d.next
+    }
+    let req = req_b.freeze()
+    if req.len() >= 44 {
+      let cmd_type = read_u32_le(req, 0)
+      let cx = Int(read_u32_le(req, 28))
+      let cy = Int(read_u32_le(req, 32))
+      if cmd_type == GPU_CMD_UPDATE_CURSOR {
+        g.cursor_x = cx
+        g.cursor_y = cy
+        g.cursor_res_id = read_u32_le(req, 40)
+        if req.len() >= 52 {
+          g.cursor_hot_x = Int(read_u32_le(req, 44))
+          g.cursor_hot_y = Int(read_u32_le(req, 48))
         }
-        let req = req_b.freeze()
-        if req.len() >= 44 {
-          let cmd_type = read_u32_le(req, 0)
-          let cx = Int(read_u32_le(req, 28))
-          let cy = Int(read_u32_le(req, 32))
-          if cmd_type == GPU_CMD_UPDATE_CURSOR {
-            g.cursor_x = cx
-            g.cursor_y = cy
-            g.cursor_res_id = read_u32_le(req, 40)
-            if req.len() >= 52 {
-              g.cursor_hot_x = Int(read_u32_le(req, 44))
-              g.cursor_hot_y = Int(read_u32_le(req, 48))
-            }
-            g.cursor_updates = g.cursor_updates + 1
-            g.cursor_img_seq = g.cursor_img_seq + 1
-            g.cursor_pos_seq = g.cursor_pos_seq + 1
-            dirty = true
-          } else if cmd_type == GPU_CMD_MOVE_CURSOR {
-            g.cursor_x = cx
-            g.cursor_y = cy
-            g.cursor_updates = g.cursor_updates + 1
-            g.cursor_pos_seq = g.cursor_pos_seq + 1
-            dirty = true
-          }
-        }
-        q.push_used(mem, head, 0)
-        completed = true
+        g.cursor_updates = g.cursor_updates + 1
+        g.cursor_img_seq = g.cursor_img_seq + 1
+        g.cursor_pos_seq = g.cursor_pos_seq + 1
+        dirty = true
+      } else if cmd_type == GPU_CMD_MOVE_CURSOR {
+        g.cursor_x = cx
+        g.cursor_y = cy
+        g.cursor_updates = g.cursor_updates + 1
+        g.cursor_pos_seq = g.cursor_pos_seq + 1
+        dirty = true
       }
     }
+    q.push_used(mem, head, 0)
+    completed = true
   }
   g.transport.queues[1] = q
   if completed {

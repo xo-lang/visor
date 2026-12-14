@@ -33,6 +33,8 @@ pub interface GuestMem {
   fn surf_read_rect(self, surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bytes uses ffi
   fn surf_has_nonzero(self, surf_id: Int, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi
   fn write_bytes(self, ipa: UInt64, data: Bytes) -> Bool uses ffi
+  fn fill_bytes(self, ipa: UInt64, n: Int, val: UInt8) -> Bool uses ffi
+  fn mut_bytes_opt(self, ipa: UInt64, n: Int) -> MutBytes? uses ffi
   fn read_u16(self, ipa: UInt64) -> UInt16 uses ffi
   fn read_u32(self, ipa: UInt64) -> UInt32 uses ffi
   fn read_u64(self, ipa: UInt64) -> UInt64 uses ffi
@@ -81,6 +83,21 @@ pub fn virtqueue_new(max_size: UInt16) -> VirtQueue {
 
 pub fn (q: VirtQueue) read_desc(mem: GuestMem, idx: UInt16) -> VringDesc uses ffi {
   let base = q.desc_addr + UInt64(idx) * 16
+  if (base & 7) == 0 {
+    match mem.mut_bytes_opt(base, 16) {
+      Some(w) => {
+        let addr = w.load_relaxed_u64(0)
+        let w1 = w.load_relaxed_u64(8)
+        return VringDesc{
+          addr: addr,
+          len: UInt32(w1 & 0xffffffff),
+          flags: UInt16((w1 >> 32) & 0xffff),
+          next: UInt16((w1 >> 48) & 0xffff),
+        }
+      }
+      None => {}
+    }
+  }
   let addr = mem.read_u64(base)
   let w1 = mem.read_u64(base + 8)
   VringDesc{
@@ -94,6 +111,22 @@ pub fn (q: VirtQueue) read_desc(mem: GuestMem, idx: UInt16) -> VringDesc uses ff
 // Pops the next available descriptor chain head index, or None if ring is caught up.
 pub fn (var q: VirtQueue) pop_avail(mem: GuestMem) -> UInt16? uses ffi {
   if !q.ready || q.size == 0 { return None }
+  let ring_bytes = 4 + Int(q.size) * 2
+  if (q.avail_addr & 1) == 0 {
+    match mem.mut_bytes_opt(q.avail_addr, ring_bytes) {
+      Some(w) => {
+        let avail_idx = UInt16(w.load_acquire_u16(2))
+        if q.last_avail_idx == avail_idx {
+          return None
+        }
+        let ring_slot = Int(UInt64(q.last_avail_idx) % UInt64(q.size))
+        let head = UInt16(w.load_relaxed_u16(4 + ring_slot * 2))
+        q.last_avail_idx = UInt16((Int(q.last_avail_idx) + 1) & 0xffff)
+        return Some(head)
+      }
+      None => {}
+    }
+  }
   let avail_idx = mem.read_u16(q.avail_addr + 2)
   if q.last_avail_idx == avail_idx {
     return None
@@ -107,8 +140,25 @@ pub fn (var q: VirtQueue) pop_avail(mem: GuestMem) -> UInt16? uses ffi {
 // Pushes a completed descriptor chain head + total bytes written into the used ring.
 pub fn (var q: VirtQueue) push_used(mem: GuestMem, head: UInt16, written: UInt32) uses ffi {
   if !q.ready || q.size == 0 { return }
-  let ring_slot = UInt64(q.used_idx) % UInt64(q.size)
-  let elem = q.used_addr + 4 + ring_slot * 8
+  let ring_slot = Int(UInt64(q.used_idx) % UInt64(q.size))
+  let ring_bytes = 4 + Int(q.size) * 8
+  if (q.used_addr & 3) == 0 {
+    match mem.mut_bytes_opt(q.used_addr, ring_bytes) {
+      Some(w) => {
+        let elem_off = 4 + ring_slot * 8
+        w.store_relaxed_u32(elem_off, Int(head))
+        w.store_relaxed_u32(elem_off + 4, Int(written))
+        q.used_idx = UInt16((Int(q.used_idx) + 1) & 0xffff)
+        // Release store + full fence orders descriptor/payload writes before used->idx
+        // and orders used->idx before a subsequent avail->flags read (VirtIO 1.2 section 2.7.7.1).
+        w.store_release_u16(2, Int(q.used_idx))
+        MutBytes.fence()
+        return
+      }
+      None => {}
+    }
+  }
+  let elem = q.used_addr + 4 + UInt64(ring_slot) * 8
   let _ = mem.write_u32(elem, UInt32(head))
   let _ = mem.write_u32(elem + 4, written)
   q.used_idx = UInt16((Int(q.used_idx) + 1) & 0xffff)
@@ -116,9 +166,15 @@ pub fn (var q: VirtQueue) push_used(mem: GuestMem, head: UInt16, written: UInt32
 }
 
 // Returns true unless the guest set VRING_AVAIL_F_NO_INTERRUPT while draining the ring.
-// Must be called after push_used() has published used->idx (ordered via SEQ_CST).
+// Must be called after push_used() has published used->idx (ordered via MutBytes.fence()).
 pub fn (q: VirtQueue) should_notify_guest(mem: GuestMem) -> Bool uses ffi {
   if !q.ready || q.size == 0 { return false }
+  if (q.avail_addr & 1) == 0 {
+    match mem.mut_bytes_opt(q.avail_addr, 2) {
+      Some(w) => return (UInt16(w.load_acquire_u16(0)) & VRING_AVAIL_F_NO_INTERRUPT) == 0
+      None => {}
+    }
+  }
   (mem.read_u16(q.avail_addr) & VRING_AVAIL_F_NO_INTERRUPT) == 0
 }
 

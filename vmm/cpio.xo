@@ -11,13 +11,7 @@ pub struct CpioEntry {
 }
 
 fn cpio_hex8(val: UInt32) -> Str {
-  let digits = "0123456789abcdef".bytes()
-  var b = BytesBuilder.with_capacity(8)
-  for shift in 0..8 {
-    let nib = Int((val >> UInt32((7 - shift) * 4)) & 0xf)
-    b.write_byte(digits[nib])
-  }
-  b.freeze().to_str_lossy()
+  "${UInt64(val):08x}"
 }
 
 fn cpio_pad4(var b: BytesBuilder) {

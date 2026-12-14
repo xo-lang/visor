@@ -65,16 +65,38 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
   var q = b.transport.queues[qidx]
   var completed = false
 
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        var idx = head
-        var guard = 0
-        while guard < 256 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          let count = Int(d.len) / 4
+  while let Some(head) = q.pop_avail(mem) {
+    var idx = head
+    var guard = 0
+    while guard < 256 {
+      guard = guard + 1
+      let d = q.read_desc(mem, idx)
+      let count = Int(d.len) / 4
+      let fast_win = if count > 0 && (d.addr & 3) == 0 { mem.mut_bytes_opt(d.addr, count * 4) } else { None }
+      match fast_win {
+        Some(w) => {
+          for i in 0..count {
+            let pfn = UInt64(w.load_relaxed_u32(i * 4))
+            if inflate {
+              b.inflated_4k.add(pfn)
+              // Apple Silicon host pages are 16 KiB (= four contiguous 4 KiB guest PFNs).
+              // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
+              let base_pfn = pfn & 0xfffffffffffffffc
+              if b.inflated_4k.contains(base_pfn) &&
+                 b.inflated_4k.contains(base_pfn + 1) &&
+                 b.inflated_4k.contains(base_pfn + 2) &&
+                 b.inflated_4k.contains(base_pfn + 3) {
+                let gpa = base_pfn * 4096
+                if reclaimer.reclaim_range(gpa, 16384) {
+                  b.reclaimed_16k_count = b.reclaimed_16k_count + 1
+                }
+              }
+            } else {
+              b.inflated_4k.remove(pfn)
+            }
+          }
+        }
+        None => {
           for i in 0..count {
             let pfn = UInt64(mem.read_u32(d.addr + UInt64(i * 4)))
             if inflate {
@@ -95,13 +117,13 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
               b.inflated_4k.remove(pfn)
             }
           }
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
         }
-        q.push_used(mem, head, 0)
-        completed = true
       }
+      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+      idx = d.next
     }
+    q.push_used(mem, head, 0)
+    completed = true
   }
 
   b.transport.queues[qidx] = q

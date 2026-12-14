@@ -658,14 +658,46 @@ fn write_u64_mem(mem: virtio.GuestMem, addr: UInt64, val: UInt64) uses ffi {
   let _ = mem.write_u32(addr + 4, UInt32((val >> 32) & 0xffffffff))
 }
 
+fn read_trb_mem(mem: virtio.GuestMem, addr: UInt64) -> (UInt64, UInt32, UInt32) uses ffi {
+  if (addr & 7) == 0 {
+    match mem.mut_bytes_opt(addr, 16) {
+      Some(w) => {
+        let ctrl = UInt32(w.load_acquire_u32(12))
+        let param = w.load_relaxed_u64(0)
+        let status = UInt32(w.load_relaxed_u32(8))
+        return (param, status, ctrl)
+      }
+      None => {}
+    }
+  }
+  (mem.read_u64(addr), mem.read_u32(addr + 8), mem.read_u32(addr + 12))
+}
+
 fn (var x: XhciController) post_event_ex(mem: virtio.GuestMem, param: UInt64, status: UInt32, ctrl: UInt32, block_irq: Bool) uses ffi {
   x.ensure_event_ring(mem)
   if x.ev_ring_base == 0 || x.ev_ring_size <= 0 { return }
 
   let trb_addr = x.ev_ring_base + UInt64(x.ev_idx) * 16
-  write_u64_mem(mem, trb_addr, param)
-  let _ = mem.write_u32(trb_addr + 8, status)
-  let _ = mem.write_u32(trb_addr + 12, (ctrl & 0xfffffffe) | (x.ev_cycle & 1))
+  let ev_ctrl = (ctrl & 0xfffffffe) | (x.ev_cycle & 1)
+  if (trb_addr & 7) == 0 {
+    match mem.mut_bytes_opt(trb_addr, 16) {
+      Some(w) => {
+        w.store_relaxed_u64(0, param)
+        w.store_relaxed_u32(8, Int(status))
+        // Release store orders param/status before the cycle bit flips for the guest.
+        w.store_release_u32(12, Int(ev_ctrl))
+      }
+      None => {
+        write_u64_mem(mem, trb_addr, param)
+        let _ = mem.write_u32(trb_addr + 8, status)
+        let _ = mem.write_u32(trb_addr + 12, ev_ctrl)
+      }
+    }
+  } else {
+    write_u64_mem(mem, trb_addr, param)
+    let _ = mem.write_u32(trb_addr + 8, status)
+    let _ = mem.write_u32(trb_addr + 12, ev_ctrl)
+  }
 
   x.ev_idx = x.ev_idx + 1
   if x.ev_idx >= x.ev_ring_size {
@@ -722,9 +754,7 @@ fn (var x: XhciController) try_complete_intr_in(si: Int, slot_id: Int, report: B
   var guard = 0
   while guard < 64 && ptr != 0 {
     guard = guard + 1
-    let param = mem.read_u64(ptr)
-    let status = mem.read_u32(ptr + 8)
-    let ctrl = mem.read_u32(ptr + 12)
+    let (param, status, ctrl) = read_trb_mem(mem, ptr)
     if (ctrl & 1) != cyc {
       sl.ep1_in = EpRingState{dequeue_ptr: ptr, cycle: cyc}
       x.slots[si] = sl
@@ -747,7 +777,7 @@ fn (var x: XhciController) try_complete_intr_in(si: Int, slot_id: Int, report: B
     let req_len = Int(status & 0x1ffff)
     let n = if report.len() < req_len { report.len() } else { req_len }
     if n > 0 && param != 0 {
-      let _ = mem.write_bytes(param, report[0..n].clone())
+      let _ = mem.write_bytes(param, report[0..n])
     }
     let rem = if req_len > n { req_len - n } else { 0 }
     x.transfer_count = x.transfer_count + 1

@@ -47,6 +47,35 @@ fn run_probe(os: Os) -> () ! hv.HvErr uses (ffi, stdio) {
   let msg = "Hello from ARM64 EL1 guest in Visor!\n\0".bytes()
   ram.write_bytes(0x100, msg)?
 
+  // Exercise Xo 0.61 MutBytes bulk copy/fill (Decision 0819) and atomics (Decision 0817).
+  ram.fill(0x200, 64, 0xaa)?
+  let filled = ram.read_bytes(0x200, 64)
+  if filled.len() != 64 || filled[0] != 0xaa || filled[63] != 0xaa {
+    return Err(hv.HvErr.Failed(msg: "MutBytes ram.fill check failed"))
+  }
+  let tag = "VISOR_061_MUTBYTES".bytes()
+  hv.gpa_write(RAM_BASE + 0x200, tag)?
+  hv.gpa_copy(RAM_BASE + 0x240, RAM_BASE + 0x200, tag.len())?
+  if hv.gpa_read(RAM_BASE + 0x240, tag.len()).to_str_lossy() != "VISOR_061_MUTBYTES" {
+    return Err(hv.HvErr.Failed(msg: "MutBytes gpa_copy check failed"))
+  }
+  hv.gpa_fill(RAM_BASE + 0x280, 16, 0x5a)?
+  let zf = hv.gpa_read(RAM_BASE + 0x280, 16)
+  if zf.len() != 16 || zf[0] != 0x5a || zf[15] != 0x5a {
+    return Err(hv.HvErr.Failed(msg: "MutBytes gpa_fill check failed"))
+  }
+  // Aligned and unaligned GPA atomic/relaxed round-trips.
+  hv.gpa_write_u16(RAM_BASE + 0x2a0, 0xbeef)?
+  hv.gpa_write_u16(RAM_BASE + 0x2a3, 0x1234)?
+  hv.gpa_write_u32(RAM_BASE + 0x2a8, 0xdeadc0de)?
+  hv.gpa_write_u32(RAM_BASE + 0x2ad, 0x01020304)?
+  if hv.gpa_read_u16(RAM_BASE + 0x2a0) != 0xbeef ||
+     hv.gpa_read_u16(RAM_BASE + 0x2a3) != 0x1234 ||
+     hv.gpa_read_u32(RAM_BASE + 0x2a8) != 0xdeadc0de ||
+     hv.gpa_read_u32(RAM_BASE + 0x2ad) != 0x01020304 {
+    return Err(hv.HvErr.Failed(msg: "MutBytes GPA atomic/unaligned check failed"))
+  }
+
   let cpu = hv.vcpu_create()?
   defer { cpu.destroy().ignore_err("teardown") }
 
@@ -130,86 +159,123 @@ fn run_smp_probe(os: Os) -> () ! hv.HvErr uses (ffi, stdio, sync) {
   }
   ram.write_u32(0x300, 0)?
 
-  let cpu0 = hv.vcpu_create_pinned()?
-  defer { cpu0.destroy().ignore_err("teardown") }
-  let cpu1 = hv.vcpu_create_pinned()?
-  defer { cpu1.destroy().ignore_err("teardown") }
-
-  cpu0.set_reg(hv.REG_CPSR, hv.CPSR_EL1H)?
-  cpu0.set_reg(hv.REG_PC, RAM_BASE)?
-  cpu0.set_reg(hv.REG_X0, vmm.PSCI_CPU_ON_64)?
-  cpu0.set_reg(hv.REG_X1, 1)?
-  cpu0.set_reg(hv.REG_X2, RAM_BASE + 0x200)?
-  cpu0.set_reg(hv.REG_X3, 0xcafebabe)?
-  cpu0.set_reg(5, RAM_BASE + 0x300)?
-  cpu0.set_reg(6, vmm.PSCI_SYSTEM_OFF)?
-  cpu0.set_sys_reg(hv.SYS_MPIDR_EL1, 0)?
-
-  cpu1.set_sys_reg(hv.SYS_MPIDR_EL1, 1)?
-
   let start_ch: Chan[(UInt64, UInt64)] = Chan.new(1)
-  let done_ch: Chan[Bool] = Chan.new(1)
+  let ready_ch: Chan[Bool] = Chan.new(1)
+  let r0_box = Atomic.new(UInt64(0))
+  let r1_box = Atomic.new(UInt64(0))
 
-  let t1 = os.tasks.spawn(fn() -> Bool uses (ffi, sync) {
-    match start_ch.recv() {
-      Some((entry, ctx)) => {
-        if cpu1.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).is_err() { done_ch.send(false); return false }
-        if cpu1.set_reg(hv.REG_PC, entry).is_err() { done_ch.send(false); return false }
-        if cpu1.set_reg(hv.REG_X0, ctx).is_err() { done_ch.send(false); return false }
-        if cpu1.set_reg(5, RAM_BASE + 0x300).is_err() { done_ch.send(false); return false }
-        if cpu1.set_reg(6, vmm.PSCI_CPU_OFF).is_err() { done_ch.send(false); return false }
-        match cpu1.run() {
-          Ok(ex) => {
-            let ok = ex.reason == hv.EXIT_EXCEPTION && vmm.exception_class(ex.syndrome) == vmm.EC_HVC64
-            done_ch.send(ok)
-            ok
+  // Use Xo 0.61 Scope.spawn_pinned (Decision 0816) to bind each Hypervisor.framework
+  // vCPU directly to its own OS thread without a C pthread RPC proxy.
+  let (c0_err, c1_ok) = scope s {
+    let t1 = s.spawn_pinned(fn() -> Bool uses (ffi, sync) {
+      match hv.vcpu_create() {
+        Err(_) => {
+          ready_ch.send(false)
+          return false
+        }
+        Ok(cpu1) => {
+          defer { cpu1.destroy().ignore_err("teardown") }
+          if cpu1.set_sys_reg(hv.SYS_MPIDR_EL1, 1).is_err() {
+            ready_ch.send(false)
+            return false
           }
-          Err(_) => {
-            done_ch.send(false)
-            false
+          r1_box.set(cpu1.redist_base())
+          ready_ch.send(true)
+          match start_ch.recv() {
+            Some((entry, ctx)) => {
+              if cpu1.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).is_err() { return false }
+              if cpu1.set_reg(hv.REG_PC, entry).is_err() { return false }
+              if cpu1.set_reg(hv.REG_X0, ctx).is_err() { return false }
+              if cpu1.set_reg(5, RAM_BASE + 0x300).is_err() { return false }
+              if cpu1.set_reg(6, vmm.PSCI_CPU_OFF).is_err() { return false }
+              match cpu1.run() {
+                Ok(ex) => ex.reason == hv.EXIT_EXCEPTION && vmm.exception_class(ex.syndrome) == vmm.EC_HVC64
+                Err(_) => false
+              }
+            }
+            None => false
           }
         }
       }
-      None => false
-    }
-  })
+    })
 
-  // Drive vCPU 0
-  var finished = false
-  var steps = 0
-  while !finished && steps < 16 {
-    steps = steps + 1
-    let ex = cpu0.run()?
-    if ex.reason != hv.EXIT_EXCEPTION {
-      return Err(hv.HvErr.Failed(msg: "smp cpu0 unexpected exit ${ex.reason}"))
-    }
-    let ec = vmm.exception_class(ex.syndrome)
-    if ec == vmm.EC_HVC64 {
-      let fn_id = cpu0.get_reg(hv.REG_X0)
-      let a1 = cpu0.get_reg(hv.REG_X1)
-      let a2 = cpu0.get_reg(hv.REG_X2)
-      let a3 = cpu0.get_reg(hv.REG_X3)
-      match vmm.handle_psci(fn_id, a1, a2, a3, 2) {
-        vmm.PsciAction.CpuOn(_, entry_addr, context_id) => {
-          start_ch.send((entry_addr, context_id))
-          cpu0.set_reg(hv.REG_X0, vmm.PSCI_RET_SUCCESS)?
-        }
-        vmm.PsciAction.Shutdown => { finished = true }
-        vmm.PsciAction.Continue(ret) => { cpu0.set_reg(hv.REG_X0, ret)? }
-        vmm.PsciAction.CpuOff | vmm.PsciAction.Reboot => { finished = true }
+    let t0 = s.spawn_pinned(fn() -> Str uses (ffi, sync) {
+      let c1_ready = match ready_ch.recv() {
+        Some(b) => b
+        None => false
       }
-    }
+      if !c1_ready {
+        start_ch.close()
+        return "smp cpu1 failed to initialize"
+      }
+      match hv.vcpu_create() {
+        Err(e) => {
+          start_ch.close()
+          return e.display()
+        }
+        Ok(cpu0) => {
+          defer { cpu0.destroy().ignore_err("teardown") }
+          if cpu0.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).is_err() { start_ch.close(); return "cpu0 cpsr failed" }
+          if cpu0.set_reg(hv.REG_PC, RAM_BASE).is_err() { start_ch.close(); return "cpu0 pc failed" }
+          if cpu0.set_reg(hv.REG_X0, vmm.PSCI_CPU_ON_64).is_err() { start_ch.close(); return "cpu0 x0 failed" }
+          if cpu0.set_reg(hv.REG_X1, 1).is_err() { start_ch.close(); return "cpu0 x1 failed" }
+          if cpu0.set_reg(hv.REG_X2, RAM_BASE + 0x200).is_err() { start_ch.close(); return "cpu0 x2 failed" }
+          if cpu0.set_reg(hv.REG_X3, 0xcafebabe).is_err() { start_ch.close(); return "cpu0 x3 failed" }
+          if cpu0.set_reg(5, RAM_BASE + 0x300).is_err() { start_ch.close(); return "cpu0 x5 failed" }
+          if cpu0.set_reg(6, vmm.PSCI_SYSTEM_OFF).is_err() { start_ch.close(); return "cpu0 x6 failed" }
+          if cpu0.set_sys_reg(hv.SYS_MPIDR_EL1, 0).is_err() { start_ch.close(); return "cpu0 mpidr failed" }
+          r0_box.set(cpu0.redist_base())
+
+          var finished = false
+          var steps = 0
+          while !finished && steps < 16 {
+            steps = steps + 1
+            match cpu0.run() {
+              Err(e) => {
+                start_ch.close()
+                return e.display()
+              }
+              Ok(ex) => {
+                if ex.reason != hv.EXIT_EXCEPTION {
+                  start_ch.close()
+                  return "smp cpu0 unexpected exit ${ex.reason}"
+                }
+                let ec = vmm.exception_class(ex.syndrome)
+                if ec == vmm.EC_HVC64 {
+                  let fn_id = cpu0.get_reg(hv.REG_X0)
+                  let a1 = cpu0.get_reg(hv.REG_X1)
+                  let a2 = cpu0.get_reg(hv.REG_X2)
+                  let a3 = cpu0.get_reg(hv.REG_X3)
+                  match vmm.handle_psci(fn_id, a1, a2, a3, 2) {
+                    vmm.PsciAction.CpuOn(_, entry_addr, context_id) => {
+                      start_ch.send((entry_addr, context_id))
+                      cpu0.set_reg(hv.REG_X0, vmm.PSCI_RET_SUCCESS).ignore_err("psci ret")
+                    }
+                    vmm.PsciAction.Shutdown => { finished = true }
+                    vmm.PsciAction.Continue(ret) => { cpu0.set_reg(hv.REG_X0, ret).ignore_err("psci cont") }
+                    vmm.PsciAction.CpuOff | vmm.PsciAction.Reboot => { finished = true }
+                  }
+                }
+              }
+            }
+          }
+          ""
+        }
+      }
+    })
+
+    let err0 = t0.await
+    let ok1 = t1.await
+    (err0, ok1)
   }
-  let c1_ok = match done_ch.recv() {
-    Some(b) => b
-    None => false
+  if c0_err != "" {
+    return Err(hv.HvErr.Failed(msg: c0_err))
   }
-  let _ = t1.await
   let observed = ram.read_u32(0x300)
   if !c1_ok || observed != 0xcafebabe {
     return Err(hv.HvErr.Failed(msg: "smp probe mismatch: c1_ok=${c1_ok} observed=0x${vmm.hex64(UInt64(observed))}"))
   }
-  os.stdio.println("smp-probe OK: 2 pinned ARM64 vCPUs via PSCI CPU_ON (observed=0x${vmm.hex64(UInt64(observed))}, r0=0x${vmm.hex64(cpu0.redist_base())}, r1=0x${vmm.hex64(cpu1.redist_base())})")
+  os.stdio.println("smp-probe OK: 2 pinned ARM64 vCPUs via Scope.spawn_pinned + PSCI CPU_ON (observed=0x${vmm.hex64(UInt64(observed))}, r0=0x${vmm.hex64(r0_box.get())}, r1=0x${vmm.hex64(r1_box.get())})")
   Ok(())
 }
 

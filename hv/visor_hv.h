@@ -87,13 +87,8 @@ int64_t vhv_gic_restore_state(int64_t flags, const unsigned char *data, int64_t 
 int64_t vhv_mem_alloc(uint64_t ipa, uint64_t size, uint32_t flags);
 int64_t vhv_mem_free(int64_t handle);
 int64_t vhv_mem_load_file(int64_t handle, uint64_t offset, const char *path);
-int64_t vhv_mem_write_bytes(int64_t handle, uint64_t offset,
-                            const unsigned char *data, int64_t n);
 vhv_bytes vhv_mem_read_bytes(int64_t handle, uint64_t offset, int64_t n);
-int64_t vhv_mem_write_u32(int64_t handle, uint64_t offset, uint32_t val);
-uint32_t vhv_mem_read_u32(int64_t handle, uint64_t offset);
-int64_t vhv_mem_write_u64(int64_t handle, uint64_t offset, uint64_t val);
-uint64_t vhv_mem_read_u64(int64_t handle, uint64_t offset);
+vhv_mut_bytes vhv_mem_mut_bytes(int64_t handle, uint64_t offset, int64_t n);
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len);
 int64_t vhv_mem_is_zero(int64_t handle, uint64_t offset, uint64_t len);
 
@@ -105,13 +100,6 @@ vhv_bytes vhv_gpa_gather_rect(const unsigned char *entries, int64_t entries_len,
                               uint64_t src_off, int64_t stride,
                               int64_t row_bytes, int64_t rows);
 vhv_mut_bytes vhv_gpa_mut_bytes(uint64_t ipa, int64_t n);
-int64_t vhv_gpa_write(uint64_t ipa, const unsigned char *data, int64_t n);
-uint16_t vhv_gpa_read_u16(uint64_t ipa);
-uint32_t vhv_gpa_read_u32(uint64_t ipa);
-uint64_t vhv_gpa_read_u64(uint64_t ipa);
-int64_t vhv_gpa_write_u8(uint64_t ipa, uint8_t val);
-int64_t vhv_gpa_write_u16(uint64_t ipa, uint16_t val);
-int64_t vhv_gpa_write_u32(uint64_t ipa, uint32_t val);
 
 // Sparse file-backed disk I/O (1-based handle; 0 = failure).
 int64_t vhv_disk_open(const char *path, int64_t read_only);

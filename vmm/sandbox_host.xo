@@ -83,13 +83,8 @@ pub fn sandbox_bridge_start(
 
   // Outbound UART1 feeder fiber: pushes serialized VSRPC requests into guest UART1 RX.
   let _ = os.tasks.spawn_background(fn() uses (ffi, sync) {
-    while true {
-      match req_ch.recv() {
-        Some(raw) => {
-          uart1_push(raw)
-        }
-        None => break
-      }
+    while let Some(raw) = req_ch.recv() {
+      uart1_push(raw)
     }
   })
 
@@ -178,16 +173,11 @@ pub fn sandbox_bridge_start(
                       })
                     }
 
-                    while true {
-                      match ev_ch.recv() {
-                        None => break
-                        Some(ev) => {
-                          let wres = conn.write("${json.encode_str(ev)}\n".bytes())
-                          if wres.is_err() { break }
-                          if ev.kind == "exit" || ev.kind == "pong" || ev.kind == "err" {
-                            break
-                          }
-                        }
+                    while let Some(ev) = ev_ch.recv() {
+                      let wres = conn.write("${json.encode_str(ev)}\n".bytes())
+                      if wres.is_err() { break }
+                      if ev.kind == "exit" || ev.kind == "pong" || ev.kind == "err" {
+                        break
                       }
                     }
                     session_done.set(true)

@@ -527,17 +527,6 @@ int64_t vhv_mem_load_file(int64_t handle, uint64_t offset, const char *path) {
   return (int64_t)done;
 }
 
-int64_t vhv_mem_write_bytes(int64_t handle, uint64_t offset,
-                            const unsigned char *data, int64_t n) {
-  mem_region *r = get_mem(handle);
-  if (!r || n < 0 || offset > r->size || (uint64_t)n > r->size - offset) {
-    snprintf(g_err, sizeof(g_err), "vhv_mem_write_bytes: out of bounds");
-    return -1;
-  }
-  if (n > 0) memcpy((unsigned char *)r->host + offset, data, (size_t)n);
-  return n;
-}
-
 vhv_bytes vhv_mem_read_bytes(int64_t handle, uint64_t offset, int64_t n) {
   vhv_bytes out = {NULL, 0};
   mem_region *r = get_mem(handle);
@@ -549,34 +538,15 @@ vhv_bytes vhv_mem_read_bytes(int64_t handle, uint64_t offset, int64_t n) {
   return out;
 }
 
-int64_t vhv_mem_write_u32(int64_t handle, uint64_t offset, uint32_t val) {
+vhv_mut_bytes vhv_mem_mut_bytes(int64_t handle, uint64_t offset, int64_t n) {
+  vhv_mut_bytes out = {NULL, 0};
   mem_region *r = get_mem(handle);
-  if (!r || offset > r->size || 4 > r->size - offset) return -1;
-  memcpy((unsigned char *)r->host + offset, &val, 4);
-  return 0;
-}
-
-uint32_t vhv_mem_read_u32(int64_t handle, uint64_t offset) {
-  mem_region *r = get_mem(handle);
-  if (!r || offset > r->size || 4 > r->size - offset) return 0;
-  uint32_t val = 0;
-  memcpy(&val, (unsigned char *)r->host + offset, 4);
-  return val;
-}
-
-int64_t vhv_mem_write_u64(int64_t handle, uint64_t offset, uint64_t val) {
-  mem_region *r = get_mem(handle);
-  if (!r || offset > r->size || 8 > r->size - offset) return -1;
-  memcpy((unsigned char *)r->host + offset, &val, 8);
-  return 0;
-}
-
-uint64_t vhv_mem_read_u64(int64_t handle, uint64_t offset) {
-  mem_region *r = get_mem(handle);
-  if (!r || offset > r->size || 8 > r->size - offset) return 0;
-  uint64_t val = 0;
-  memcpy(&val, (unsigned char *)r->host + offset, 8);
-  return val;
+  if (!r || n <= 0 || offset > r->size || (uint64_t)n > r->size - offset) {
+    return out;
+  }
+  out.p = (unsigned char *)r->host + offset;
+  out.n = n;
+  return out;
 }
 
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) {
@@ -774,76 +744,6 @@ vhv_mut_bytes vhv_gpa_mut_bytes(uint64_t ipa, int64_t n) {
   out.p = p;
   out.n = n;
   return out;
-}
-
-int64_t vhv_gpa_write(uint64_t ipa, const unsigned char *data, int64_t n) {
-  if (n < 0) return -1;
-  if (n == 0) return 0;
-  unsigned char *p = resolve_gpa(ipa, (uint64_t)n);
-  if (!p) {
-    snprintf(g_err, sizeof(g_err), "vhv_gpa_write: unmapped GPA 0x%llx len=%lld",
-             (unsigned long long)ipa, (long long)n);
-    return -1;
-  }
-  memcpy(p, data, (size_t)n);
-  return n;
-}
-
-uint16_t vhv_gpa_read_u16(uint64_t ipa) {
-  unsigned char *p = resolve_gpa(ipa, 2);
-  if (!p) return 0;
-  if (((uintptr_t)p & 1u) == 0) {
-    return __atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE);
-  }
-  uint16_t v = 0;
-  memcpy(&v, p, 2);
-  __atomic_thread_fence(__ATOMIC_ACQUIRE);
-  return v;
-}
-
-uint32_t vhv_gpa_read_u32(uint64_t ipa) {
-  unsigned char *p = resolve_gpa(ipa, 4);
-  if (!p) return 0;
-  uint32_t v = 0;
-  memcpy(&v, p, 4);
-  return v;
-}
-
-uint64_t vhv_gpa_read_u64(uint64_t ipa) {
-  unsigned char *p = resolve_gpa(ipa, 8);
-  if (!p) return 0;
-  uint64_t v = 0;
-  memcpy(&v, p, 8);
-  return v;
-}
-
-int64_t vhv_gpa_write_u8(uint64_t ipa, uint8_t val) {
-  unsigned char *p = resolve_gpa(ipa, 1);
-  if (!p) return -1;
-  *p = val;
-  return 0;
-}
-
-int64_t vhv_gpa_write_u16(uint64_t ipa, uint16_t val) {
-  unsigned char *p = resolve_gpa(ipa, 2);
-  if (!p) return -1;
-  // SEQ_CST orders prior ring/payload stores before used->idx and orders used->idx
-  // before a subsequent avail->flags read (VirtIO 1.2 section 2.7.7.1).
-  if (((uintptr_t)p & 1u) == 0) {
-    __atomic_store_n((uint16_t *)p, val, __ATOMIC_SEQ_CST);
-  } else {
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    memcpy(p, &val, 2);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  }
-  return 0;
-}
-
-int64_t vhv_gpa_write_u32(uint64_t ipa, uint32_t val) {
-  unsigned char *p = resolve_gpa(ipa, 4);
-  if (!p) return -1;
-  memcpy(p, &val, 4);
-  return 0;
 }
 
 #define MAX_DISKS 16

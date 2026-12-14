@@ -252,8 +252,17 @@ pub fn restore_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vc
   if img.ram_size != ram.size {
     return Err(SnapshotErr.Invalid(msg: "ram size mismatch (${img.ram_size} vs ${ram.size})"))
   }
+  let ram_view = ram.mut_bytes(0, Int(ram.size))
+  if ram_view.len() != Int(ram.size) {
+    return Err(SnapshotErr.Hv(err: hv.HvErr.Failed(msg: "restore snapshot: unable to map ram window")))
+  }
   for (off, data) in img.pages {
-    ram.write_bytes(off, data).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+    let end = off + UInt64(data.len())
+    if end > ram.size {
+      return Err(SnapshotErr.Invalid(msg: "snapshot page out of bounds at 0x${off:x}"))
+    }
+    let dst = ram_view.slice(Int(off), data.len())
+    let _ = dst.copy_from(data)
   }
 
   let gic_blob = fs.read("${dir}/gic.bin").map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?

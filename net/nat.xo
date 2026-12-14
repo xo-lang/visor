@@ -1620,6 +1620,7 @@ pub fn (h: HostNat) close() {
   })
   // Drain buffered frames so any reader task blocked in rx_ch.send wakes immediately,
   // then push an empty sentinel to wake any fiber blocked in recv_rx_batch().
+  // xo:allow XO0931 bounded drain cap prevents infinite loop under concurrent producers
   for _ in 0..2048 {
     match h.rx_chan.try_recv() {
       Some(_) => {}

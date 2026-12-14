@@ -256,14 +256,9 @@ pub fn (var s: VirtioScsi) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMe
 fn (var s: VirtioScsi) drain_trivial_queue(qidx: Int, mem: GuestMem) -> Bool uses ffi {
   var q = s.transport.queues[qidx]
   var done = false
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        q.push_used(mem, head, 0)
-        done = true
-      }
-    }
+  while let Some(head) = q.pop_avail(mem) {
+    q.push_used(mem, head, 0)
+    done = true
   }
   s.transport.queues[qidx] = q
   if done { s.transport.raise_irq() }

@@ -107,7 +107,7 @@ fn write_rx_chain(q: VirtQueue, mem: GuestMem, head: UInt16, pkt: Bytes) -> Int 
       let rem = pkt.len() - written
       let chunk = if rem < avail { rem } else { avail }
       if chunk > 0 {
-        let _ = mem.write_bytes(d.addr, pkt[written..(written + chunk)].clone())
+        let _ = mem.write_bytes(d.addr, pkt[written..(written + chunk)])
         written = written + chunk
       }
     }

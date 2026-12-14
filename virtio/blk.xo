@@ -195,21 +195,16 @@ pub fn (var b: VirtioBlk) write_notify(bar_off: UInt64, val: UInt64) -> Bool {
 pub fn (var b: VirtioBlk) pop_pending_reqs(mem: GuestMem) -> List[BlkPendingReq] uses ffi {
   var q = b.transport.queues[0]
   var out: List[BlkPendingReq] = []
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        let descs = collect_blk_descs(q, mem, head)
-        if descs.len() < 2 {
-          q.push_used(mem, head, 0)
-          continue
-        }
-        let hdr_addr = descs[0].addr
-        let req_type = mem.read_u32(hdr_addr)
-        let sector = mem.read_u64(hdr_addr + 8)
-        out.push(BlkPendingReq{head: head, req_type: req_type, sector: sector, descs: descs})
-      }
+  while let Some(head) = q.pop_avail(mem) {
+    let descs = collect_blk_descs(q, mem, head)
+    if descs.len() < 2 {
+      q.push_used(mem, head, 0)
+      continue
     }
+    let hdr_addr = descs[0].addr
+    let req_type = mem.read_u32(hdr_addr)
+    let sector = mem.read_u64(hdr_addr + 8)
+    out.push(BlkPendingReq{head: head, req_type: req_type, sector: sector, descs: descs})
   }
   b.transport.queues[0] = q
   out
@@ -378,30 +373,25 @@ fn handle_blk_non_read(
 fn (var b: VirtioBlk) process_queue(mem: GuestMem, disk: BlockBackend) -> Bool uses ffi {
   var q = b.transport.queues[0]
   var completed = false
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        let descs = collect_blk_descs(q, mem, head)
-        if descs.len() < 2 {
-          q.push_used(mem, head, 0)
-          completed = true
-          continue
-        }
-        let hdr_addr = descs[0].addr
-        let req_type = mem.read_u32(hdr_addr)
-        let sector = mem.read_u64(hdr_addr + 8)
-        let status_desc = descs[descs.len() - 1]
-        let (status, written) = if req_type == VIRTIO_BLK_T_IN {
-          read_blk_fallback(mem, disk, sector, descs)
-        } else {
-          handle_blk_non_read(b, mem, disk, req_type, sector, descs)
-        }
-        let _ = mem.write_u8(status_desc.addr, status)
-        q.push_used(mem, head, written)
-        completed = true
-      }
+  while let Some(head) = q.pop_avail(mem) {
+    let descs = collect_blk_descs(q, mem, head)
+    if descs.len() < 2 {
+      q.push_used(mem, head, 0)
+      completed = true
+      continue
     }
+    let hdr_addr = descs[0].addr
+    let req_type = mem.read_u32(hdr_addr)
+    let sector = mem.read_u64(hdr_addr + 8)
+    let status_desc = descs[descs.len() - 1]
+    let (status, written) = if req_type == VIRTIO_BLK_T_IN {
+      read_blk_fallback(mem, disk, sector, descs)
+    } else {
+      handle_blk_non_read(b, mem, disk, req_type, sector, descs)
+    }
+    let _ = mem.write_u8(status_desc.addr, status)
+    q.push_used(mem, head, written)
+    completed = true
   }
   b.transport.queues[0] = q
   if completed && q.should_notify_guest(mem) {
@@ -418,73 +408,68 @@ fn (var b: VirtioBlk) process_queue_direct(
 ) -> Bool uses (ffi, fs.read) {
   var q = b.transport.queues[0]
   var completed = false
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        let descs = collect_blk_descs(q, mem, head)
-        if descs.len() < 2 {
-          q.push_used(mem, head, 0)
-          completed = true
-          continue
-        }
-        let hdr_addr = descs[0].addr
-        let req_type = mem.read_u32(hdr_addr)
-        let sector = mem.read_u64(hdr_addr + 8)
-        let status_desc = descs[descs.len() - 1]
-        var status: UInt8 = VIRTIO_BLK_S_OK
-        var written: UInt32 = 1
-
-        if req_type == VIRTIO_BLK_T_IN {
-          let disk_sz = disk.size_bytes()
-          var byte_off = sector * 512
-          var reqs: List[ReadReq] = []
-          var req_written: UInt32 = 1
-          var can_direct = true
-          for i in 1..(descs.len() - 1) {
-            let d = descs[i]
-            let n = Int(d.len)
-            if n <= 0 || byte_off > disk_sz || UInt64(n) > disk_sz - byte_off {
-              can_direct = false
-              break
-            }
-            let dst = zmem.mut_bytes(d.addr, n)
-            if dst.len() != n {
-              can_direct = false
-              break
-            }
-            reqs.push(ReadReq{file: direct_file, offset: Int(byte_off), dst: dst})
-            byte_off = byte_off + UInt64(n)
-            req_written = req_written + d.len
-          }
-          if can_direct && reqs.len() > 0 {
-            match read_ranges(reqs) {
-              Ok(_) => {
-                written = req_written
-                b.zero_copy_reads = b.zero_copy_reads + 1
-              }
-              Err(_) => {
-                let (fs_st, fs_wr) = read_blk_fallback(mem, disk, sector, descs)
-                status = fs_st
-                written = fs_wr
-              }
-            }
-          } else {
-            let (fb_st, fb_wr) = read_blk_fallback(mem, disk, sector, descs)
-            status = fb_st
-            written = fb_wr
-          }
-        } else {
-          let (nr_st, nr_wr) = handle_blk_non_read(b, mem, disk, req_type, sector, descs)
-          status = nr_st
-          written = nr_wr
-        }
-
-        let _ = mem.write_u8(status_desc.addr, status)
-        q.push_used(mem, head, written)
-        completed = true
-      }
+  while let Some(head) = q.pop_avail(mem) {
+    let descs = collect_blk_descs(q, mem, head)
+    if descs.len() < 2 {
+      q.push_used(mem, head, 0)
+      completed = true
+      continue
     }
+    let hdr_addr = descs[0].addr
+    let req_type = mem.read_u32(hdr_addr)
+    let sector = mem.read_u64(hdr_addr + 8)
+    let status_desc = descs[descs.len() - 1]
+    var status: UInt8 = VIRTIO_BLK_S_OK
+    var written: UInt32 = 1
+
+    if req_type == VIRTIO_BLK_T_IN {
+      let disk_sz = disk.size_bytes()
+      var byte_off = sector * 512
+      var reqs: List[ReadReq] = []
+      var req_written: UInt32 = 1
+      var can_direct = true
+      for i in 1..(descs.len() - 1) {
+        let d = descs[i]
+        let n = Int(d.len)
+        if n <= 0 || byte_off > disk_sz || UInt64(n) > disk_sz - byte_off {
+          can_direct = false
+          break
+        }
+        let dst = zmem.mut_bytes(d.addr, n)
+        if dst.len() != n {
+          can_direct = false
+          break
+        }
+        reqs.push(ReadReq{file: direct_file, offset: Int(byte_off), dst: dst})
+        byte_off = byte_off + UInt64(n)
+        req_written = req_written + d.len
+      }
+      if can_direct && reqs.len() > 0 {
+        match read_ranges(reqs) {
+          Ok(_) => {
+            written = req_written
+            b.zero_copy_reads = b.zero_copy_reads + 1
+          }
+          Err(_) => {
+            let (fs_st, fs_wr) = read_blk_fallback(mem, disk, sector, descs)
+            status = fs_st
+            written = fs_wr
+          }
+        }
+      } else {
+        let (fb_st, fb_wr) = read_blk_fallback(mem, disk, sector, descs)
+        status = fb_st
+        written = fb_wr
+      }
+    } else {
+      let (nr_st, nr_wr) = handle_blk_non_read(b, mem, disk, req_type, sector, descs)
+      status = nr_st
+      written = nr_wr
+    }
+
+    let _ = mem.write_u8(status_desc.addr, status)
+    q.push_used(mem, head, written)
+    completed = true
   }
   b.transport.queues[0] = q
   if completed && q.should_notify_guest(mem) {
