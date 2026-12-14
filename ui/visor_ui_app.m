@@ -112,6 +112,7 @@ static int32_t g_last_sent_ny = -1;
 static VuiFrameMsg g_last_frame = {0, 0, 0, 1, 0, 0};
 static BOOL g_closed = NO;
 static BOOL g_paused = NO;
+static id<NSObject> g_ui_activity = nil;
 static NSMenuItem *g_pause_item = nil;
 static NSMenuItem *g_eject1_item = nil;
 static NSMenuItem *g_eject2_item = nil;
@@ -1533,6 +1534,11 @@ static void visor_apply_app_icon(NSString *badgeKind) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
+  if (!g_ui_activity) {
+    g_ui_activity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                          reason:@"Rendering interactive Visor VM display"];
+  }
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
   visor_apply_app_icon(self.osBadge);
   [self buildMenuBar];
@@ -1808,6 +1814,10 @@ static void visor_apply_app_icon(NSString *badgeKind) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
+  if (g_ui_activity) {
+    [[NSProcessInfo processInfo] endActivity:g_ui_activity];
+    g_ui_activity = nil;
+  }
   if (!g_closed) {
     g_closed = YES;
     vui_event e = {VUI_EV_CLOSED, 0, 0, 0, 0};

@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2127,6 +2128,7 @@ static void worker_exec(virgl_req *req) {
 
 static void *virgl_worker_main(void *arg) {
   (void)arg;
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   pthread_mutex_lock(&g_rpc_mu);
   for (;;) {
     while (!g_req_pending) {

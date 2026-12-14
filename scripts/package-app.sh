@@ -107,6 +107,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppSleepDisabled</key>
+  <true/>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

@@ -58,6 +58,7 @@ static char g_shm_name[64] = {0};
 static uint32_t g_frame_seq = 0;
 static uint32_t g_shm_seq = 0;
 static int g_window_open = 0;
+static id<NSObject> g_vm_activity = nil;
 
 #define VUI_EV_CAP 256
 #define VUI_PATH_MAX 1024
@@ -243,6 +244,15 @@ int64_t vui_init_with_badge(const char *title, int64_t width, int64_t height, co
   g_pending_path_need = 0;
   g_pending_path_got = 0;
   g_window_open = 1;
+  @autoreleasepool {
+    if (!g_vm_activity) {
+      // Prevent macOS App Nap / runningboardd from demoting the windowless `visor run`
+      // hypervisor process (whose AppKit window lives in the separate `visor-ui` PID).
+      g_vm_activity = [[NSProcessInfo processInfo]
+          beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                            reason:@"Running Visor ARM64 virtual machine"];
+    }
+  }
   return 0;
 }
 
@@ -1093,6 +1103,12 @@ int64_t vui_audio_write(const unsigned char *pcm, int64_t n) {
 }
 
 void vui_close(void) {
+  @autoreleasepool {
+    if (g_vm_activity) {
+      [[NSProcessInfo processInfo] endActivity:g_vm_activity];
+      g_vm_activity = nil;
+    }
+  }
   vui_audio_close();
   g_window_open = 0;
   if (g_sock_fd >= 0) {

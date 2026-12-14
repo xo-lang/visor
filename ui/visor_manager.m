@@ -111,6 +111,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 @property (nonatomic, assign) BOOL pendingStartAfterSave;
 @property (nonatomic, assign) BOOL isInstallingUpdate;
 @property (nonatomic, strong) NSDictionary *availableUpdate;
+@property (nonatomic, strong) id<NSObject> activityToken;
 
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSTextField *libSubtitleLabel;
@@ -2154,6 +2155,11 @@ static NSString *resolve_real_bundle_path(NSString *bundlePath) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
+  if (!self.activityToken) {
+    self.activityToken = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                          reason:@"Managing Visor virtual machines"];
+  }
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
   manager_apply_app_icon();
   [self buildMainMenu];
@@ -2219,6 +2225,10 @@ static NSString *resolve_real_bundle_path(NSString *bundlePath) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
+  if (self.activityToken) {
+    [[NSProcessInfo processInfo] endActivity:self.activityToken];
+    self.activityToken = nil;
+  }
   [self sendRequest:@{@"action": @"quit"}];
 }
 
