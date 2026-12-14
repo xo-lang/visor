@@ -855,6 +855,9 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.generalLowerSection.frame = glf;
 
   BOOL isLinuxDirect = (!isWindows && self.bootModePopup.indexOfSelectedItem == 1);
+  self.diskField.placeholderString = isLinuxDirect
+    ? @"Optional — click Create Sparse… to add a virtual drive"
+    : @"disk.img (auto-created on Save)";
   if (isWindows) {
     self.presetGuideBtn.title = @"Windows 11 Guide ↗";
     self.presetGuideBtn.toolTip = @"Open the Windows 11 ARM64 setup and VirtIO driver manual";
