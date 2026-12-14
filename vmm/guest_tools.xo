@@ -350,17 +350,20 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "fi\n\n" +
   "echo '[4/4] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
   "[ -d /mnt/visor ] || mkdir -p /mnt/visor || true\n" +
-  "if ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
-  "  echo 'visor /mnt/visor virtiofs defaults,nofail,x-systemd.automount 0 0' >> /etc/fstab\n" +
-  "fi\n" +
   "if mountpoint -q /mnt/visor 2>/dev/null || mount -t virtiofs visor /mnt/visor 2>/dev/null; then\n" +
+  "  if ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
+  "    echo 'visor /mnt/visor virtiofs defaults,nofail,x-systemd.automount 0 0' >> /etc/fstab\n" +
+  "  fi\n" +
   "  if [ ! -e \"$TARGET_HOME/Visor-Shared\" ]; then\n" +
   "    ln -s /mnt/visor \"$TARGET_HOME/Visor-Shared\"\n" +
   "    chown -h \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/Visor-Shared\"\n" +
   "  fi\n" +
   "  echo '  Mounted Mac shared folder at /mnt/visor (and ~/Visor-Shared).'\n" +
   "else\n" +
-  "  echo '  No shared folder attached right now (will auto-mount at /mnt/visor when enabled).'\n" +
+  "  if [ -f /etc/fstab ]; then\n" +
+  "    sed -i '\\|^[[:space:]]*visor[[:space:]]\\+/mnt/visor[[:space:]]\\+virtiofs|d' /etc/fstab || true\n" +
+  "  fi\n" +
+  "  echo '  No shared folder attached (add one in Visor Settings and re-run to auto-mount /mnt/visor).'\n" +
   "fi\n\n" +
   "# Start visor-agent immediately in the active desktop session (no reboot required).\n" +
   "RUN_DIR=\"/run/user/$TARGET_UID\"\n" +
