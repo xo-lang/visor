@@ -207,7 +207,7 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 | `--audio` / `--no-audio` | Enable or disable CoreAudio output. |
 | `--screenshot PATH` | Save a PNG screenshot on exit (headless or GUI). |
 | `--share HOST_DIR[:TAG[:ro]]` | Share a macOS directory via VirtIO-FS and host HTTP/WebDAV. |
-| `--net nat\|none` | Userspace NAT (`10.0.2.15/24`) or airgapped (`none`). |
+| **--net shared\|nat\|none** | Shared Virtual LAN (`shared`, VM-to-VM + internet), isolated NAT (`nat`), or airgapped (`none`). |
 | `--net-allow HOSTS` | Comma-separated egress allowlist (e.g. `github.com,*.ubuntu.com`). |
 | `--net-deny HOSTS` | Comma-separated egress denylist. |
 | `--idle-freeze-ms N` | Auto-pause hidden/idle VM after `N` ms. |
@@ -223,6 +223,8 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 ## 7. Linux ARM64 Guide (UEFI & Direct Kernel)
 
 Both **Linux (UEFI)** and **Linux (Direct Kernel)** can be configured and launched directly from the Visor Manager UI (no terminal required), or from the CLI.
+
+> **Architecture note:** Apple Silicon's Hypervisor.framework runs **64-bit ARM (`aarch64` / `arm64`) only**. Always download **`aarch64`** (Alpine, Fedora) or **`arm64`** (Ubuntu, Debian) images — **do not** download 32-bit `armv7` or `armhf`.
 
 ### Linux UEFI Setup
 
@@ -268,10 +270,10 @@ Use **Linux (Direct Kernel)** to skip UEFI completely and boot an ARM64 Linux ke
 
 | Item | Required? | How to Get / Create It |
 | --- | --- | --- |
-| **1. ARM64 Linux Kernel** (`vmlinuz-virt`, `Image`, or `Image.gz`) | **Required** | Download an ARM64 netboot kernel (for example, `vmlinuz-virt` under **Netboot → aarch64** at [alpinelinux.org/downloads](https://alpinelinux.org/downloads/), Debian's `netboot` `linux`, Ubuntu's `casper/vmlinuz`), or use your own compiled `arch/arm64/boot/Image`. |
-| **2. Initrd / Initramfs** (`initramfs-virt`, `initrd.gz`) | **Recommended** | Download the matching initramfs alongside your kernel (e.g. Alpine's `initramfs-virt`) so Linux can locate your live ISO or root disk at boot. |
-| **3. Kernel Cmdline** | Pre-filled | Pre-filled automatically with `console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000` (works for both graphical GUI window and serial console). Add `root=/dev/vda1` if booting directly from an installed root filesystem on `disk.img`. |
-| **4. CD-ROM ISO or Primary Disk** | Optional | Attach a live/installer ISO under **CD-ROM ISO** (e.g. `alpine-virt-aarch64.iso`) and/or create a persistent **Primary Disk** (`disk.img`) via **`Create Sparse…`**. |
+| **1. ARM64 Linux Kernel** (`vmlinuz-virt`, `Image`, or `Image.gz`) | **Required** | Download **VIRTUAL → `aarch64`** (`alpine-virt-…-aarch64.iso`) from [alpinelinux.org/downloads](https://alpinelinux.org/downloads/), double-click the `.iso` in macOS Finder to open it, and copy **`boot/vmlinuz-virt`** out to a local folder. *(Do **not** use the NETBOOT `initramfs-virt` for ISO boots—its initramfs omits CD-ROM drivers. Also supports Debian/Ubuntu kernels or a custom `arch/arm64/boot/Image`.)* |
+| **2. Initrd / Initramfs** (`initramfs-virt`, `initrd.gz`) | **Recommended** | Copy **`boot/initramfs-virt`** from the same `alpine-virt-…-aarch64.iso` `boot/` folder (or the matching `initrd.gz` for your distro) so Linux can mount the ISO or root disk at boot. |
+| **3. Kernel Cmdline** | Pre-filled | Pre-filled automatically with `modules=loop,squashfs,sd-mod,usb-storage console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000` (loads Alpine's CD-ROM/squashfs modules and works for both graphical GUI window and serial console; non-Alpine kernels safely ignore `modules=`). Add `root=/dev/vda1` if booting directly from an installed root filesystem on `disk.img`. |
+| **4. CD-ROM ISO or Primary Disk** | Optional | Attach the same **`alpine-virt-…-aarch64.iso`** under **CD-ROM ISO** so Alpine loads its full live modules and drops straight to `localhost login: root`. Optionally create a persistent **Primary Disk** (`disk.img`) via **`Create Sparse…`**. *(If you prefer zero file copying, use **Linux (UEFI)** above with the `.iso` directly.)* |
 
 #### Step-by-Step in the Manager UI
 
@@ -280,7 +282,7 @@ Use **Linux (Direct Kernel)** to skip UEFI completely and boot an ARM64 Linux ke
 3. Switch to the **Boot & Storage** tab (the **Direct Linux Kernel Boot** fields appear automatically):
    - **Linux Kernel:** Click **Browse…** and select your ARM64 kernel (`vmlinuz-virt`, `Image`, or `Image.gz`).
    - **Initrd:** Click **Browse…** and select the matching `initramfs` / `initrd.gz` (optional if your kernel boots directly from `disk.img`).
-   - **Kernel Cmdline:** Keep the pre-filled `console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000` (or customize for your root disk, e.g. `root=/dev/vda1`).
+   - **Kernel Cmdline:** Keep the pre-filled `modules=loop,squashfs,sd-mod,usb-storage console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000` (or customize for your root disk, e.g. `root=/dev/vda1`).
    - **Primary Disk / CD-ROM ISO:** Click **Browse…** to attach an ISO (such as `alpine-virt-aarch64.iso`) or **`Create Sparse…`** if you want persistent disk storage.
 4. Click **Create VM**, then click **Start VM**.
 
@@ -293,7 +295,7 @@ Use **Linux (Direct Kernel)** to skip UEFI completely and boot an ARM64 Linux ke
   --kernel path/to/vmlinuz-virt \
   --initrd path/to/initramfs-virt \
   --cdrom path/to/alpine-virt-aarch64.iso \
-  --cmdline "console=ttyAMA0 earlycon=pl011,0x09000000"
+  --cmdline "modules=loop,squashfs,sd-mod,usb-storage console=ttyAMA0 earlycon=pl011,0x09000000"
 ```
 
 For a graphical Linux desktop from the CLI, omit `--no-gpu`, pass `--gui`, and include both consoles in `--cmdline` (`"console=ttyAMA0 console=tty0"`).
@@ -388,9 +390,12 @@ When a VM runs in GUI mode (`bin/visor-ui`), its native macOS menu bar provides:
 
 ### Networking & Egress Filtering
 
-Visor's pure-Xo userspace NAT router assigns the guest `10.0.2.15/24` with gateway/DNS at `10.0.2.2` and requires no special macOS networking entitlements:
-- **Airgapped VM:** Set `net_mode: "none"` (or `--net none`).
-- **Restricted egress:** Use `--net-allow github.com,*.alpinelinux.org` or `--net-deny example.com` (also editable under **Sharing & Network** in the Manager UI).
+Visor includes a pure-Xo virtual network stack that requires no root privileges or special macOS networking entitlements. Choose the mode per VM under **Sharing & Network → Network Mode** (or `--net`):
+
+- **Shared Virtual LAN (`shared`, default for new VMs):** Connects all running `shared` VMs to a leaderless virtual L2 Ethernet switch on `10.0.2.0/24` (`~/Visor/.vswitch/`). Each VM automatically gets its own **unique MAC address** (`52:54:00:xx:yy:zz`), **unique IPv4 address** (`10.0.2.15`–`10.0.2.250`, kernel-locked to prevent collisions), and **unique IPv6 Link-Local address**, while retaining full outbound internet NAT (`10.0.2.2`), DNS (`10.0.2.3`), `visor-agent.exe` (`10.0.2.2:5500`), and Mac Shared Folder (`http://10.0.2.2:5501/`). VMs can communicate directly via ARP, ICMP (`ping`), TCP (SSH, RDP, HTTP, SMB), UDP, and LAN broadcasts. *(Note on Windows 11: Windows Defender Firewall blocks inbound `ping` on **Public** networks by default—switch the network profile to **Private** under Settings → Network & internet → Ethernet to allow inbound ICMP/SMB between Windows VMs.)*
+- **Isolated NAT (`nat`):** Places the VM in its own private `10.0.2.15/24` NAT sandbox with outbound internet access but isolated from other VMs.
+- **None / Airgapped (`none`):** Disables networking completely.
+- **Restricted egress:** Use `--net-allow github.com,*.alpinelinux.org` or `--net-deny example.com` (also editable under **Sharing & Network** in the Manager UI) to filter outbound internet traffic in `shared` or `nat` mode.
 
 ### Memory & Battery Efficiency
 

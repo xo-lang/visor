@@ -338,7 +338,7 @@ fn run_snapshot_probe(os: Os, snap_dir: Str) -> () ! hv.HvErr uses (ffi, fs, std
 // Fast host-side HostNat streaming benchmark (zero VM boot required):
 // exercises RFC 7323 Window Scale, 32 KiB batched TCP reads, and event-driven recv_rx_batch
 // across a 4 MiB local TCP transfer.
-fn run_net_probe(os: Os) -> () ! hv.HvErr uses (net, sync, clock, stdio) {
+fn run_net_probe(os: Os) -> () ! hv.HvErr uses (fs, net, sync, clock, stdio) {
   let gmac = vnet.default_guest_mac()
   let gwmac = vnet.default_gateway_mac()
   let ln = os.net.listen("127.0.0.1:0").map_err(fn(e) { hv.HvErr.Failed(msg: "net-probe listen: ${e.display()}") })?
@@ -466,7 +466,64 @@ fn run_net_probe(os: Os) -> () ! hv.HvErr uses (net, sync, clock, stdio) {
   }
   let ms_safe = if elapsed_ms > 0 { elapsed_ms } else { 1 }
   let mbps = (rx_bytes / 1024) * 1000 / (ms_safe * 1024)
-  os.stdio.println("net-probe OK: streamed ${rx_bytes} B (${rx_frames} frames) in ${elapsed_ms} ms (~${mbps} MiB/s) via event-driven HostNat")
+
+  // Also verify live leaderless SharedSwitch VM-to-VM IP allocation + L2 unicast/broadcast switching.
+  let sw_dir = "work/vswitch-probe-${os.clock.now().unix_nanos()}"
+  defer { os.fs.remove_all(sw_dir).ignore_err("cleanup vswitch probe") }
+  let mac_a = vnet.derive_mac("probe-vm-a")
+  let mac_b = vnet.derive_mac("probe-vm-b")
+  let sw_a = vnet.shared_switch_open(os.fs, os.net, os.clock, sw_dir, mac_a, "ProbeA")
+    .map_err(fn(e) { hv.HvErr.Failed(msg: "vswitch A: ${e}") })?
+  defer { sw_a.close() }
+  let sw_b = vnet.shared_switch_open(os.fs, os.net, os.clock, sw_dir, mac_b, "ProbeB")
+    .map_err(fn(e) { hv.HvErr.Failed(msg: "vswitch B: ${e}") })?
+  defer { sw_b.close() }
+  let sw_c = vnet.shared_switch_open(os.fs, os.net, os.clock, sw_dir, mac_a, "ProbeC")
+    .map_err(fn(e) { hv.HvErr.Failed(msg: "vswitch C: ${e}") })?
+  defer { sw_c.close() }
+  if sw_a.my_ip == sw_b.my_ip || sw_c.my_ip == sw_a.my_ip || sw_c.my_ip == sw_b.my_ip {
+    return Err(hv.HvErr.Failed(msg: "vswitch IP collision: ${vnet.ipv4_str(sw_a.my_ip)} / ${vnet.ipv4_str(sw_b.my_ip)} / ${vnet.ipv4_str(sw_c.my_ip)}"))
+  }
+  let rx_b: Chan[Bytes] = Chan.new(8)
+  let rx_a: Chan[Bytes] = Chan.new(8)
+  sw_b.start_rx_loop(os.tasks, fn(pkt: Bytes) uses sync { let _ = rx_b.try_send(pkt) })
+  sw_a.start_rx_loop(os.tasks, fn(pkt: Bytes) uses sync { let _ = rx_a.try_send(pkt) })
+  os.clock.sleep(10ms)
+
+  var f_ab = BytesBuilder.with_capacity(42)
+  f_ab.write(mac_b); f_ab.write(mac_a); f_ab.write_be(vnet.ETH_TYPE_ARP, 2)
+  for _ in 0..28 { f_ab.write_byte(0x55) }
+  let pkt_ab = f_ab.freeze()
+  sw_a.send_frame(pkt_ab, false)
+
+  var got_b = "".bytes()
+  for _ in 0..50 {
+    match rx_b.try_recv() {
+      Some(p) => { got_b = p; break }
+      None => os.clock.sleep(5ms)
+    }
+  }
+  if got_b.len() != pkt_ab.len() || !vnet.mac_eq(got_b[6..12].clone(), mac_a) {
+    return Err(hv.HvErr.Failed(msg: "vswitch unicast A->B failed (got ${got_b.len()} B)"))
+  }
+
+  var f_bc = BytesBuilder.with_capacity(42)
+  f_bc.write(vnet.broadcast_mac()); f_bc.write(mac_b); f_bc.write_be(vnet.ETH_TYPE_ARP, 2)
+  for _ in 0..28 { f_bc.write_byte(0xaa) }
+  sw_b.send_frame(f_bc.freeze(), true)
+
+  var got_a = "".bytes()
+  for _ in 0..50 {
+    match rx_a.try_recv() {
+      Some(p) => { got_a = p; break }
+      None => os.clock.sleep(5ms)
+    }
+  }
+  if got_a.len() != 42 || !vnet.mac_eq(got_a[6..12].clone(), mac_b) {
+    return Err(hv.HvErr.Failed(msg: "vswitch broadcast B->A failed (got ${got_a.len()} B)"))
+  }
+
+  os.stdio.println("net-probe OK: streamed ${rx_bytes} B (${rx_frames} frames) in ${elapsed_ms} ms (~${mbps} MiB/s) via HostNat + SharedSwitch L2 (${vnet.ipv4_str(sw_a.my_ip)} <-> ${vnet.ipv4_str(sw_b.my_ip)})")
   Ok(())
 }
 

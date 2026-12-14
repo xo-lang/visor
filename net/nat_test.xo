@@ -491,3 +491,120 @@ test "parse_host_forward_spec and host_forwards_only isolation policy" {
   expect(rst_frame.len() >= 14 + 20 + 20)
   expect((rst_frame[14 + 20 + 13] & 0x04) != 0) // RST flag set
 }
+
+test "derive_mac, parse_mac, custom guest_ip DHCP, and shared TX classification" {
+  let m1 = derive_mac("/tmp/vm-alpha.visorvm")
+  let m2 = derive_mac("/tmp/vm-beta.visorvm")
+  expect(!mac_eq(m1, m2))
+  expect(!mac_eq(m1, default_gateway_mac()))
+  let s1 = format_mac(m1)
+  match parse_mac(s1) {
+    Some(p) => expect(mac_eq(p, m1))
+    None => expect(false)
+  }
+  expect(parse_mac("ff:ff:ff:ff:ff:ff").is_none()) // reject broadcast MAC
+
+  // Custom guest_ip handed out by DHCP
+  let ip_b: UInt32 = 0x0a00022a // 10.0.2.42
+  var sw = nat_switch_new(default_nat_policy(true), m2, ip_b)
+  var bootp = BytesBuilder.with_capacity(244)
+  bootp.write_byte(1)
+  bootp.write_byte(1)
+  bootp.write_byte(6)
+  bootp.write_byte(0)
+  bootp.write_be(0x11223344, 4)
+  bootp.write_be(0, 2)
+  bootp.write_be(0x8000, 2)
+  for _ in 0..16 { bootp.write_byte(0) }
+  bootp.write(m2)
+  for _ in 0..(10 + 192) { bootp.write_byte(0) }
+  bootp.write_byte(0x63)
+  bootp.write_byte(0x82)
+  bootp.write_byte(0x53)
+  bootp.write_byte(0x63)
+  bootp.write_byte(53)
+  bootp.write_byte(1)
+  bootp.write_byte(1) // DISCOVER
+  bootp.write_byte(255)
+  let dhcp_tx = make_guest_eth_ipv4(broadcast_mac(), m2, 0, UInt32(0xffffffff), IP_PROTO_UDP, make_udp_pkt(0, UInt32(0xffffffff), 68, 67, bootp.freeze()))
+  let gwmac = default_gateway_mac()
+  expect(classify_shared_tx(dhcp_tx, gwmac) == TX_LOCAL_ONLY)
+  let dhcp_reply = expect_send_rx(sw.handle_tx(dhcp_tx)[0])
+  expect(be32(dhcp_reply, 58) == ip_b)
+
+  // ARP for gateway -> local only; ARP for peer IP -> peer broadcast
+  var arp_gw = BytesBuilder.with_capacity(28)
+  arp_gw.write_be(1, 2)
+  arp_gw.write_be(0x0800, 2)
+  arp_gw.write_byte(6)
+  arp_gw.write_byte(4)
+  arp_gw.write_be(1, 2)
+  arp_gw.write(m1)
+  arp_gw.write_be(Int(GUEST_IP), 4)
+  for _ in 0..6 { arp_gw.write_byte(0) }
+  arp_gw.write_be(Int(GW_IP), 4)
+  expect(classify_shared_tx(wrap_eth(broadcast_mac(), m1, ETH_TYPE_ARP, arp_gw.freeze()), gwmac) == TX_LOCAL_ONLY)
+
+  var arp_peer = BytesBuilder.with_capacity(28)
+  arp_peer.write_be(1, 2)
+  arp_peer.write_be(0x0800, 2)
+  arp_peer.write_byte(6)
+  arp_peer.write_byte(4)
+  arp_peer.write_be(1, 2)
+  arp_peer.write(m1)
+  arp_peer.write_be(Int(GUEST_IP), 4)
+  for _ in 0..6 { arp_peer.write_byte(0) }
+  arp_peer.write_be(Int(ip_b), 4)
+  expect(classify_shared_tx(wrap_eth(broadcast_mac(), m1, ETH_TYPE_ARP, arp_peer.freeze()), gwmac) == TX_PEER_BCAST)
+
+  // Unicast to peer MAC vs unicast to gateway MAC
+  let unicast_peer = make_guest_eth_ipv4(m2, m1, GUEST_IP, ip_b, IP_PROTO_ICMP, "01234567".bytes())
+  let unicast_gw = make_guest_eth_ipv4(gwmac, m1, GUEST_IP, GW_IP, IP_PROTO_ICMP, "01234567".bytes())
+  expect(classify_shared_tx(unicast_peer, gwmac) == TX_PEER_ONLY)
+  expect(classify_shared_tx(unicast_gw, gwmac) == TX_LOCAL_ONLY)
+}
+
+test "normalize_peer_frames segments HOST_TSO4 TCP super-frame and fixes checksums" {
+  let m1 = derive_mac("tso-src")
+  let m2 = derive_mac("tso-dst")
+  let ip1: UInt32 = 0x0a000215
+  let ip2: UInt32 = 0x0a000216
+  var tcp = BytesBuilder.with_capacity(20 + 3000)
+  tcp.write_be(50000, 2)
+  tcp.write_be(8080, 2)
+  tcp.write_be(1000, 4) // seq=1000
+  tcp.write_be(2000, 4) // ack=2000
+  tcp.write_byte(0x50)  // 20B TCP hdr
+  tcp.write_byte(0x18)  // PSH|ACK
+  tcp.write_be(65535, 2)
+  tcp.write_be(0, 4)    // zero checksum + urg
+  for i in 0..3000 { tcp.write_byte(UInt8(i & 0xff)) }
+
+  // Simulate Windows netkvm.sys HOST_TSO4 frame with IPv4 tot_len=0 and zero IP checksum.
+  let raw = make_guest_eth_ipv4(m2, m1, ip1, ip2, IP_PROTO_TCP, tcp.freeze())
+  var tso_bb = raw.into_builder()
+  tso_bb.put_be(16, 0, 2) // tot_len = 0
+  tso_bb.put_be(24, 0, 2) // ip checksum = 0
+  let segs = normalize_peer_frames(tso_bb.freeze())
+
+  // 3000 bytes / 1460 MSS = 3 segments: 1460, 1460, 80
+  expect(segs.len() == 3)
+  expect(be16(segs[0], 16) == 20 + 20 + 1460)
+  expect(be16(segs[1], 16) == 20 + 20 + 1460)
+  expect(be16(segs[2], 16) == 20 + 20 + 80)
+  // Sequential TCP sequence numbers
+  expect(be32(segs[0], 38) == 1000)
+  expect(be32(segs[1], 38) == 2460)
+  expect(be32(segs[2], 38) == 3920)
+  // PSH cleared on non-final segments, preserved on last
+  expect((segs[0][47] & 0x08) == 0)
+  expect((segs[1][47] & 0x08) == 0)
+  expect((segs[2][47] & 0x08) != 0)
+  // Every segment has valid IPv4 header checksum and valid TCP pseudo checksum (checksum of full block == 0)
+  for s in segs {
+    let ip_hdr = s[14..34].clone()
+    expect(inet_checksum(ip_hdr) == 0)
+    let tcp_seg = s[34..s.len()].clone()
+    expect(l4_pseudo_checksum(ip1, ip2, IP_PROTO_TCP, tcp_seg) == 0)
+  }
+}

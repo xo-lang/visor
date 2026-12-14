@@ -1,0 +1,449 @@
+// Pure-Xo Leaderless Shared L2 Virtual Switch for VM-to-VM Networking.
+// Zero privileged entitlements, zero root, zero external daemon:
+// - Each VM in "shared" mode claims a collision-free unique IP on 10.0.2.15..250
+//   using OS-kernel flock() (`fs.try_lock`) on `<switch_dir>/ip-<octet>.lock`.
+// - Each VM binds an ephemeral loopback UDP socket (`127.0.0.1:0`) and publishes
+//   `<switch_dir>/ip-<octet>.json` with its IP, MAC, and UDP address.
+// - Ethernet frames destined for peer VMs are TSO4-segmented & checksum-normalized
+//   (so VirtIO-NET offload frames work seamlessly across Windows netkvm.sys and Linux
+//   virtio_net) and switched unicast by MAC or broadcast/multicast across live peers.
+// - Shutting down or crashing any VM never interrupts remaining VMs; the OS kernel
+//   releases flock() immediately and dead peer records are auto-pruned.
+
+use std/json
+use std/udp
+use std/task
+
+pub const TX_LOCAL_ONLY: Int = 0
+pub const TX_PEER_ONLY: Int = 1
+pub const TX_PEER_BCAST: Int = 2
+
+// Classifies a guest TX Ethernet frame on a shared 10.0.2.0/24 LAN:
+// - TX_LOCAL_ONLY: local DHCP (UDP 68->67), ARP for gateway/DNS (10.0.2.2/3), or unicast to gw_mac.
+// - TX_PEER_ONLY:  unicast Ethernet frame to another VM's MAC.
+// - TX_PEER_BCAST: broadcast/multicast Ethernet frame (peer ARP, mDNS, NetBIOS, IPv6 NDP, etc.).
+pub fn classify_shared_tx(frame: Bytes, gw_mac: Bytes) -> Int {
+  if frame.len() < 14 { return TX_LOCAL_ONLY }
+  let dst_mac = frame[0..6].clone()
+  let eth_type = be16(frame, 12)
+
+  if eth_type == ETH_TYPE_ARP && frame.len() >= 42 {
+    let oper = be16(frame, 20)
+    let tpa = be32(frame, 38)
+    if oper == 1 && (tpa == GW_IP || tpa == DNS_IP) {
+      return TX_LOCAL_ONLY
+    }
+    return if (Int(dst_mac[0]) & 1) != 0 { TX_PEER_BCAST } else { TX_PEER_ONLY }
+  }
+
+  if eth_type == ETH_TYPE_IPV4 && frame.len() >= 42 {
+    let ihl = (Int(frame[14]) & 0x0f) * 4
+    let proto = Int(frame[23])
+    if proto == IP_PROTO_UDP && ihl >= 20 && 14 + ihl + 8 <= frame.len() {
+      let sport = be16(frame, 14 + ihl)
+      let dport = be16(frame, 14 + ihl + 2)
+      if sport == 68 && dport == 67 {
+        return TX_LOCAL_ONLY
+      }
+    }
+  }
+
+  if mac_eq(dst_mac, gw_mac) {
+    return TX_LOCAL_ONLY
+  }
+  if (Int(dst_mac[0]) & 1) != 0 {
+    return TX_PEER_BCAST
+  }
+  TX_PEER_ONLY
+}
+
+// Normalizes a guest TX Ethernet frame for L2 peer delivery:
+// - Segments VirtIO-NET HOST_TSO4 TCP super-frames (> 1500 B IPv4) into standard MSS frames.
+// - Recomputes IPv4 header checksum and TCP/UDP L4 pseudo-header checksums so guests using
+//   VIRTIO_NET_F_CSUM transmit offloads deliver valid wire-checksummed frames to peers.
+pub fn normalize_peer_frames(frame: Bytes) -> List[Bytes] {
+  if frame.len() < 34 || be16(frame, 12) != ETH_TYPE_IPV4 {
+    return [frame]
+  }
+  if (Int(frame[14]) >> 4) != 4 {
+    return [frame]
+  }
+  let ihl = (Int(frame[14]) & 0x0f) * 4
+  let ip_avail = frame.len() - 14
+  if ihl < 20 || ihl > ip_avail {
+    return [frame]
+  }
+  let raw_tot = be16(frame, 16)
+  let tot_len = if raw_tot == 0 || raw_tot > ip_avail { ip_avail } else { raw_tot }
+  if tot_len < ihl {
+    return [frame]
+  }
+
+  let eth_hdr = frame[0..14].clone()
+  let proto = Int(frame[23])
+  let src_ip = be32(frame, 26)
+  let dst_ip = be32(frame, 30)
+
+  if proto == IP_PROTO_TCP {
+    let tcp_off = 14 + ihl
+    let tcp_len = tot_len - ihl
+    if tcp_len < 20 { return [frame] }
+    let tcp_hl = (Int(frame[tcp_off + 12]) >> 4) * 4
+    if tcp_hl < 20 || tcp_hl > tcp_len { return [frame] }
+
+    let orig_ip_id = be16(frame, 18)
+    let orig_seq = be32(frame, tcp_off + 4)
+    let orig_flags = Int(frame[tcp_off + 13])
+    let payload_off = tcp_off + tcp_hl
+    let payload_len = tcp_len - tcp_hl
+    let raw_mss = 1500 - ihl - tcp_hl
+    let mss = if raw_mss >= 536 { raw_mss } else { 536 }
+
+    var out: List[Bytes] = []
+    var off = 0
+    var seg_idx = 0
+    while true {
+      let rem = payload_len - off
+      let chunk_len = if rem > mss { mss } else { rem }
+      let is_last = (off + chunk_len) >= payload_len
+
+      // Build normalized IPv4 header with updated tot_len, ip_id, and checksum.
+      var ip_bb = frame[14..(14 + ihl)].clone().into_builder()
+      let seg_ip_tot = ihl + tcp_hl + chunk_len
+      ip_bb.put_be(2, seg_ip_tot, 2)
+      ip_bb.put_be(4, (orig_ip_id + seg_idx) & 0xffff, 2)
+      ip_bb.put_be(10, 0, 2)
+      let ip_tmp = ip_bb.freeze()
+      let ip_csum = inet_checksum(ip_tmp)
+      var ip_bb2 = ip_tmp.into_builder()
+      ip_bb2.put_be(10, ip_csum, 2)
+      let ip_hdr = ip_bb2.freeze()
+
+      // Build normalized TCP segment with updated seq, flags (PSH/FIN on last only), and checksum.
+      var tcp_bb = BytesBuilder.with_capacity(tcp_hl + chunk_len)
+      tcp_bb.write(frame[tcp_off..(tcp_off + tcp_hl)].clone())
+      if chunk_len > 0 {
+        tcp_bb.write(frame[(payload_off + off)..(payload_off + off + chunk_len)].clone())
+      }
+      let seg_seq = u32_wrap_add(orig_seq, off)
+      let seg_flags = if is_last { orig_flags } else { orig_flags & (0xff ^ 0x09) }
+      tcp_bb.put_be(4, Int(seg_seq), 4)
+      tcp_bb.put_be(13, seg_flags, 1)
+      tcp_bb.put_be(16, 0, 2)
+      let tcp_tmp = tcp_bb.freeze()
+      let tcp_csum = l4_pseudo_checksum(src_ip, dst_ip, IP_PROTO_TCP, tcp_tmp)
+      var tcp_bb2 = tcp_tmp.into_builder()
+      tcp_bb2.put_be(16, tcp_csum, 2)
+      let tcp_seg = tcp_bb2.freeze()
+
+      var pkt = BytesBuilder.with_capacity(14 + seg_ip_tot)
+      pkt.write(eth_hdr)
+      pkt.write(ip_hdr)
+      pkt.write(tcp_seg)
+      out.push(pkt.freeze())
+
+      off = off + chunk_len
+      seg_idx = seg_idx + 1
+      if is_last { break }
+    }
+    return out
+  }
+
+  if proto == IP_PROTO_UDP {
+    let udp_off = 14 + ihl
+    let udp_len = tot_len - ihl
+    if udp_len < 8 { return [frame] }
+
+    var ip_bb = frame[14..(14 + ihl)].clone().into_builder()
+    ip_bb.put_be(2, tot_len, 2)
+    ip_bb.put_be(10, 0, 2)
+    let ip_tmp = ip_bb.freeze()
+    let ip_csum = inet_checksum(ip_tmp)
+    var ip_bb2 = ip_tmp.into_builder()
+    ip_bb2.put_be(10, ip_csum, 2)
+    let ip_hdr = ip_bb2.freeze()
+
+    var udp_bb = frame[udp_off..(udp_off + udp_len)].clone().into_builder()
+    udp_bb.put_be(4, udp_len, 2)
+    udp_bb.put_be(6, 0, 2)
+    let udp_tmp = udp_bb.freeze()
+    let udp_csum = l4_pseudo_checksum(src_ip, dst_ip, IP_PROTO_UDP, udp_tmp)
+    var udp_bb2 = udp_tmp.into_builder()
+    udp_bb2.put_be(6, if udp_csum == 0 { 0xffff } else { udp_csum }, 2)
+    let udp_seg = udp_bb2.freeze()
+
+    var pkt = BytesBuilder.with_capacity(14 + tot_len)
+    pkt.write(eth_hdr)
+    pkt.write(ip_hdr)
+    pkt.write(udp_seg)
+    return [pkt.freeze()]
+  }
+
+  // Other IPv4 (ICMP, etc.): ensure IPv4 tot_len & header checksum are valid.
+  if raw_tot == 0 || be16(frame, 24) == 0 {
+    var ip_bb = frame[14..(14 + ihl)].clone().into_builder()
+    ip_bb.put_be(2, tot_len, 2)
+    ip_bb.put_be(10, 0, 2)
+    let ip_tmp = ip_bb.freeze()
+    let ip_csum = inet_checksum(ip_tmp)
+    var ip_bb2 = ip_tmp.into_builder()
+    ip_bb2.put_be(10, ip_csum, 2)
+    var pkt = BytesBuilder.with_capacity(14 + tot_len)
+    pkt.write(eth_hdr)
+    pkt.write(ip_bb2.freeze())
+    pkt.write(frame[(14 + ihl)..(14 + tot_len)].clone())
+    return [pkt.freeze()]
+  }
+
+  [frame]
+}
+
+pub struct PeerRecord {
+  pub ip: Str = ""
+  pub mac: Str = ""
+  pub addr: Str = ""
+  pub name: Str = ""
+} derive Json
+
+struct PeerTable {
+  by_mac: Map[Str, Str]
+  all_addrs: List[Str]
+  last_refresh_ms: Int
+}
+
+pub struct SharedSwitch {
+  pub switch_dir: Str
+  pub my_octet: Int
+  pub my_ip: UInt32
+  pub my_mac: Bytes
+  pub my_mac_str: Str
+  pub my_addr: Str
+  sock: udp.UdpConn
+  lock_handle: FileLock
+  peers_mu: Mutex[PeerTable]
+  closed: Atomic[Bool]
+  fs: Fs
+  clock: Clock
+}
+
+fn parse_peer_octet(filename: Str) -> Int? {
+  if !filename.starts_with("ip-") || !filename.ends_with(".json") {
+    return None
+  }
+  let inner = filename[3..(filename.len() - 5)]
+  Int.parse(inner)
+}
+
+pub fn shared_switch_open(
+  fs: Fs,
+  net_cap: Net,
+  clk: Clock[clock],
+  switch_dir: Str,
+  guest_mac: Bytes,
+  vm_name: Str,
+) -> SharedSwitch ! Str uses (fs, net, clock, sync) {
+  fs.create_dir_all(switch_dir).map_err(fn(e) { "create vswitch dir ${switch_dir}: ${e.display()}" })?
+
+  let start_oct = preferred_ip_octet(guest_mac)
+  var claimed_oct = -1
+  var claimed_lock: FileLock? = None
+  for step in 0..236 {
+    let oct = 15 + (((start_oct - 15) + step) % 236)
+    let lp = "${switch_dir}/ip-${oct}.lock"
+    match fs.try_lock(lp) {
+      Ok(Some(lk)) => {
+        claimed_oct = oct
+        claimed_lock = Some(lk)
+        break
+      }
+      _ => {}
+    }
+  }
+  let lk = match claimed_lock {
+    Some(l) => l
+    None => return Err("no free IP slots in shared switch ${switch_dir}")
+  }
+
+  let sock = match udp.listen(net_cap, "127.0.0.1:0") {
+    Ok(s) => s
+    Err(e) => {
+      lk.unlock()
+      return Err("vswitch udp listen: ${e.display()}")
+    }
+  }
+  let my_addr = sock.local_addr()
+  let my_ip = (GW_IP & SUBNET_MASK) | UInt32(claimed_oct)
+  let my_mac_str = format_mac(guest_mac)
+  let rec = PeerRecord{
+    ip: ipv4_str(my_ip),
+    mac: my_mac_str,
+    addr: my_addr,
+    name: vm_name,
+  }
+  let jp = "${switch_dir}/ip-${claimed_oct}.json"
+  match fs.write(jp, json.encode(rec)) {
+    Ok(_) => {}
+    Err(e) => {
+      sock.close()
+      lk.unlock()
+      return Err("write vswitch peer record ${jp}: ${e.display()}")
+    }
+  }
+
+  let sw = SharedSwitch{
+    switch_dir: switch_dir,
+    my_octet: claimed_oct,
+    my_ip: my_ip,
+    my_mac: guest_mac,
+    my_mac_str: my_mac_str,
+    my_addr: my_addr,
+    sock: sock,
+    lock_handle: lk,
+    peers_mu: Mutex.new(PeerTable{by_mac: {}, all_addrs: [], last_refresh_ms: 0}),
+    closed: Atomic.new(false),
+    fs: fs,
+    clock: clk,
+  }
+  sw.refresh_peers()
+  // Notify existing peers immediately so they learn our MAC/addr with zero polling delay.
+  let hi = "VISOR_HI".bytes()
+  let addrs = sw.peers_mu.with_read(fn(pt) { pt.all_addrs })
+  for addr in addrs {
+    sock.write_to(hi, addr).ignore_err("vswitch announce")
+  }
+  Ok(sw)
+}
+
+pub fn (s: SharedSwitch) refresh_peers() uses (fs, clock, sync) {
+  if s.closed.get() { return }
+  let entries = match s.fs.read_dir(s.switch_dir) {
+    Ok(es) => es
+    Err(_) => return
+  }
+  var by_mac: Map[Str, Str] = {}
+  var all_addrs: List[Str] = []
+  for fi in entries {
+    if fi.is_dir { continue }
+    let oct = match parse_peer_octet(fi.name) {
+      Some(o) => o
+      None => continue
+    }
+    if oct == s.my_octet { continue }
+    let lp = "${s.switch_dir}/ip-${oct}.lock"
+    let jp = "${s.switch_dir}/${fi.name}"
+    match s.fs.try_lock(lp) {
+      Ok(Some(lk)) => {
+        // Peer is dead; prune stale files cleanly.
+        lk.unlock()
+        s.fs.remove(jp).ignore_err("prune stale vswitch json")
+        s.fs.remove(lp).ignore_err("prune stale vswitch lock")
+      }
+      Ok(None) => {
+        // Lock held by a live peer VM.
+        match s.fs.read(jp) {
+          Ok(raw) => {
+            match json.decode[PeerRecord](raw) {
+              Ok(rec) => {
+                if rec.addr != "" && rec.addr != s.my_addr {
+                  if rec.mac != "" {
+                    by_mac[rec.mac.to_lower()] = rec.addr
+                  }
+                  all_addrs.push(rec.addr)
+                }
+              }
+              Err(_) => {}
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  let now_ms = s.clock.now().unix_millis()
+  s.peers_mu.with(fn(var pt) {
+    pt.by_mac = by_mac
+    pt.all_addrs = all_addrs
+    pt.last_refresh_ms = now_ms
+  })
+}
+
+pub fn (s: SharedSwitch) peer_count() -> Int uses (fs, clock, sync) {
+  s.refresh_peers()
+  s.peers_mu.with_read(fn(pt) { pt.all_addrs.len() })
+}
+
+pub fn (s: SharedSwitch) start_rx_loop(grp: task.Group, on_frame: fn(Bytes) -> () uses sync) uses (fs, net, clock, sync) {
+  let sock = s.sock
+  let closed = s.closed
+  let my_mac = s.my_mac
+  let sw_ref = s
+  let _ = grp.spawn_background(fn() uses (fs, net, clock, sync) {
+    while !closed.get() {
+      match sock.read_from(65535) {
+        Ok((pkt, _from)) => {
+          if closed.get() { break }
+          if pkt.len() == 8 && pkt.to_str_lossy() == "VISOR_HI" {
+            sw_ref.refresh_peers()
+            continue
+          }
+          if pkt.len() < 14 { continue }
+          let dst_mac = pkt[0..6].clone()
+          let src_mac = pkt[6..12].clone()
+          if mac_eq(src_mac, my_mac) { continue }
+          if mac_eq(dst_mac, my_mac) || (Int(dst_mac[0]) & 1) != 0 {
+            on_frame(pkt)
+          }
+        }
+        Err(_) => break
+      }
+    }
+  })
+}
+
+pub fn (s: SharedSwitch) send_frame(frame: Bytes, is_bcast: Bool) uses (fs, net, clock, sync) {
+  if s.closed.get() || frame.len() < 14 { return }
+  let dst_mac_str = if is_bcast { "" } else { format_mac(frame[0..6].clone()) }
+  let now_ms = s.clock.now().unix_millis()
+  let need_refresh = s.peers_mu.with_read(fn(pt) {
+    if now_ms - pt.last_refresh_ms >= 500 { return true }
+    if !is_bcast && pt.by_mac.get(dst_mac_str).is_none() && now_ms - pt.last_refresh_ms >= 10 {
+      return true
+    }
+    if pt.all_addrs.len() == 0 && now_ms - pt.last_refresh_ms >= 10 {
+      return true
+    }
+    false
+  })
+  if need_refresh {
+    s.refresh_peers()
+  }
+
+  let targets: List[Str] = s.peers_mu.with_read(fn(pt) {
+    if !is_bcast {
+      match pt.by_mac.get(dst_mac_str) {
+        Some(addr) => return [addr]
+        None => {}
+      }
+    }
+    pt.all_addrs
+  })
+  if targets.len() == 0 { return }
+
+  let norm_frames = normalize_peer_frames(frame)
+  for f in norm_frames {
+    for addr in targets {
+      s.sock.write_to(f, addr).ignore_err("vswitch send")
+    }
+  }
+}
+
+pub fn (s: SharedSwitch) close() uses (fs, net, sync) {
+  if s.closed.swap(true) { return }
+  s.sock.close()
+  let jp = "${s.switch_dir}/ip-${s.my_octet}.json"
+  let lp = "${s.switch_dir}/ip-${s.my_octet}.lock"
+  s.fs.remove(jp).ignore_err("remove vswitch peer json")
+  s.lock_handle.unlock()
+  s.fs.remove(lp).ignore_err("remove vswitch peer lock")
+}

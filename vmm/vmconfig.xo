@@ -29,7 +29,8 @@ pub struct VmConfig {
   pub share_dir: Str = ""
   pub share_tag: Str = "visor"
   pub share_ro: Bool = false
-  pub net_mode: Str = "nat"           // "nat" | "none"
+  pub net_mode: Str = "shared"        // "shared" | "nat" | "none"
+  pub mac_address: Str = ""           // optional fixed MAC; auto-derived per VM if empty
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
   pub idle_freeze_ms: Int = 0
@@ -154,7 +155,7 @@ pub fn vm_preset_config(preset: Str, name: Str, defs: HostDefaults) -> VmConfig 
       width: 1280,
       height: 800,
       audio: true,
-      cmdline: "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
+      cmdline: "modules=loop,squashfs,sd-mod,usb-storage console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
       disk_path: "",
     }
   }
@@ -243,7 +244,8 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     share_dir: resolve_bundle_path(bundle_dir, home_dir, cfg.share_dir),
     share_tag: if cfg.share_tag != "" { cfg.share_tag } else { "visor" },
     share_ro: cfg.share_ro,
-    net_mode: if cfg.net_mode != "" { cfg.net_mode } else { "nat" },
+    net_mode: if cfg.net_mode != "" { cfg.net_mode } else { "shared" },
+    mac_address: cfg.mac_address,
     net_allow: cfg.net_allow,
     net_deny: cfg.net_deny,
     idle_freeze_ms: if cfg.idle_freeze_ms > 0 { cfg.idle_freeze_ms } else { 0 },
@@ -421,6 +423,8 @@ pub fn clone_vm_bundle(fs: Fs, src_bundle: Str, new_name: Str, lib_dir: Str) -> 
 
   var next_cfg = src_cfg
   next_cfg.name = new_name.trim()
+  // Clear any pinned MAC so the clone derives its own unique MAC on the shared LAN.
+  next_cfg.mac_address = ""
   save_vm_bundle(fs, dst_dir, next_cfg)?
   Ok(dst_dir)
 }

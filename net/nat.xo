@@ -41,6 +41,100 @@ pub fn default_guest_mac() -> Bytes {
   b.freeze()
 }
 
+// Derives a deterministic, unique unicast MAC (52:54:00:xx:yy:zz) from a VM identity seed.
+// Avoids the gateway MAC (52:54:00:12:34:02). Falls back to default_guest_mac() if seed is empty.
+pub fn derive_mac(seed: Str) -> Bytes {
+  if seed == "" { return default_guest_mac() }
+  // 32-bit FNV-1a in UInt64: (h <= 0xffffffff) * 16777619 fits well inside UInt64 with zero overflow.
+  var h: UInt64 = 2166136261
+  let bs = seed.bytes()
+  for i in 0..bs.len() {
+    h = (h ^ UInt64(bs[i])) & 0xffffffff
+    h = (h * 16777619) & 0xffffffff
+  }
+  let b3 = UInt8((h >> 16) & 0xff)
+  let b4 = UInt8((h >> 8) & 0xff)
+  var b5 = UInt8(h & 0xff)
+  if b3 == 0x12 && b4 == 0x34 && b5 == 0x02 {
+    b5 = 0x03
+  }
+  var b = BytesBuilder.with_capacity(6)
+  b.write_byte(0x52)
+  b.write_byte(0x54)
+  b.write_byte(0x00)
+  b.write_byte(b3)
+  b.write_byte(b4)
+  b.write_byte(b5)
+  b.freeze()
+}
+
+fn hex_nibble_char(v: Int) -> Str {
+  let digits = "0123456789abcdef"
+  let i = v & 0xf
+  digits[i..(i + 1)]
+}
+
+fn parse_hex_byte(s: Str) -> Int? {
+  let t = s.trim().to_lower()
+  if t.len() != 2 { return None }
+  let bs = t.bytes()
+  var out = 0
+  for i in 0..2 {
+    let c = Int(bs[i])
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else {
+      return None
+    }
+    out = (out << 4) | d
+  }
+  Some(out)
+}
+
+pub fn format_mac(mac: Bytes) -> Str {
+  if mac.len() < 6 { return "52:54:00:12:34:56" }
+  var out = ""
+  for i in 0..6 {
+    if i > 0 { out = "${out}:" }
+    let v = Int(mac[i])
+    out = "${out}${hex_nibble_char(v >> 4)}${hex_nibble_char(v)}"
+  }
+  out
+}
+
+pub fn parse_mac(s: Str) -> Bytes? {
+  let parts = s.trim().split(":")
+  if parts.len() != 6 { return None }
+  var b = BytesBuilder.with_capacity(6)
+  for p in parts {
+    match parse_hex_byte(p) {
+      Some(v) => b.write_byte(UInt8(v))
+      None => return None
+    }
+  }
+  let res = b.freeze()
+  // Reject multicast/broadcast MACs as guest NIC addresses.
+  if (Int(res[0]) & 1) != 0 { return None }
+  Some(res)
+}
+
+pub fn mac_eq(a: Bytes, b: Bytes) -> Bool {
+  if a.len() < 6 || b.len() < 6 { return false }
+  for i in 0..6 {
+    if a[i] != b[i] { return false }
+  }
+  true
+}
+
+// Deterministic preferred host octet in 15..250 for 10.0.2.X based on MAC bytes.
+pub fn preferred_ip_octet(mac: Bytes) -> Int {
+  if mac.len() < 6 { return 15 }
+  let mix = (Int(mac[3]) * 65536) + (Int(mac[4]) * 256) + Int(mac[5])
+  15 + (mix % 236)
+}
+
 pub fn broadcast_mac() -> Bytes {
   var b = BytesBuilder.with_capacity(6)
   for _ in 0..6 { b.write_byte(0xff) }
@@ -274,6 +368,7 @@ pub struct NatSwitch {
   pub policy: NatPolicy
   pub gw_mac: Bytes
   pub guest_mac: Bytes
+  pub guest_ip: UInt32
   next_ip_id: Int
   next_flow_id: Int
   tcp_flows: Map[Int, TcpFlow]
@@ -281,11 +376,16 @@ pub struct NatSwitch {
   resolved_allowed_ips: Set[UInt32]
 }
 
-pub fn nat_switch_new(policy: NatPolicy, guest_mac: Bytes = default_guest_mac()) -> NatSwitch {
+pub fn nat_switch_new(
+  policy: NatPolicy,
+  guest_mac: Bytes = default_guest_mac(),
+  guest_ip: UInt32 = GUEST_IP,
+) -> NatSwitch {
   NatSwitch{
     policy: policy,
     gw_mac: default_gateway_mac(),
     guest_mac: guest_mac,
+    guest_ip: guest_ip,
     next_ip_id: 1,
     next_flow_id: 1,
     tcp_flows: {},
@@ -507,7 +607,7 @@ fn (var n: NatSwitch) handle_dhcp(src_mac: Bytes, bootp: Bytes) -> Bytes? {
   b.write_be(0, 2)              // SECS
   b.write_be(flags, 2)          // FLAGS
   b.write_be(0, 4)              // CIADDR
-  b.write_be(Int(GUEST_IP), 4)  // YIADDR = 10.0.2.15
+  b.write_be(Int(n.guest_ip), 4) // YIADDR = 10.0.2.X
   b.write_be(Int(GW_IP), 4)     // SIADDR = 10.0.2.2
   b.write_be(0, 4)              // GIADDR
   b.write(bootp[28..44].clone()) // CHADDR (16 bytes)
@@ -547,7 +647,7 @@ fn (var n: NatSwitch) handle_dhcp(src_mac: Bytes, bootp: Bytes) -> Bytes? {
 
   let is_bcast = (flags & 0x8000) != 0
   let dst_mac = if is_bcast { broadcast_mac() } else { src_mac }
-  let dst_ip = if is_bcast { UInt32(0xffffffff) } else { GUEST_IP }
+  let dst_ip = if is_bcast { UInt32(0xffffffff) } else { n.guest_ip }
   let udp_pkt = build_udp_segment(GW_IP, dst_ip, 67, 68, b.freeze())
   Some(n.wrap_ipv4(dst_mac, GW_IP, dst_ip, IP_PROTO_UDP, udp_pkt))
 }
@@ -1050,8 +1150,8 @@ pub fn (var n: NatSwitch) on_tcp_eof(flow_id: Int) -> Bytes? {
 }
 
 pub fn (var n: NatSwitch) on_udp_reply(guest_port: Int, src_ip: UInt32, src_port: Int, payload: Bytes) -> Bytes {
-  let udp_pkt = build_udp_segment(src_ip, GUEST_IP, src_port, guest_port, payload)
-  n.wrap_ipv4(n.guest_mac, src_ip, GUEST_IP, IP_PROTO_UDP, udp_pkt)
+  let udp_pkt = build_udp_segment(src_ip, n.guest_ip, src_port, guest_port, payload)
+  n.wrap_ipv4(n.guest_mac, src_ip, n.guest_ip, IP_PROTO_UDP, udp_pkt)
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,14 +1176,20 @@ pub struct HostNat {
   grp: task.Group
 }
 
-pub fn host_nat_new(policy: NatPolicy, host_net: Net, grp: task.Group) -> HostNat {
+pub fn host_nat_new(
+  policy: NatPolicy,
+  host_net: Net,
+  grp: task.Group,
+  guest_mac: Bytes = default_guest_mac(),
+  guest_ip: UInt32 = GUEST_IP,
+) -> HostNat {
   let effective_net = if policy.allow_hosts.len() > 0 {
     host_net.only(policy.allow_hosts)
   } else {
     host_net
   }
   HostNat{
-    sw: Mutex.new(nat_switch_new(policy)),
+    sw: Mutex.new(nat_switch_new(policy, guest_mac, guest_ip)),
     rt: Mutex.new(NatRuntime{
       tx_chans: {},
       win_chans: {},
@@ -1108,7 +1214,7 @@ pub fn (h: HostNat) tick_rto() {
   }
 }
 
-fn (h: HostNat) emit_rx(frame: Bytes) {
+pub fn (h: HostNat) emit_rx(frame: Bytes) {
   if !h.closed.get() {
     let _ = h.rx_chan.try_send(frame)
   }

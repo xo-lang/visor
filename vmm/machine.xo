@@ -170,6 +170,8 @@ pub struct UefiConfig {
   pub share_tag: Str = "visor"
   pub share_ro: Bool = false
   pub net_mode: Str = "nat"
+  pub mac_address: Str = ""
+  pub vswitch_dir: Str = ""
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
   pub host_forwards: List[Str] = []
@@ -316,6 +318,7 @@ struct MachineDeps {
   fs_backend: virtio.FsBackend
   has_net: Bool
   nat: vnet.HostNat
+  vswitch: vnet.SharedSwitch?
   has_snd: Bool
   audio_sink: HvAudioSink
   scanout_sink: HvScanoutSink
@@ -812,9 +815,22 @@ fn dispatch_mmio_write(
             tf
           })
           if tx_frames.len() > 0 {
-            // Dispatch NAT TX completely outside net_mu so net_rx_task never stalls.
+            // Dispatch NAT / Shared L2 Switch TX completely outside net_mu so net_rx_task never stalls.
+            let gw_mac = vnet.default_gateway_mac()
             for tf in tx_frames {
-              deps.nat.handle_tx(tf)
+              match deps.vswitch {
+                Some(vsw) => {
+                  let cls = vnet.classify_shared_tx(tf, gw_mac)
+                  if cls == vnet.TX_LOCAL_ONLY {
+                    deps.nat.handle_tx(tf)
+                  } else if cls == vnet.TX_PEER_ONLY {
+                    vsw.send_frame(tf, false)
+                  } else {
+                    vsw.send_frame(tf, true)
+                  }
+                }
+                None => deps.nat.handle_tx(tf)
+              }
             }
             flush_nat_rx(deps)
           }
@@ -1612,7 +1628,41 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   }
 
   let has_net = ucfg.net_mode != "none" || ucfg.host_forwards.len() > 0
-  let net_dev = virtio.virtio_net_new(10, vnet.default_guest_mac(), has_net)
+  let guest_mac = if ucfg.mac_address != "" {
+    match vnet.parse_mac(ucfg.mac_address) {
+      Some(m) => m
+      None => vnet.derive_mac(if ucfg.bundle_dir != "" { ucfg.bundle_dir } else { ucfg.vm_name })
+    }
+  } else if ucfg.bundle_dir != "" {
+    vnet.derive_mac(ucfg.bundle_dir)
+  } else if ucfg.vm_name != "" {
+    vnet.derive_mac(ucfg.vm_name)
+  } else {
+    vnet.default_guest_mac()
+  }
+  let vswitch_opt: vnet.SharedSwitch? = if has_net && ucfg.net_mode == "shared" {
+    let sw_dir = if ucfg.vswitch_dir != "" { ucfg.vswitch_dir } else { "${default_library_dir(os)}/.vswitch" }
+    match vnet.shared_switch_open(os.fs, os.net, os.clock, sw_dir, guest_mac, ucfg.vm_name) {
+      Ok(sw) => Some(sw)
+      Err(e) => {
+        os.stdio.eprintln("visor: shared vswitch unavailable (${e}); falling back to isolated NAT")
+        None
+      }
+    }
+  } else {
+    None
+  }
+  defer {
+    match vswitch_opt {
+      Some(sw) => sw.close()
+      None => {}
+    }
+  }
+  let guest_ip: UInt32 = match vswitch_opt {
+    Some(sw) => sw.my_ip
+    None => vnet.GUEST_IP
+  }
+  let net_dev = virtio.virtio_net_new(10, guest_mac, has_net)
   var host_fwds: Map[Int, Int] = {}
   var host_fwd_addrs: Map[Int, Str] = {}
   for spec in ucfg.host_forwards {
@@ -1645,18 +1695,31 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     host_forward_addrs: host_fwd_addrs,
     host_forwards_only: ucfg.net_host_forwards_only,
   }
-  let nat_router = vnet.host_nat_new(nat_policy, os.net, os.tasks)
+  let nat_router = vnet.host_nat_new(nat_policy, os.net, os.tasks, guest_mac, guest_ip)
   defer { nat_router.close() }
+  match vswitch_opt {
+    Some(sw) => {
+      sw.start_rx_loop(os.tasks, fn(pkt: Bytes) uses sync {
+        nat_router.emit_rx(pkt)
+      })
+    }
+    None => {}
+  }
   if has_net {
     pcie.add_virtio_pci(10, virtio.VIRTIO_ID_NET, 0x020000)
     if !ucfg.quiet_serial {
+      let ip_s = vnet.ipv4_str(guest_ip)
+      let mac_s = vnet.format_mac(guest_mac)
+      let net_kind = match vswitch_opt {
+        Some(_) => "shared LAN"
+        None => if ucfg.net_host_forwards_only { "host-forward-only" } else { "NAT" }
+      }
       if ucfg.disable_host_agent {
-        let mode_label = if ucfg.net_host_forwards_only { "host-forward-only" } else { "NAT" }
-        os.stdio.eprintln("visor: attached virtio-net ${mode_label} (10.0.2.15/24, forwards=${host_fwd_addrs.len()})")
+        os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}, forwards=${host_fwd_addrs.len()})")
       } else if has_fs {
-        os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port}) + Mac share (http://10.0.2.2:5501/ -> 127.0.0.1:${share_http.host_port})")
+        os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port}) + Mac share (http://10.0.2.2:5501/ -> 127.0.0.1:${share_http.host_port})")
       } else {
-        os.stdio.eprintln("visor: attached virtio-net NAT (10.0.2.15/24) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port})")
+        os.stdio.eprintln("visor: attached virtio-net ${net_kind} (${ip_s}/24, MAC ${mac_s}) + agent (10.0.2.2:5500 -> 127.0.0.1:${agent_bridge.host_port})")
       }
     }
   }
@@ -1821,6 +1884,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     fs_backend: fs_backend,
     has_net: has_net,
     nat: nat_router,
+    vswitch: vswitch_opt,
     has_snd: has_snd,
     audio_sink: audio_sink,
     scanout_sink: HvScanoutSink{enabled: ucfg.gui},
@@ -1843,6 +1907,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     sandbox_bridge: sandbox_bridge,
   }
   let stopped = Atomic.new(false)
+  let shutdown_requested = Atomic.new(false)
   let gpu_kick_ch: Chan[Int] = Chan.new(1)
   let frozen = Atomic.new(false)
   let last_active_ms = Atomic.new(os.clock.now().unix_millis())
@@ -2402,8 +2467,18 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             }
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
+            shutdown_requested.set(true)
             if is_direct_linux {
-              os.stdio.eprintln("visor: requesting graceful Linux shutdown (Ctrl+Alt+Del)")
+              os.stdio.eprintln("visor: requesting graceful Linux shutdown (KEY_POWER + Ctrl+Alt+Del)")
+              bus_mu.with(fn(var st) {
+                st.kbd.push_event(virtio.EV_KEY, 116, 1) // KEY_POWER down
+                st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+                st.kbd.push_event(virtio.EV_KEY, 116, 0) // KEY_POWER up
+                st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+                if st.kbd.flush_events(deps.gmem) {
+                  set_slot_irq(deps.spi_high, st.kbd.pci_slot, st.kbd.transport.irq_level())
+                }
+              })
               pending_keys.push((0x3b, true))
               pending_keys.push((0x3a, true))
               pending_keys.push((0x75, true))
@@ -2419,6 +2494,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "menu-pwrbtn", os)
             }
           } else if ev.code == ui.MENU_RESTART {
+            shutdown_requested.set(false)
             if is_direct_linux {
               os.stdio.eprintln("visor: requesting graceful Linux restart (Ctrl+Alt+Del)")
               pending_keys.push((0x3b, true))
@@ -2444,6 +2520,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               pending_keys.push((0x0f, false))
             }
           } else if ev.code == ui.MENU_FORCE_RESTART {
+            shutdown_requested.set(false)
             os.stdio.eprintln("visor: force restart requested from menu")
             bus_mu.with(fn(var st) { st.stop_reason = "PSCI SYSTEM_RESET" })
             stopped.set(true)
@@ -2827,6 +2904,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     }
   }
 
-  let want_reboot = stop_reason == "PSCI SYSTEM_RESET" && ucfg.sandbox_rpc_addr == ""
+  let want_reboot = stop_reason == "PSCI SYSTEM_RESET" && !shutdown_requested.get() && ucfg.sandbox_rpc_addr == ""
   Ok(want_reboot)
 }

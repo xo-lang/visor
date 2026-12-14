@@ -509,8 +509,12 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   y += 24;
 
   [v addSubview:make_label(@"Network Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.netModePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 200, 26) pullsDown:NO];
-  [self.netModePopup addItemsWithTitles:@[@"NAT (Userspace)", @"None (Airgapped)"]];
+  self.netModePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 290, 26) pullsDown:NO];
+  [self.netModePopup addItemsWithTitles:@[
+    @"Shared Virtual LAN (VM-to-VM + Internet)",
+    @"Isolated NAT (Internet Only)",
+    @"None (Airgapped)"
+  ]];
   self.netModePopup.target = self;
   self.netModePopup.action = @selector(netModeChanged:);
   [v addSubview:self.netModePopup];
@@ -873,7 +877,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.disksSection.frame = df;
 
   // Hide network host allow/deny lists when Network Mode is None (Airgapped).
-  BOOL isAirgapped = (self.netModePopup.indexOfSelectedItem == 1);
+  BOOL isAirgapped = (self.netModePopup.indexOfSelectedItem == 2);
   self.netPolicySection.hidden = isAirgapped;
 
   // Hide manual balloon target when automatic VirtIO-Balloon is enabled.
@@ -924,8 +928,11 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.shareDirField.stringValue = json_str(cfg, @"share_dir", @"");
   self.shareTagField.stringValue = json_str(cfg, @"share_tag", @"visor");
   self.shareRoCheck.state = json_bool(cfg, @"share_ro", NO) ? NSControlStateValueOn : NSControlStateValueOff;
-  NSString *nm = json_str(cfg, @"net_mode", @"nat");
-  [self.netModePopup selectItemAtIndex:([nm isEqualToString:@"none"] ? 1 : 0)];
+  NSString *nm = json_str(cfg, @"net_mode", @"shared");
+  NSInteger nmIdx = 0;
+  if ([nm isEqualToString:@"nat"]) nmIdx = 1;
+  else if ([nm isEqualToString:@"none"]) nmIdx = 2;
+  [self.netModePopup selectItemAtIndex:nmIdx];
   self.netAllowField.stringValue = [json_str_list(cfg, @"net_allow") componentsJoinedByString:@", "];
   self.netDenyField.stringValue = [json_str_list(cfg, @"net_deny") componentsJoinedByString:@", "];
 
@@ -985,7 +992,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     @"share_dir": [self.shareDirField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
     @"share_tag": tag,
     @"share_ro": (self.shareRoCheck.state == NSControlStateValueOn) ? @YES : @NO,
-    @"net_mode": (self.netModePopup.indexOfSelectedItem == 1) ? @"none" : @"nat",
+    @"net_mode": (self.netModePopup.indexOfSelectedItem == 2) ? @"none" : ((self.netModePopup.indexOfSelectedItem == 1) ? @"nat" : @"shared"),
     @"net_allow": split_csv(self.netAllowField.stringValue),
     @"net_deny": split_csv(self.netDenyField.stringValue),
     @"idle_freeze_ms": @(MAX(0, self.idleFreezeField.integerValue)),
@@ -1015,7 +1022,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       @"vars_path": @"vars.fd",
       @"disk_path": @"disk.img",
       @"share_tag": @"visor",
-      @"net_mode": @"nat",
+      @"net_mode": @"shared",
       @"balloon_auto": @YES,
     };
   } else if ([preset isEqualToString:@"linux-direct"]) {
@@ -1030,9 +1037,9 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       @"width": @1280,
       @"height": @800,
       @"audio": @YES,
-      @"cmdline": @"console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
+      @"cmdline": @"modules=loop,squashfs,sd-mod,usb-storage console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000",
       @"share_tag": @"visor",
-      @"net_mode": @"nat",
+      @"net_mode": @"shared",
       @"balloon_auto": @YES,
     };
   } else {
@@ -1051,7 +1058,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
       @"vars_path": @"vars.fd",
       @"disk_path": @"disk.img",
       @"share_tag": @"visor",
-      @"net_mode": @"nat",
+      @"net_mode": @"shared",
       @"balloon_auto": @YES,
     };
   }
