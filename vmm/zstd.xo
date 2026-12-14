@@ -1,0 +1,1147 @@
+// Pure-Xo RFC 8878 Zstandard decompressor.
+// Used by the ARM64 Direct Linux Kernel loader to unpack Ubuntu/Fedora `zboot` (zstd)
+// and standalone `Image.zst` kernels with zero external library dependencies.
+
+const ZSTD_MAGIC: UInt32 = 0xfd2fb528
+const ZSTD_SKIPPABLE_MIN: UInt32 = 0x184d2a50
+const ZSTD_SKIPPABLE_MAX: UInt32 = 0x184d2a5f
+const ZSTD_MAX_BLOCK_SIZE: Int = 128 * 1024
+
+struct FseTable {
+  al: Int
+  sym: List[Int]
+  nb: List[Int]
+  base: List[Int]
+}
+
+struct HufTable {
+  max_bits: Int
+  sym: List[UInt8]
+  nb: List[Int]
+}
+
+struct ZstdFrameState {
+  rep1: Int
+  rep2: Int
+  rep3: Int
+  has_huf: Bool
+  huf: HufTable
+  has_ll: Bool
+  ll: FseTable
+  has_of: Bool
+  of: FseTable
+  has_ml: Bool
+  ml: FseTable
+}
+
+fn zstd_le16(b: Bytes, off: Int) -> Int {
+  Int(b[off]) | (Int(b[off + 1]) << 8)
+}
+
+fn zstd_le32(b: Bytes, off: Int) -> UInt32 {
+  UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
+}
+
+fn zstd_le64(b: Bytes, off: Int) -> UInt64 {
+  UInt64(zstd_le32(b, off)) | (UInt64(zstd_le32(b, off + 4)) << 32)
+}
+
+fn highest_bit(v: Int) -> Int {
+  var x = v
+  var b = 0
+  while x > 1 {
+    x = x >> 1
+    b += 1
+  }
+  b
+}
+
+fn trailing_zeros(v: Int) -> Int {
+  var x = v
+  var z = 0
+  while x > 0 && (x & 1) == 0 {
+    x = x >> 1
+    z += 1
+  }
+  z
+}
+
+fn empty_fse() -> FseTable {
+  FseTable{al: 0, sym: [], nb: [], base: []}
+}
+
+fn empty_huf() -> HufTable {
+  HufTable{max_bits: 0, sym: [], nb: []}
+}
+
+fn rle_fse(symbol: Int) -> FseTable {
+  FseTable{al: 0, sym: [symbol], nb: [0], base: [0]}
+}
+
+// Forward LSB-first bitstream reader for FSE distribution table headers (RFC 8878 §4.1.1).
+struct FwdBitReader {
+  src: Bytes
+  start: Int
+  end: Int
+  bit_pos: Int
+}
+
+fn fwd_reader(src: Bytes, start: Int, end: Int) -> FwdBitReader {
+  FwdBitReader{src: src, start: start, end: end, bit_pos: 0}
+}
+
+fn fwd_peek(r: FwdBitReader, n: Int) -> Int {
+  if n <= 0 { return 0 }
+  let byte_idx = r.start + (r.bit_pos >> 3)
+  let bit_off = r.bit_pos & 7
+  var acc: UInt64 = 0
+  var i = 0
+  while i < 4 && byte_idx + i < r.end {
+    acc = acc | (UInt64(r.src[byte_idx + i]) << UInt64(i * 8))
+    i += 1
+  }
+  let mask = (UInt64(1) << UInt64(n)) - 1
+  Int((acc >> UInt64(bit_off)) & mask)
+}
+
+fn fwd_read(var r: FwdBitReader, n: Int) -> Int {
+  let v = fwd_peek(r, n)
+  r.bit_pos += n
+  v
+}
+
+// Backward MSB-first bitstream reader for Huffman streams, FSE weights, and sequences.
+// Invariant: `bits_in_buf` is in 0..=63 and `buf < (1 << bits_in_buf)` (upper bits always 0).
+struct BackBitReader {
+  src: Bytes
+  start: Int
+  next_byte: Int
+  buf: UInt64
+  bits_in_buf: Int
+  overflow: Bool
+}
+
+fn back_reader_init(src: Bytes, start: Int, end: Int) -> BackBitReader ! Str {
+  if start < 0 || end <= start || end > src.len() {
+    return Err("zstd: empty or out-of-bounds backward bitstream")
+  }
+  let last = Int(src[end - 1])
+  if last == 0 {
+    return Err("zstd: missing sentinel bit in backward bitstream")
+  }
+  let sentinel = highest_bit(last)
+  let init_bits = last & ((1 << sentinel) - 1)
+  var r = BackBitReader{
+    src: src,
+    start: start,
+    next_byte: end - 1,
+    buf: UInt64(init_bits),
+    bits_in_buf: sentinel,
+    overflow: false,
+  }
+  back_refill(r)
+  Ok(r)
+}
+
+fn back_refill(var r: BackBitReader) {
+  while r.bits_in_buf <= 55 && r.next_byte > r.start {
+    r.next_byte -= 1
+    r.buf = (r.buf << 8) | UInt64(r.src[r.next_byte])
+    r.bits_in_buf += 8
+  }
+}
+
+fn back_read_bits(var r: BackBitReader, n: Int) -> Int {
+  if n == 0 { return 0 }
+  if r.bits_in_buf < n {
+    back_refill(r)
+  }
+  if r.bits_in_buf < n {
+    r.overflow = true
+    r.bits_in_buf = 0
+    r.buf = 0
+    return 0
+  }
+  let rem = r.bits_in_buf - n
+  let val = Int(r.buf >> UInt64(rem))
+  r.bits_in_buf = rem
+  r.buf = if rem == 0 { 0 } else { r.buf & ((UInt64(1) << UInt64(rem)) - 1) }
+  val
+}
+
+fn back_peek_huf(var r: BackBitReader, max_bits: Int) -> Int {
+  if r.bits_in_buf < max_bits {
+    back_refill(r)
+  }
+  if r.bits_in_buf >= max_bits {
+    Int(r.buf >> UInt64(r.bits_in_buf - max_bits))
+  } else {
+    Int(r.buf << UInt64(max_bits - r.bits_in_buf))
+  }
+}
+
+fn back_consume_bits(var r: BackBitReader, n: Int) {
+  if n == 0 { return }
+  if r.bits_in_buf < n {
+    back_refill(r)
+  }
+  if r.bits_in_buf < n {
+    r.overflow = true
+    r.bits_in_buf = 0
+    r.buf = 0
+    return
+  }
+  let rem = r.bits_in_buf - n
+  r.bits_in_buf = rem
+  r.buf = if rem == 0 { 0 } else { r.buf & ((UInt64(1) << UInt64(rem)) - 1) }
+}
+
+fn back_bits_left(r: BackBitReader) -> Int {
+  r.bits_in_buf + (r.next_byte - r.start) * 8
+}
+
+// Builds an FSE decoding table from normalized symbol probabilities (RFC 8878 §4.1.1).
+fn build_fse_table(norm: List[Int], al: Int) -> FseTable ! Str {
+  let table_size = 1 << al
+  let num_syms = norm.len()
+  var symbols: List[Int] = []
+  var nb_arr: List[Int] = []
+  var base_arr: List[Int] = []
+  for _ in 0..table_size {
+    symbols.push(0)
+    nb_arr.push(0)
+    base_arr.push(0)
+  }
+  var sym_next: List[Int] = []
+  var high_threshold = table_size - 1
+  for s in 0..num_syms {
+    let p = norm[s]
+    if p == -1 {
+      if high_threshold < 0 {
+        return Err("zstd: FSE table overflow placing -1 probability")
+      }
+      symbols[high_threshold] = s
+      high_threshold -= 1
+      sym_next.push(1)
+    } else {
+      sym_next.push(p)
+    }
+  }
+
+  let table_mask = table_size - 1
+  let step = (table_size >> 1) + (table_size >> 3) + 3
+  var pos = 0
+  for s in 0..num_syms {
+    let p = norm[s]
+    if p > 0 {
+      for _ in 0..p {
+        symbols[pos] = s
+        pos = (pos + step) & table_mask
+        while pos > high_threshold {
+          pos = (pos + step) & table_mask
+        }
+      }
+    }
+  }
+  if pos != 0 {
+    return Err("zstd: corrupted FSE table spread (pos=${pos})")
+  }
+
+  for i in 0..table_size {
+    let s = symbols[i]
+    let next_state = sym_next[s]
+    sym_next[s] = next_state + 1
+    let nb = al - highest_bit(next_state)
+    let base = (next_state << nb) - table_size
+    nb_arr[i] = nb
+    base_arr[i] = base
+  }
+
+  Ok(FseTable{al: al, sym: symbols, nb: nb_arr, base: base_arr})
+}
+
+// Reads an FSE-compressed distribution table header at src[start..end], returning (table, new_pos).
+fn read_fse_table(src: Bytes, start: Int, end: Int, max_sym: Int, max_al: Int) -> (FseTable, Int) ! Str {
+  if start >= end {
+    return Err("zstd: truncated FSE table header")
+  }
+  var r = fwd_reader(src, start, end)
+  let al = fwd_read(r, 4) + 5
+  if al > max_al {
+    return Err("zstd: FSE accuracy log ${al} exceeds max ${max_al}")
+  }
+
+  var norm: List[Int] = []
+  for _ in 0..(max_sym + 1) {
+    norm.push(0)
+  }
+
+  var remaining = (1 << al) + 1
+  var threshold = 1 << al
+  var nb_bits = al + 1
+  var sym = 0
+  var prev_zero = false
+  let total_bits = (end - start) * 8
+
+  while remaining > 1 && sym <= max_sym {
+    if r.bit_pos >= total_bits {
+      return Err("zstd: unexpected end of FSE distribution header")
+    }
+    if prev_zero {
+      while true {
+        let rep = fwd_read(r, 2)
+        sym += rep
+        if rep < 3 { break }
+        if r.bit_pos >= total_bits {
+          return Err("zstd: truncated zero-run in FSE distribution header")
+        }
+      }
+      if sym > max_sym {
+        return Err("zstd: FSE symbol ${sym} exceeds max ${max_sym}")
+      }
+    }
+
+    let max_val = 2 * threshold - 1 - remaining
+    let small = fwd_peek(r, nb_bits - 1)
+    var count = 0
+    if small < max_val {
+      r.bit_pos += nb_bits - 1
+      count = small
+    } else {
+      var val = fwd_read(r, nb_bits)
+      if val >= threshold {
+        val -= max_val
+      }
+      count = val
+    }
+
+    let prob = count - 1
+    let used = if prob < 0 { 1 } else { prob }
+    if used >= remaining {
+      return Err("zstd: FSE probability sum overflow")
+    }
+    remaining -= used
+    norm[sym] = prob
+    sym += 1
+    prev_zero = (prob == 0)
+
+    while remaining < threshold && threshold > 1 {
+      nb_bits -= 1
+      threshold = threshold >> 1
+    }
+  }
+
+  if remaining != 1 {
+    return Err("zstd: incomplete FSE probability table (remaining=${remaining})")
+  }
+  let consumed = (r.bit_pos + 7) >> 3
+  if start + consumed > end {
+    return Err("zstd: FSE header overran block boundary")
+  }
+  let tbl = build_fse_table(norm, al)?
+  Ok((tbl, start + consumed))
+}
+
+fn predefined_ll_table() -> FseTable ! Str {
+  let norm: List[Int] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+  ]
+  build_fse_table(norm, 6)
+}
+
+fn predefined_ml_table() -> FseTable ! Str {
+  let norm: List[Int] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+    -1, -1, -1, -1, -1,
+  ]
+  build_fse_table(norm, 6)
+}
+
+fn predefined_of_table() -> FseTable ! Str {
+  let norm: List[Int] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+  ]
+  build_fse_table(norm, 5)
+}
+
+// Decodes a Huffman tree description at src[start..end], returning (HufTable, new_pos).
+fn read_huf_table(src: Bytes, start: Int, end: Int) -> (HufTable, Int) ! Str {
+  if start >= end {
+    return Err("zstd: truncated Huffman tree description")
+  }
+  let hdr = Int(src[start])
+  var p = start + 1
+  var weights: List[Int] = []
+
+  if hdr >= 128 {
+    let num_weights = hdr - 127
+    let nbytes = (num_weights + 1) >> 1
+    if p + nbytes > end {
+      return Err("zstd: truncated direct Huffman weights")
+    }
+    for i in 0..num_weights {
+      let b = Int(src[p + (i >> 1)])
+      let w = if (i & 1) == 0 { b >> 4 } else { b & 0x0f }
+      weights.push(w)
+    }
+    p += nbytes
+  } else {
+    let comp_len = hdr
+    let comp_end = p + comp_len
+    if comp_len == 0 || comp_end > end {
+      return Err("zstd: truncated FSE-compressed Huffman weights")
+    }
+    let (fse, fse_end) = read_fse_table(src, p, comp_end, 12, 6)?
+    if fse_end >= comp_end {
+      return Err("zstd: missing FSE bitstream for Huffman weights")
+    }
+    var br = back_reader_init(src, fse_end, comp_end)?
+    var s1 = back_read_bits(br, fse.al)
+    var s2 = back_read_bits(br, fse.al)
+    if br.overflow {
+      return Err("zstd: truncated FSE initial states for Huffman weights")
+    }
+    while true {
+      if weights.len() >= 255 {
+        return Err("zstd: too many Huffman weights")
+      }
+      weights.push(fse.sym[s1])
+      let add1 = back_read_bits(br, fse.nb[s1])
+      if br.overflow {
+        weights.push(fse.sym[s2])
+        break
+      }
+      s1 = fse.base[s1] + add1
+
+      if weights.len() >= 255 {
+        return Err("zstd: too many Huffman weights")
+      }
+      weights.push(fse.sym[s2])
+      let add2 = back_read_bits(br, fse.nb[s2])
+      if br.overflow {
+        weights.push(fse.sym[s1])
+        break
+      }
+      s2 = fse.base[s2] + add2
+    }
+    p = comp_end
+  }
+
+  var weight_sum = 0
+  for i in 0..weights.len() {
+    let w = weights[i]
+    if w > 11 {
+      return Err("zstd: invalid Huffman weight ${w}")
+    }
+    if w > 0 {
+      weight_sum += 1 << (w - 1)
+    }
+  }
+  if weight_sum <= 0 {
+    return Err("zstd: empty Huffman weight table")
+  }
+  let max_bits = highest_bit(weight_sum) + 1
+  if max_bits < 1 || max_bits > 11 {
+    return Err("zstd: invalid Huffman max_bits ${max_bits}")
+  }
+  let leftover = (1 << max_bits) - weight_sum
+  if leftover <= 0 || (leftover & (leftover - 1)) != 0 {
+    return Err("zstd: non-power-of-two Huffman leftover ${leftover}")
+  }
+  let last_weight = trailing_zeros(leftover) + 1
+  weights.push(last_weight)
+  if weights.len() > 256 {
+    return Err("zstd: Huffman symbol count ${weights.len()} exceeds 256")
+  }
+
+  let table_size = 1 << max_bits
+  var tbl_sym: List[UInt8] = []
+  var tbl_nb: List[Int] = []
+  for _ in 0..table_size {
+    tbl_sym.push(0)
+    tbl_nb.push(0)
+  }
+
+  var idx = 0
+  for w in 1..(max_bits + 1) {
+    let nb = max_bits + 1 - w
+    let span = 1 << (w - 1)
+    for sym in 0..weights.len() {
+      if weights[sym] == w {
+        let sb = UInt8(sym)
+        for _ in 0..span {
+          tbl_sym[idx] = sb
+          tbl_nb[idx] = nb
+          idx += 1
+        }
+      }
+    }
+  }
+  if idx != table_size {
+    return Err("zstd: incomplete Huffman table (${idx} != ${table_size})")
+  }
+
+  Ok((HufTable{max_bits: max_bits, sym: tbl_sym, nb: tbl_nb}, p))
+}
+
+fn decode_huf_stream(huf: HufTable, src: Bytes, start: Int, end: Int, count: Int, var out: BytesBuilder) -> () ! Str {
+  var br = back_reader_init(src, start, end)?
+  let mb = huf.max_bits
+  for _ in 0..count {
+    let v = back_peek_huf(br, mb)
+    out.write_byte(huf.sym[v])
+    back_consume_bits(br, huf.nb[v])
+    if br.overflow {
+      return Err("zstd: Huffman stream underflow")
+    }
+  }
+  if back_bits_left(br) != 0 {
+    return Err("zstd: Huffman stream did not end cleanly (${back_bits_left(br)} bits left)")
+  }
+  Ok(())
+}
+
+fn decode_literals_section(
+  src: Bytes,
+  start: Int,
+  end: Int,
+  var st: ZstdFrameState,
+) -> (Bytes, Int) ! Str {
+  if start >= end {
+    return Err("zstd: truncated literals section")
+  }
+  let b0 = Int(src[start])
+  let lit_type = b0 & 3
+  let size_fmt = (b0 >> 2) & 3
+
+  if lit_type == 0 || lit_type == 1 {
+    var regen = 0
+    var hdr_len = 1
+    if size_fmt == 0 || size_fmt == 2 {
+      regen = b0 >> 3
+      hdr_len = 1
+    } else if size_fmt == 1 {
+      if start + 2 > end { return Err("zstd: truncated 2-byte literal header") }
+      regen = (b0 >> 4) | (Int(src[start + 1]) << 4)
+      hdr_len = 2
+    } else {
+      if start + 3 > end { return Err("zstd: truncated 3-byte literal header") }
+      regen = (b0 >> 4) | (Int(src[start + 1]) << 4) | (Int(src[start + 2]) << 12)
+      hdr_len = 3
+    }
+    let p = start + hdr_len
+    if lit_type == 0 {
+      if p + regen > end {
+        return Err("zstd: raw literals exceed block")
+      }
+      return Ok((src[p..(p + regen)], p + regen))
+    } else {
+      if p + 1 > end {
+        return Err("zstd: truncated RLE literal byte")
+      }
+      let ch = src[p]
+      var b = BytesBuilder.with_capacity(regen)
+      for _ in 0..regen {
+        b.write_byte(ch)
+      }
+      return Ok((b.freeze(), p + 1))
+    }
+  }
+
+  // Compressed (2) or Treeless (3) Huffman literals.
+  let num_streams = if size_fmt == 0 { 1 } else { 4 }
+  var regen = 0
+  var comp_size = 0
+  var hdr_len = 3
+  if size_fmt == 0 || size_fmt == 1 {
+    if start + 3 > end { return Err("zstd: truncated 3-byte huf literal header") }
+    let v = Int(src[start]) | (Int(src[start + 1]) << 8) | (Int(src[start + 2]) << 16)
+    regen = (v >> 4) & 0x3ff
+    comp_size = (v >> 14) & 0x3ff
+    hdr_len = 3
+  } else if size_fmt == 2 {
+    if start + 4 > end { return Err("zstd: truncated 4-byte huf literal header") }
+    let v = zstd_le32(src, start)
+    regen = Int((v >> 4) & 0x3fff)
+    comp_size = Int((v >> 18) & 0x3fff)
+    hdr_len = 4
+  } else {
+    if start + 5 > end { return Err("zstd: truncated 5-byte huf literal header") }
+    let v = UInt64(zstd_le32(src, start)) | (UInt64(src[start + 4]) << 32)
+    regen = Int((v >> 4) & 0x3ffff)
+    comp_size = Int((v >> 22) & 0x3ffff)
+    hdr_len = 5
+  }
+
+  let payload_start = start + hdr_len
+  let payload_end = payload_start + comp_size
+  if payload_end > end {
+    return Err("zstd: compressed literals exceed block")
+  }
+
+  var p = payload_start
+  if lit_type == 2 {
+    let (huf, next_p) = read_huf_table(src, p, payload_end)?
+    st.huf = huf
+    st.has_huf = true
+    p = next_p
+  } else {
+    if !st.has_huf {
+      return Err("zstd: treeless literals without prior Huffman table")
+    }
+  }
+
+  var out = BytesBuilder.with_capacity(regen)
+  if num_streams == 1 {
+    decode_huf_stream(st.huf, src, p, payload_end, regen, out)?
+  } else {
+    if p + 6 > payload_end {
+      return Err("zstd: truncated 4-stream Huffman jump table")
+    }
+    let s1_len = zstd_le16(src, p)
+    let s2_len = zstd_le16(src, p + 2)
+    let s3_len = zstd_le16(src, p + 4)
+    let s1_start = p + 6
+    let s2_start = s1_start + s1_len
+    let s3_start = s2_start + s2_len
+    let s4_start = s3_start + s3_len
+    if s4_start >= payload_end {
+      return Err("zstd: 4-stream Huffman jump table out of bounds")
+    }
+    let seg = (regen + 3) >> 2
+    if 3 * seg > regen {
+      return Err("zstd: invalid 4-stream regenerated size ${regen}")
+    }
+    decode_huf_stream(st.huf, src, s1_start, s2_start, seg, out)?
+    decode_huf_stream(st.huf, src, s2_start, s3_start, seg, out)?
+    decode_huf_stream(st.huf, src, s3_start, s4_start, seg, out)?
+    decode_huf_stream(st.huf, src, s4_start, payload_end, regen - 3 * seg, out)?
+  }
+
+  Ok((out.freeze(), payload_end))
+}
+
+fn ll_base(code: Int) -> Int {
+  if code < 16 { return code }
+  match code {
+    16 => 16
+    17 => 18
+    18 => 20
+    19 => 22
+    20 => 24
+    21 => 28
+    22 => 32
+    23 => 40
+    24 => 48
+    25 => 64
+    26 => 128
+    27 => 256
+    28 => 512
+    29 => 1024
+    30 => 2048
+    31 => 4096
+    32 => 8192
+    33 => 16384
+    34 => 32768
+    _ => 65536
+  }
+}
+
+fn ll_bits(code: Int) -> Int {
+  if code < 16 { return 0 }
+  match code {
+    16 => 1
+    17 => 1
+    18 => 1
+    19 => 1
+    20 => 2
+    21 => 2
+    22 => 3
+    23 => 3
+    24 => 4
+    25 => 6
+    26 => 7
+    27 => 8
+    28 => 9
+    29 => 10
+    30 => 11
+    31 => 12
+    32 => 13
+    33 => 14
+    34 => 15
+    _ => 16
+  }
+}
+
+fn ml_base(code: Int) -> Int {
+  if code < 32 { return code + 3 }
+  match code {
+    32 => 35
+    33 => 37
+    34 => 39
+    35 => 41
+    36 => 43
+    37 => 47
+    38 => 51
+    39 => 59
+    40 => 67
+    41 => 83
+    42 => 99
+    43 => 131
+    44 => 259
+    45 => 515
+    46 => 1027
+    47 => 2051
+    48 => 4099
+    49 => 8195
+    50 => 16387
+    51 => 32771
+    _ => 65539
+  }
+}
+
+fn ml_bits(code: Int) -> Int {
+  if code < 32 { return 0 }
+  match code {
+    32 => 1
+    33 => 1
+    34 => 1
+    35 => 1
+    36 => 2
+    37 => 2
+    38 => 3
+    39 => 3
+    40 => 4
+    41 => 4
+    42 => 5
+    43 => 7
+    44 => 8
+    45 => 9
+    46 => 10
+    47 => 11
+    48 => 12
+    49 => 13
+    50 => 14
+    51 => 15
+    _ => 16
+  }
+}
+
+fn decode_compressed_block(
+  src: Bytes,
+  start: Int,
+  end: Int,
+  frame_start: Int,
+  max_size: Int,
+  var st: ZstdFrameState,
+  var out: BytesBuilder,
+) -> () ! Str {
+  let (lits, seq_pos0) = decode_literals_section(src, start, end, st)?
+  if seq_pos0 >= end {
+    return Err("zstd: missing sequences section")
+  }
+
+  var p = seq_pos0
+  let b0 = Int(src[p])
+  p += 1
+  var num_seq = 0
+  if b0 == 0 {
+    num_seq = 0
+  } else if b0 < 128 {
+    num_seq = b0
+  } else if b0 < 255 {
+    if p >= end { return Err("zstd: truncated 2-byte sequence count") }
+    num_seq = ((b0 - 128) << 8) + Int(src[p])
+    p += 1
+  } else {
+    if p + 2 > end { return Err("zstd: truncated 3-byte sequence count") }
+    num_seq = zstd_le16(src, p) + 0x7f00
+    p += 2
+  }
+
+  if num_seq == 0 {
+    if out.len() + lits.len() > max_size {
+      return Err("zstd: decompressed size exceeds limit (${max_size} B)")
+    }
+    out.write(lits)
+    return Ok(())
+  }
+
+  if p >= end {
+    return Err("zstd: missing sequence compression modes byte")
+  }
+  let modes = Int(src[p])
+  p += 1
+  if (modes & 3) != 0 {
+    return Err("zstd: non-zero reserved bits in sequence modes")
+  }
+  let ll_mode = (modes >> 6) & 3
+  let of_mode = (modes >> 4) & 3
+  let ml_mode = (modes >> 2) & 3
+
+  // Load LL table.
+  if ll_mode == 0 {
+    st.ll = predefined_ll_table()?
+    st.has_ll = true
+  } else if ll_mode == 1 {
+    if p >= end { return Err("zstd: truncated RLE LL symbol") }
+    let sym = Int(src[p])
+    p += 1
+    if sym > 35 { return Err("zstd: invalid RLE LL symbol ${sym}") }
+    st.ll = rle_fse(sym)
+    st.has_ll = true
+  } else if ll_mode == 2 {
+    let (tbl, np) = read_fse_table(src, p, end, 35, 9)?
+    st.ll = tbl
+    st.has_ll = true
+    p = np
+  } else {
+    if !st.has_ll { return Err("zstd: LL repeat mode without prior table") }
+  }
+
+  // Load OF table.
+  if of_mode == 0 {
+    st.of = predefined_of_table()?
+    st.has_of = true
+  } else if of_mode == 1 {
+    if p >= end { return Err("zstd: truncated RLE OF symbol") }
+    let sym = Int(src[p])
+    p += 1
+    if sym > 31 { return Err("zstd: invalid RLE OF symbol ${sym}") }
+    st.of = rle_fse(sym)
+    st.has_of = true
+  } else if of_mode == 2 {
+    let (tbl, np) = read_fse_table(src, p, end, 31, 8)?
+    st.of = tbl
+    st.has_of = true
+    p = np
+  } else {
+    if !st.has_of { return Err("zstd: OF repeat mode without prior table") }
+  }
+
+  // Load ML table.
+  if ml_mode == 0 {
+    st.ml = predefined_ml_table()?
+    st.has_ml = true
+  } else if ml_mode == 1 {
+    if p >= end { return Err("zstd: truncated RLE ML symbol") }
+    let sym = Int(src[p])
+    p += 1
+    if sym > 52 { return Err("zstd: invalid RLE ML symbol ${sym}") }
+    st.ml = rle_fse(sym)
+    st.has_ml = true
+  } else if ml_mode == 2 {
+    let (tbl, np) = read_fse_table(src, p, end, 52, 9)?
+    st.ml = tbl
+    st.has_ml = true
+    p = np
+  } else {
+    if !st.has_ml { return Err("zstd: ML repeat mode without prior table") }
+  }
+
+  var br = back_reader_init(src, p, end)?
+  var ll_state = back_read_bits(br, st.ll.al)
+  var of_state = back_read_bits(br, st.of.al)
+  var ml_state = back_read_bits(br, st.ml.al)
+  if br.overflow {
+    return Err("zstd: truncated sequence initial FSE states")
+  }
+
+  var lit_pos = 0
+  let lits_len = lits.len()
+
+  for i in 0..num_seq {
+    let ll_code = st.ll.sym[ll_state]
+    let of_code = st.of.sym[of_state]
+    let ml_code = st.ml.sym[ml_state]
+
+    if ll_code > 35 || of_code > 31 || ml_code > 52 {
+      return Err("zstd: sequence code out of range (ll=${ll_code} of=${of_code} ml=${ml_code})")
+    }
+
+    // RFC 8878 §3.1.1.3.2.1.2: extra bits are read in OF, ML, LL order.
+    let of_extra = back_read_bits(br, of_code)
+    let ml_extra = back_read_bits(br, ml_bits(ml_code))
+    let ll_extra = back_read_bits(br, ll_bits(ll_code))
+    if br.overflow {
+      return Err("zstd: sequence extra bits underflow")
+    }
+
+    let lit_len = ll_base(ll_code) + ll_extra
+    let match_len = ml_base(ml_code) + ml_extra
+    let of_val_u64 = (UInt64(1) << UInt64(of_code)) + UInt64(of_extra)
+
+    // RFC 8878 §3.1.1.3.2.1.2: FSE states updated in LL, ML, OF order.
+    if i + 1 < num_seq {
+      let ll_add = back_read_bits(br, st.ll.nb[ll_state])
+      let ml_add = back_read_bits(br, st.ml.nb[ml_state])
+      let of_add = back_read_bits(br, st.of.nb[of_state])
+      if br.overflow {
+        return Err("zstd: sequence state update underflow")
+      }
+      ll_state = st.ll.base[ll_state] + ll_add
+      ml_state = st.ml.base[ml_state] + ml_add
+      of_state = st.of.base[of_state] + of_add
+    }
+
+    // Resolve repeat offsets (RFC 8878 §3.1.1.5).
+    var offset = 0
+    if of_val_u64 > 3 {
+      if of_val_u64 > UInt64(max_size) + 3 {
+        return Err("zstd: match offset exceeds maximum size")
+      }
+      offset = Int(of_val_u64 - 3)
+      st.rep3 = st.rep2
+      st.rep2 = st.rep1
+      st.rep1 = offset
+    } else {
+      var rep_idx = Int(of_val_u64)
+      if lit_len == 0 {
+        rep_idx += 1
+      }
+      if rep_idx == 1 {
+        offset = st.rep1
+      } else if rep_idx == 2 {
+        offset = st.rep2
+        st.rep2 = st.rep1
+        st.rep1 = offset
+      } else if rep_idx == 3 {
+        offset = st.rep3
+        st.rep3 = st.rep2
+        st.rep2 = st.rep1
+        st.rep1 = offset
+      } else {
+        offset = st.rep1 - 1
+        st.rep3 = st.rep2
+        st.rep2 = st.rep1
+        st.rep1 = offset
+      }
+    }
+
+    if lit_pos + lit_len > lits_len {
+      return Err("zstd: sequence literal length exceeds literals buffer")
+    }
+    if out.len() + lit_len + match_len > max_size {
+      return Err("zstd: decompressed size exceeds limit (${max_size} B)")
+    }
+    if lit_len > 0 {
+      out.write(lits[lit_pos..(lit_pos + lit_len)])
+      lit_pos += lit_len
+    }
+
+    let frame_produced = out.len() - frame_start
+    if offset <= 0 || offset > frame_produced {
+      return Err("zstd: invalid match offset ${offset} (frame_out=${frame_produced})")
+    }
+
+    var src_off = out.len() - offset
+    var rem = match_len
+    if offset >= 8 {
+      while rem >= 8 {
+        out.write_le(out.get_le(src_off, 8), 8)
+        src_off += 8
+        rem -= 8
+      }
+    }
+    while rem > 0 {
+      out.write_byte(out.at(src_off))
+      src_off += 1
+      rem -= 1
+    }
+  }
+
+  if lit_pos < lits_len {
+    let tail = lits_len - lit_pos
+    if out.len() + tail > max_size {
+      return Err("zstd: trailing literals exceed limit (${max_size} B)")
+    }
+    out.write(lits[lit_pos..lits_len])
+  }
+  Ok(())
+}
+
+// Decompresses one or more concatenated RFC 8878 Zstandard frames.
+pub fn zstd_decompress(src: Bytes, max_size: Int = 256 * 1024 * 1024) -> Bytes ! Str {
+  if src.len() < 4 {
+    return Err("zstd: input too short (${src.len()} B)")
+  }
+
+  var pos = 0
+  let total = src.len()
+  var out = BytesBuilder.with_capacity(if total * 2 > 65536 { total * 2 } else { 65536 })
+
+  while pos < total {
+    if pos + 4 > total {
+      return Err("zstd: truncated frame magic")
+    }
+    let magic = zstd_le32(src, pos)
+    pos += 4
+
+    if magic >= ZSTD_SKIPPABLE_MIN && magic <= ZSTD_SKIPPABLE_MAX {
+      if pos + 4 > total {
+        return Err("zstd: truncated skippable frame size")
+      }
+      let skip_len = Int(zstd_le32(src, pos))
+      pos += 4
+      if skip_len < 0 || pos + skip_len > total {
+        return Err("zstd: skippable frame out of bounds")
+      }
+      pos += skip_len
+      continue
+    }
+
+    if magic != ZSTD_MAGIC {
+      return Err("zstd: invalid frame magic 0x${hex64(UInt64(magic))}")
+    }
+    if pos >= total {
+      return Err("zstd: truncated frame header descriptor")
+    }
+
+    let fhd = Int(src[pos])
+    pos += 1
+    let fcs_flag = (fhd >> 6) & 3
+    let single_seg = ((fhd >> 5) & 1) != 0
+    let reserved = (fhd >> 3) & 1
+    let has_checksum = ((fhd >> 2) & 1) != 0
+    let dict_flag = fhd & 3
+    if reserved != 0 {
+      return Err("zstd: non-zero reserved bit in frame header")
+    }
+
+    if !single_seg {
+      if pos >= total { return Err("zstd: truncated window descriptor") }
+      pos += 1
+    }
+
+    let dict_len = match dict_flag {
+      0 => 0
+      1 => 1
+      2 => 2
+      _ => 4
+    }
+    if pos + dict_len > total {
+      return Err("zstd: truncated dictionary id")
+    }
+    var dict_id: UInt32 = 0
+    for i in 0..dict_len {
+      dict_id = dict_id | (UInt32(src[pos + i]) << UInt32(i * 8))
+    }
+    pos += dict_len
+    if dict_id != 0 {
+      return Err("zstd: external dictionaries are not supported (dict_id=${dict_id})")
+    }
+
+    let fcs_len = if fcs_flag == 0 {
+      if single_seg { 1 } else { 0 }
+    } else if fcs_flag == 1 {
+      2
+    } else if fcs_flag == 2 {
+      4
+    } else {
+      8
+    }
+    if pos + fcs_len > total {
+      return Err("zstd: truncated frame content size")
+    }
+    var has_fcs = false
+    var expected_fcs: UInt64 = 0
+    if fcs_len == 1 {
+      has_fcs = true
+      expected_fcs = UInt64(src[pos])
+    } else if fcs_len == 2 {
+      has_fcs = true
+      expected_fcs = UInt64(zstd_le16(src, pos) + 256)
+    } else if fcs_len == 4 {
+      has_fcs = true
+      expected_fcs = UInt64(zstd_le32(src, pos))
+    } else if fcs_len == 8 {
+      has_fcs = true
+      expected_fcs = zstd_le64(src, pos)
+    }
+    pos += fcs_len
+    if has_fcs && expected_fcs > UInt64(max_size) {
+      return Err("zstd: frame content size (${expected_fcs} B) exceeds limit (${max_size} B)")
+    }
+
+    let frame_start = out.len()
+    var st = ZstdFrameState{
+      rep1: 1,
+      rep2: 4,
+      rep3: 8,
+      has_huf: false,
+      huf: empty_huf(),
+      has_ll: false,
+      ll: empty_fse(),
+      has_of: false,
+      of: empty_fse(),
+      has_ml: false,
+      ml: empty_fse(),
+    }
+
+    var last_block = false
+    while !last_block {
+      if pos + 3 > total {
+        return Err("zstd: truncated block header")
+      }
+      let bh = Int(src[pos]) | (Int(src[pos + 1]) << 8) | (Int(src[pos + 2]) << 16)
+      pos += 3
+      last_block = (bh & 1) != 0
+      let btype = (bh >> 1) & 3
+      let bsize = bh >> 3
+
+      if btype == 0 {
+        if pos + bsize > total {
+          return Err("zstd: truncated raw block")
+        }
+        if out.len() + bsize > max_size {
+          return Err("zstd: raw block exceeds limit (${max_size} B)")
+        }
+        if bsize > 0 {
+          out.write(src[pos..(pos + bsize)])
+          pos += bsize
+        }
+      } else if btype == 1 {
+        if pos >= total {
+          return Err("zstd: truncated RLE block")
+        }
+        if out.len() + bsize > max_size {
+          return Err("zstd: RLE block exceeds limit (${max_size} B)")
+        }
+        let ch = src[pos]
+        pos += 1
+        for _ in 0..bsize {
+          out.write_byte(ch)
+        }
+      } else if btype == 2 {
+        if bsize > ZSTD_MAX_BLOCK_SIZE || pos + bsize > total {
+          return Err("zstd: compressed block out of bounds (${bsize} B)")
+        }
+        decode_compressed_block(src, pos, pos + bsize, frame_start, max_size, st, out)?
+        pos += bsize
+      } else {
+        return Err("zstd: reserved block type 3")
+      }
+    }
+
+    if has_checksum {
+      if pos + 4 > total {
+        return Err("zstd: truncated content checksum")
+      }
+      pos += 4
+    }
+
+    if has_fcs {
+      let produced = UInt64(out.len() - frame_start)
+      if produced != expected_fcs {
+        return Err("zstd: frame size mismatch (got ${produced} B, header says ${expected_fcs} B)")
+      }
+    }
+  }
+
+  Ok(out.freeze())
+}

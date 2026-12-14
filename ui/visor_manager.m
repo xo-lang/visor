@@ -264,8 +264,15 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 
 - (NSView *)buildGeneralTab {
   FlippedView *v = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, 680, 500)];
-  CGFloat y = 16;
+  CGFloat y = 14;
   CGFloat lx = 16, lw = 140, fx = 164, fw = 470, rh = 32;
+
+  [v addSubview:make_label(@"Setup Guide:", NSMakeRect(lx, y + 3, lw, 20), YES, [NSColor secondaryLabelColor])];
+  self.presetGuideBtn = make_button(@"Windows 11 Setup Guide ↗", NSMakeRect(fx, y, 210, 26), self, @selector(openPresetGuide:));
+  self.presetGuideBtn.toolTip = @"Open the setup manual for the selected OS preset";
+  [v addSubview:self.presetGuideBtn];
+  [v addSubview:make_label(@"Start here for required downloads & steps", NSMakeRect(fx + 220, y + 4, 260, 18), NO, [NSColor secondaryLabelColor])];
+  y += rh + 4;
 
   [v addSubview:make_label(@"VM Name:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
   self.nameField = make_field(NSMakeRect(fx, y, fw, 24), @"e.g. Windows 11, Ubuntu ARM64, Alpine Dev");
@@ -273,17 +280,14 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   y += rh;
 
   [v addSubview:make_label(@"OS Preset:", NSMakeRect(lx, y + 3, lw, 20), NO, nil)];
-  self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 190, 26) pullsDown:NO];
+  self.presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(fx, y, 220, 26) pullsDown:NO];
   [self.presetPopup addItemsWithTitles:@[@"Windows 11 ARM64", @"Linux (UEFI)", @"Linux (Direct Kernel)"]];
   self.presetPopup.target = self;
   self.presetPopup.action = @selector(presetChanged:);
   [v addSubview:self.presetPopup];
-  NSButton *applyPresetBtn = make_button(@"Apply Defaults", NSMakeRect(fx + 198, y, 118, 26), self, @selector(applyPresetDefaults:));
+  NSButton *applyPresetBtn = make_button(@"Apply Preset Defaults", NSMakeRect(fx + 228, y, 160, 26), self, @selector(applyPresetDefaults:));
   applyPresetBtn.toolTip = @"Apply recommended CPU, RAM, display, and boot defaults for the selected OS preset";
   [v addSubview:applyPresetBtn];
-  self.presetGuideBtn = make_button(@"Windows 11 Guide ↗", NSMakeRect(fx + 324, y, 146, 26), self, @selector(openPresetGuide:));
-  self.presetGuideBtn.toolTip = @"Open the setup manual for the selected OS preset";
-  [v addSubview:self.presetGuideBtn];
   y += rh;
 
   self.bootModeLabel = make_label(@"Boot Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil);
@@ -851,7 +855,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 
   // Reflow General tab rows below Boot Mode cleanly when Boot Mode is hidden.
   NSRect glf = self.generalLowerSection.frame;
-  glf.origin.y = isWindows ? (16.0 + 32.0 + 32.0 + 8.0) : (16.0 + 32.0 + 32.0 + 32.0 + 8.0);
+  glf.origin.y = isWindows ? (14.0 + 36.0 + 32.0 + 32.0 + 8.0) : (14.0 + 36.0 + 32.0 + 32.0 + 32.0 + 8.0);
   self.generalLowerSection.frame = glf;
 
   BOOL isLinuxDirect = (!isWindows && self.bootModePopup.indexOfSelectedItem == 1);
@@ -859,13 +863,13 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
     ? @"Optional — click Create Sparse… to add a virtual drive"
     : @"disk.img (auto-created on Save)";
   if (isWindows) {
-    self.presetGuideBtn.title = @"Windows 11 Guide ↗";
+    self.presetGuideBtn.title = @"Windows 11 Setup Guide ↗";
     self.presetGuideBtn.toolTip = @"Open the Windows 11 ARM64 setup and VirtIO driver manual";
   } else if (isLinuxDirect) {
-    self.presetGuideBtn.title = @"Linux Direct Guide ↗";
+    self.presetGuideBtn.title = @"Linux Direct Setup Guide ↗";
     self.presetGuideBtn.toolTip = @"Open the Linux ARM64 Direct Kernel Boot setup manual";
   } else {
-    self.presetGuideBtn.title = @"Linux UEFI Guide ↗";
+    self.presetGuideBtn.title = @"Linux UEFI Setup Guide ↗";
     self.presetGuideBtn.toolTip = @"Open the Linux ARM64 UEFI ISO setup manual";
   }
   self.presetGuideBtn.hidden = NO;

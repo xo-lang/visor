@@ -210,3 +210,143 @@ test "parse_grub_cfg and normalize_direct_cmdline handle Alpine, Ubuntu, and Fed
     None => expect(false)
   }
 }
+
+fn bytes_from_ints(xs: List[Int]) -> Bytes {
+  var b = BytesBuilder.with_capacity(xs.len())
+  for i in 0..xs.len() {
+    b.write_byte(UInt8(xs[i]))
+  }
+  b.freeze()
+}
+
+test "zstd_decompress handles raw, RLE, Huffman/FSE compressed, and checksum frames" {
+  // 1. Raw block
+  let raw_zst = bytes_from_ints([40, 181, 47, 253, 0, 88, 137, 0, 0, 72, 101, 108, 108, 111, 32, 86, 105, 115, 111, 114, 32, 90, 115, 116, 100, 33])
+  match zstd_decompress(raw_zst) {
+    Ok(out) => expect(out.to_str_lossy() == "Hello Visor Zstd!")
+    Err(_) => expect(false)
+  }
+
+  // 2. RLE / single-byte overlap repeat
+  let rle_zst = bytes_from_ints([40, 181, 47, 253, 0, 88, 77, 0, 0, 16, 65, 65, 1, 0, 67, 10, 96, 1])
+  match zstd_decompress(rle_zst) {
+    Ok(out) => {
+      expect(out.len() == 200)
+      expect(out[0] == 65 && out[199] == 65)
+    }
+    Err(_) => expect(false)
+  }
+
+  // 3. Compressed block with Huffman literals, FSE sequences, and repeat offsets
+  let comp_zst = bytes_from_ints([
+    40, 181, 47, 253, 0, 88, 149, 3, 0, 114, 70, 24, 30, 64, 115, 51, 6, 135, 197, 198,
+    170, 174, 156, 199, 152, 137, 45, 240, 240, 179, 228, 37, 155, 70, 61, 176, 205, 103, 196, 40,
+    138, 174, 9, 84, 78, 77, 138, 16, 7, 3, 84, 96, 132, 129, 32, 0, 152, 232, 52, 167,
+    19, 89, 103, 5, 223, 212, 232, 153, 139, 37, 82, 190, 148, 250, 109, 116, 165, 43, 205, 69,
+    204, 89, 69, 126, 84, 114, 110, 124, 252, 220, 80, 85, 177, 149, 111, 147, 49, 108, 185, 110,
+    241, 21, 159, 107, 204, 32, 7, 36, 17, 3, 0, 26, 51, 169, 197, 47, 84, 84, 153, 138,
+    83, 149, 30,
+  ])
+  match zstd_decompress(comp_zst) {
+    Ok(out) => {
+      let s = out.to_str_lossy()
+      expect(out.len() == 774)
+      expect(s.starts_with("ARM64 Linux Direct Kernel Boot in Pure Xo! "))
+      expect(s.contains("The quick brown fox jumps over the lazy dog. "))
+      expect(s.ends_with("0123456789abcdef"))
+    }
+    Err(_) => expect(false)
+  }
+
+  // 4. Frame with 4-byte content checksum
+  let chk_zst = bytes_from_ints([
+    40, 181, 47, 253, 4, 88, 237, 0, 0, 176, 99, 104, 101, 99, 107, 115, 117, 109, 45, 116,
+    101, 115, 116, 45, 112, 97, 121, 108, 111, 97, 100, 45, 1, 0, 222, 73, 205, 38, 62, 205,
+    202, 69,
+  ])
+  match zstd_decompress(chk_zst) {
+    Ok(out) => {
+      expect(out.len() == 22 * 12)
+      expect(out.to_str_lossy().starts_with("checksum-test-payload-"))
+    }
+    Err(_) => expect(false)
+  }
+}
+
+test "parse_and_unpack_arm64_kernel handles Image.zst, zboot-zstd, and PE32+ UKI .linux" {
+  // Minimal 128-byte ARM64 Linux Image compressed with zstd (text_offset=0x80000, image_size=0x100000, magic=ARM\x64)
+  let img_zst = bytes_from_ints([
+    40, 181, 47, 253, 0, 88, 181, 0, 0, 88, 0, 0, 8, 0, 16, 0, 65, 82, 77, 100,
+    0, 4, 16, 0, 128, 234, 4, 99, 76, 96, 1,
+  ])
+
+  // 1. Standalone Image.zst
+  match parse_and_unpack_arm64_kernel(img_zst) {
+    Ok(info) => {
+      expect(info.format == "arm64-Image.zst")
+      expect(info.text_offset == 0x80000)
+      expect(info.image_size == 0x100000)
+      expect(info.image.len() == 128)
+    }
+    Err(_) => expect(false)
+  }
+
+  // 2. Linux EFI zboot wrapping zstd payload ("MZ\0\0zimg")
+  var zb = BytesBuilder.with_capacity(64 + img_zst.len())
+  zb.write_str("MZ")
+  zb.write_le(0, 2)
+  zb.write_str("zimg")
+  zb.write_le(64, 4) // payload_off
+  zb.write_le(img_zst.len(), 4) // payload_len
+  zb.write_le(0, 8) // reserved
+  zb.write_str("zstd")
+  for _ in 0..36 { zb.write_byte(0) } // pad to offset 64
+  zb.write(img_zst)
+  let zboot_bytes = zb.freeze()
+
+  match parse_and_unpack_arm64_kernel(zboot_bytes) {
+    Ok(info) => {
+      expect(info.format == "arm64-zboot-zstd")
+      expect(info.text_offset == 0x80000)
+      expect(info.image_size == 0x100000)
+    }
+    Err(_) => expect(false)
+  }
+
+  // 3. PE32+ UKI / Ubuntu Stubble container with `.linux` section holding zboot-zstd
+  // DOS header (0x40 bytes) + PE sig (4) + COFF header (20) + 1 section header (40) = 0x80 bytes; payload at 0x100
+  var pe = BytesBuilder.with_capacity(0x100 + zboot_bytes.len())
+  pe.write_str("MZ")
+  for _ in 0..0x3a { pe.write_byte(0) }
+  pe.write_le(0x40, 4) // e_lfanew = 0x40
+  // PE\0\0 at 0x40
+  pe.write_str("PE")
+  pe.write_le(0, 2)
+  // COFF header (20 bytes) at 0x44
+  pe.write_le(0xaa64, 2) // Machine = ARM64
+  pe.write_le(1, 2) // NumberOfSections = 1
+  pe.write_le(0, 8) // TimeDateStamp + PointerToSymbolTable
+  pe.write_le(0, 4) // NumberOfSymbols
+  pe.write_le(0, 2) // SizeOfOptionalHeader = 0
+  pe.write_le(0, 2) // Characteristics
+  // Section header ".linux\0\0" (40 bytes) at 0x58
+  pe.write_str(".linux")
+  pe.write_le(0, 2)
+  pe.write_le(zboot_bytes.len(), 4) // VirtualSize
+  pe.write_le(0x1000, 4) // VirtualAddress
+  pe.write_le(zboot_bytes.len(), 4) // SizeOfRawData
+  pe.write_le(0x100, 4) // PointerToRawData
+  for _ in 0..16 { pe.write_byte(0) }
+  while pe.len() < 0x100 { pe.write_byte(0) }
+  pe.write(zboot_bytes)
+  let uki_bytes = pe.freeze()
+
+  match parse_and_unpack_arm64_kernel(uki_bytes) {
+    Ok(info) => {
+      expect(info.format == "arm64-uki-zboot-zstd")
+      expect(info.text_offset == 0x80000)
+      expect(info.image_size == 0x100000)
+    }
+    Err(_) => expect(false)
+  }
+}
