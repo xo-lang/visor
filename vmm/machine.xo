@@ -942,7 +942,7 @@ fn dispatch_mmio_write(
           return (false, "".bytes())
         }
         if deps.has_gpu && hit.slot == 2 {
-          let (dirty_gpu, cur_img_opt, send_cur_pos, cx, cy, cvis, os_disp, has_fences) = deps.gpu_mu.with(fn(var g) {
+          let (dirty_gpu, cur_img_opt, cur_hot_x, cur_hot_y, send_cur_pos, cx, cy, cvis, os_disp, has_fences) = deps.gpu_mu.with(fn(var g) {
             let img_before = g.cursor_img_seq
             let pos_before = g.cursor_pos_seq
             let d = g.mmio_write_sink_3d(hit.offset, wval, deps.gmem, deps.scanout_sink, deps.virgl)
@@ -956,7 +956,7 @@ fn dispatch_mmio_write(
             } else {
               false
             }
-            (d, img_opt, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, os_vis, g.pending_fences.len() > 0)
+            (d, img_opt, g.cursor_hot_x, g.cursor_hot_y, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, os_vis, g.pending_fences.len() > 0)
           })
           if has_fences {
             let _ = deps.fence_kick_ch.try_send(1)
@@ -967,7 +967,7 @@ fn dispatch_mmio_write(
             deps.os_display_active.set(true)
           }
           match cur_img_opt {
-            Some((cw, ch, cbgra, cpix)) => ui.set_cursor_image(cw, ch, cbgra, cpix)
+            Some((cw, ch, cbgra, cpix)) => ui.set_cursor_image(cw, ch, cbgra, cur_hot_x, cur_hot_y, cpix)
             None => {}
           }
           if send_cur_pos {
@@ -2523,7 +2523,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       if active_alt {
         os.clock.sleep(2ms)
       } else {
-        os.clock.sleep(16ms)
+        os.clock.sleep(4ms)
       }
     }
   })
@@ -2546,17 +2546,28 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
         break
       }
       var had_input = false
+      var has_pending_move = false
+      var pending_mx = 0
+      var pending_my = 0
       while true {
         let ev = ui.next_event()
         if ev.kind == ui.EV_NONE { break }
+        if ev.kind == ui.EV_POINTER_MOVE {
+          if !manual_paused.get() {
+            pending_mx = ev.x
+            pending_my = ev.y
+            has_pending_move = true
+          }
+          continue
+        }
+        if has_pending_move {
+          inject_pointer_move(bus_mu, deps, pending_mx, pending_my)
+          has_pending_move = false
+          had_input = true
+        }
         if ev.kind == ui.EV_KEY {
           if !manual_paused.get() {
             inject_mac_key(bus_mu, deps, ev.code, ev.value != 0)
-            had_input = true
-          }
-        } else if ev.kind == ui.EV_POINTER_MOVE {
-          if !manual_paused.get() {
-            inject_pointer_move(bus_mu, deps, ev.x, ev.y)
             had_input = true
           }
         } else if ev.kind == ui.EV_MOUSE_BTN {
@@ -2572,6 +2583,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
         } else {
           let _ = gui_ctrl_ch.try_send(ev)
         }
+      }
+      if has_pending_move {
+        inject_pointer_move(bus_mu, deps, pending_mx, pending_my)
+        had_input = true
       }
       if had_input && !manual_paused.get() {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui-input", os)
@@ -2596,7 +2611,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           if stopped.get() { break }
           let now_ms = os.clock.now().unix_millis()
           let dt = now_ms - last_present_ms
-          let min_frame_ms = if virgl_active && deps.os_display_active.get() { 4 } else { 8 }
+          let min_frame_ms = if virgl_active && deps.os_display_active.get() { 0 } else { 8 }
           if last_present_ms > 0 && dt >= 0 && dt < min_frame_ms {
             let wait_ms = min_frame_ms - dt
             if wait_ms >= 6 {
@@ -2656,8 +2671,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           match cur_seed {
             Some((cw, ch, cbgra, cpix)) => {
               cursor_seeded = true
-              ui.set_cursor_image(cw, ch, cbgra, cpix)
-              let (cx, cy, cvis) = deps.gpu_mu.with_read(fn(g) { (g.cursor_x, g.cursor_y, g.cursor_res_id != 0) })
+              let (cx, cy, chx, chy, cvis) = deps.gpu_mu.with_read(fn(g) { (g.cursor_x, g.cursor_y, g.cursor_hot_x, g.cursor_hot_y, g.cursor_res_id != 0) })
+              ui.set_cursor_image(cw, ch, cbgra, chx, chy, cpix)
               ui.set_cursor_pos(cx, cy, cvis)
             }
             None => {}

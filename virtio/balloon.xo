@@ -16,12 +16,14 @@ pub struct VirtioBalloon {
   pub reclaimed_16k_count: Int
 }
 
+pub const BALLOON_F_DEFLATE_ON_OOM: UInt64 = 1 << 2
+
 pub fn virtio_balloon_new(pci_slot: Int) -> VirtioBalloon {
   VirtioBalloon{
     pci_slot: pci_slot,
     num_pages: 0,
     actual: 0,
-    transport: transport_new(0, 2, 128), // queue 0 = inflateq, queue 1 = deflateq
+    transport: transport_new(BALLOON_F_DEFLATE_ON_OOM, 2, 128), // queue 0 = inflateq, queue 1 = deflateq
     inflated_4k: #{},
     reclaimed_16k_count: 0,
   }

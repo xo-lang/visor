@@ -34,8 +34,9 @@ int64_t vui_present_shm(int64_t width, int64_t height, int64_t is_bgra);
 // Presents a zero-copy GPU-to-GPU IOSurface (BGRA8) by global IOSurfaceID with a 24-byte IPC notify.
 int64_t vui_present_iosurface(uint32_t iosurface_id, int64_t width, int64_t height);
 
-// Updates the GPU hardware cursor texture (64x64 BGRA8/RGBA8) and live cursor position.
+// Updates the GPU hardware cursor texture (64x64 BGRA8/RGBA8), hotspot, and live cursor position.
 int64_t vui_set_cursor_image(int64_t width, int64_t height, int64_t is_bgra,
+                             int64_t hot_x, int64_t hot_y,
                              const unsigned char *pixels, int64_t n);
 int64_t vui_set_cursor_pos(int64_t x, int64_t y, int64_t visible);
 

@@ -227,6 +227,7 @@ test "virtio-balloon reclaims aligned 16 KiB Apple Silicon host pages" {
   let mem = fake_mem_new(0x10000)
   let rec = FakeReclaimer{reclaimed: Mutex.new([])}
   var bal = virtio_balloon_new(3)
+  expect((bal.transport.device_features & BALLOON_F_DEFLATE_ON_OOM) != 0)
 
   // Configure inflate queue (queue 0)
   let _ = bal.mmio_write(0x16, 0, mem, rec)

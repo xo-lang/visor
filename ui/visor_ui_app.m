@@ -97,6 +97,18 @@ static uint32_t g_cur_h = 0;
 static int32_t g_cur_x = 0;
 static int32_t g_cur_y = 0;
 static int g_cur_visible = 0;
+static NSCursor *g_hidden_cursor = nil;
+static NSCursor *g_native_guest_cursor = nil;
+static BOOL g_guest_uses_hw_cursor = NO;
+static BOOL g_native_cur_active = NO;
+static unsigned char *g_cur_rgba_cache = NULL;
+static uint32_t g_cur_cache_w = 0;
+static uint32_t g_cur_cache_h = 0;
+static uint32_t g_cur_hot_x = 0;
+static uint32_t g_cur_hot_y = 0;
+static BOOL g_cur_cache_premul = YES;
+static int32_t g_last_sent_nx = -1;
+static int32_t g_last_sent_ny = -1;
 static VuiFrameMsg g_last_frame = {0, 0, 0, 1, 0, 0};
 static BOOL g_closed = NO;
 static BOOL g_paused = NO;
@@ -327,7 +339,109 @@ static void init_metal_cursor_pipelines(void) {
   }
 }
 
-static void update_cursor_texture(uint32_t w, uint32_t h, uint32_t is_bgra, const unsigned char *pixels) {
+static pthread_mutex_t g_frame_mu = PTHREAD_MUTEX_INITIALIZER;
+static VuiFrameMsg g_pending_frame;
+static int g_has_pending_frame = 0;
+static int g_present_scheduled = 0;
+
+static NSRect visor_fb_rect_in_view(NSSize sz) {
+  if (sz.width <= 0 || sz.height <= 0) return NSZeroRect;
+  CGFloat rx = 0.0, ry = 0.0, rw = sz.width, rh = sz.height;
+  uint32_t fw = g_tex_w > 0 ? g_tex_w : g_last_frame.width;
+  uint32_t fh = g_tex_h > 0 ? g_tex_h : g_last_frame.height;
+  if (fw > 0 && fh > 0) {
+    CGFloat viewAspect = sz.width / sz.height;
+    CGFloat fbAspect = (CGFloat)fw / (CGFloat)fh;
+    if (viewAspect > fbAspect + 0.001) {
+      rw = sz.height * fbAspect;
+      rx = (sz.width - rw) * 0.5;
+    } else if (viewAspect + 0.001 < fbAspect) {
+      rh = sz.width / fbAspect;
+      ry = (sz.height - rh) * 0.5;
+    }
+  }
+  return NSMakeRect(rx, ry, rw, rh);
+}
+
+static NSCursor *ensure_hidden_cursor(void) {
+  if (!g_hidden_cursor) {
+    NSImage *blank = [[NSImage alloc] initWithSize:NSMakeSize(1.0, 1.0)];
+    g_hidden_cursor = [[NSCursor alloc] initWithImage:blank hotSpot:NSZeroPoint];
+  }
+  return g_hidden_cursor;
+}
+
+static void schedule_coalesced_present_locked(void);
+
+static void sync_native_cursor_active(void) {
+  BOOL active = (g_native_guest_cursor != nil && g_window != nil && g_window.isKeyWindow && !g_paused && !g_drag_session_active);
+  pthread_mutex_lock(&g_frame_mu);
+  BOOL changed = (g_native_cur_active != active);
+  g_native_cur_active = active;
+  if (changed && (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC)) {
+    g_pending_frame = g_last_frame;
+    g_has_pending_frame = 1;
+    schedule_coalesced_present_locked();
+  }
+  pthread_mutex_unlock(&g_frame_mu);
+}
+
+static void refresh_cursor_rects(void) {
+  sync_native_cursor_active();
+  if (g_window && g_window.contentView) {
+    [g_window invalidateCursorRectsForView:g_window.contentView];
+  }
+}
+
+static void rebuild_native_guest_cursor(void) {
+  if (!g_cur_rgba_cache || g_cur_cache_w == 0 || g_cur_cache_h == 0) {
+    g_native_guest_cursor = nil;
+    refresh_cursor_rects();
+    return;
+  }
+  @autoreleasepool {
+    CGFloat scale = 1.0;
+    if (g_window && g_window.contentView && g_tex_w > 0) {
+      NSRect fb = visor_fb_rect_in_view(g_window.contentView.bounds.size);
+      if (fb.size.width > 0.0) {
+        scale = fb.size.width / (CGFloat)g_tex_w;
+      }
+    }
+    if (scale < 0.25) scale = 0.25;
+    if (scale > 4.0) scale = 4.0;
+
+    NSBitmapFormat bfmt = g_cur_cache_premul ? (NSBitmapFormat)0 : NSBitmapFormatAlphaNonpremultiplied;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:(NSInteger)g_cur_cache_w
+                      pixelsHigh:(NSInteger)g_cur_cache_h
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSCalibratedRGBColorSpace
+                    bitmapFormat:bfmt
+                     bytesPerRow:(NSInteger)(g_cur_cache_w * 4u)
+                    bitsPerPixel:32];
+    if (!rep || !rep.bitmapData) {
+      g_native_guest_cursor = nil;
+      refresh_cursor_rects();
+      return;
+    }
+    memcpy(rep.bitmapData, g_cur_rgba_cache, (size_t)g_cur_cache_w * (size_t)g_cur_cache_h * 4u);
+    NSSize ptSz = NSMakeSize((CGFloat)g_cur_cache_w * scale, (CGFloat)g_cur_cache_h * scale);
+    NSImage *img = [[NSImage alloc] initWithSize:ptSz];
+    [img addRepresentation:rep];
+    CGFloat hx = (CGFloat)(g_cur_hot_x < g_cur_cache_w ? g_cur_hot_x : (g_cur_cache_w - 1u)) * scale;
+    CGFloat hy = (CGFloat)(g_cur_hot_y < g_cur_cache_h ? g_cur_hot_y : (g_cur_cache_h - 1u)) * scale;
+    g_native_guest_cursor = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(hx, hy)];
+    refresh_cursor_rects();
+  }
+}
+
+static void update_cursor_texture(uint32_t w, uint32_t h, uint32_t is_bgra,
+                                  uint32_t hot_x, uint32_t hot_y,
+                                  const unsigned char *pixels) {
   if (!g_device || !pixels || w == 0 || h == 0 || w > 256 || h > 256) return;
   @autoreleasepool {
     MTLPixelFormat fmt = is_bgra ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
@@ -345,13 +459,36 @@ static void update_cursor_texture(uint32_t w, uint32_t h, uint32_t is_bgra, cons
     }
     MTLRegion r = MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h);
     [g_cursor_tex replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:(NSUInteger)(w * 4)];
+
+    size_t nbytes = (size_t)w * (size_t)h * 4u;
+    unsigned char *rgba = (unsigned char *)malloc(nbytes);
+    if (rgba) {
+      BOOL premul = YES;
+      size_t npx = (size_t)w * (size_t)h;
+      for (size_t i = 0; i < npx; i++) {
+        size_t o = i * 4u;
+        unsigned char cr = is_bgra ? pixels[o + 2] : pixels[o + 0];
+        unsigned char cg = pixels[o + 1];
+        unsigned char cb = is_bgra ? pixels[o + 0] : pixels[o + 2];
+        unsigned char ca = pixels[o + 3];
+        rgba[o + 0] = cr;
+        rgba[o + 1] = cg;
+        rgba[o + 2] = cb;
+        rgba[o + 3] = ca;
+        if (cr > ca || cg > ca || cb > ca) premul = NO;
+      }
+      free(g_cur_rgba_cache);
+      g_cur_rgba_cache = rgba;
+      g_cur_cache_w = w;
+      g_cur_cache_h = h;
+      g_cur_hot_x = hot_x;
+      g_cur_hot_y = hot_y;
+      g_cur_cache_premul = premul;
+      g_guest_uses_hw_cursor = YES;
+      rebuild_native_guest_cursor();
+    }
   }
 }
-
-static pthread_mutex_t g_frame_mu = PTHREAD_MUTEX_INITIALIZER;
-static VuiFrameMsg g_pending_frame;
-static int g_has_pending_frame = 0;
-static int g_present_scheduled = 0;
 
 #define VUI_IOSURF_CACHE_CAP 4
 static uint32_t g_iosurf_sid[VUI_IOSURF_CACHE_CAP] = {0};
@@ -442,6 +579,11 @@ static void present_frame(VuiFrameMsg msg) {
       g_layer.drawableSize = CGSizeMake((CGFloat)msg.width, (CGFloat)msg.height);
       if (size_changed) {
         apply_aspect_ratio(msg.width, msg.height, NO);
+        if (g_cur_rgba_cache) {
+          rebuild_native_guest_cursor();
+        } else {
+          refresh_cursor_rects();
+        }
       }
     }
 
@@ -493,16 +635,19 @@ static void present_frame(VuiFrameMsg msg) {
     [blit endEncoding];
 
     // GPU hardware cursor overlay (zero CPU alpha-blending or framebuffer copy on mouse move).
+    // Skipped when macOS WindowServer is natively rendering the guest cursor via NSCursor.
     int cur_vis = 0;
     int32_t cx = 0, cy = 0;
+    BOOL native_cur = NO;
     pthread_mutex_lock(&g_frame_mu);
     cur_vis = g_cur_visible;
     cx = g_cur_x;
     cy = g_cur_y;
+    native_cur = g_native_cur_active;
     pthread_mutex_unlock(&g_frame_mu);
 
     id<MTLRenderPipelineState> pso = bgra_flag ? g_cur_pso_bgra : g_cur_pso_rgba;
-    if (cur_vis && g_cursor_tex && g_cur_w > 0 && g_cur_h > 0 && pso && cw > 0 && ch > 0) {
+    if (!native_cur && cur_vis && g_cursor_tex && g_cur_w > 0 && g_cur_h > 0 && pso && cw > 0 && ch > 0) {
       MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
       rpd.colorAttachments[0].texture = drawable.texture;
       rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -556,22 +701,9 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
 
   // Map pointer into the exact kCAGravityResizeAspect framebuffer sub-rect so letterbox
   // bars (e.g. 16:9 guest in a 16:10 window or fullscreen) never offset the cursor.
-  CGFloat rx = 0.0, ry = 0.0, rw = sz.width, rh = sz.height;
-  uint32_t fw = g_last_frame.width;
-  uint32_t fh = g_last_frame.height;
-  if (fw > 0 && fh > 0) {
-    CGFloat viewAspect = sz.width / sz.height;
-    CGFloat fbAspect = (CGFloat)fw / (CGFloat)fh;
-    if (viewAspect > fbAspect + 0.001) {
-      rw = sz.height * fbAspect;
-      rx = (sz.width - rw) * 0.5;
-    } else if (viewAspect + 0.001 < fbAspect) {
-      rh = sz.width / fbAspect;
-      ry = (sz.height - rh) * 0.5;
-    }
-  }
-  CGFloat u = (p.x - rx) / rw;
-  CGFloat v = (ry + rh - p.y) / rh;
+  NSRect fb = visor_fb_rect_in_view(sz);
+  CGFloat u = (p.x - fb.origin.x) / fb.size.width;
+  CGFloat v = (fb.origin.y + fb.size.height - p.y) / fb.size.height;
   if (u < 0.0) u = 0.0; if (u > 1.0) u = 1.0;
   if (v < 0.0) v = 0.0; if (v > 1.0) v = 1.0;
 
@@ -579,6 +711,11 @@ static BOOL send_pointer_from_event(NSEvent *ev) {
   int32_t ny = (int32_t)(v * 32767.0 + 0.5);
   if (nx < 0) nx = 0; if (nx > 32767) nx = 32767;
   if (ny < 0) ny = 0; if (ny > 32767) ny = 32767;
+  if (ev.type == NSEventTypeMouseMoved && nx == g_last_sent_nx && ny == g_last_sent_ny) {
+    return YES;
+  }
+  g_last_sent_nx = nx;
+  g_last_sent_ny = ny;
   vui_event e = {2, 0, 0, nx, ny};
   send_ev(e);
   return YES;
@@ -755,6 +892,7 @@ static void reconcile_modifiers(NSEventModifierFlags flags) {
       if (!NSPointInRect(p, bounds) && g_drag_out_name && g_drag_out_name.length > 0 && g_promise_delegate) {
         NSString *fname = [g_drag_out_name copy];
         g_drag_session_active = YES;
+        refresh_cursor_rects();
         g_lmb_down = NO;
         send_menu(VUI_MENU_DRAG_OUT_START, 0, 0, nil);
 
@@ -858,6 +996,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
   (void)operation;
   g_drag_session_active = NO;
   g_drag_out_name = nil;
+  refresh_cursor_rects();
 }
 
 @end
@@ -866,6 +1005,36 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @end
 
 @implementation VisorDropView
+
+- (void)resetCursorRects {
+  [super resetCursorRects];
+  if (!g_window || g_paused || g_drag_session_active || !g_window.isKeyWindow || g_tex_w == 0) {
+    [self addCursorRect:self.bounds cursor:[NSCursor arrowCursor]];
+    return;
+  }
+  NSRect fb = visor_fb_rect_in_view(self.bounds.size);
+  if (fb.size.width <= 0.0 || fb.size.height <= 0.0) {
+    [self addCursorRect:self.bounds cursor:[NSCursor arrowCursor]];
+    return;
+  }
+  NSCursor *cur = nil;
+  if (g_guest_uses_hw_cursor) {
+    if (g_cur_visible && g_native_guest_cursor) {
+      cur = g_native_guest_cursor;
+    } else if (!g_cur_visible) {
+      cur = ensure_hidden_cursor();
+    }
+  } else {
+    // Guest renders its own software cursor into the framebuffer (e.g. Windows 11 HWCursor=0):
+    // hide the duplicate macOS cursor over the active framebuffer so there is no trailing gap.
+    cur = ensure_hidden_cursor();
+  }
+  if (cur) {
+    [self addCursorRect:fb cursor:cur];
+  } else {
+    [self addCursorRect:self.bounds cursor:[NSCursor arrowCursor]];
+  }
+}
 
 static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
   if (!pb) return @[];
@@ -960,8 +1129,17 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
 
 @implementation VisorAppDelegate
 
-- (void)windowDidResignKey:(NSNotification *)note { (void)note; release_all_modifiers(); }
-- (void)applicationDidResignActive:(NSNotification *)note { (void)note; release_all_modifiers(); }
+- (void)windowDidBecomeKey:(NSNotification *)note { (void)note; refresh_cursor_rects(); }
+- (void)windowDidResignKey:(NSNotification *)note { (void)note; release_all_modifiers(); refresh_cursor_rects(); }
+- (void)windowDidResize:(NSNotification *)note {
+  (void)note;
+  if (g_cur_rgba_cache) {
+    rebuild_native_guest_cursor();
+  } else {
+    refresh_cursor_rects();
+  }
+}
+- (void)applicationDidResignActive:(NSNotification *)note { (void)note; release_all_modifiers(); refresh_cursor_rects(); }
 
 - (void)onMenuCopy:(id)sender { (void)sender; send_menu(VUI_MENU_COPY, 0, 0, nil); }
 - (void)onMenuPaste:(id)sender { (void)sender; send_menu(VUI_MENU_PASTE, 0, 0, nil); }
@@ -1012,6 +1190,7 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
   if (g_pause_item) {
     g_pause_item.title = g_paused ? @"Resume VM" : @"Pause VM";
   }
+  refresh_cursor_rects();
   send_menu(VUI_MENU_PAUSE_TOGGLE, 0, 0, nil);
 }
 
@@ -1389,6 +1568,9 @@ static void visor_apply_app_icon(NSString *badgeKind) {
   g_layer.device = g_device;
   g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   g_layer.framebufferOnly = NO;
+  g_layer.maximumDrawableCount = 2;
+  g_layer.displaySyncEnabled = NO;
+  g_layer.presentsWithTransaction = NO;
   g_layer.contentsScale = 1.0;
   g_layer.contentsGravity = kCAGravityResizeAspect;
   g_layer.drawableSize = CGSizeMake((CGFloat)self.winWidth, (CGFloat)self.winHeight);
@@ -1531,11 +1713,14 @@ static void visor_apply_app_icon(NSString *badgeKind) {
           else { free(cbuf); return; }
         }
         uint32_t cw = msg.width, ch = msg.height, cbgra = msg.is_bgra;
+        uint32_t chx = (msg.slot >> 16) & 0xffffu;
+        uint32_t chy = msg.slot & 0xffffu;
         dispatch_async(dispatch_get_main_queue(), ^{
-          update_cursor_texture(cw, ch, cbgra, cbuf);
+          update_cursor_texture(cw, ch, cbgra, chx, chy, cbuf);
           free(cbuf);
           pthread_mutex_lock(&g_frame_mu);
-          if (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC) {
+          if (!g_native_cur_active &&
+              (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC)) {
             g_pending_frame = g_last_frame;
             g_has_pending_frame = 1;
             schedule_coalesced_present_locked();
@@ -1544,15 +1729,23 @@ static void visor_apply_app_icon(NSString *badgeKind) {
         });
       } else if (msg.magic == VUI_CURSOR_POS_MAGIC) {
         pthread_mutex_lock(&g_frame_mu);
+        int old_vis = g_cur_visible;
         g_cur_x = (int32_t)msg.width;
         g_cur_y = (int32_t)msg.height;
         g_cur_visible = msg.is_bgra ? 1 : 0;
-        if (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC) {
+        int vis_changed = (old_vis != g_cur_visible);
+        if (!g_native_cur_active &&
+            (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC)) {
           g_pending_frame = g_last_frame;
           g_has_pending_frame = 1;
           schedule_coalesced_present_locked();
         }
         pthread_mutex_unlock(&g_frame_mu);
+        if (vis_changed) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            refresh_cursor_rects();
+          });
+        }
       } else {
         // Coalesce incoming frames so at most one present_frame block is queued on the
         // AppKit main thread, preventing [g_layer nextDrawable] from backlogging input events.

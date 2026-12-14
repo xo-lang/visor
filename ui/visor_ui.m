@@ -532,6 +532,7 @@ int64_t vui_present_iosurface(uint32_t iosurface_id, int64_t width, int64_t heig
 }
 
 int64_t vui_set_cursor_image(int64_t width, int64_t height, int64_t is_bgra,
+                             int64_t hot_x, int64_t hot_y,
                              const unsigned char *pixels, int64_t n) {
   if (!g_window_open || g_sock_fd < 0 || !pixels || n <= 0) return 0;
   if (width <= 0 || height <= 0 || width > 256 || height > 256) return -1;
@@ -543,12 +544,14 @@ int64_t vui_set_cursor_image(int64_t width, int64_t height, int64_t is_bgra,
     pthread_mutex_unlock(&g_sock_w_mu);
     return -1;
   }
+  uint32_t hx = (hot_x >= 0 && hot_x < 65535) ? (uint32_t)hot_x : 0u;
+  uint32_t hy = (hot_y >= 0 && hot_y < 65535) ? (uint32_t)hot_y : 0u;
   VuiFrameMsg msg;
   msg.magic = VUI_CURSOR_IMG_MAGIC;
   msg.width = (uint32_t)width;
   msg.height = (uint32_t)height;
   msg.is_bgra = is_bgra ? 1u : 0u;
-  msg.slot = 0u;
+  msg.slot = (hx << 16) | hy;
   msg.bytes = (uint32_t)need;
   int rc = send_msg_locked(&msg, sizeof(msg), pixels, (size_t)need);
   pthread_mutex_unlock(&g_sock_w_mu);
@@ -822,11 +825,11 @@ int64_t vui_open_url(const char *url) {
 
 #define VUI_AUDIO_RING_BYTES 131072u /* 128 KiB (~682 ms at 48 kHz S16LE stereo) */
 #define VUI_AUDIO_RING_MASK (VUI_AUDIO_RING_BYTES - 1u)
-#define VUI_AUDIO_PREROLL_MIN_BYTES 12288u /* 64 ms default jitter cushion */
+#define VUI_AUDIO_PREROLL_MIN_BYTES 18432u /* 96 ms default jitter cushion (absorbs boot/shader bursts) */
 #define VUI_AUDIO_PREROLL_STEP_BYTES 6144u /* +32 ms adaptive cushion per underrun */
-#define VUI_AUDIO_PREROLL_MAX_BYTES 30720u /* 160 ms max cushion under heavy multi-VM load */
-#define VUI_AUDIO_MAX_BUF_BYTES 69120u /* 360 ms overflow cap */
-#define VUI_AUDIO_TRIM_TARGET_BYTES 30720u /* 160 ms post-trim target on long-term clock drift */
+#define VUI_AUDIO_PREROLL_MAX_BYTES 38400u /* 200 ms max cushion under heavy multi-VM load */
+#define VUI_AUDIO_MAX_BUF_BYTES 76800u /* 400 ms overflow cap */
+#define VUI_AUDIO_TRIM_TARGET_BYTES 34560u /* 180 ms post-trim target on long-term clock drift */
 #define VUI_AUDIO_FADE_FRAMES 32u /* ~0.67 ms anti-click ramp at 48 kHz */
 
 static pthread_mutex_t g_au_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -881,8 +884,9 @@ static OSStatus vui_au_render_cb(void *inRefCon,
       g_au_primed = 1;
       g_au_idle_ticks = 0;
     } else if (g_au_count == g_au_prev_count) {
-      // Producer stopped writing (short chime / end-of-stream tail): flush after 2 idle callbacks.
-      if (++g_au_idle_ticks >= 2) {
+      // Producer stopped writing (short chime / end-of-stream tail): flush after 6 idle callbacks
+      // (~32-64 ms) so brief boot/shader-compile scheduling pauses never prime an almost-empty ring.
+      if (++g_au_idle_ticks >= 6) {
         g_au_primed = 1;
         g_au_idle_ticks = 0;
       }
