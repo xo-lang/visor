@@ -136,6 +136,11 @@ int64_t vhv_vcpu_exit_one(int64_t handle);
 uint64_t vhv_vcpu_get_reg(int64_t handle, uint32_t reg);
 int64_t vhv_vcpu_set_reg(int64_t handle, uint32_t reg, uint64_t val);
 
+// SIMD/FP registers: 0..31 = Q0..Q31 (128-bit little-endian split into lo/hi u64).
+uint64_t vhv_vcpu_get_simd_lo(int64_t handle, uint32_t reg);
+uint64_t vhv_vcpu_get_simd_hi(int64_t handle, uint32_t reg);
+int64_t vhv_vcpu_set_simd(int64_t handle, uint32_t reg, uint64_t lo, uint64_t hi);
+
 // System registers: pass Apple hv_sys_reg_t encoding (e.g. 0xc005 = MPIDR_EL1).
 uint64_t vhv_vcpu_get_sys_reg(int64_t handle, uint32_t sys_reg);
 int64_t vhv_vcpu_set_sys_reg(int64_t handle, uint32_t sys_reg, uint64_t val);

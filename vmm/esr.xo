@@ -68,6 +68,7 @@ pub struct DecodedInsn {
   pub wb_delta: Int
   pub is_pair: Bool = false
   pub rt2: UInt32 = 31
+  pub is_simd: Bool = false
 }
 
 pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
@@ -81,15 +82,36 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
   let size_bits = Int((insn >> 30) & 3)
   let rt = insn & 0x1f
   let rn = (insn >> 5) & 0x1f
+  let v = (insn >> 26) & 1
 
-  // Load/Store Pair (LDP / STP / LDPSW / LDNP / STNP): bits [29:27] == 0b101, bit 26 (V) == 0.
-  if ((insn >> 27) & 7) == 5 && ((insn >> 26) & 1) == 0 {
+  // Load/Store Pair (GPR: LDP/STP/LDPSW/LDNP/STNP when v == 0; SIMD/FP: LDP/STP S/D/Q when v == 1).
+  if ((insn >> 27) & 7) == 5 {
     let op2 = (insn >> 23) & 7
     if op2 <= 3 {
       let is_write = ((insn >> 22) & 1) == 0
       let rt2 = (insn >> 10) & 0x1f
       let raw7 = Int((insn >> 15) & 0x7f)
       let imm7 = if (raw7 & 0x40) != 0 { raw7 - 128 } else { raw7 }
+      if v == 1 {
+        let size = match size_bits {
+          0 => 4
+          1 => 8
+          2 => 16
+          _ => return empty
+        }
+        let has_wb = op2 == 1 || op2 == 3
+        let wb_delta = if has_wb { imm7 * size } else { 0 }
+        return DecodedInsn{
+          ok: true,
+          abort: DataAbort{isv: true, size: size, sign_ext: false, srt: rt, sf: true, is_write: is_write},
+          has_writeback: has_wb,
+          rn: rn,
+          wb_delta: wb_delta,
+          is_pair: true,
+          rt2: rt2,
+          is_simd: true,
+        }
+      }
       let (size, sign_ext, sf) = match size_bits {
         0 => (4, false, false)
         1 => (4, true, true) // LDPSW
@@ -135,10 +157,9 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
     }
   }
 
-  // Check single-register Load/Store (op0 bits [29:28] == 0b11, bits [27:25] == 0b100, bit 26 == 0).
-  let v = (insn >> 26) & 1
+  // Single-register Load/Store (GPR when v == 0; SIMD/FP B/H/S/D/Q when v == 1).
   let op1 = (insn >> 27) & 7
-  if v != 0 || op1 != 7 {
+  if op1 != 7 {
     return empty
   }
   let opc = Int((insn >> 22) & 3)
@@ -146,10 +167,28 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
   let bit21 = (insn >> 21) & 1
   let subop = (insn >> 10) & 3
 
-  let is_write = opc == 0
-  let sign_ext = opc >= 2
-  let sf = (size_bits == 3) || (opc == 2)
-  let size = 1 << size_bits
+  let is_simd = v == 1
+  var is_write = false
+  var sign_ext = false
+  var sf = false
+  var size = 1 << size_bits
+  if is_simd {
+    if size_bits == 0 && opc >= 2 {
+      // 128-bit Qt load (opc == 3) or store (opc == 2).
+      is_write = opc == 2
+      size = 16
+      sf = true
+    } else if opc <= 1 {
+      is_write = opc == 0
+      sf = size >= 8
+    } else {
+      return empty
+    }
+  } else {
+    is_write = opc == 0
+    sign_ext = opc >= 2
+    sf = (size_bits == 3) || (opc == 2)
+  }
 
   // Unsigned immediate offset (bit24 == 1): no writeback.
   if bit24 == 1 {
@@ -159,6 +198,7 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
       has_writeback: false,
       rn: rn,
       wb_delta: 0,
+      is_simd: is_simd,
     }
   }
   // Immediate post-index (subop == 1) or pre-index (subop == 3), bit21 == 0.
@@ -171,6 +211,7 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
       has_writeback: true,
       rn: rn,
       wb_delta: imm9,
+      is_simd: is_simd,
     }
   }
   // Unscaled immediate (subop == 0, bit21 == 0): no writeback.
@@ -181,6 +222,7 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
       has_writeback: false,
       rn: rn,
       wb_delta: 0,
+      is_simd: is_simd,
     }
   }
   // Register offset (bit21 == 1, subop == 2): no writeback.
@@ -191,6 +233,7 @@ pub fn decode_ldst_insn(insn: UInt32) -> DecodedInsn {
       has_writeback: false,
       rn: rn,
       wb_delta: 0,
+      is_simd: is_simd,
     }
   }
   empty

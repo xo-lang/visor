@@ -44,6 +44,8 @@ typedef enum {
   VCPU_OP_RUN,
   VCPU_OP_GET_REG,
   VCPU_OP_SET_REG,
+  VCPU_OP_GET_SIMD_REG,
+  VCPU_OP_SET_SIMD_REG,
   VCPU_OP_GET_SYS_REG,
   VCPU_OP_SET_SYS_REG,
   VCPU_OP_SET_VTIMER_MASK,
@@ -68,12 +70,14 @@ typedef struct {
   vcpu_op_kind op;
   uint32_t arg_reg;
   uint64_t arg_val;
+  uint64_t arg_val2;
   uint32_t step_set_pc;
   uint64_t step_next_pc;
   uint32_t step_wr_reg;
   uint64_t step_wr_val;
   int step_unmask_vtimer;
   uint64_t rsp_val;
+  uint64_t rsp_val2;
   hv_return_t rsp_rc;
   vhv_exit rsp_exit;
   vhv_step_out rsp_step;
@@ -1084,6 +1088,7 @@ static void *pinned_vcpu_thread(void *arg) {
     vcpu_op_kind op = s->op;
     uint32_t reg = s->arg_reg;
     uint64_t val = s->arg_val;
+    uint64_t val2 = s->arg_val2;
     uint32_t step_set_pc = s->step_set_pc;
     uint64_t step_next_pc = s->step_next_pc;
     uint32_t step_wr_reg = s->step_wr_reg;
@@ -1093,6 +1098,7 @@ static void *pinned_vcpu_thread(void *arg) {
 
     hv_return_t op_rc = HV_SUCCESS;
     uint64_t out_val = 0;
+    uint64_t out_val2 = 0;
     vhv_exit out_exit;
     vhv_step_out out_step;
     memset(&out_exit, 0, sizeof(out_exit));
@@ -1120,6 +1126,23 @@ static void *pinned_vcpu_thread(void *arg) {
       case VCPU_OP_SET_REG:
         op_rc = hv_vcpu_set_reg(s->vcpu, (hv_reg_t)reg, val);
         break;
+      case VCPU_OP_GET_SIMD_REG: {
+        hv_simd_fp_uchar16_t qv;
+        memset(&qv, 0, sizeof(qv));
+        op_rc = hv_vcpu_get_simd_fp_reg(s->vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + reg), &qv);
+        if (op_rc == HV_SUCCESS) {
+          memcpy(&out_val, &qv, 8);
+          memcpy(&out_val2, ((const unsigned char *)&qv) + 8, 8);
+        }
+        break;
+      }
+      case VCPU_OP_SET_SIMD_REG: {
+        hv_simd_fp_uchar16_t qv;
+        memcpy(&qv, &val, 8);
+        memcpy(((unsigned char *)&qv) + 8, &val2, 8);
+        op_rc = hv_vcpu_set_simd_fp_reg(s->vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + reg), qv);
+        break;
+      }
       case VCPU_OP_GET_SYS_REG:
         op_rc = hv_vcpu_get_sys_reg(s->vcpu, (hv_sys_reg_t)reg, &out_val);
         break;
@@ -1154,6 +1177,7 @@ static void *pinned_vcpu_thread(void *arg) {
     pthread_mutex_lock(&s->mu);
     s->rsp_rc = op_rc;
     s->rsp_val = out_val;
+    s->rsp_val2 = out_val2;
     s->rsp_exit = out_exit;
     s->rsp_step = out_step;
     s->op = VCPU_OP_NONE;
@@ -1161,8 +1185,8 @@ static void *pinned_vcpu_thread(void *arg) {
   }
 }
 
-static hv_return_t pinned_call(vcpu_slot *s, vcpu_op_kind op, uint32_t reg, uint64_t val,
-                               uint64_t *out_val, vhv_exit *out_exit) {
+static hv_return_t pinned_call2(vcpu_slot *s, vcpu_op_kind op, uint32_t reg, uint64_t val, uint64_t val2,
+                                uint64_t *out_val, uint64_t *out_val2, vhv_exit *out_exit) {
   pthread_mutex_lock(&s->mu);
   if (s->shutting_down && op != VCPU_OP_DESTROY) {
     pthread_mutex_unlock(&s->mu);
@@ -1170,6 +1194,7 @@ static hv_return_t pinned_call(vcpu_slot *s, vcpu_op_kind op, uint32_t reg, uint
   }
   s->arg_reg = reg;
   s->arg_val = val;
+  s->arg_val2 = val2;
   s->op = op;
   pthread_cond_signal(&s->req_cv);
   while (s->op != VCPU_OP_NONE) {
@@ -1177,9 +1202,15 @@ static hv_return_t pinned_call(vcpu_slot *s, vcpu_op_kind op, uint32_t reg, uint
   }
   hv_return_t rc = s->rsp_rc;
   if (out_val) *out_val = s->rsp_val;
+  if (out_val2) *out_val2 = s->rsp_val2;
   if (out_exit) *out_exit = s->rsp_exit;
   pthread_mutex_unlock(&s->mu);
   return rc;
+}
+
+static hv_return_t pinned_call(vcpu_slot *s, vcpu_op_kind op, uint32_t reg, uint64_t val,
+                               uint64_t *out_val, vhv_exit *out_exit) {
+  return pinned_call2(s, op, reg, val, 0, out_val, NULL, out_exit);
 }
 
 int64_t vhv_vcpu_create(void) {
@@ -1412,6 +1443,65 @@ int64_t vhv_vcpu_set_reg(int64_t handle, uint32_t reg, uint64_t val) {
                              : hv_vcpu_set_reg(s->vcpu, (hv_reg_t)reg, val);
   if (rc != HV_SUCCESS) {
     set_err("hv_vcpu_set_reg", rc);
+    return -1;
+  }
+  return 0;
+}
+
+uint64_t vhv_vcpu_get_simd_lo(int64_t handle, uint32_t reg) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s || reg >= 32) return 0;
+  uint64_t lo = 0, hi = 0;
+  hv_return_t rc = HV_SUCCESS;
+  if (s->pinned) {
+    rc = pinned_call2(s, VCPU_OP_GET_SIMD_REG, reg, 0, 0, &lo, &hi, NULL);
+  } else {
+    hv_simd_fp_uchar16_t qv;
+    memset(&qv, 0, sizeof(qv));
+    rc = hv_vcpu_get_simd_fp_reg(s->vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + reg), &qv);
+    if (rc == HV_SUCCESS) memcpy(&lo, &qv, 8);
+  }
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_get_simd_fp_reg", rc);
+    return 0;
+  }
+  return lo;
+}
+
+uint64_t vhv_vcpu_get_simd_hi(int64_t handle, uint32_t reg) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s || reg >= 32) return 0;
+  uint64_t lo = 0, hi = 0;
+  hv_return_t rc = HV_SUCCESS;
+  if (s->pinned) {
+    rc = pinned_call2(s, VCPU_OP_GET_SIMD_REG, reg, 0, 0, &lo, &hi, NULL);
+  } else {
+    hv_simd_fp_uchar16_t qv;
+    memset(&qv, 0, sizeof(qv));
+    rc = hv_vcpu_get_simd_fp_reg(s->vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + reg), &qv);
+    if (rc == HV_SUCCESS) memcpy(&hi, ((const unsigned char *)&qv) + 8, 8);
+  }
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_get_simd_fp_reg", rc);
+    return 0;
+  }
+  return hi;
+}
+
+int64_t vhv_vcpu_set_simd(int64_t handle, uint32_t reg, uint64_t lo, uint64_t hi) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s || reg >= 32) return -1;
+  hv_return_t rc = HV_SUCCESS;
+  if (s->pinned) {
+    rc = pinned_call2(s, VCPU_OP_SET_SIMD_REG, reg, lo, hi, NULL, NULL, NULL);
+  } else {
+    hv_simd_fp_uchar16_t qv;
+    memcpy(&qv, &lo, 8);
+    memcpy(((unsigned char *)&qv) + 8, &hi, 8);
+    rc = hv_vcpu_set_simd_fp_reg(s->vcpu, (hv_simd_fp_reg_t)(HV_SIMD_FP_REG_Q0 + reg), qv);
+  }
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_set_simd_fp_reg", rc);
     return -1;
   }
   return 0;

@@ -1421,6 +1421,7 @@ fn handle_vcpu_exit(
     var wb_delta = 0
     var is_pair = false
     var pair_rt2: UInt32 = 31
+    var is_simd = false
     let pc = ex.pc
 
     if !hw_isv {
@@ -1436,6 +1437,7 @@ fn handle_vcpu_exit(
           wb_delta = dec.wb_delta
           is_pair = dec.is_pair
           pair_rt2 = dec.rt2
+          is_simd = dec.is_simd
         }
         None => {
           let sctlr = if ex.has_mmu_regs { ex.sctlr } else { cpu.get_sys_reg(hv.SYS_SCTLR_EL1) }
@@ -1452,7 +1454,49 @@ fn handle_vcpu_exit(
     var wr_reg = hv.NO_REG
     var wr_val: UInt64 = 0
     let _ = deps.total_exits.add(1)
-    if da.is_write {
+    if is_simd {
+      if da.is_write {
+        let (lo1, hi1) = cpu.get_simd_reg(da.srt)
+        var b = BytesBuilder.new()
+        if da.size == 16 {
+          let (d1, t1) = dispatch_mmio_write(bus_mu, deps, os, ex.pa, 8, lo1, pc)
+          let (d2, t2) = dispatch_mmio_write(bus_mu, deps, os, ex.pa + 8, 8, hi1, pc)
+          dirty_gpu = d1 || d2
+          if t1.len() > 0 { b.write(t1) }
+          if t2.len() > 0 { b.write(t2) }
+        } else {
+          let (d1, t1) = dispatch_mmio_write(bus_mu, deps, os, ex.pa, da.size, lo1, pc)
+          dirty_gpu = d1
+          if t1.len() > 0 { b.write(t1) }
+        }
+        if is_pair {
+          let pa2 = ex.pa + UInt64(da.size)
+          let (lo2, hi2) = cpu.get_simd_reg(pair_rt2)
+          if da.size == 16 {
+            let (d3, t3) = dispatch_mmio_write(bus_mu, deps, os, pa2, 8, lo2, pc)
+            let (d4, t4) = dispatch_mmio_write(bus_mu, deps, os, pa2 + 8, 8, hi2, pc)
+            dirty_gpu = dirty_gpu || d3 || d4
+            if t3.len() > 0 { b.write(t3) }
+            if t4.len() > 0 { b.write(t4) }
+          } else {
+            let (d3, t3) = dispatch_mmio_write(bus_mu, deps, os, pa2, da.size, lo2, pc)
+            dirty_gpu = dirty_gpu || d3
+            if t3.len() > 0 { b.write(t3) }
+          }
+        }
+        tx_bytes = b.freeze()
+      } else {
+        let lo1 = if da.size == 16 { dispatch_mmio_read(bus_mu, deps, os, ex.pa, 8, pc) } else { dispatch_mmio_read(bus_mu, deps, os, ex.pa, da.size, pc) }
+        let hi1: UInt64 = if da.size == 16 { dispatch_mmio_read(bus_mu, deps, os, ex.pa + 8, 8, pc) } else { 0 }
+        cpu.set_simd_reg(da.srt, lo1, hi1).ignore_err("simd ldr")
+        if is_pair {
+          let pa2 = ex.pa + UInt64(da.size)
+          let lo2 = if da.size == 16 { dispatch_mmio_read(bus_mu, deps, os, pa2, 8, pc) } else { dispatch_mmio_read(bus_mu, deps, os, pa2, da.size, pc) }
+          let hi2: UInt64 = if da.size == 16 { dispatch_mmio_read(bus_mu, deps, os, pa2 + 8, 8, pc) } else { 0 }
+          cpu.set_simd_reg(pair_rt2, lo2, hi2).ignore_err("simd ldp rt2")
+        }
+      }
+    } else if da.is_write {
       let wval: UInt64 = if da.srt == 31 {
         0
       } else if hw_isv {

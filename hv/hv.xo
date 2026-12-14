@@ -443,6 +443,17 @@ pub fn (c: Vcpu) set_reg(reg: UInt32, val: UInt64) -> () ! HvErr uses ffi {
   Ok(())
 }
 
+pub fn (c: Vcpu) get_simd_reg(reg: UInt32) -> (UInt64, UInt64) uses ffi {
+  (raw.vhv_vcpu_get_simd_lo(c.handle, reg), raw.vhv_vcpu_get_simd_hi(c.handle, reg))
+}
+
+pub fn (c: Vcpu) set_simd_reg(reg: UInt32, lo: UInt64, hi: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_vcpu_set_simd(c.handle, reg, lo, hi) != 0 {
+    return Err(last_err("hv_vcpu_set_simd failed"))
+  }
+  Ok(())
+}
+
 pub fn (c: Vcpu) get_sys_reg(sys_reg: UInt32) -> UInt64 uses ffi {
   raw.vhv_vcpu_get_sys_reg(c.handle, sys_reg)
 }

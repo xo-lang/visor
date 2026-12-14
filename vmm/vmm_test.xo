@@ -59,6 +59,21 @@ test "ldst instruction fallback decoder" {
   expect(d5.abort.is_write)
   expect(d5.abort.size == 8)
   expect(d5.abort.srt == 5)
+
+  // Windows 11 ARM64 memcpy SIMD 128-bit load: ldr q3, [x1] -> 0x3dc00023
+  let d6 = decode_ldst_insn(0x3dc00023)
+  expect(d6.ok && d6.is_simd && !d6.is_pair && !d6.abort.is_write)
+  expect(d6.abort.size == 16 && d6.abort.srt == 3 && d6.rn == 1 && !d6.has_writeback)
+
+  // Post-index 128-bit SIMD store: str q3, [x0], #16 -> 0x3c810403
+  let d7 = decode_ldst_insn(0x3c810403)
+  expect(d7.ok && d7.is_simd && !d7.is_pair && d7.abort.is_write)
+  expect(d7.abort.size == 16 && d7.abort.srt == 3 && d7.rn == 0 && d7.has_writeback && d7.wb_delta == 16)
+
+  // Post-index 128-bit SIMD load pair: ldp q0, q1, [x1], #32 -> 0xacc10420
+  let d8 = decode_ldst_insn(0xacc10420)
+  expect(d8.ok && d8.is_simd && d8.is_pair && !d8.abort.is_write)
+  expect(d8.abort.size == 16 && d8.abort.srt == 0 && d8.rt2 == 1 && d8.rn == 1 && d8.has_writeback && d8.wb_delta == 32)
 }
 
 test "el1 page table walker supports 47-bit Windows TTBR1 and MMU-off" {
