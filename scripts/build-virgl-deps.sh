@@ -260,9 +260,11 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
     exit 1
   fi
   "$deps/.venv/bin/pip" install --quiet mako packaging pyyaml
-  git -C "$deps/mesa" checkout -- src/compiler/spirv/meson.build
-  # Omit optional SPIRV-Tools debug disassembler from libvtn so libvulkan_kosmickrisp.dylib has zero Homebrew runtime deps.
-  python3 - "$deps/mesa/src/compiler/spirv/meson.build" <<'PY'
+  git -C "$deps/mesa" checkout -- src/compiler/spirv/meson.build src/kosmickrisp/vulkan/kk_image_layout.c
+  # Omit optional SPIRV-Tools debug disassembler from libvtn so libvulkan_kosmickrisp.dylib has zero Homebrew runtime deps,
+  # and keep linear/DRM_FORMAT_MODIFIER textures as MTLTextureType2D even when VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT is set
+  # (Metal strictly forbids MTLTextureType2DArray for linear buffer-backed textures; 2DArray views of linear 2D textures still work).
+  python3 - "$deps/mesa/src/compiler/spirv/meson.build" "$deps/mesa/src/kosmickrisp/vulkan/kk_image_layout.c" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
@@ -274,6 +276,21 @@ s = s.replace(
 s = s.replace("dependencies : [dep_spirv_tools, idep_nir, dep_valgrind],", "dependencies : [idep_nir, dep_valgrind],", 1)
 s = s.replace("dependencies : [dep_spirv_tools, idep_nir, idep_mesautil],", "dependencies : [idep_nir, idep_mesautil],", 1)
 open(p, "w").write(s)
+
+lp = sys.argv[2]
+ls = open(lp).read()
+old_l = '''      /* We require input attachments to be arrays */
+      if (array_layers > 1 ||
+          (image->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))'''
+new_l = '''      /* We require input attachments to be arrays, except for linear images
+       * where Metal strictly requires MTLTextureType2D. */
+      if (image->tiling == VK_IMAGE_TILING_OPTIMAL &&
+          (array_layers > 1 ||
+           (image->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))'''
+if old_l not in ls:
+    sys.stderr.write("error: expected pattern not found in kk_image_layout.c\\n")
+    sys.exit(1)
+open(lp, "w").write(ls.replace(old_l, new_l, 1))
 PY
   echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_TAG} Vulkan 1.4 on Metal 4)..."
   rm -rf "$deps/build-kosmickrisp"
