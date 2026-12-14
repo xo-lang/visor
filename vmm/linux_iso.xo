@@ -11,12 +11,15 @@ pub struct IsoBootSpec {
 }
 
 struct IsoBootCacheMeta {
+  schema_ver: Int = 0
   iso_path: Str = ""
   iso_size: Int = 0
   kernel_path: Str = ""
   initrd_path: Str = ""
   cmdline: Str = ""
 } derive Json
+
+const ISO_BOOT_CACHE_VER: Int = 2
 
 fn strip_leading_slash(p: Str) -> Str {
   var s = p.trim()
@@ -90,20 +93,32 @@ pub fn parse_grub_cfg(text: Str) -> IsoBootSpec? {
   Some(IsoBootSpec{kernel_member: kern, initrd_member: initrd, cmdline: cmd})
 }
 
-// Ensures both VirtIO-GPU framebuffer console (tty0) and PL011 serial console (ttyAMA0)
-// are enabled on direct-boot Linux cmdlines without clobbering distro-specific arguments.
+// Ensures both PL011 serial console (ttyAMA0) and VirtIO-GPU framebuffer console (tty0)
+// are enabled on direct-boot Linux cmdlines, placing console=tty0 last so Linux binds
+// /dev/console (init/OpenRC/systemd boot & shutdown messages) to the visible GUI window.
 pub fn normalize_direct_cmdline(raw: Str) -> Str {
-  var s = raw.trim()
-  if !s.contains("console=tty0") {
-    s = if s != "" { "${s} console=tty0" } else { "console=tty0" }
+  var kept: List[Str] = []
+  var has_earlycon = false
+  for tok in split_ws_tokens(raw) {
+    if tok == "console=tty0" || tok == "console=ttyAMA0" {
+      continue
+    }
+    if tok.starts_with("earlycon=") {
+      has_earlycon = true
+    }
+    kept.push(tok)
   }
-  if !s.contains("console=ttyAMA0") {
-    s = "${s} console=ttyAMA0"
+  kept.push("console=ttyAMA0")
+  kept.push("console=tty0")
+  if !has_earlycon {
+    kept.push("earlycon=pl011,0x09000000")
   }
-  if !s.contains("earlycon=") {
-    s = "${s} earlycon=pl011,0x09000000"
+  var out = ""
+  for i in 0..kept.len() {
+    if i > 0 { out = "${out} " }
+    out = "${out}${kept[i]}"
   }
-  s
+  out
 }
 
 fn bsdtar_read_member(os: Os, iso_path: Str, member: Str) -> Bytes? uses proc {
@@ -200,7 +215,7 @@ pub fn extract_linux_boot_from_iso(
         Ok(m) => {
           let kern_ok = m.kernel_path != "" && (os.fs.exists(m.kernel_path) ?? _ => false)
           let init_ok = m.initrd_path == "" || (os.fs.exists(m.initrd_path) ?? _ => false)
-          if m.iso_path == iso_path && m.iso_size == iso_size && kern_ok && init_ok {
+          if m.schema_ver == ISO_BOOT_CACHE_VER && m.iso_path == iso_path && m.iso_size == iso_size && kern_ok && init_ok {
             return Ok((m.kernel_path, m.initrd_path, m.cmdline))
           }
         }
@@ -237,6 +252,7 @@ pub fn extract_linux_boot_from_iso(
 
   let cmdline = normalize_direct_cmdline(spec.cmdline)
   let meta = IsoBootCacheMeta{
+    schema_ver: ISO_BOOT_CACHE_VER,
     iso_path: iso_path,
     iso_size: iso_size,
     kernel_path: kern_out,

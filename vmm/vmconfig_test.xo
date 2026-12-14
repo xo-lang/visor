@@ -187,8 +187,7 @@ test "parse_grub_cfg and normalize_direct_cmdline handle Alpine, Ubuntu, and Fed
       expect(spec.cmdline.contains("modules=loop,squashfs,sd-mod,usb-storage"))
       expect(!spec.cmdline.contains("quiet"))
       let norm = normalize_direct_cmdline(spec.cmdline)
-      expect(norm.contains("console=tty0"))
-      expect(norm.contains("console=ttyAMA0"))
+      expect(norm.contains("console=ttyAMA0 console=tty0"))
       expect(norm.contains("earlycon=pl011,0x09000000"))
     }
     None => expect(false)
