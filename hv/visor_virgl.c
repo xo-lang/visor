@@ -907,7 +907,6 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_POLL:
       if (g_virgl_ready) {
-        g_v.glFinish();
         g_v.vr_poll();
       }
       break;

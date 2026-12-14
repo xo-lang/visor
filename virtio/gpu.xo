@@ -842,12 +842,13 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
     return Some(make_ctrl_hdr(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id))
   }
   if cmd_type == GPU_CMD_SUBMIT_3D {
+    // virtio_gpu_cmd_submit: 24-byte hdr + u32 size (24..28) + u32 padding (28..32) + cmd_buf[size] (32..).
     let sz = Int(read_u32_le(req, 24))
     if !use_3d || ctx_id == 0 {
       return Some(make_ctrl_hdr(GPU_RESP_ERR_INVALID_CONTEXT_ID, resp_flags, fence_id, ctx_id))
     }
-    if sz > 0 && req.len() >= 28 + sz {
-      if virgl.submit_3d(ctx_id, req[28..(28 + sz)]) != 0 {
+    if sz > 0 && req.len() >= 32 + sz {
+      if virgl.submit_3d(ctx_id, req[32..(32 + sz)]) != 0 {
         return Some(make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id))
       }
     }

@@ -1624,7 +1624,8 @@ fn (m: MockVirglBackend) transfer_from_host_3d(args: VirglTransfer3dArgs) -> Int
   0
 }
 fn (m: MockVirglBackend) submit_3d(ctx_id: UInt32, cmd_buf: Bytes) -> Int uses ffi {
-  m.events.with(fn(var ev) { ev.push("submit3d:${ctx_id}:${cmd_buf.len()}") })
+  let b0 = if cmd_buf.len() > 0 { Int(cmd_buf[0]) } else { -1 }
+  m.events.with(fn(var ev) { ev.push("submit3d:${ctx_id}:${cmd_buf.len()}:${b0}") })
   0
 }
 fn (m: MockVirglBackend) create_fence(fence_id: UInt32, ctx_id: UInt32) uses ffi {
@@ -1748,7 +1749,8 @@ test "virtio-gpu 3D (VirGL) capsets, contexts, resources, submit_3d, fences, sca
 
   var r6 = BytesBuilder.new()
   r6.write_le(0x0207, 4); r6.write_le(1, 4); r6.write_le(42, 4); r6.write_le(0, 4); r6.write_le(7, 4); r6.write_le(0, 4)
-  r6.write_le(16, 4) // 16-byte VirGL command buffer
+  r6.write_le(16, 4) // size = 16-byte VirGL command buffer
+  r6.write_le(0, 4)  // padding (virtio_gpu_cmd_submit header is 32 bytes)
   for _ in 0..16 { r6.write_byte(0x01) }
   let (_, resp6) = gpu_send_ctrl(gpu, mem, mock, seq, r6.freeze(), 24); seq = seq + 1
   expect(read_u32_le(resp6, 0) == 0x1100)
@@ -1778,7 +1780,7 @@ test "virtio-gpu 3D (VirGL) capsets, contexts, resources, submit_3d, fences, sca
   expect(evs[0] == "ctx_create:7:mesa")
   expect(evs[1] == "res3d:10:4x4")
   expect(evs[2] == "ctx_attach:7:10")
-  expect(evs[3] == "submit3d:7:16")
+  expect(evs[3] == "submit3d:7:16:1")
   expect(mock.fences.with(fn(fs) { fs.len() == 1 && fs[0] == 42 }))
   expect(mock.polls.with(fn(p) { p == 1 }))
   expect(mock.resets.with(fn(r) { r == 1 }))
