@@ -2664,9 +2664,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           }
           match blob_opt {
             Some((rid, sx, sy, sw, sh, stride, off, is_bgra)) => {
-              // GL-textured 3D blobs (VirGL BLOB_MEM_HOST3D / HOST3D_GUEST) present zero-copy via IOSurface;
-              // pure SHM/guest blobs (Venus swapchain, fbcon dumb buffers) return sid == 0 and read linearly.
-              let sid = hv.virgl_present_iosurface(rid, sx, sy, sw, sh)
+              // GL-textured VirGL blobs blit GPU-to-GPU into an IOSurface; Neptune/Venus linear SHM blobs
+              // copy once from their cached mmap straight into an IOSurface (zero per-frame mmap/IPC copies).
+              let sid = hv.virgl_present_blob_iosurface(rid, sx, sy, sw, sh, stride, off, is_bgra)
               if sid != 0 {
                 if !logged_3d_mode {
                   logged_3d_mode = true

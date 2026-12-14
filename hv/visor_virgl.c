@@ -268,6 +268,23 @@ typedef struct iosurf_slot {
 
 #define IOSURF_SLOTS 2
 
+typedef struct cpu_iosurf_slot {
+  IOSurfaceRef surf;
+  IOSurfaceID id;
+  int64_t w;
+  int64_t h;
+} cpu_iosurf_slot;
+
+#define CPU_IOSURF_SLOTS 3
+
+typedef struct shm_scanout_entry {
+  uint32_t res_id;
+  void *ptr;
+  size_t size;
+} shm_scanout_entry;
+
+#define SHM_SCANOUT_CACHE_SIZE 16
+
 typedef struct iov_entry {
   uint32_t res_id;
   struct iovec *iov;
@@ -360,6 +377,10 @@ static struct {
   GLuint probe_tex;
   iosurf_slot iosurfs[IOSURF_SLOTS];
   int iosurf_next;
+  cpu_iosurf_slot cpu_iosurfs[CPU_IOSURF_SLOTS];
+  int cpu_iosurf_next;
+  shm_scanout_entry shm_scanouts[SHM_SCANOUT_CACHE_SIZE];
+  int shm_scanout_evict;
   char renderer_name[256];
 
   iov_entry iovs[MAX_IOV_ENTRIES];
@@ -829,6 +850,7 @@ typedef enum virgl_op {
   VOP_READ_SCANOUT,
   VOP_READ_BLOB_SCANOUT,
   VOP_PRESENT_IOSURFACE,
+  VOP_PRESENT_BLOB_IOSURFACE,
   VOP_SCANOUT_HAS_NONZERO,
   VOP_BLOB_SCANOUT_HAS_NONZERO,
   VOP_READ_CURSOR,
@@ -1106,8 +1128,126 @@ static bool iosurf_slot_ensure(iosurf_slot *s, int64_t w, int64_t h) {
   return true;
 }
 
+static void cpu_iosurf_slot_destroy(cpu_iosurf_slot *s) {
+  if (s->surf != NULL) {
+    CFRelease(s->surf);
+    s->surf = NULL;
+  }
+  s->id = 0;
+  s->w = 0;
+  s->h = 0;
+}
+
+static bool cpu_iosurf_slot_ensure(cpu_iosurf_slot *s, int64_t w, int64_t h) {
+  if (s->surf != NULL && s->w == w && s->h == h && s->id != 0) {
+    return true;
+  }
+  cpu_iosurf_slot_destroy(s);
+  CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  if (!dict) return false;
+  int32_t bpr = (int32_t)(((w * 4) + 15) & ~15);
+  dict_set_i32(dict, kIOSurfaceWidth, (int32_t)w);
+  dict_set_i32(dict, kIOSurfaceHeight, (int32_t)h);
+  dict_set_i32(dict, kIOSurfaceBytesPerElement, 4);
+  dict_set_i32(dict, kIOSurfaceBytesPerRow, bpr);
+  dict_set_i32(dict, kIOSurfacePixelFormat, (int32_t)'BGRA');
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  CFDictionarySetValue(dict, kIOSurfaceIsGlobal, kCFBooleanTrue);
+#pragma clang diagnostic pop
+  s->surf = IOSurfaceCreate(dict);
+  CFRelease(dict);
+  if (!s->surf) return false;
+  s->id = IOSurfaceGetID(s->surf);
+  if (s->id == 0) {
+    cpu_iosurf_slot_destroy(s);
+    return false;
+  }
+  s->w = w;
+  s->h = h;
+  return true;
+}
+
+static void shm_scanout_cache_remove(uint32_t res_id) {
+  if (res_id == 0) return;
+  for (int i = 0; i < SHM_SCANOUT_CACHE_SIZE; i++) {
+    if (g_v.shm_scanouts[i].res_id == res_id) {
+      if (g_v.shm_scanouts[i].ptr && g_v.shm_scanouts[i].ptr != MAP_FAILED && g_v.shm_scanouts[i].size > 0) {
+        munmap(g_v.shm_scanouts[i].ptr, g_v.shm_scanouts[i].size);
+      }
+      g_v.shm_scanouts[i].res_id = 0;
+      g_v.shm_scanouts[i].ptr = NULL;
+      g_v.shm_scanouts[i].size = 0;
+    }
+  }
+}
+
+static void shm_scanout_cache_clear(void) {
+  for (int i = 0; i < SHM_SCANOUT_CACHE_SIZE; i++) {
+    if (g_v.shm_scanouts[i].ptr && g_v.shm_scanouts[i].ptr != MAP_FAILED && g_v.shm_scanouts[i].size > 0) {
+      munmap(g_v.shm_scanouts[i].ptr, g_v.shm_scanouts[i].size);
+    }
+    g_v.shm_scanouts[i].res_id = 0;
+    g_v.shm_scanouts[i].ptr = NULL;
+    g_v.shm_scanouts[i].size = 0;
+  }
+  g_v.shm_scanout_evict = 0;
+}
+
+static bool shm_scanout_cache_get(uint32_t res_id, const unsigned char **out_ptr, size_t *out_size) {
+  blob_map_entry *bm = blob_track_find(res_id);
+  if (bm && bm->host_ptr && bm->size > 0) {
+    *out_ptr = (const unsigned char *)bm->host_ptr;
+    *out_size = (size_t)bm->size;
+    return true;
+  }
+  int empty = -1;
+  for (int i = 0; i < SHM_SCANOUT_CACHE_SIZE; i++) {
+    if (g_v.shm_scanouts[i].res_id == res_id && g_v.shm_scanouts[i].ptr) {
+      *out_ptr = (const unsigned char *)g_v.shm_scanouts[i].ptr;
+      *out_size = g_v.shm_scanouts[i].size;
+      return true;
+    }
+    if (g_v.shm_scanouts[i].res_id == 0 && empty < 0) empty = i;
+  }
+  if (!g_v.vr_res_export_blob) return false;
+  uint32_t fd_type = 0;
+  int fd = -1;
+  if (g_v.vr_res_export_blob(res_id, &fd_type, &fd) != 0 || fd < 0) return false;
+  void *m = MAP_FAILED;
+  size_t msz = 0;
+  if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+      m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+      if (m != MAP_FAILED) msz = (size_t)st.st_size;
+    }
+  }
+  close(fd);
+  if (m == MAP_FAILED || msz == 0) return false;
+  int slot = empty;
+  if (slot < 0) {
+    slot = g_v.shm_scanout_evict;
+    g_v.shm_scanout_evict = (g_v.shm_scanout_evict + 1) % SHM_SCANOUT_CACHE_SIZE;
+    if (g_v.shm_scanouts[slot].ptr && g_v.shm_scanouts[slot].size > 0) {
+      munmap(g_v.shm_scanouts[slot].ptr, g_v.shm_scanouts[slot].size);
+    }
+  }
+  g_v.shm_scanouts[slot].res_id = res_id;
+  g_v.shm_scanouts[slot].ptr = m;
+  g_v.shm_scanouts[slot].size = msz;
+  *out_ptr = (const unsigned char *)m;
+  *out_size = msz;
+  return true;
+}
+
 static void worker_do_destroy(void) {
   if (!g_virgl_ready) return;
+  shm_scanout_cache_clear();
+  for (int i = 0; i < CPU_IOSURF_SLOTS; i++) {
+    cpu_iosurf_slot_destroy(&g_v.cpu_iosurfs[i]);
+  }
   blob_track_unmap_all();
   proxy_ctx_reset_all();
   ctx_fence_reset_all();
@@ -1216,6 +1356,67 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   return out_id;
 }
 
+// Fast cached-SHM -> IOSurface presentation for linear 3D blobs (Neptune D3D11 / Venus WSI):
+// avoids per-frame dup/fstat/mmap/munmap, Xo Bytes allocation, and visor-ui SHM IPC copies.
+static uint32_t worker_present_blob_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                              int64_t stride, int64_t offset, bool is_bgra) {
+  static int iosurf_disabled = -1;
+  if (iosurf_disabled < 0) {
+    const char *e = getenv("VISOR_NO_IOSURFACE");
+    iosurf_disabled = (e && e[0] != '\0' && strcmp(e, "0") != 0) ? 1 : 0;
+  }
+  if (iosurf_disabled || !g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
+
+  // 1. GL-textured VirGL blobs take the zero-copy GPU-to-GPU IOSurface blit.
+  uint32_t gl_sid = worker_present_iosurface(res_id, sx, sy, sw, sh);
+  if (gl_sid != 0) return gl_sid;
+
+  // 2. Linear SHM/host-mapped blobs (Neptune D3D11 / Venus swapchain): single cached copy into IOSurface.
+  if (stride <= 0) stride = sw * 4;
+  if (sx < 0 || sy < 0 || offset < 0) return 0;
+  const unsigned char *base = NULL;
+  size_t total_size = 0;
+  if (!shm_scanout_cache_get(res_id, &base, &total_size)) return 0;
+
+  size_t row_bytes = (size_t)sw * 4;
+  if ((size_t)sx * 4 + row_bytes > (size_t)stride) return 0;
+  uint64_t last_end = (uint64_t)offset + (uint64_t)(sy + sh - 1) * (uint64_t)stride +
+                      (uint64_t)sx * 4 + (uint64_t)row_bytes;
+  if (last_end > (uint64_t)total_size) return 0;
+
+  int idx = g_v.cpu_iosurf_next;
+  g_v.cpu_iosurf_next = (g_v.cpu_iosurf_next + 1) % CPU_IOSURF_SLOTS;
+  cpu_iosurf_slot *slot = &g_v.cpu_iosurfs[idx];
+  if (!cpu_iosurf_slot_ensure(slot, sw, sh)) return 0;
+
+  if (IOSurfaceLock(slot->surf, 0, NULL) != kIOReturnSuccess) return 0;
+  unsigned char *dst = (unsigned char *)IOSurfaceGetBaseAddress(slot->surf);
+  size_t dst_bpr = IOSurfaceGetBytesPerRow(slot->surf);
+  if (dst && dst_bpr >= row_bytes) {
+    if (is_bgra && sx == 0 && (size_t)stride == dst_bpr) {
+      memcpy(dst, base + (size_t)offset + (size_t)sy * (size_t)stride, (size_t)sh * dst_bpr);
+    } else if (is_bgra) {
+      for (int64_t r = 0; r < sh; r++) {
+        const unsigned char *src = base + (size_t)offset + (size_t)(sy + r) * (size_t)stride + (size_t)sx * 4;
+        memcpy(dst + (size_t)r * dst_bpr, src, row_bytes);
+      }
+    } else {
+      for (int64_t r = 0; r < sh; r++) {
+        const unsigned char *src = base + (size_t)offset + (size_t)(sy + r) * (size_t)stride + (size_t)sx * 4;
+        unsigned char *dp = dst + (size_t)r * dst_bpr;
+        for (int64_t c = 0; c < sw; c++) {
+          dp[c * 4 + 0] = src[c * 4 + 2];
+          dp[c * 4 + 1] = src[c * 4 + 1];
+          dp[c * 4 + 2] = src[c * 4 + 0];
+          dp[c * 4 + 3] = src[c * 4 + 3];
+        }
+      }
+    }
+  }
+  IOSurfaceUnlock(slot->surf, 0, NULL);
+  return (uint32_t)slot->id;
+}
+
 static int64_t worker_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
   if (!g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
 
@@ -1309,30 +1510,10 @@ static int64_t worker_blob_scanout_has_nonzero(uint32_t res_id, int64_t sx, int6
   if (g_v.vr_res_get_info((int)res_id, &info) == 0 && info.tex_id != 0) {
     return worker_scanout_has_nonzero(res_id, sx, sy, sw, sh);
   }
-  blob_map_entry *bm = blob_track_find(res_id);
-  if (bm && bm->host_ptr && bm->size > 0) {
-    return linear_grid_has_nonzero((const unsigned char *)bm->host_ptr, (size_t)bm->size,
-                                   sx, sy, sw, sh, stride, offset);
-  }
-  if (g_v.vr_res_export_blob) {
-    uint32_t fd_type = 0;
-    int fd = -1;
-    if (g_v.vr_res_export_blob(res_id, &fd_type, &fd) == 0 && fd >= 0) {
-      int64_t found = 0;
-      if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0) {
-          void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-          if (m && m != MAP_FAILED) {
-            found = linear_grid_has_nonzero((const unsigned char *)m, (size_t)st.st_size,
-                                            sx, sy, sw, sh, stride, offset);
-            munmap(m, (size_t)st.st_size);
-          }
-        }
-      }
-      close(fd);
-      if (found) return 1;
-    }
+  const unsigned char *shm_base = NULL;
+  size_t shm_size = 0;
+  if (shm_scanout_cache_get(res_id, &shm_base, &shm_size)) {
+    return linear_grid_has_nonzero(shm_base, shm_size, sx, sy, sw, sh, stride, offset);
   }
   iov_entry *ie = iov_track_find(res_id);
   if (ie && ie->iov && ie->count > 0) {
@@ -1508,33 +1689,12 @@ static void worker_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, in
     }
   }
 
-  // 2. Already host-mapped SHM/Vulkan blob (fast path for RESOURCE_MAP_BLOB resources).
-  blob_map_entry *bm = blob_track_find(res_id);
-  if (bm && bm->host_ptr && bm->size > 0) {
-    if (copy_linear_rect((const unsigned char *)bm->host_ptr, (size_t)bm->size,
-                         sx, sy, sw, sh, stride, offset, req)) {
+  // 2. Host-mapped or cached exportable SHM blob (RESOURCE_MAP_BLOB / Neptune D3D11 / Venus WSI).
+  const unsigned char *shm_base = NULL;
+  size_t shm_size = 0;
+  if (shm_scanout_cache_get(res_id, &shm_base, &shm_size)) {
+    if (copy_linear_rect(shm_base, shm_size, sx, sy, sw, sh, stride, offset, req)) {
       return;
-    }
-  }
-
-  // 3. Exportable SHM blob (Venus VK_EXT_external_memory_host swapchain image not guest-mapped).
-  if (g_v.vr_res_export_blob) {
-    uint32_t fd_type = 0;
-    int fd = -1;
-    if (g_v.vr_res_export_blob(res_id, &fd_type, &fd) == 0 && fd >= 0) {
-      if (fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && st.st_size > 0) {
-          void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-          if (m && m != MAP_FAILED) {
-            (void)copy_linear_rect((const unsigned char *)m, (size_t)st.st_size,
-                                   sx, sy, sw, sh, stride, offset, req);
-            munmap(m, (size_t)st.st_size);
-          }
-        }
-      }
-      close(fd);
-      if (req->out_len > 0) return;
     }
   }
 
@@ -1595,6 +1755,7 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_RESET:
       if (g_virgl_ready) {
+        shm_scanout_cache_clear();
         blob_track_unmap_all();
         proxy_ctx_reset_all();
         ctx_fence_reset_all();
@@ -1784,6 +1945,7 @@ static void worker_exec(virgl_req *req) {
       break;
     case VOP_RES_UNREF:
       if (g_virgl_ready) {
+        shm_scanout_cache_remove(req->u0);
         blob_track_unmap(req->u0);
         struct iovec *old_iov = NULL;
         int old_cnt = 0;
@@ -1913,6 +2075,10 @@ static void worker_exec(virgl_req *req) {
     case VOP_PRESENT_IOSURFACE:
       req->u64_out = (uint64_t)worker_present_iosurface(req->u0, req->i0, req->i1, req->i2, req->i3);
       break;
+    case VOP_PRESENT_BLOB_IOSURFACE:
+      req->u64_out = (uint64_t)worker_present_blob_iosurface(req->u0, req->i0, req->i1, req->i2, req->i3,
+                                                             req->i4, req->i5, req->u1 != 0);
+      break;
     case VOP_SCANOUT_HAS_NONZERO:
       req->rc = worker_scanout_has_nonzero(req->u0, req->i0, req->i1, req->i2, req->i3);
       break;
@@ -1925,7 +2091,8 @@ static void worker_exec(virgl_req *req) {
     default:
       break;
   }
-  if (trace_gpu && req->op != VOP_POLL && req->op != VOP_CTX_POLL && req->op != VOP_PRESENT_IOSURFACE &&
+  if (trace_gpu && req->op != VOP_POLL && req->op != VOP_CTX_POLL &&
+      req->op != VOP_PRESENT_IOSURFACE && req->op != VOP_PRESENT_BLOB_IOSURFACE &&
       req->op != VOP_CREATE_FENCE && req->op != VOP_CTX_CREATE_FENCE &&
       !(req->op == VOP_SCANOUT_HAS_NONZERO && req->rc == 0) &&
       !(req->op == VOP_BLOB_SCANOUT_HAS_NONZERO && req->rc == 0)) {
@@ -2366,6 +2533,23 @@ uint32_t vhv_virgl_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, in
   req.i1 = sy;
   req.i2 = sw;
   req.i3 = sh;
+  run_rpc(&req, NULL);
+  return (uint32_t)req.u64_out;
+}
+
+uint32_t vhv_virgl_present_blob_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                          int64_t stride, int64_t offset, int64_t is_bgra) {
+  virgl_req req;
+  memset(&req, 0, sizeof(req));
+  req.op = VOP_PRESENT_BLOB_IOSURFACE;
+  req.u0 = res_id;
+  req.u1 = is_bgra ? 1u : 0u;
+  req.i0 = sx;
+  req.i1 = sy;
+  req.i2 = sw;
+  req.i3 = sh;
+  req.i4 = stride;
+  req.i5 = offset;
   run_rpc(&req, NULL);
   return (uint32_t)req.u64_out;
 }

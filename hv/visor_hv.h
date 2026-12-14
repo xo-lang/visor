@@ -217,6 +217,9 @@ vhv_bytes vhv_virgl_read_blob_scanout(uint32_t res_id, int64_t sx, int64_t sy, i
 // Zero-copy GPU-to-GPU blit from VirGL scanout texture into a double-buffered IOSurface.
 // Returns non-zero IOSurfaceID on success, or 0 on failure (caller falls back to read_scanout_rgba).
 uint32_t vhv_virgl_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
+// Fast IOSurface presentation for 3D blobs (GL-textured VirGL blit OR cached SHM -> IOSurface copy for Neptune/Venus).
+uint32_t vhv_virgl_present_blob_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,
+                                          int64_t stride, int64_t offset, int64_t is_bgra);
 // Samples a 16x16 grid of the active 3D/blob scanout to check for any non-black RGB pixel.
 int64_t vhv_virgl_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh);
 int64_t vhv_virgl_blob_scanout_has_nonzero(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh,

@@ -863,6 +863,10 @@ pub fn virgl_present_iosurface(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: In
   raw.vhv_virgl_present_iosurface(res_id, sx, sy, sw, sh)
 }
 
+pub fn virgl_present_blob_iosurface(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int, stride: Int, offset: Int, is_bgra: Bool) -> UInt32 uses ffi {
+  raw.vhv_virgl_present_blob_iosurface(res_id, sx, sy, sw, sh, stride, offset, if is_bgra { 1 } else { 0 })
+}
+
 pub fn virgl_scanout_has_nonzero(res_id: UInt32, sx: Int, sy: Int, sw: Int, sh: Int) -> Bool uses ffi {
   raw.vhv_virgl_scanout_has_nonzero(res_id, sx, sy, sw, sh) != 0
 }
