@@ -375,7 +375,7 @@ Assuming `virtio-win.iso` is mounted as `E:` (substitute your CD-ROM drive lette
 ### Host ↔ Guest Integration (`visor-agent.exe`)
 
 `./scripts/build.sh` cross-compiles `bin/visor-agent.exe` (`windows/arm64`) from the shared Xo codebase:
-- **Clipboard, Drag-and-Drop & OpenURL bridge:** Connects automatically to the host bridge at `10.0.2.2:5500` for event-driven bidirectional Mac ↔ Windows text and file copy/paste (`⌘C` ↔ `Ctrl+V`), Mac → Windows file drag-and-drop onto the VM window (saves to Windows Desktop + copies to Windows clipboard), and opening URLs on macOS.
+- **Clipboard, Bidirectional Drag-and-Drop & OpenURL bridge:** Connects automatically to the host bridge at `10.0.2.2:5500` for event-driven bidirectional Mac ↔ Windows text and file copy/paste (`⌘C` ↔ `Ctrl+V`), bidirectional drag-and-drop (**Mac → Windows**, **Windows → Mac**, and **Windows VM → Windows VM** via native macOS `NSFilePromiseProvider` / `NSFilePromiseReceiver` with a live transfer progress HUD overlay), and opening URLs on macOS.
 - **Mac Shared Folder:** When a shared folder is configured, Visor exposes it via both VirtIO-FS and an instant local WebDAV/HTTP bridge at `http://10.0.2.2:5501/` (accessible from Windows Explorer or mapped as a network drive).
 
 ---

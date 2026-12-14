@@ -32,6 +32,9 @@
 #define VUI_CURSOR_IMG_MAGIC 0x56554349u /* 'VUCI' */
 #define VUI_CURSOR_POS_MAGIC 0x56554350u /* 'VUCP' */
 #define VUI_CDROM_STATE_MAGIC 0x56434452u /* 'VCDR' */
+#define VUI_XFER_PROGRESS_MAGIC 0x56584652u /* 'VXFR' */
+#define VUI_DRAG_READY_MAGIC 0x56445247u /* 'VDRG' */
+#define VUI_DRAG_DONE_MAGIC 0x5644444Eu /* 'VDDN' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
 #define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
 #define VUI_EV_MENU 7
@@ -60,6 +63,9 @@
 #define VUI_MENU_MOUNT_ISO_2 21
 #define VUI_MENU_EJECT_ISO_2 22
 #define VUI_MENU_EJECT_ALL_ISOS 23
+#define VUI_MENU_DRAG_QUERY 24
+#define VUI_MENU_DRAG_OUT_START 25
+#define VUI_MENU_DRAG_OUT_PULL 26
 
 typedef struct {
   uint32_t magic;
@@ -98,6 +104,103 @@ static NSMenuItem *g_eject2_item = nil;
 static NSMenuItem *g_eject_all_item = nil;
 static BOOL g_cdrom1_mounted = NO;
 static BOOL g_cdrom2_mounted = NO;
+
+// Floating file-transfer progress HUD overlay.
+static NSVisualEffectView *g_hud_view = nil;
+static NSTextField *g_hud_label = nil;
+static NSProgressIndicator *g_hud_bar = nil;
+static uint64_t g_hud_gen = 0;
+
+// Windows -> Mac (and Windows VM -> Windows VM) native NSFilePromiseProvider drag-out state.
+static BOOL g_lmb_down = NO;
+static NSPoint g_lmb_down_pt = {0, 0};
+static BOOL g_drag_queried = NO;
+static BOOL g_drag_session_active = NO;
+static int32_t g_drag_query_seq = 0;
+static NSString *g_drag_out_name = nil;
+static NSOperationQueue *g_promise_queue = nil;
+static NSMutableDictionary<NSNumber *, void (^)(NSError *)> *g_promise_handlers = nil;
+static pthread_mutex_t g_promise_mu = PTHREAD_MUTEX_INITIALIZER;
+static int32_t g_next_pull_req_id = 1;
+
+@interface VisorFilePromiseDelegate : NSObject <NSFilePromiseProviderDelegate, NSDraggingSource>
+@end
+
+static VisorFilePromiseDelegate *g_promise_delegate = nil;
+
+static void setup_transfer_hud(NSView *parent) {
+  if (!parent) return;
+  CGFloat w = 360.0, h = 54.0;
+  CGFloat x = (parent.bounds.size.width - w) * 0.5;
+  if (x < 16.0) x = 16.0;
+  NSVisualEffectView *hud = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(x, 22.0, w, h)];
+  hud.material = NSVisualEffectMaterialHUDWindow;
+  hud.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+  hud.state = NSVisualEffectStateActive;
+  hud.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+  hud.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMaxYMargin;
+  hud.wantsLayer = YES;
+  hud.layer.cornerRadius = 12.0;
+  hud.layer.masksToBounds = YES;
+  hud.hidden = YES;
+
+  NSTextField *lbl = [NSTextField labelWithString:@""];
+  lbl.frame = NSMakeRect(14.0, 28.0, w - 28.0, 18.0);
+  lbl.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+  lbl.textColor = [NSColor whiteColor];
+  lbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
+  [hud addSubview:lbl];
+
+  NSProgressIndicator *bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(14.0, 11.0, w - 28.0, 10.0)];
+  bar.style = NSProgressIndicatorStyleBar;
+  bar.indeterminate = NO;
+  bar.minValue = 0.0;
+  bar.maxValue = 100.0;
+  bar.doubleValue = 0.0;
+  [hud addSubview:bar];
+
+  [parent addSubview:hud];
+  g_hud_view = hud;
+  g_hud_label = lbl;
+  g_hud_bar = bar;
+}
+
+static void update_transfer_hud(int percent, NSString *label) {
+  if (!g_hud_view) return;
+  g_hud_gen++;
+  uint64_t myGen = g_hud_gen;
+  if (percent < 0) {
+    g_hud_view.hidden = YES;
+    return;
+  }
+  if (label && label.length > 0) {
+    g_hud_label.stringValue = label;
+  }
+  g_hud_bar.doubleValue = (double)(percent > 100 ? 100 : percent);
+  g_hud_view.hidden = NO;
+  if (percent >= 100) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      if (g_hud_gen == myGen && g_hud_view) {
+        g_hud_view.hidden = YES;
+      }
+    });
+  }
+}
+
+static void complete_drag_promise(int32_t req_id, BOOL ok) {
+  void (^handler)(NSError *) = nil;
+  pthread_mutex_lock(&g_promise_mu);
+  NSNumber *key = @(req_id);
+  handler = g_promise_handlers[key];
+  if (handler) {
+    [g_promise_handlers removeObjectForKey:key];
+  }
+  pthread_mutex_unlock(&g_promise_mu);
+  if (handler) {
+    NSError *err = ok ? nil : [NSError errorWithDomain:@"VisorDragError" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Guest file transfer failed"}];
+    handler(err);
+  }
+}
 
 static void update_cdrom_menu_items(int drive, NSString *label) {
   BOOL mounted = (label && label.length > 0);
@@ -455,10 +558,53 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
     }
   } else if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged ||
              t == NSEventTypeRightMouseDragged) {
+    if (t == NSEventTypeLeftMouseDragged && g_lmb_down && !g_drag_session_active &&
+        g_window && g_window.contentView && ev.window == g_window) {
+      NSPoint p = [g_window.contentView convertPoint:ev.locationInWindow fromView:nil];
+      NSRect bounds = g_window.contentView.bounds;
+      if (!g_drag_queried) {
+        CGFloat dx = p.x - g_lmb_down_pt.x;
+        CGFloat dy = p.y - g_lmb_down_pt.y;
+        if ((dx * dx + dy * dy) >= 36.0) {
+          g_drag_queried = YES;
+          g_drag_query_seq++;
+          send_menu(VUI_MENU_DRAG_QUERY, g_drag_query_seq, 0, nil);
+        }
+      }
+      if (!NSPointInRect(p, bounds) && g_drag_out_name && g_drag_out_name.length > 0 && g_promise_delegate) {
+        NSString *fname = [g_drag_out_name copy];
+        g_drag_session_active = YES;
+        g_lmb_down = NO;
+        send_menu(VUI_MENU_DRAG_OUT_START, 0, 0, nil);
+
+        NSString *ext = [fname pathExtension];
+        UTType *ut = (ext.length > 0) ? [UTType typeWithFilenameExtension:ext] : nil;
+        if (!ut) ut = UTTypeData;
+        NSFilePromiseProvider *prov = [[NSFilePromiseProvider alloc] initWithFileType:ut.identifier delegate:g_promise_delegate];
+        prov.userInfo = fname;
+        NSDraggingItem *dragItem = [[NSDraggingItem alloc] initWithPasteboardWriter:prov];
+        NSImage *icon = [[NSWorkspace sharedWorkspace] iconForContentType:ut];
+        icon.size = NSMakeSize(48.0, 48.0);
+        [dragItem setDraggingFrame:NSMakeRect(p.x - 24.0, p.y - 24.0, 48.0, 48.0) contents:icon];
+        [g_window.contentView beginDraggingSessionWithItems:@[dragItem] event:ev source:g_promise_delegate];
+        return;
+      }
+    }
     send_pointer_from_event(ev);
   } else if (t == NSEventTypeLeftMouseDown || t == NSEventTypeLeftMouseUp ||
              t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) {
     BOOL in_content = send_pointer_from_event(ev);
+    if (t == NSEventTypeLeftMouseDown && in_content && g_window && g_window.contentView) {
+      g_lmb_down = YES;
+      g_lmb_down_pt = [g_window.contentView convertPoint:ev.locationInWindow fromView:nil];
+      g_drag_queried = NO;
+      g_drag_session_active = NO;
+      g_drag_out_name = nil;
+    } else if (t == NSEventTypeLeftMouseUp) {
+      g_lmb_down = NO;
+      g_drag_queried = NO;
+      g_drag_session_active = NO;
+    }
     if (in_content || t == NSEventTypeLeftMouseUp || t == NSEventTypeRightMouseUp) {
       int32_t btn = (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp) ? 1 : 0;
       int32_t down = (t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown) ? 1 : 0;
@@ -480,6 +626,54 @@ static BOOL is_menu_shortcut(NSEvent *ev) {
   }
   [super sendEvent:ev];
 }
+@end
+
+@implementation VisorFilePromiseDelegate
+
+- (NSString *)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+                  fileNameForType:(NSString *)fileType {
+  (void)fileType;
+  NSString *name = [filePromiseProvider.userInfo isKindOfClass:[NSString class]] ? (NSString *)filePromiseProvider.userInfo : nil;
+  return (name && name.length > 0) ? name : @"file";
+}
+
+- (void)filePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider
+          writePromiseToURL:(NSURL *)url
+          completionHandler:(void (^)(NSError * _Nullable))completionHandler {
+  (void)filePromiseProvider;
+  if (!url || !url.isFileURL || url.path.length == 0) {
+    completionHandler([NSError errorWithDomain:@"VisorDragError" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Invalid destination URL"}]);
+    return;
+  }
+  pthread_mutex_lock(&g_promise_mu);
+  int32_t req_id = g_next_pull_req_id++;
+  g_promise_handlers[@(req_id)] = [completionHandler copy];
+  pthread_mutex_unlock(&g_promise_mu);
+  send_menu(VUI_MENU_DRAG_OUT_PULL, req_id, 0, url.path);
+}
+
+- (NSOperationQueue *)operationQueueForFilePromiseProvider:(NSFilePromiseProvider *)filePromiseProvider {
+  (void)filePromiseProvider;
+  return g_promise_queue;
+}
+
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+  (void)session;
+  (void)context;
+  return NSDragOperationCopy;
+}
+
+- (void)draggingSession:(NSDraggingSession *)session
+           endedAtPoint:(NSPoint)screenPoint
+              operation:(NSDragOperation)operation {
+  (void)session;
+  (void)screenPoint;
+  (void)operation;
+  g_drag_session_active = NO;
+  g_drag_out_name = nil;
+}
+
 @end
 
 @interface VisorDropView : NSView <NSDraggingDestination>
@@ -506,9 +700,16 @@ static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
   return out;
 }
 
+static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
+  if (!pb) return NO;
+  if (dropped_regular_files(pb).count > 0) return YES;
+  NSArray *promises = [pb readObjectsForClasses:@[[NSFilePromiseReceiver class]] options:nil];
+  return promises && promises.count > 0;
+}
+
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-  NSArray<NSString *> *files = dropped_regular_files([sender draggingPasteboard]);
-  if (files.count == 0) return NSDragOperationNone;
+  if (g_promise_delegate && [sender draggingSource] == g_promise_delegate) return NSDragOperationNone;
+  if (!pasteboard_has_droppable_items([sender draggingPasteboard])) return NSDragOperationNone;
   if (g_layer) {
     g_layer.borderWidth = 3.0;
     g_layer.borderColor = [[NSColor controlAccentColor] CGColor];
@@ -527,15 +728,38 @@ static NSArray<NSString *> *dropped_regular_files(NSPasteboard *pb) {
 }
 
 - (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
-  return dropped_regular_files([sender draggingPasteboard]).count > 0;
+  if (g_promise_delegate && [sender draggingSource] == g_promise_delegate) return NO;
+  return pasteboard_has_droppable_items([sender draggingPasteboard]);
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
   if (g_layer) g_layer.borderWidth = 0.0;
-  NSArray<NSString *> *files = dropped_regular_files([sender draggingPasteboard]);
-  if (files.count == 0) return NO;
-  for (NSString *path in files) {
-    send_menu(VUI_MENU_DROP_FILE, 0, 0, path);
+  if (g_promise_delegate && [sender draggingSource] == g_promise_delegate) return NO;
+  NSPasteboard *pb = [sender draggingPasteboard];
+  NSArray<NSString *> *files = dropped_regular_files(pb);
+  if (files.count > 0) {
+    for (NSString *path in files) {
+      send_menu(VUI_MENU_DROP_FILE, 0, 0, path);
+    }
+    return YES;
+  }
+  // Support NSFilePromiseReceiver (enables direct Windows VM 1 -> Windows VM 2 drag-and-drop
+  // as well as dragging promised files from Safari/Mail/Photos directly into Windows).
+  NSArray *promises = [pb readObjectsForClasses:@[[NSFilePromiseReceiver class]] options:nil];
+  if (!promises || promises.count == 0) return NO;
+  NSString *stagePath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"visor-promise-drop"];
+  [[NSFileManager defaultManager] createDirectoryAtPath:stagePath withIntermediateDirectories:YES attributes:nil error:nil];
+  NSURL *stageURL = [NSURL fileURLWithPath:stagePath isDirectory:YES];
+  for (id obj in promises) {
+    if (![obj isKindOfClass:[NSFilePromiseReceiver class]]) continue;
+    NSFilePromiseReceiver *recv = (NSFilePromiseReceiver *)obj;
+    [recv receivePromisedFilesAtDestination:stageURL options:@{} operationQueue:g_promise_queue reader:^(NSURL *fileURL, NSError *err) {
+      if (!err && fileURL && fileURL.isFileURL && fileURL.path.length > 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          send_menu(VUI_MENU_DROP_FILE, 0, 0, fileURL.path);
+        });
+      }
+    }];
   }
   return YES;
 }
@@ -879,11 +1103,19 @@ static void visor_apply_app_icon(void) {
   }
   init_metal_cursor_pipelines();
 
+  g_promise_queue = [[NSOperationQueue alloc] init];
+  g_promise_queue.qualityOfService = NSQualityOfServiceUserInitiated;
+  g_promise_handlers = [[NSMutableDictionary alloc] init];
+  g_promise_delegate = [[VisorFilePromiseDelegate alloc] init];
+
   VisorDropView *view = [[VisorDropView alloc] initWithFrame:frame];
   view.layer = g_layer;
   view.wantsLayer = YES;
-  [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+  NSMutableArray<NSPasteboardType> *dragTypes = [NSMutableArray arrayWithObject:NSPasteboardTypeFileURL];
+  [dragTypes addObjectsFromArray:[NSFilePromiseReceiver readableDraggedTypes]];
+  [view registerForDraggedTypes:dragTypes];
   g_window.contentView = view;
+  setup_transfer_hud(view);
 
   [g_window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
@@ -946,6 +1178,50 @@ static void visor_apply_app_icon(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
           update_cdrom_menu_items(drive, nsLabel);
         });
+      } else if (msg.magic == VUI_XFER_PROGRESS_MAGIC && msg.bytes < 1024) {
+        NSString *nsLabel = @"";
+        if (msg.bytes > 0) {
+          char *pbuf = (char *)malloc(msg.bytes + 1);
+          if (!pbuf) return;
+          size_t pgot = 0;
+          while (pgot < msg.bytes) {
+            ssize_t n = read(g_sock_fd, pbuf + pgot, msg.bytes - pgot);
+            if (n > 0) { pgot += (size_t)n; }
+            else if (n < 0 && errno == EINTR) { continue; }
+            else { free(pbuf); return; }
+          }
+          pbuf[msg.bytes] = '\0';
+          NSString *parsed = [NSString stringWithUTF8String:pbuf];
+          free(pbuf);
+          if (parsed) nsLabel = parsed;
+        }
+        int pct = (msg.slot == 0xffffffffu) ? -1 : (int)msg.slot;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          update_transfer_hud(pct, nsLabel);
+        });
+      } else if (msg.magic == VUI_DRAG_READY_MAGIC && msg.bytes < 1024) {
+        NSString *nsName = nil;
+        if (msg.bytes > 0) {
+          char *dbuf = (char *)malloc(msg.bytes + 1);
+          if (!dbuf) return;
+          size_t dgot = 0;
+          while (dgot < msg.bytes) {
+            ssize_t n = read(g_sock_fd, dbuf + dgot, msg.bytes - dgot);
+            if (n > 0) { dgot += (size_t)n; }
+            else if (n < 0 && errno == EINTR) { continue; }
+            else { free(dbuf); return; }
+          }
+          dbuf[msg.bytes] = '\0';
+          nsName = [NSString stringWithUTF8String:dbuf];
+          free(dbuf);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+          g_drag_out_name = (nsName && nsName.length > 0) ? nsName : nil;
+        });
+      } else if (msg.magic == VUI_DRAG_DONE_MAGIC) {
+        int32_t req_id = (int32_t)msg.slot;
+        BOOL ok = (msg.width != 0);
+        complete_drag_promise(req_id, ok);
       } else if (msg.magic == VUI_CURSOR_IMG_MAGIC && msg.bytes > 0 && msg.bytes <= 256u * 256u * 4u) {
         unsigned char *cbuf = (unsigned char *)malloc(msg.bytes);
         if (!cbuf) return;

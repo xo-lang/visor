@@ -27,6 +27,9 @@ extern char **environ;
 #define VUI_CURSOR_IMG_MAGIC 0x56554349u /* 'VUCI' */
 #define VUI_CURSOR_POS_MAGIC 0x56554350u /* 'VUCP' */
 #define VUI_CDROM_STATE_MAGIC 0x56434452u /* 'VCDR' */
+#define VUI_XFER_PROGRESS_MAGIC 0x56584652u /* 'VXFR' */
+#define VUI_DRAG_READY_MAGIC 0x56445247u /* 'VDRG' */
+#define VUI_DRAG_DONE_MAGIC 0x5644444Eu /* 'VDDN' */
 #define VUI_SHM_SLOT_BYTES (32u * 1024u * 1024u)
 #define VUI_SHM_TOTAL_BYTES (2u * VUI_SHM_SLOT_BYTES)
 #define VUI_EV_MENU 7
@@ -316,6 +319,48 @@ int64_t vui_set_cdrom_state(int64_t drive, const char *label) {
   msg.bytes = (uint32_t)len;
   pthread_mutex_lock(&g_sock_w_mu);
   int rc = send_msg_locked(&msg, sizeof(msg), len > 0 ? label : NULL, len);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc == 0 ? 0 : -1;
+}
+
+int64_t vui_set_transfer_progress(int64_t percent, const char *label) {
+  if (!g_window_open || g_sock_fd < 0) return -1;
+  size_t len = label ? strlen(label) : 0;
+  if (len > 512) len = 512;
+  VuiFrameMsg msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.magic = VUI_XFER_PROGRESS_MAGIC;
+  msg.slot = (percent < 0) ? 0xffffffffu : (uint32_t)(percent > 100 ? 100 : percent);
+  msg.bytes = (uint32_t)len;
+  pthread_mutex_lock(&g_sock_w_mu);
+  int rc = send_msg_locked(&msg, sizeof(msg), len > 0 ? label : NULL, len);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc == 0 ? 0 : -1;
+}
+
+int64_t vui_set_drag_ready(const char *name) {
+  if (!g_window_open || g_sock_fd < 0) return -1;
+  size_t len = name ? strlen(name) : 0;
+  if (len > 512) len = 512;
+  VuiFrameMsg msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.magic = VUI_DRAG_READY_MAGIC;
+  msg.bytes = (uint32_t)len;
+  pthread_mutex_lock(&g_sock_w_mu);
+  int rc = send_msg_locked(&msg, sizeof(msg), len > 0 ? name : NULL, len);
+  pthread_mutex_unlock(&g_sock_w_mu);
+  return rc == 0 ? 0 : -1;
+}
+
+int64_t vui_notify_drag_done(int64_t req_id, int64_t ok) {
+  if (!g_window_open || g_sock_fd < 0) return -1;
+  VuiFrameMsg msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.magic = VUI_DRAG_DONE_MAGIC;
+  msg.slot = (uint32_t)req_id;
+  msg.width = ok ? 1u : 0u;
+  pthread_mutex_lock(&g_sock_w_mu);
+  int rc = send_msg_locked(&msg, sizeof(msg), NULL, 0);
   pthread_mutex_unlock(&g_sock_w_mu);
   return rc == 0 ? 0 : -1;
 }

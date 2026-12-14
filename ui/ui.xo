@@ -87,6 +87,9 @@ pub const MENU_DROP_FILE: Int = 20
 pub const MENU_MOUNT_ISO_2: Int = 21
 pub const MENU_EJECT_ISO_2: Int = 22
 pub const MENU_EJECT_ALL_ISOS: Int = 23
+pub const MENU_DRAG_QUERY: Int = 24
+pub const MENU_DRAG_OUT_START: Int = 25
+pub const MENU_DRAG_OUT_PULL: Int = 26
 
 pub struct UiEvent {
   pub kind: Int
@@ -150,6 +153,18 @@ pub fn set_clipboard_files(paths: List[Str]) -> Int uses ffi {
 
 pub fn set_cdrom_state(drive: Int, label: Str) -> Bool uses ffi {
   raw.vui_set_cdrom_state(drive, label) == 0
+}
+
+pub fn set_transfer_progress(percent: Int, label: Str) -> Bool uses ffi {
+  raw.vui_set_transfer_progress(percent, label) == 0
+}
+
+pub fn set_drag_ready(name: Str) -> Bool uses ffi {
+  raw.vui_set_drag_ready(name) == 0
+}
+
+pub fn notify_drag_done(req_id: Int, ok: Bool) -> Bool uses ffi {
+  raw.vui_notify_drag_done(req_id, if ok { 1 } else { 0 }) == 0
 }
 
 pub fn open_url(url: Str) -> Bool uses ffi {

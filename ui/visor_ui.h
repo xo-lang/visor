@@ -37,6 +37,15 @@ int64_t vui_set_title(const char *title);
 // Updates the Devices menu CD-ROM Drive 1/2 label live (empty string = Empty tray).
 int64_t vui_set_cdrom_state(int64_t drive, const char *label);
 
+// Updates the floating file-transfer progress HUD overlay (percent 0..100, or < 0 to hide).
+int64_t vui_set_transfer_progress(int64_t percent, const char *label);
+
+// Notifies visor-ui of a ready guest drag-out filename (empty string clears candidate).
+int64_t vui_set_drag_ready(const char *name);
+
+// Notifies visor-ui that an NSFilePromiseProvider pull request completed (ok=1) or failed (ok=0).
+int64_t vui_notify_drag_done(int64_t req_id, int64_t ok);
+
 // Input, window, and menu events captured from AppKit.
 // kind: 0 = none, 1 = key (code=macOS keycode, value=1 down / 0 up),
 //       2 = pointer move (x, y in 0..32767 normalized window coords),

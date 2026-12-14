@@ -52,7 +52,28 @@ test "agent clipboard helper handles WM_QUERYENDSESSION and WM_CLIPBOARDUPDATE" 
   expect(ps1.contains("SetFileDropList"))
   expect(ps1.contains("CLIPFILE "))
   expect(ps1.contains("SETFILE "))
+  expect(ps1.contains("QUERYDRAG "))
+  expect(ps1.contains("DRAGFILE "))
+  expect(ps1.contains("IVisorShellWindows"))
   expect(ps1.contains("QUIT"))
+
+  let qd = proto.encode_frame(proto.AgentMsg.QueryDragFile(seq: 3))
+  match proto.decode_frame(qd) {
+    Some(proto.AgentMsg.QueryDragFile(seq)) => expect(seq == 3)
+    _ => expect(false)
+  }
+  let dr = proto.encode_frame(proto.AgentMsg.DragFileReady(seq: 3, path: "C:\\Users\\a\\pic.png", name: "pic.png", size: 999))
+  match proto.decode_frame(dr) {
+    Some(proto.AgentMsg.DragFileReady(seq, path, name, size)) => {
+      expect(seq == 3 && path.ends_with("pic.png") && name == "pic.png" && size == 999)
+    }
+    _ => expect(false)
+  }
+  let pd = proto.encode_frame(proto.AgentMsg.PullDragFile(id: 9, path: "C:\\Users\\a\\pic.png"))
+  match proto.decode_frame(pd) {
+    Some(proto.AgentMsg.PullDragFile(id, path)) => expect(id == 9 && path.ends_with("pic.png"))
+    _ => expect(false)
+  }
 
   let f = proto.encode_frame(proto.AgentMsg.PowerAction(action: "restart"))
   match proto.decode_frame(f) {
