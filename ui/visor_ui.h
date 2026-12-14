@@ -9,6 +9,7 @@
 // Initializes AppKit NSApplication + a Metal-backed NSWindow via bin/visor-ui.
 // Returns 0 on success.
 int64_t vui_init(const char *title, int64_t width, int64_t height);
+int64_t vui_init_with_badge(const char *title, int64_t width, int64_t height, const char *os_badge);
 
 // Uploads a tightly packed BGRA8 (is_bgra=1) or RGBA8 (is_bgra=0) framebuffer
 // to the Metal texture and presents it to the window's CAMetalLayer.

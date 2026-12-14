@@ -26,6 +26,7 @@ const CDB_READ_16: UInt8 = 0x88
 const CDB_WRITE_16: UInt8 = 0x8a
 const CDB_SERVICE_ACTION_IN_16: UInt8 = 0x9e
 const CDB_REPORT_LUNS: UInt8 = 0xa0
+const CDB_READ_12: UInt8 = 0xa8
 
 pub struct ScsiTargetInfo {
   pub target_id: Int
@@ -73,7 +74,7 @@ pub fn virtio_scsi_new(pci_slot: Int) -> VirtioScsi {
 
   VirtioScsi{
     pci_slot: pci_slot,
-    transport: transport_new(0, 3, 128),
+    transport: transport_new(0, 3, 256),
     config: cfg,
     targets: [],
   }
@@ -229,7 +230,7 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
         var descs: List[VringDesc] = []
         var idx = head
         var guard = 0
-        while guard < 256 {
+        while guard < 512 {
           guard = guard + 1
           let d = q.read_desc(mem, idx)
           descs.push(d)
@@ -306,6 +307,13 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
               } else if op == CDB_READ_10 {
                 let lba = UInt64(scsi_be32(cdb, 2))
                 let cnt = Int(scsi_be16(cdb, 7))
+                let nbytes = cnt * tgt.block_size
+                if nbytes > 0 {
+                  data_in = backends.read_target(target_id, lba * bsz, nbytes)
+                }
+              } else if op == CDB_READ_12 {
+                let lba = UInt64(scsi_be32(cdb, 2))
+                let cnt = Int(scsi_be32(cdb, 6))
                 let nbytes = cnt * tgt.block_size
                 if nbytes > 0 {
                   data_in = backends.read_target(target_id, lba * bsz, nbytes)

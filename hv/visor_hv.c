@@ -618,27 +618,32 @@ typedef struct {
   int fd;
   int read_only;
   uint64_t size;
-  unsigned char *io_buf;
-  size_t io_cap;
 } disk_slot;
 
 static disk_slot g_disks[MAX_DISKS];
+static pthread_rwlock_t g_disks_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+static _Thread_local unsigned char *tls_disk_io_buf = NULL;
 
-static disk_slot *get_disk(int64_t handle) {
+static unsigned char *get_tls_disk_io_buf(void) {
+  if (!tls_disk_io_buf) {
+    unsigned char *buf = mmap(NULL, DISK_IO_BUF_CAP, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (buf == MAP_FAILED) {
+      set_errno_err("mmap tls disk buf", errno);
+      return NULL;
+    }
+    tls_disk_io_buf = buf;
+  }
+  return tls_disk_io_buf;
+}
+
+static disk_slot *get_disk_locked(int64_t handle) {
   if (handle < 1 || handle > MAX_DISKS) return NULL;
   disk_slot *d = &g_disks[handle - 1];
   return d->used ? d : NULL;
 }
 
 int64_t vhv_disk_open(const char *path, int64_t read_only) {
-  int slot = -1;
-  for (int i = 0; i < MAX_DISKS; i++) {
-    if (!g_disks[i].used) { slot = i; break; }
-  }
-  if (slot < 0) {
-    snprintf(g_err, sizeof(g_err), "vhv_disk_open: disk table full");
-    return 0;
-  }
   int flags = read_only ? O_RDONLY : O_RDWR;
   int fd = open(path, flags);
   if (fd < 0) {
@@ -651,64 +656,90 @@ int64_t vhv_disk_open(const char *path, int64_t read_only) {
     close(fd);
     return 0;
   }
-  unsigned char *buf = mmap(NULL, DISK_IO_BUF_CAP, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (buf == MAP_FAILED) {
-    set_errno_err("mmap disk buf", errno);
+  pthread_rwlock_wrlock(&g_disks_rwlock);
+  int slot = -1;
+  for (int i = 0; i < MAX_DISKS; i++) {
+    if (!g_disks[i].used) { slot = i; break; }
+  }
+  if (slot < 0) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
     close(fd);
+    snprintf(g_err, sizeof(g_err), "vhv_disk_open: disk table full");
     return 0;
   }
   g_disks[slot].used = 1;
   g_disks[slot].fd = fd;
   g_disks[slot].read_only = read_only != 0;
   g_disks[slot].size = (uint64_t)st.st_size;
-  g_disks[slot].io_buf = buf;
-  g_disks[slot].io_cap = DISK_IO_BUF_CAP;
+  pthread_rwlock_unlock(&g_disks_rwlock);
   return (int64_t)(slot + 1);
 }
 
 int64_t vhv_disk_close(int64_t handle) {
-  disk_slot *d = get_disk(handle);
-  if (!d) return -1;
-  close(d->fd);
-  if (d->io_buf) munmap(d->io_buf, d->io_cap);
+  pthread_rwlock_wrlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
+  if (!d) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
+    return -1;
+  }
+  int fd = d->fd;
   memset(d, 0, sizeof(*d));
+  pthread_rwlock_unlock(&g_disks_rwlock);
+  close(fd);
   return 0;
 }
 
 uint64_t vhv_disk_size(int64_t handle) {
-  disk_slot *d = get_disk(handle);
-  return d ? d->size : 0;
+  pthread_rwlock_rdlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
+  uint64_t sz = d ? d->size : 0;
+  pthread_rwlock_unlock(&g_disks_rwlock);
+  return sz;
 }
 
 vhv_bytes vhv_disk_read(int64_t handle, uint64_t offset, int64_t n) {
   vhv_bytes out = {NULL, 0};
-  disk_slot *d = get_disk(handle);
-  if (!d || n <= 0 || (uint64_t)n > d->io_cap || offset > d->size || (uint64_t)n > d->size - offset) {
+  if (n <= 0 || (uint64_t)n > DISK_IO_BUF_CAP) return out;
+  unsigned char *buf = get_tls_disk_io_buf();
+  if (!buf) return out;
+
+  pthread_rwlock_rdlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
+  if (!d || offset >= d->size) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
     return out;
   }
+  uint64_t avail = d->size - offset;
+  int64_t to_read = ((uint64_t)n <= avail) ? n : (int64_t)avail;
   int64_t done = 0;
-  while (done < n) {
-    ssize_t r = pread(d->fd, d->io_buf + done, (size_t)(n - done), (off_t)(offset + (uint64_t)done));
+  while (done < to_read) {
+    ssize_t r = pread(d->fd, buf + done, (size_t)(to_read - done), (off_t)(offset + (uint64_t)done));
     if (r < 0) {
       if (errno == EINTR) continue;
       set_errno_err("pread", errno);
+      pthread_rwlock_unlock(&g_disks_rwlock);
       return out;
     }
     if (r == 0) {
-      memset(d->io_buf + done, 0, (size_t)(n - done));
       break;
     }
     done += (int64_t)r;
   }
-  out.p = d->io_buf;
+  pthread_rwlock_unlock(&g_disks_rwlock);
+
+  if (done < n) {
+    memset(buf + done, 0, (size_t)(n - done));
+  }
+  out.p = buf;
   out.n = n;
   return out;
 }
 
 int64_t vhv_disk_write(int64_t handle, uint64_t offset, const unsigned char *data, int64_t n) {
-  disk_slot *d = get_disk(handle);
+  pthread_rwlock_rdlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
   if (!d || d->read_only || n < 0 || offset > d->size || (uint64_t)n > d->size - offset) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
     return -1;
   }
   int64_t done = 0;
@@ -717,21 +748,26 @@ int64_t vhv_disk_write(int64_t handle, uint64_t offset, const unsigned char *dat
     if (w < 0) {
       if (errno == EINTR) continue;
       set_errno_err("pwrite", errno);
+      pthread_rwlock_unlock(&g_disks_rwlock);
       return -1;
     }
     done += (int64_t)w;
   }
+  pthread_rwlock_unlock(&g_disks_rwlock);
   return done;
 }
 
 int64_t vhv_disk_flush(int64_t handle) {
-  disk_slot *d = get_disk(handle);
-  if (!d) return -1;
-  if (fsync(d->fd) != 0) {
-    set_errno_err("fsync", errno);
+  pthread_rwlock_rdlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
+  if (!d) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
     return -1;
   }
-  return 0;
+  int rc = fsync(d->fd);
+  if (rc != 0) set_errno_err("fsync", errno);
+  pthread_rwlock_unlock(&g_disks_rwlock);
+  return rc == 0 ? 0 : -1;
 }
 
 int64_t vhv_disk_create_sparse(uint64_t size_bytes, const char *path) {

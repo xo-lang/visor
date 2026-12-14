@@ -138,6 +138,10 @@ static int find_helper_path(char *out, size_t out_cap) {
 }
 
 int64_t vui_init(const char *title, int64_t width, int64_t height) {
+  return vui_init_with_badge(title, width, height, "");
+}
+
+int64_t vui_init_with_badge(const char *title, int64_t width, int64_t height, const char *os_badge) {
   vui_close();
 
   char helper[1024];
@@ -197,6 +201,7 @@ int64_t vui_init(const char *title, int64_t width, int64_t height) {
   snprintf(w_str, sizeof(w_str), "%lld", (long long)(width > 64 ? width : 1280));
   snprintf(h_str, sizeof(h_str), "%lld", (long long)(height > 64 ? height : 800));
   const char *t = (title && title[0]) ? title : "Visor — ARM64";
+  const char *b = (os_badge && os_badge[0]) ? os_badge : "";
 
   char *argv[] = {
     helper,
@@ -205,6 +210,7 @@ int64_t vui_init(const char *title, int64_t width, int64_t height) {
     "--title", (char *)t,
     "--width", w_str,
     "--height", h_str,
+    "--badge", (char *)b,
     NULL
   };
 

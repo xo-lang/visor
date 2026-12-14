@@ -767,6 +767,7 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
 
 @interface VisorAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (nonatomic, copy) NSString *winTitle;
+@property (nonatomic, copy) NSString *osBadge;
 @property (nonatomic, assign) int winWidth;
 @property (nonatomic, assign) int winHeight;
 @end
@@ -1036,7 +1037,114 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
   [NSApp setMainMenu:menubar];
 }
 
-static void visor_apply_app_icon(void) {
+static NSImage *visor_compose_badged_icon(NSImage *base, NSString *badgeKind) {
+  if (!base) return nil;
+  BOOL isWin = [badgeKind isEqualToString:@"windows"];
+  BOOL isLin = [badgeKind isEqualToString:@"linux"];
+  if (!isWin && !isLin) return base;
+
+  const CGFloat S = 512.0;
+  NSImage *out = [[NSImage alloc] initWithSize:NSMakeSize(S, S)];
+  [out lockFocus];
+  [NSGraphicsContext currentContext].imageInterpolation = NSImageInterpolationHigh;
+  [base drawInRect:NSMakeRect(0, 0, S, S)
+          fromRect:NSZeroRect
+         operation:NSCompositingOperationSourceOver
+          fraction:1.0];
+
+  // Bottom-right circular badge (macOS AppKit origin is bottom-left).
+  NSRect badgeRect = NSMakeRect(272.0, 36.0, 204.0, 204.0);
+  NSBezierPath *circle = [NSBezierPath bezierPathWithOvalInRect:badgeRect];
+
+  [NSGraphicsContext saveGraphicsState];
+  NSShadow *shadow = [[NSShadow alloc] init];
+  shadow.shadowOffset = NSMakeSize(0.0, -6.0);
+  shadow.shadowBlurRadius = 14.0;
+  shadow.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.55];
+  [shadow set];
+
+  NSColor *topCol = isWin
+    ? [NSColor colorWithSRGBRed:0.07 green:0.16 blue:0.32 alpha:1.0]
+    : [NSColor colorWithSRGBRed:0.15 green:0.17 blue:0.21 alpha:1.0];
+  NSColor *botCol = isWin
+    ? [NSColor colorWithSRGBRed:0.04 green:0.09 blue:0.20 alpha:1.0]
+    : [NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.12 alpha:1.0];
+  NSGradient *bgGrad = [[NSGradient alloc] initWithStartingColor:topCol endingColor:botCol];
+  [bgGrad drawInBezierPath:circle angle:-90.0];
+  [NSGraphicsContext restoreGraphicsState];
+
+  // Crisp light ring around the badge so it separates cleanly from both the icon and Dock.
+  [[NSColor colorWithWhite:1.0 alpha:0.92] setStroke];
+  circle.lineWidth = 8.0;
+  [circle stroke];
+
+  if (isWin) {
+    // 4-pane bright azure Windows 11 grid emblem centered inside badgeRect (center 374, 138).
+    CGFloat cx = NSMidX(badgeRect);
+    CGFloat cy = NSMidY(badgeRect);
+    CGFloat pane = 45.0;
+    CGFloat gap = 9.0;
+    CGFloat r = 4.0;
+    NSRect tl = NSMakeRect(cx - gap * 0.5 - pane, cy + gap * 0.5, pane, pane);
+    NSRect tr = NSMakeRect(cx + gap * 0.5,        cy + gap * 0.5, pane, pane);
+    NSRect bl = NSMakeRect(cx - gap * 0.5 - pane, cy - gap * 0.5 - pane, pane, pane);
+    NSRect br = NSMakeRect(cx + gap * 0.5,        cy - gap * 0.5 - pane, pane, pane);
+
+    [[NSColor colorWithSRGBRed:0.35 green:0.81 blue:0.99 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:tl xRadius:r yRadius:r] fill];
+    [[NSColor colorWithSRGBRed:0.18 green:0.71 blue:0.97 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:tr xRadius:r yRadius:r] fill];
+    [[NSColor colorWithSRGBRed:0.10 green:0.62 blue:0.92 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:bl xRadius:r yRadius:r] fill];
+    [[NSColor colorWithSRGBRed:0.04 green:0.52 blue:0.86 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:br xRadius:r yRadius:r] fill];
+  } else if (isLin) {
+    // Crisp vector Tux penguin centered inside badgeRect (center 374, 138).
+    CGFloat cx = NSMidX(badgeRect);
+    CGFloat cy = NSMidY(badgeRect);
+
+    // Flippers
+    [[NSColor colorWithSRGBRed:0.04 green:0.05 blue:0.07 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 56.0, cy - 30.0, 26.0, 56.0)] fill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx + 30.0, cy - 30.0, 26.0, 56.0)] fill];
+
+    // Body + head
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 46.0, cy - 58.0, 92.0, 102.0)] fill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 33.0, cy + 12.0, 66.0, 58.0)] fill];
+
+    // White belly
+    [[NSColor colorWithWhite:0.97 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 32.0, cy - 50.0, 64.0, 78.0)] fill];
+
+    // Eyes (white sclera + dark pupils)
+    [[NSColor whiteColor] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 21.0, cy + 32.0, 17.0, 21.0)] fill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx + 4.0,  cy + 32.0, 17.0, 21.0)] fill];
+    [[NSColor colorWithWhite:0.06 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 15.0, cy + 37.0, 8.0, 10.0)] fill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx + 7.0,  cy + 37.0, 8.0, 10.0)] fill];
+
+    // Warm golden-orange beak
+    [[NSColor colorWithSRGBRed:0.98 green:0.65 blue:0.12 alpha:1.0] setFill];
+    NSBezierPath *beak = [NSBezierPath bezierPath];
+    [beak moveToPoint:NSMakePoint(cx, cy + 33.0)];
+    [beak lineToPoint:NSMakePoint(cx + 18.0, cy + 23.0)];
+    [beak lineToPoint:NSMakePoint(cx, cy + 12.0)];
+    [beak lineToPoint:NSMakePoint(cx - 18.0, cy + 23.0)];
+    [beak closePath];
+    [beak fill];
+
+    // Feet
+    [[NSColor colorWithSRGBRed:0.96 green:0.60 blue:0.10 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 43.0, cy - 64.0, 36.0, 20.0)] fill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx + 7.0,  cy - 64.0, 36.0, 20.0)] fill];
+  }
+
+  [out unlockFocus];
+  return out;
+}
+
+static void visor_apply_app_icon(NSString *badgeKind) {
   NSString *exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
   NSArray<NSString *> *candidates = @[
     [[NSBundle mainBundle] pathForResource:@"Visor" ofType:@"icns"] ?: @"",
@@ -1047,7 +1155,8 @@ static void visor_apply_app_icon(void) {
     if (p.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:p]) {
       NSImage *img = [[NSImage alloc] initWithContentsOfFile:p];
       if (img) {
-        [NSApp setApplicationIconImage:img];
+        NSImage *finalImg = visor_compose_badged_icon(img, badgeKind);
+        [NSApp setApplicationIconImage:(finalImg ?: img)];
         return;
       }
     }
@@ -1057,7 +1166,7 @@ static void visor_apply_app_icon(void) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   (void)notification;
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-  visor_apply_app_icon();
+  visor_apply_app_icon(self.osBadge);
   [self buildMenuBar];
 
   g_device = MTLCreateSystemDefaultDevice();
@@ -1354,6 +1463,7 @@ int main(int argc, char **argv) {
   }
   const char *shm_name = NULL;
   const char *title = "Visor — ARM64";
+  const char *badge = "";
   int width = 1280;
   int height = 800;
 
@@ -1368,6 +1478,8 @@ int main(int argc, char **argv) {
       width = atoi(argv[i + 1]);
     } else if (strcmp(argv[i], "--height") == 0) {
       height = atoi(argv[i + 1]);
+    } else if (strcmp(argv[i], "--badge") == 0) {
+      badge = argv[i + 1];
     }
   }
   if (g_sock_fd < 0 || !shm_name) {
@@ -1392,6 +1504,7 @@ int main(int argc, char **argv) {
     [VisorApplication sharedApplication];
     VisorAppDelegate *del = [[VisorAppDelegate alloc] init];
     del.winTitle = [NSString stringWithUTF8String:title];
+    del.osBadge = [NSString stringWithUTF8String:badge];
     del.winWidth = width > 64 ? width : 1280;
     del.winHeight = height > 64 ? height : 800;
     [NSApp setDelegate:del];

@@ -1510,7 +1510,7 @@ fn (var x: XhciController) process_msc_bulk_in(si: Int, slot_id: Int, mem: virti
   var cyc = sl.ep1_in.cycle
   var td_guard = 0
 
-  while td_guard < 64 && ptr != 0 && (sl.bot.phase == BOT_DATA_IN || sl.bot.phase == BOT_CSW) {
+  while td_guard < 256 && ptr != 0 && (sl.bot.phase == BOT_DATA_IN || sl.bot.phase == BOT_CSW) {
     td_guard = td_guard + 1
     // Peek first non-link TRB to confirm a TD is queued.
     var peek_guard = 0
@@ -1540,7 +1540,7 @@ fn (var x: XhciController) process_msc_bulk_in(si: Int, slot_id: Int, mem: virti
     var last_ptr: UInt64 = ptr
     var posted_ed = false
     var trb_guard = 0
-    while trb_guard < 256 && ptr != 0 {
+    while trb_guard < 1024 && ptr != 0 {
       trb_guard = trb_guard + 1
       let cur = ptr
       let param = mem.read_u64(cur)
@@ -1632,7 +1632,7 @@ fn (var x: XhciController) process_msc_bulk_out(si: Int, slot_id: Int, mem: virt
     var last_ptr: UInt64 = ptr
     var posted_ed = false
     var trb_guard = 0
-    while trb_guard < 256 && ptr != 0 {
+    while trb_guard < 1024 && ptr != 0 {
       trb_guard = trb_guard + 1
       let cur = ptr
       let param = mem.read_u64(cur)

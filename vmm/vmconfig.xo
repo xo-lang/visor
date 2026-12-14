@@ -220,6 +220,7 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
   let is_linux = cfg.boot_mode == "linux"
   UefiConfig{
     vm_name: cfg.name,
+    guest_os: if cfg.os_preset == "windows11" { "windows" } else { "linux" },
     fw_path: if is_linux { "" } else { resolve_bundle_path(bundle_dir, home_dir, cfg.fw_path) },
     vars_path: if is_linux { "" } else { resolve_bundle_path(bundle_dir, home_dir, cfg.vars_path) },
     kernel_path: if is_linux { resolve_bundle_path(bundle_dir, home_dir, cfg.kernel_path) } else { "" },

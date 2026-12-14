@@ -11,8 +11,8 @@ pub fn (e: UiErr) display() -> Str {
   }
 }
 
-pub fn init(title: Str, width: Int, height: Int) -> () ! UiErr uses ffi {
-  if raw.vui_init(title, width, height) != 0 {
+pub fn init(title: Str, width: Int, height: Int, badge: Str = "") -> () ! UiErr uses ffi {
+  if raw.vui_init_with_badge(title, width, height, badge) != 0 {
     return Err(UiErr.Failed(msg: "vui_init failed"))
   }
   Ok(())

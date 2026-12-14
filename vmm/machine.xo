@@ -175,6 +175,7 @@ fn (m: HvScsiBackends) flush_target(target_id: Int) -> Bool uses ffi {
 
 pub struct UefiConfig {
   pub vm_name: Str = ""
+  pub guest_os: Str = "" // "windows" | "linux" | ""
   pub fw_path: Str = ""
   pub vars_path: Str = ""
   pub kernel_path: Str = ""
@@ -1386,10 +1387,19 @@ pub fn boot_vm(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, std
 // Automatically reboots the VM cleanly in the same window when the guest invokes PSCI SYSTEM_RESET.
 pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc) {
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
+  let os_badge = if ucfg.guest_os != "" {
+    ucfg.guest_os
+  } else if ucfg.kernel_path != "" {
+    "linux"
+  } else if !ucfg.enable_virtio_scsi || ucfg.virtio_iso_path != "" {
+    "windows"
+  } else {
+    ""
+  }
   let gw = if ucfg.gpu_width > 0 { ucfg.gpu_width } else { 1024 }
   let gh = if ucfg.gpu_height > 0 { ucfg.gpu_height } else { 768 }
   if ucfg.gui {
-    ui.init(win_title, gw, gh).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
+    ui.init(win_title, gw, gh, badge: os_badge).map_err(fn(e) { VmErr.Io(msg: e.display()) })?
   }
   defer {
     if ucfg.gui { ui.close() }
