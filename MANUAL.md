@@ -10,7 +10,7 @@ Complete guide to building, configuring, and running Windows 11 ARM64 and Linux 
 4. [Running Multiple VMs Concurrently](#4-running-multiple-vms-concurrently)
 5. [GUI vs. Headless Mode](#5-gui-vs-headless-mode)
 6. [CLI Reference](#6-cli-reference)
-7. [Linux ARM64 Guide (Direct Kernel & UEFI)](#7-linux-arm64-guide-direct-kernel--uefi)
+7. [Linux ARM64 Guide (UEFI & Direct Kernel)](#7-linux-arm64-guide-uefi--direct-kernel)
 8. [Windows 11 ARM64 & Host ↔ Guest Integration](#8-windows-11-arm64--host--guest-integration)
 9. [VM Window Controls, Snapshots & Networking Policy](#9-vm-window-controls-snapshots--networking-policy)
 10. [Autonomous Control API (`--control-addr`)](#10-autonomous-control-api---control-addr)
@@ -220,33 +220,34 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 
 ---
 
-## 7. Linux ARM64 Guide (Direct Kernel & UEFI)
+## 7. Linux ARM64 Guide (UEFI & Direct Kernel)
 
-### Fast Direct Kernel Boot (No UEFI)
+Both **Linux (UEFI)** and **Linux (Direct Kernel)** can be configured and launched directly from the Visor Manager UI (no terminal required), or from the CLI.
 
-Visor natively unpacks raw ARM64 `Image`, `Image.gz`, and Linux EFI `zboot` (`vmlinuz` / `vmlinuz-virt` shipped by Alpine, Ubuntu, Debian, and Fedora):
+### Linux UEFI Setup
 
-```sh
-# Headless direct boot (~2 seconds to login prompt)
-./bin/visor linux \
-  --cpus 4 --ram-mb 1024 --no-gpu \
-  --kernel path/to/vmlinuz-virt \
-  --initrd path/to/initramfs-virt \
-  --cdrom path/to/alpine-virt-aarch64.iso \
-  --cmdline "console=ttyAMA0 earlycon=pl011,0x09000000"
-```
+Use **Linux (UEFI)** to install and run standard ARM64 Linux distributions from an official ISO image (Ubuntu, Debian, Fedora, Alpine).
 
-For a graphical Linux desktop via direct kernel boot, omit `--no-gpu`, pass `--gui`, and include both consoles in `--cmdline` (`"console=ttyAMA0 console=tty0"`).
+#### Required Before First Boot
 
-### UEFI ISO Installation (Ubuntu, Debian, Fedora, Alpine)
+| Item | Required? | How to Get / Create It |
+| --- | --- | --- |
+| **1. UEFI Firmware** (`AAVMF_CODE.fd`) | **Required** | Click **`Download…`** next to **UEFI Firmware** on **Boot & Storage** in the Manager UI (or run `./bin/visor firmware pull`). Visor also auto-detects Homebrew QEMU's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` if installed. |
+| **2. Virtual Hard Drive** (`disk.img`) | **Required** | **Must exist on disk before booting.** When you click **Create VM** (or **Save VM**) in the Manager UI, Visor automatically creates a `32` GiB APFS sparse `disk.img` inside `~/Visor/<VM>.visorvm/` if it does not exist yet. Click **`Create Sparse…`** for a custom size. |
+| **3. ARM64 Linux Installer ISO** (**CD-ROM ISO**) | **Required for install** | Download an official `aarch64` / `arm64` ISO: [Ubuntu ARM64](https://ubuntu.com/download/server/arm), [Debian ARM64](https://www.debian.org/distrib/), [Fedora ARM64](https://fedoraproject.org/server/download), or [Alpine Linux Virtual ARM64](https://alpinelinux.org/downloads/). Clear this field after installation. |
 
-**Required before first boot:**
-1. **Linux UEFI Firmware (`AAVMF_CODE.fd`):** Click **`Download…`** next to **UEFI Firmware** in the Manager UI or run `./bin/visor firmware pull` (Visor also auto-detects Homebrew QEMU's `/opt/homebrew/share/qemu/edk2-aarch64-code.fd` if installed).
-2. **Virtual Hard Drive (`disk.img`):** In the Manager UI, clicking **Create VM** automatically creates a `32` GiB APFS sparse `disk.img` inside the `.visorvm` bundle if it does not exist yet (or click **`Create Sparse…`** for a custom size). On the CLI, pass `--disk-gb 32`.
-3. **ARM64 Linux Installer ISO:** Download an official `aarch64` / `arm64` ISO:
-   - **Alpine Linux (Virtual ARM64):** [alpinelinux.org/downloads](https://alpinelinux.org/downloads/)
-   - **Debian ARM64:** [debian.org/distrib](https://www.debian.org/distrib/)
-   - **Ubuntu ARM64:** [ubuntu.com/download/server/arm](https://ubuntu.com/download/server/arm)
+#### Step-by-Step in the Manager UI
+
+1. Open `Visor.app` and click **`+ New VM ▾` → `Linux ARM64 (UEFI)`**.
+2. On the **General** tab, set **vCPUs** (`4`), **Memory** (`2 GiB` or `4 GiB`), and **Display Size**.
+3. Switch to the **Boot & Storage** tab:
+   - **UEFI Firmware:** If blank, click **`Download…`**. Visor downloads and extracts `~/Visor/AAVMF_CODE.fd` automatically and fills in the field.
+   - **Primary Disk:** Leave as `disk.img` (Visor creates a `32` GiB sparse disk when you save), or click **`Create Sparse…`** for a custom size.
+   - **CD-ROM ISO:** Click **Browse…** and select your downloaded ARM64 Linux `.iso`.
+4. Click **Create VM**, then click **Start VM** and walk through the Linux installer.
+5. After installation finishes, clear **CD-ROM ISO** on **Boot & Storage** and click **Save VM** so future boots launch directly from `disk.img`.
+
+#### CLI Equivalent
 
 ```sh
 ./bin/visor firmware pull
@@ -259,7 +260,43 @@ For a graphical Linux desktop via direct kernel boot, omit `--no-gpu`, pass `--g
 ./bin/visor run "Ubuntu ARM64"
 ```
 
-After installation completes, clear **CD-ROM ISO** in the Manager UI (or `cdrom_path` in `~/Visor/Ubuntu ARM64.visorvm/config.json`) so subsequent boots launch directly from `disk.img`.
+### Linux Direct Kernel Setup
+
+Use **Linux (Direct Kernel)** to skip UEFI completely and boot an ARM64 Linux kernel directly in ~2 seconds. Visor natively unpacks raw ARM64 `Image`, `Image.gz`, and Linux EFI `zboot` (`vmlinuz` / `vmlinuz-virt` shipped by Alpine, Ubuntu, Debian, and Fedora).
+
+#### Required Before First Boot
+
+| Item | Required? | How to Get / Create It |
+| --- | --- | --- |
+| **1. ARM64 Linux Kernel** (`vmlinuz-virt`, `Image`, or `Image.gz`) | **Required** | Download an ARM64 netboot kernel (for example, `vmlinuz-virt` under **Netboot → aarch64** at [alpinelinux.org/downloads](https://alpinelinux.org/downloads/), Debian's `netboot` `linux`, Ubuntu's `casper/vmlinuz`), or use your own compiled `arch/arm64/boot/Image`. |
+| **2. Initrd / Initramfs** (`initramfs-virt`, `initrd.gz`) | **Recommended** | Download the matching initramfs alongside your kernel (e.g. Alpine's `initramfs-virt`) so Linux can locate your live ISO or root disk at boot. |
+| **3. Kernel Cmdline** | Pre-filled | Pre-filled automatically with `console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000` (works for both graphical GUI window and serial console). Add `root=/dev/vda1` if booting directly from an installed root filesystem on `disk.img`. |
+| **4. CD-ROM ISO or Primary Disk** | Optional | Attach a live/installer ISO under **CD-ROM ISO** (e.g. `alpine-virt-aarch64.iso`) and/or create a persistent **Primary Disk** (`disk.img`) via **`Create Sparse…`**. |
+
+#### Step-by-Step in the Manager UI
+
+1. Open `Visor.app` and click **`+ New VM ▾` → `Linux ARM64 (Direct Kernel)`**.
+2. On the **General** tab, set **vCPUs** (`4`), **Memory** (`2 GiB`), and **Display Size**. Keep **Open native macOS GUI window** and **VirtIO-GPU 2D display** checked for a graphical console (or uncheck them for headless CLI use).
+3. Switch to the **Boot & Storage** tab (the **Direct Linux Kernel Boot** fields appear automatically):
+   - **Linux Kernel:** Click **Browse…** and select your ARM64 kernel (`vmlinuz-virt`, `Image`, or `Image.gz`).
+   - **Initrd:** Click **Browse…** and select the matching `initramfs` / `initrd.gz` (optional if your kernel boots directly from `disk.img`).
+   - **Kernel Cmdline:** Keep the pre-filled `console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000` (or customize for your root disk, e.g. `root=/dev/vda1`).
+   - **Primary Disk / CD-ROM ISO:** Click **Browse…** to attach an ISO (such as `alpine-virt-aarch64.iso`) or **`Create Sparse…`** if you want persistent disk storage.
+4. Click **Create VM**, then click **Start VM**.
+
+#### CLI Equivalent
+
+```sh
+# Headless direct boot (~2 seconds to login prompt)
+./bin/visor linux \
+  --cpus 4 --ram-mb 1024 --no-gpu \
+  --kernel path/to/vmlinuz-virt \
+  --initrd path/to/initramfs-virt \
+  --cdrom path/to/alpine-virt-aarch64.iso \
+  --cmdline "console=ttyAMA0 earlycon=pl011,0x09000000"
+```
+
+For a graphical Linux desktop from the CLI, omit `--no-gpu`, pass `--gui`, and include both consoles in `--cmdline` (`"console=ttyAMA0 console=tty0"`).
 
 ### Mounting a Shared Host Folder in Linux
 

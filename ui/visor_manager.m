@@ -131,7 +131,7 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 // General tab fields
 @property (nonatomic, strong) NSTextField *nameField;
 @property (nonatomic, strong) NSPopUpButton *presetPopup;
-@property (nonatomic, strong) NSButton *win11GuideBtn;
+@property (nonatomic, strong) NSButton *presetGuideBtn;
 @property (nonatomic, strong) NSTextField *bootModeLabel;
 @property (nonatomic, strong) NSPopUpButton *bootModePopup;
 @property (nonatomic, strong) NSView *generalLowerSection;
@@ -281,9 +281,9 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSButton *applyPresetBtn = make_button(@"Apply Defaults", NSMakeRect(fx + 198, y, 118, 26), self, @selector(applyPresetDefaults:));
   applyPresetBtn.toolTip = @"Apply recommended CPU, RAM, display, and boot defaults for the selected OS preset";
   [v addSubview:applyPresetBtn];
-  self.win11GuideBtn = make_button(@"Windows 11 Guide ↗", NSMakeRect(fx + 324, y, 146, 26), self, @selector(openWin11Guide:));
-  self.win11GuideBtn.toolTip = @"Open the Windows 11 ARM64 setup and VirtIO driver manual";
-  [v addSubview:self.win11GuideBtn];
+  self.presetGuideBtn = make_button(@"Windows 11 Guide ↗", NSMakeRect(fx + 324, y, 146, 26), self, @selector(openPresetGuide:));
+  self.presetGuideBtn.toolTip = @"Open the setup manual for the selected OS preset";
+  [v addSubview:self.presetGuideBtn];
   y += rh;
 
   self.bootModeLabel = make_label(@"Boot Mode:", NSMakeRect(lx, y + 3, lw, 20), NO, nil);
@@ -844,7 +844,6 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   }
   self.bootModeLabel.hidden = isWindows;
   self.bootModePopup.hidden = isWindows;
-  self.win11GuideBtn.hidden = !isWindows;
 
   // Reflow General tab rows below Boot Mode cleanly when Boot Mode is hidden.
   NSRect glf = self.generalLowerSection.frame;
@@ -852,6 +851,17 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   self.generalLowerSection.frame = glf;
 
   BOOL isLinuxDirect = (!isWindows && self.bootModePopup.indexOfSelectedItem == 1);
+  if (isWindows) {
+    self.presetGuideBtn.title = @"Windows 11 Guide ↗";
+    self.presetGuideBtn.toolTip = @"Open the Windows 11 ARM64 setup and VirtIO driver manual";
+  } else if (isLinuxDirect) {
+    self.presetGuideBtn.title = @"Linux Direct Guide ↗";
+    self.presetGuideBtn.toolTip = @"Open the Linux ARM64 Direct Kernel Boot setup manual";
+  } else {
+    self.presetGuideBtn.title = @"Linux UEFI Guide ↗";
+    self.presetGuideBtn.toolTip = @"Open the Linux ARM64 UEFI ISO setup manual";
+  }
+  self.presetGuideBtn.hidden = NO;
   self.uefiSection.hidden = isLinuxDirect;
   self.linuxSection.hidden = !isLinuxDirect;
   self.virtioRow.hidden = !isWindows;
@@ -1086,9 +1096,18 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   [self setStatus:@"Select an ARM64 kernel (Image, Image.gz, or EFI zboot) and optional initrd, then click Create VM." isError:NO];
 }
 
-- (void)openWin11Guide:(id)sender {
+- (void)openPresetGuide:(id)sender {
   (void)sender;
-  NSURL *url = [NSURL URLWithString:@"https://github.com/xo-lang/visor/blob/main/MANUAL.md#8-windows-11-arm64--host--guest-integration"];
+  BOOL isWindows = (self.presetPopup.indexOfSelectedItem == 0);
+  BOOL isLinuxDirect = (!isWindows && self.bootModePopup.indexOfSelectedItem == 1);
+  NSString *anchor = @"8-windows-11-arm64--host--guest-integration";
+  if (isLinuxDirect) {
+    anchor = @"linux-direct-kernel-setup";
+  } else if (!isWindows) {
+    anchor = @"linux-uefi-setup";
+  }
+  NSString *urlStr = [NSString stringWithFormat:@"https://github.com/xo-lang/visor/blob/main/MANUAL.md#%@", anchor];
+  NSURL *url = [NSURL URLWithString:urlStr];
   if (url) {
     [[NSWorkspace sharedWorkspace] openURL:url];
   }
