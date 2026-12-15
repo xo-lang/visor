@@ -262,6 +262,11 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
   # so Apple Silicon MTL4RenderCommandEncoder visibility results are CPU-coherent before readback.
   git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-oq-cpu-coherency.patch"
   echo "applied patches/mesa-kosmickrisp-oq-cpu-coherency.patch"
+  # Use Apple Silicon hardware SFU fast::pow/rsqrt/sqrt and isfinite-guarded fast::sin/cos even under
+  # OpExecutionMode SignedZeroInfNanPreserve (emitted on every vkd3d-proton DXBC/D3D12 shader), avoiding
+  # Metal's slow software precise:: implementations (~7.4x faster transcendentals, 0 Vulkan CTS regressions).
+  git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-fast-transcendentals.patch"
+  echo "applied patches/mesa-kosmickrisp-fast-transcendentals.patch"
   echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_COMMIT} Vulkan 1.4 on Metal 4)..."
   rm -rf "$deps/build-kosmickrisp"
   PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \

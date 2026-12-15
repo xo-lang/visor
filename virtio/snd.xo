@@ -219,7 +219,7 @@ fn (var s: VirtioSnd) process_ctrlq(mem: GuestMem, sink: AudioSink) -> Bool uses
   }
 
   s.transport.queues[0] = q
-  if completed { s.transport.raise_irq() }
+  if completed { s.transport.raise_queue_irq(0) }
   completed
 }
 
@@ -270,7 +270,7 @@ fn (var s: VirtioSnd) process_txq(mem: GuestMem, sink: AudioSink) -> Bool uses f
   }
 
   s.transport.queues[2] = q
-  if completed { s.transport.raise_irq() }
+  if completed { s.transport.raise_queue_irq(2) }
   completed
 }
 

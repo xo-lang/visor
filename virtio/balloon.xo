@@ -31,8 +31,7 @@ pub fn virtio_balloon_new(pci_slot: Int) -> VirtioBalloon {
 
 pub fn (var b: VirtioBalloon) set_target_pages(num_4k_pages: UInt32) {
   b.num_pages = num_4k_pages
-  b.transport.config_gen = UInt8((Int(b.transport.config_gen) + 1) & 0xff)
-  b.transport.isr_status = b.transport.isr_status | 2 // Configuration change interrupt
+  b.transport.raise_config_irq()
 }
 
 pub fn (var b: VirtioBalloon) mmio_read(bar_off: UInt64) -> UInt64 {
@@ -130,7 +129,7 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
 
   b.transport.queues[qidx] = q
   if completed {
-    b.transport.raise_irq()
+    b.transport.raise_queue_irq(qidx)
   }
   completed
 }

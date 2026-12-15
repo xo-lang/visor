@@ -1,0 +1,72 @@
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index c77720b7..bd4735aa 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -257,6 +257,31 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+    alu_funclike(ctx, instr, name);
+ }
+ 
++static void
++alu_funclike_trig(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
++                  const char *name)
++{
++   /* Metal's precise::sin/cos compile to ~30-instruction software range
++    * reduction on Apple Silicon (~3.5x slower than hardware SFU fast::sin/cos),
++    * which hits every DXBC/D3D12 shader compiled with SignedZeroInfNanPreserve.
++    * Hardware SFU sin/cos pass full highp Vulkan precision and only differ on
++    * non-finite inputs (+/-Inf, NaN); guard those with a single branchless
++    * select(NAN, op(x), isfinite(x)).
++    */
++   if (instr->def.bit_size == 32 && (nir_alu_instr_is_inf_preserve(instr) ||
++                                     nir_alu_instr_is_nan_preserve(instr))) {
++      const char *ftype = msl_type_for_def(ctx->types, &instr->def);
++      P(ctx, "select(%s(NAN), %s(%s(", ftype, name, ftype);
++      alu_src_to_msl(ctx, instr, 0);
++      P(ctx, ")), isfinite(%s(", ftype);
++      alu_src_to_msl(ctx, instr, 0);
++      P(ctx, ")))");
++      return;
++   }
++
++   alu_funclike(ctx, instr, name);
++}
++
+ #define ALU_BINOP(op)                                                          \
+    do {                                                                        \
+       alu_src_to_msl(ctx, instr, 0);                                           \
+@@ -438,7 +463,7 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       alu_funclike_precise(ctx, instr, "ceil");
+       break;
+    case nir_op_fcos:
+-      alu_funclike_precise(ctx, instr, "cos");
++      alu_funclike_trig(ctx, instr, "cos");
+       break;
+    case nir_op_fdot2:
+    case nir_op_fdot3:
+@@ -537,22 +562,22 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+       alu_funclike_precise(ctx, instr, "fmod");
+       break;
+    case nir_op_fpow:
+-      alu_funclike_precise(ctx, instr, "pow");
++      alu_funclike(ctx, instr, "pow");
+       break;
+    case nir_op_fround_even:
+       alu_funclike(ctx, instr, "rint");
+       break;
+    case nir_op_frsq:
+-      alu_funclike_precise(ctx, instr, "rsqrt");
++      alu_funclike(ctx, instr, "rsqrt");
+       break;
+    case nir_op_fsign:
+       alu_funclike(ctx, instr, "sign");
+       break;
+    case nir_op_fsqrt:
+-      alu_funclike_precise(ctx, instr, "sqrt");
++      alu_funclike(ctx, instr, "sqrt");
+       break;
+    case nir_op_fsin:
+-      alu_funclike_precise(ctx, instr, "sin");
++      alu_funclike_trig(ctx, instr, "sin");
+       break;
+    case nir_op_ldexp:
+       alu_funclike_precise(ctx, instr, "ldexp");

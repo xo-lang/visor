@@ -378,15 +378,17 @@ test "pcie 64-bit BAR2/BAR3 and VIRTIO_PCI_CAP_SHARED_MEMORY_CFG" {
   bus.add_virtio_pci_shm(2, 16, 0x038000, VIRTIO_GPU_SHM_SIZE, VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
   let slot_off = UInt64(2) << 15
 
-  // Cap 4 @ 0x74 links to Cap 5 @ 0x84 (type=8, bar=2, id=1 HOST_VISIBLE, len=1 GiB)
+  // Cap 4 @ 0x74 links to Cap 5 MSI-X @ 0x84, which links to Cap 6 SHM @ 0x90
   expect(bus.ecam_read(slot_off + 0x75, 1) == 0x84)
-  expect(bus.ecam_read(slot_off + 0x84, 1) == 0x09)
-  expect(bus.ecam_read(slot_off + 0x86, 1) == 24)
-  expect(bus.ecam_read(slot_off + 0x87, 1) == 8)
-  expect(bus.ecam_read(slot_off + 0x88, 1) == 2)
-  expect(bus.ecam_read(slot_off + 0x89, 1) == 1)
-  expect(bus.ecam_read(slot_off + 0x90, 4) == VIRTIO_GPU_SHM_SIZE)
-  expect(bus.ecam_read(slot_off + 0x98, 4) == 0)
+  expect(bus.ecam_read(slot_off + 0x84, 1) == 0x11) // PCI_CAP_ID_MSIX
+  expect(bus.ecam_read(slot_off + 0x85, 1) == 0x90)
+  expect(bus.ecam_read(slot_off + 0x90, 1) == 0x09)
+  expect(bus.ecam_read(slot_off + 0x92, 1) == 24)
+  expect(bus.ecam_read(slot_off + 0x93, 1) == 8)
+  expect(bus.ecam_read(slot_off + 0x94, 1) == 2)
+  expect(bus.ecam_read(slot_off + 0x95, 1) == 1)
+  expect(bus.ecam_read(slot_off + 0x9c, 4) == VIRTIO_GPU_SHM_SIZE)
+  expect(bus.ecam_read(slot_off + 0xa4, 4) == 0)
 
   // Probe BAR2/BAR3 size (write 0xffffffff to both)
   bus.ecam_write(slot_off + 0x18, 4, 0xffffffff)
@@ -401,4 +403,49 @@ test "pcie 64-bit BAR2/BAR3 and VIRTIO_PCI_CAP_SHARED_MEMORY_CFG" {
   let (base, size) = bus.slot_bar_region(2, 2)
   expect(base == PCIE_MMIO64_BASE)
   expect(size == VIRTIO_GPU_SHM_SIZE)
+}
+
+test "pcie msi-x capability bar1 table pba masking and unmask delivery" {
+  var bus = pcie_new()
+  bus.add_virtio_pci(1, 2, 0x010000)
+  let slot_off = UInt64(1) << 15
+
+  // Cap 5 @ 0x84: MSI-X with 16 vectors in BAR1 (table @ 0x0000, PBA @ 0x0800)
+  expect(bus.ecam_read(slot_off + 0x84, 1) == 0x11)
+  expect(bus.ecam_read(slot_off + 0x86, 2) == UInt64(PCIE_MSIX_MAX_VECTORS - 1))
+  expect(bus.ecam_read(slot_off + 0x88, 4) == 0x00000001)
+  expect(bus.ecam_read(slot_off + 0x8c, 4) == (PCIE_MSIX_PBA_OFF | 1))
+
+  // BAR1 sizes to 4 KiB
+  bus.ecam_write(slot_off + 0x14, 4, 0xffffffff)
+  expect(bus.ecam_read(slot_off + 0x14, 4) == 0xfffff000)
+
+  // Enable MSI-X (bit 15) while preserving read-only Table Size bits 10:0
+  bus.ecam_write(slot_off + 0x86, 2, 0x8000)
+  expect(bus.slot_msix_ctrl(1) == 0x800f)
+
+  // MsixState starts with all vectors masked; triggering while masked records in PBA
+  var ms = msix_state_new(true)
+  expect(ms.read_bar(12, 4) == 1)
+  let _ = ms.set_control(0x800f)
+  let _ = ms.write_bar(0, 8, GIC_MSI_BASE + 0x40) // 64-bit msg_addr
+  let _ = ms.write_bar(8, 4, 65)                  // msg_data = SPI 65
+  expect(ms.trigger_vector(0) is None)
+  expect(ms.read_bar(PCIE_MSIX_PBA_OFF, 8) == 1)
+
+  // Unmasking vector 0 drains PBA and fires (0x0802_0040, 65) immediately
+  let fired = ms.write_bar(12, 4, 0)
+  expect(fired.len() == 1)
+  expect(fired[0].0 == GIC_MSI_BASE + 0x40)
+  expect(fired[0].1 == 65)
+  expect(ms.read_bar(PCIE_MSIX_PBA_OFF, 8) == 0)
+
+  // Subsequent trigger fires immediately
+  match ms.trigger_vector(0) {
+    Some((addr, data)) => {
+      expect(addr == GIC_MSI_BASE + 0x40)
+      expect(data == 65)
+    }
+    None => expect(false)
+  }
 }

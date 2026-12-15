@@ -182,7 +182,7 @@ pub fn (var n: VirtioNet) flush_rx(mem: GuestMem) -> Bool uses ffi {
     n.rx_head = 0
   }
   if delivered && q.should_notify_guest(mem) {
-    n.transport.raise_irq()
+    n.transport.raise_queue_irq(NET_Q_RX)
   }
   delivered
 }
@@ -213,7 +213,7 @@ fn (var n: VirtioNet) process_txq(mem: GuestMem) -> List[Bytes] uses ffi {
   }
   n.transport.queues[NET_Q_TX] = q
   if processed && q.should_notify_guest(mem) {
-    n.transport.raise_irq()
+    n.transport.raise_queue_irq(NET_Q_TX)
   }
   frames
 }

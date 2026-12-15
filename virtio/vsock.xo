@@ -393,7 +393,7 @@ pub fn (var v: VirtioVsock) flush_rx(mem: GuestMem) -> Bool uses ffi {
     v.rx_head = 0
   }
   v.transport.queues[0] = q
-  if delivered { v.transport.raise_irq() }
+  if delivered { v.transport.raise_queue_irq(0) }
   delivered
 }
 
@@ -566,7 +566,7 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
   }
 
   v.transport.queues[1] = q
-  if completed { v.transport.raise_irq() }
+  if completed { v.transport.raise_queue_irq(1) }
   let _ = v.flush_rx(mem)
   completed
 }

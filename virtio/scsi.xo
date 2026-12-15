@@ -261,7 +261,7 @@ fn (var s: VirtioScsi) drain_trivial_queue(qidx: Int, mem: GuestMem) -> Bool use
     done = true
   }
   s.transport.queues[qidx] = q
-  if done { s.transport.raise_irq() }
+  if done { s.transport.raise_queue_irq(qidx) }
   done
 }
 
@@ -512,7 +512,7 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
 
   s.transport.queues[2] = q
   if completed {
-    s.transport.raise_irq()
+    s.transport.raise_queue_irq(2)
   }
   completed
 }

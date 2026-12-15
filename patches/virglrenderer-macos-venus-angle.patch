@@ -488,7 +488,7 @@ index dc1f42c4..78b9770d 100644
        goto fail;
     }
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 7ea111b6..b1fc47fb 100644
+index 7ea111b6..2d519c12 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -326,7 +326,7 @@ static const  struct {
@@ -500,7 +500,35 @@ index 7ea111b6..b1fc47fb 100644
     FEAT(texture_query_lod, 40, UNAVAIL, "GL_ARB_texture_query_lod", "GL_EXT_texture_query_lod"),
     FEAT(texture_shadow_lod, UNAVAIL, UNAVAIL, "GL_EXT_texture_shadow_lod"),
     FEAT(texture_srgb_decode, UNAVAIL, UNAVAIL,  "GL_EXT_texture_sRGB_decode" ),
-@@ -1055,10 +1055,23 @@ vrend_resource_is_metal_native(const struct vrend_resource *res)
+@@ -792,6 +792,8 @@ struct vrend_sub_context {
+ 
+    uint32_t cond_render_q_id;
+    GLenum cond_render_gl_mode;
++   bool cond_render_emulated_skip;
++   bool cond_render_paused;
+ 
+    struct vrend_image_view image_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t images_used_mask[PIPE_SHADER_TYPES];
+@@ -805,6 +807,7 @@ struct vrend_sub_context {
+    struct vrend_context_tweaks tweaks;
+    uint8_t swizzle_output_rgb_to_bgr;
+    uint8_t needs_manual_srgb_encode_bitmask;
++   uint8_t needs_manual_srgb_decode_bitmask;
+    int fake_occlusion_query_samples_passed_multiplier;
+ 
+    int prim_mode;
+@@ -879,6 +882,10 @@ struct vrend_context {
+ 
+ static int get_glsl_version(void);
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause);
++static inline bool vrend_cond_render_skip(const struct vrend_context *ctx)
++{
++   return ctx->sub->cond_render_emulated_skip && !ctx->sub->cond_render_paused;
++}
+ static void vrend_update_viewport_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_scissor_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_destroy_query_object(void *obj_ptr);
+@@ -1055,10 +1062,23 @@ vrend_resource_is_metal_native(const struct vrend_resource *res)
  #endif
  }
  
@@ -524,7 +552,41 @@ index 7ea111b6..b1fc47fb 100644
     if (vrend_resource_is_metal_native(res))
        return false;
     return !vrend_resource_supports_view(res, view_format) &&
-@@ -1455,7 +1468,7 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+@@ -1105,8 +1125,31 @@ vrend_resource_needs_manual_srgb_encode(const struct vrend_resource *res,
+    if (res->metal_native)
+       return false;
+ #endif
+-   return util_format_is_srgb(view_format) &&
+-          !vrend_resource_supports_view(res, view_format);
++   if (util_format_is_srgb(view_format) && !vrend_resource_supports_view(res, view_format))
++      return true;
++   if (!has_feature(feat_srgb_write_control) && !has_feature(feat_texture_view) &&
++       !util_format_is_srgb(res->base.format) && util_format_is_srgb(view_format))
++      return true;
++   return false;
++}
++
++/* On GLES 3.0 hosts without GL_EXT_sRGB_write_control (e.g. ANGLE Metal),
++ * writes to an SRGB8_ALPHA8 attachment are always hardware sRGB-encoded.
++ * When the guest binds a linear view of an sRGB resource (GL_FRAMEBUFFER_SRGB
++ * disabled), pre-decode sRGB->linear in the shader/clear so the hardware
++ * linear->sRGB encode cancels out to identity. */
++static inline bool
++vrend_resource_needs_manual_srgb_decode(const struct vrend_resource *res,
++                                        enum virgl_formats view_format)
++{
++#ifdef ENABLE_METAL
++   if (res->metal_native)
++      return false;
++#endif
++   return !has_feature(feat_srgb_write_control) &&
++          !has_feature(feat_texture_view) &&
++          util_format_is_srgb(res->base.format) &&
++          !util_format_is_srgb(view_format);
+ }
+ 
+ static bool vrend_blit_needs_swizzle(enum virgl_formats src,
+@@ -1455,7 +1498,7 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
      * Rewrite extension directives to use the ARB version. */
     for (int i = 0; i < shader->glsl_strings.num_strings; i++) {
        const char *src = shader->glsl_strings.strings[i].buf;
@@ -533,7 +595,7 @@ index 7ea111b6..b1fc47fb 100644
        
        if (ext_check) {
           /* Found GL_EXT_shader_texture_lod - replace with GL_ARB_shader_texture_lod */
-@@ -2017,17 +2030,24 @@ static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
+@@ -2017,17 +2060,24 @@ static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
           } else {
              vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
           }
@@ -563,7 +625,7 @@ index 7ea111b6..b1fc47fb 100644
              }
           }
        }
-@@ -2160,14 +2180,18 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+@@ -2160,14 +2210,18 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
           } else {
              vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
           }
@@ -585,7 +647,7 @@ index 7ea111b6..b1fc47fb 100644
              }
           }
        }
-@@ -2858,6 +2882,17 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+@@ -2858,6 +2912,17 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
     for (enum pipe_swizzle i = 0; i < 4; ++i)
        view->gl_swizzle[i] = to_gl_swizzle(swizzle[i]);
  
@@ -603,7 +665,7 @@ index 7ea111b6..b1fc47fb 100644
     if (res->is_imported && !vrend_resource_is_metal_native(res) &&
         vrend_format_is_bgra(view->texture->base.format)) {
        /* Swap R/B channel for vulkan imported texture. */
-@@ -2925,7 +2960,8 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+@@ -2925,7 +2990,8 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
           * back, and still benefit from automatic srgb decoding.
           * If the red/blue swap is intended, we just let it happen and don't
           * need to explicit change to the sampler's swizzle parameters. */
@@ -613,7 +675,138 @@ index 7ea111b6..b1fc47fb 100644
                VREND_DEBUG(dbg_tex, ctx, "texture view with red/blue swizzle created for EGL-backed texture sampler"
                            " (format: %s; view: %s)\n",
                            util_format_name(view->texture->base.format),
-@@ -8771,6 +8807,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+@@ -3229,8 +3295,11 @@ static void vrend_hw_emit_framebuffer_state(struct vrend_sub_context *sub_ctx)
+       sub_ctx->framebuffer_srgb_enabled = use_srgb;
+    }
+ 
++   uint8_t old_srgb_encode = sub_ctx->needs_manual_srgb_encode_bitmask;
++   uint8_t old_srgb_decode = sub_ctx->needs_manual_srgb_decode_bitmask;
+    sub_ctx->swizzle_output_rgb_to_bgr = 0;
+    sub_ctx->needs_manual_srgb_encode_bitmask = 0;
++   sub_ctx->needs_manual_srgb_decode_bitmask = 0;
+    for (uint32_t i = 0; i < sub_ctx->nr_cbufs; i++) {
+       struct vrend_surface *surf = sub_ctx->surf[i];
+       if (!surf)
+@@ -3250,12 +3319,22 @@ static void vrend_hw_emit_framebuffer_state(struct vrend_sub_context *sub_ctx)
+        * shader writing to such surfaces and during glClearColor(). */
+       if (vrend_resource_needs_manual_srgb_encode(surf->texture, surf->format)) {
+          VREND_DEBUG(dbg_tex, sub_ctx->parent,
+-                     "manually converting linear->srgb for EGL-backed framebuffer color attachment 0x%x"
++                     "manually converting linear->srgb for framebuffer color attachment 0x%x"
+                      " (surface format is %s; resource format is %s)\n",
+                      i, util_format_name(surf->format), util_format_name(surf->texture->base.format));
+          sub_ctx->needs_manual_srgb_encode_bitmask |= 1 << i;
++      } else if (vrend_resource_needs_manual_srgb_decode(surf->texture, surf->format)) {
++         VREND_DEBUG(dbg_tex, sub_ctx->parent,
++                     "manually converting srgb->linear for framebuffer color attachment 0x%x"
++                     " (surface format is %s; resource format is %s)\n",
++                     i, util_format_name(surf->format), util_format_name(surf->texture->base.format));
++         sub_ctx->needs_manual_srgb_decode_bitmask |= 1 << i;
+       }
+    }
++   if (old_srgb_encode != sub_ctx->needs_manual_srgb_encode_bitmask ||
++       old_srgb_decode != sub_ctx->needs_manual_srgb_decode_bitmask) {
++      sub_ctx->shader_dirty = true;
++   }
+ 
+    glDrawBuffers(sub_ctx->nr_cbufs, buffers);
+ }
+@@ -4175,6 +4254,7 @@ static inline void vrend_sync_shader_io(struct vrend_sub_context *sub_ctx,
+       key->fs.lower_left_origin = !sub_ctx->fbo_origin_upper_left;
+       key->fs.swizzle_output_rgb_to_bgr = sub_ctx->swizzle_output_rgb_to_bgr;
+       key->fs.needs_manual_srgb_encode_bitmask = sub_ctx->needs_manual_srgb_encode_bitmask;
++      key->fs.needs_manual_srgb_decode_bitmask = sub_ctx->needs_manual_srgb_decode_bitmask;
+       if (vrend_state.use_gles && can_emulate_logicop(sub_ctx->blend_state.logicop_func)) {
+          key->fs.logicop_enabled = sub_ctx->blend_state.logicop_enable;
+          key->fs.logicop_func = sub_ctx->blend_state.logicop_func;
+@@ -4814,17 +4894,33 @@ vrend_color_encode_as_srgb(float color) {
+       : 1.055f * powf(color, (1.f / 2.4f)) - 0.055f;
+ }
+ 
++static float
++vrend_color_decode_from_srgb(float color) {
++   if (color <= 0.04045f)
++      return color / 12.92f;
++   float base = (color + 0.055f) / 1.055f;
++   return base > 0.0f ? powf(base, 2.4f) : 0.0f;
++}
++
+ static void vrend_clear_prepare(struct vrend_sub_context *sub_ctx,
+                                 struct vrend_surface *surf, unsigned buffers,
+                                 float *colorf, double depth, unsigned stencil) {
+    if (surf && vrend_resource_needs_manual_srgb_encode(surf->texture, surf->format)) {
+       VREND_DEBUG(dbg_tex, sub_ctx->parent,
+-                  "manually converting glClearColor from linear->srgb colorspace for EGL-backed framebuffer color attachment"
++                  "manually converting glClearColor from linear->srgb colorspace for framebuffer color attachment"
+                   " (surface format is %s; resource format is %s)\n",
+                   util_format_name(surf->format),
+                   util_format_name(surf->texture->base.format));
+       for (int i = 0; i < 3; ++i) // i < 3: don't convert alpha channel
+          colorf[i] = vrend_color_encode_as_srgb(colorf[i]);
++   } else if (surf && vrend_resource_needs_manual_srgb_decode(surf->texture, surf->format)) {
++      VREND_DEBUG(dbg_tex, sub_ctx->parent,
++                  "manually converting glClearColor from srgb->linear colorspace for framebuffer color attachment"
++                  " (surface format is %s; resource format is %s)\n",
++                  util_format_name(surf->format),
++                  util_format_name(surf->texture->base.format));
++      for (int i = 0; i < 3; ++i)
++         colorf[i] = vrend_color_decode_from_srgb(colorf[i]);
+    }
+ 
+    if (buffers & PIPE_CLEAR_COLOR) {
+@@ -4929,6 +5025,9 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
+    if (ctx->in_error)
+       return;
+ 
++   if (vrend_cond_render_skip(ctx))
++      return;
++
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
+@@ -5048,6 +5147,9 @@ void vrend_clear_surface(struct vrend_context *ctx, uint32_t surf_handle,
+       return;
+    }
+ 
++   if (render_condition_enabled && vrend_cond_render_skip(ctx))
++      return;
++
+    if (render_condition_enabled == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -6028,6 +6130,9 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+    if (ctx->in_error)
+       return ENOTRECOVERABLE;
+ 
++   if (vrend_cond_render_skip(ctx))
++      return 0;
++
+    if (info->instance_count && !has_feature(feat_draw_instance))
+       return EINVAL;
+ 
+@@ -6085,7 +6190,8 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+    }
+ 
+    if (sub_ctx->shader_dirty || sub_ctx->swizzle_output_rgb_to_bgr ||
+-       sub_ctx->needs_manual_srgb_encode_bitmask || sub_ctx->vbo_dirty)
++       sub_ctx->needs_manual_srgb_encode_bitmask ||
++       sub_ctx->needs_manual_srgb_decode_bitmask || sub_ctx->vbo_dirty)
+       program_select_result = vrend_select_program(sub_ctx, info->vertices_per_patch);
+ 
+    if (!sub_ctx->prog || program_select_result == PROGRAMM_ERROR) {
+@@ -7823,8 +7929,9 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    clear_feature(feat_copy_image);
+ #endif
+ 
+-   if (!vrend_winsys_has_gl_colorspace())
+-      clear_feature(feat_srgb_write_control) ;
++   if (!vrend_winsys_has_gl_colorspace() &&
++       !epoxy_has_gl_extension("GL_EXT_sRGB_write_control"))
++      clear_feature(feat_srgb_write_control);
+ 
+    glGetIntegerv(GL_MAX_DRAW_BUFFERS, (GLint *) &vrend_state.max_draw_buffers);
+ 
+@@ -8771,6 +8878,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
     if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
        return;
  
@@ -626,7 +819,17 @@ index 7ea111b6..b1fc47fb 100644
     if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
        goto fail;
  
-@@ -11930,7 +11972,12 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
+@@ -11687,6 +11800,9 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+       return;
+    }
+ 
++   if (info->render_condition_enable && vrend_cond_render_skip(ctx))
++      return;
++
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -11930,7 +12046,12 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
     GLuint passed;
     GLuint64 pass64;
  
@@ -639,7 +842,70 @@ index 7ea111b6..b1fc47fb 100644
  
     if (!ready)
        return false;
-@@ -12704,10 +12751,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+@@ -12434,6 +12555,7 @@ int vrend_get_query_result_qbo(struct vrend_context *ctx, uint32_t handle,
+ 
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause)
+ {
++   ctx->sub->cond_render_paused = pause;
+    if (pause) {
+       if (ctx->sub->cond_render_q_id) {
+          if (has_feature(feat_gl_conditional_render))
+@@ -12470,6 +12592,8 @@ void vrend_render_condition(struct vrend_context *ctx,
+       }
+       ctx->sub->cond_render_q_id = 0;
+       ctx->sub->cond_render_gl_mode = 0;
++      ctx->sub->cond_render_emulated_skip = false;
++      ctx->sub->cond_render_paused = false;
+       return;
+    }
+ 
+@@ -12477,7 +12601,7 @@ void vrend_render_condition(struct vrend_context *ctx,
+    if (!q)
+       return;
+ 
+-   if (condition && !has_feature(feat_conditional_render_inverted))
++   if (condition && !has_feature(feat_conditional_render_inverted) && !vrend_state.use_gles)
+       return;
+    switch (mode) {
+    case PIPE_RENDER_COND_WAIT:
+@@ -12498,10 +12622,26 @@ void vrend_render_condition(struct vrend_context *ctx,
+ 
+    ctx->sub->cond_render_q_id = q->id;
+    ctx->sub->cond_render_gl_mode = glmode;
++   ctx->sub->cond_render_emulated_skip = false;
+    if (has_feature(feat_gl_conditional_render))
+       glBeginConditionalRender(q->id, glmode);
+    else if (has_feature(feat_nv_conditional_render))
+       glBeginConditionalRenderNV(q->id, glmode);
++   else if (vrend_state.use_gles && !q->invalid && q->id != 0) {
++      /* Emulate GL_NV_conditional_render on GLES 3.0 hosts (e.g., ANGLE Metal)
++       * using the finished occlusion query result so Desktop OpenGL 3.0 works
++       * natively without relying on desktop glBeginConditionalRender. */
++      bool no_wait = (mode == PIPE_RENDER_COND_NO_WAIT ||
++                      mode == PIPE_RENDER_COND_BY_REGION_NO_WAIT);
++      GLuint avail = 1;
++      if (no_wait)
++         glGetQueryObjectuiv(q->id, GL_QUERY_RESULT_AVAILABLE, &avail);
++      if (avail) {
++         GLuint res = 0;
++         glGetQueryObjectuiv(q->id, GL_QUERY_RESULT, &res);
++         ctx->sub->cond_render_emulated_skip = condition ? (res != 0) : (res == 0);
++      }
++   }
+ }
+ 
+ int vrend_create_so_target(struct vrend_context *ctx,
+@@ -12684,7 +12824,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+       set_format_bit(&caps->v1.vertexbuffer, VIRGL_FORMAT_R11G11B10_FLOAT);
+ 
+    if (has_feature(feat_nv_conditional_render) ||
+-       has_feature(feat_gl_conditional_render))
++       has_feature(feat_gl_conditional_render) ||
++       (vrend_state.use_gles && has_feature(feat_occlusion_query_boolean)))
+       caps->v1.bset.conditional_render = 1;
+ 
+    if (has_feature(feat_indep_blend))
+@@ -12704,10 +12845,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
         * Special handling for ANGLE/Metal: ANGLE clamps reported values to ES spec minimums
         * (12 for UBOs) even though Metal backend supports 14. Detect ANGLE and report a
         * higher value to ensure Mesa gets enough after its adjustments. */
@@ -652,7 +918,7 @@ index 7ea111b6..b1fc47fb 100644
        } else {
           caps->v1.max_uniform_blocks = max + 1;
           virgl_debug("[VREND CAPS] feat_ubo=YES, GL_MAX_VERTEX_UNIFORM_BLOCKS=%d, reporting max_uniform_blocks=%d\n", 
-@@ -12848,7 +12893,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+@@ -12848,7 +12987,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
        caps->v1.max_viewports = 1;
     }
  
@@ -661,7 +927,7 @@ index 7ea111b6..b1fc47fb 100644
        caps->v1.bset.timer_query = 1;
     }
  
-@@ -12893,8 +12938,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+@@ -12893,8 +13032,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
      * run on an old virgl host. Use it also to indicate non-cap fixes on the
      * host that help enable features in the guest. */
     caps->v2.host_feature_check_version = 23;
@@ -671,7 +937,17 @@ index 7ea111b6..b1fc47fb 100644
  
     /* Forward host GL_RENDERER to the guest.
      *
-@@ -14134,7 +14178,25 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+@@ -13275,7 +13413,8 @@ angle_done:
+ 
+    caps->v2.capability_bits |= VIRGL_CAP_TGSI_COMPONENTS;
+ 
+-   if (has_feature(feat_srgb_write_control))
++   if (has_feature(feat_srgb_write_control) ||
++       (vrend_state.use_gles && vrend_state.gl_major_ver >= 3))
+       caps->v2.capability_bits |= VIRGL_CAP_SRGB_WRITE_CONTROL;
+ 
+    if (has_feature(feat_transform_feedback3))
+@@ -14134,7 +14273,25 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
            * exporter's own format wins where it is known.  metal_native
            * below suppresses the compensating red/blue swizzle because a
            * Metal-backed resource is expected to be channel-correct
@@ -698,7 +974,7 @@ index 7ea111b6..b1fc47fb 100644
           const struct vrend_metal_texture_description desc = {
              .width = args->width,
              .height = args->height,
-@@ -14142,7 +14204,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+@@ -14142,7 +14299,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
              .offset = args->plane_offsets[0],
              .bind = args->bind,
              .usage = args->usage,
@@ -707,7 +983,7 @@ index 7ea111b6..b1fc47fb 100644
           };
           MTLTexture_id texture;
  
-@@ -14161,6 +14223,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+@@ -14161,6 +14318,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
           }
  
           gr->metal_native = true;
@@ -732,7 +1008,7 @@ index 814eb7e3..8180f736 100644
  
     uint64_t size;
 diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
-index fe870b6b..586aa851 100644
+index fe870b6b..ff2a8a2e 100644
 --- a/src/vrend/vrend_shader.c
 +++ b/src/vrend/vrend_shader.c
 @@ -312,6 +312,7 @@ struct dump_ctx {
@@ -743,7 +1019,18 @@ index fe870b6b..586aa851 100644
     bool has_pointsize_input;
     bool has_pointsize_output;
  
-@@ -2705,8 +2706,8 @@ static void emit_cbuf_colorspace_convert(const struct dump_ctx *ctx,
+@@ -2698,18 +2699,32 @@ static void emit_cbuf_swizzle(const struct dump_ctx *ctx,
+ static void emit_cbuf_colorspace_convert(const struct dump_ctx *ctx,
+                                          struct vrend_glsl_strbufs *glsl_strbufs)
+ {
++   int cbuf_id = 0;
+    for (uint32_t i = 0; i < ctx->num_outputs; i++) {
+-      if (ctx->key->fs.needs_manual_srgb_encode_bitmask & (1 << i)) {
++      if (ctx->outputs[i].name != TGSI_SEMANTIC_COLOR)
++         continue;
++      if (ctx->key->fs.needs_manual_srgb_encode_bitmask & (1 << cbuf_id)) {
+          emit_buff(glsl_strbufs,
+                    "{\n"
                     "   vec3 temp = fsout_c%d.xyz;\n"
                     "   bvec3 thresh = lessThanEqual(temp, vec3(0.0031308));\n"
                     "   vec3 a = temp * vec3(12.92);\n"
@@ -751,10 +1038,35 @@ index fe870b6b..586aa851 100644
 -                   "   fsout_c%d.xyz = mix(b, a, thresh);\n"
 +                   "   vec3 b = ( vec3(1.055) * pow(max(temp, vec3(0.0)), vec3(1.0/2.4)) ) - vec3(0.055);\n"
 +                   "   fsout_c%d.xyz = vec3(thresh.x ? a.x : b.x, thresh.y ? a.y : b.y, thresh.z ? a.z : b.z);\n"
++                   "}\n"
++                   , cbuf_id, cbuf_id);
++      } else if (ctx->key->fs.needs_manual_srgb_decode_bitmask & (1 << cbuf_id)) {
++         emit_buff(glsl_strbufs,
++                   "{\n"
++                   "   vec3 temp = fsout_c%d.xyz;\n"
++                   "   bvec3 thresh = lessThanEqual(temp, vec3(0.04045));\n"
++                   "   vec3 a = temp / vec3(12.92);\n"
++                   "   vec3 b = pow(max((temp + vec3(0.055)) / vec3(1.055), vec3(0.0)), vec3(2.4));\n"
++                   "   fsout_c%d.xyz = vec3(thresh.x ? a.x : b.x, thresh.y ? a.y : b.y, thresh.z ? a.z : b.z);\n"
                     "}\n"
-                    , i, i);
+-                   , i, i);
++                   , cbuf_id, cbuf_id);
        }
-@@ -5962,10 +5963,20 @@ iter_instruction(struct tgsi_iterate_context *iter,
++      ++cbuf_id;
+    }
+ }
+ 
+@@ -2732,7 +2747,8 @@ static void handle_fragment_proc_exit(const struct dump_ctx *ctx,
+     if (ctx->key->fs.swizzle_output_rgb_to_bgr)
+        emit_cbuf_swizzle(ctx, glsl_strbufs);
+ 
+-    if (ctx->key->fs.needs_manual_srgb_encode_bitmask)
++    if (ctx->key->fs.needs_manual_srgb_encode_bitmask ||
++        ctx->key->fs.needs_manual_srgb_decode_bitmask)
+        emit_cbuf_colorspace_convert(ctx, glsl_strbufs);
+ 
+     if (ctx->write_all_cbufs)
+@@ -5962,10 +5978,20 @@ iter_instruction(struct tgsi_iterate_context *iter,
        emit_buff(&ctx->glsl_strbufs, "%s = %s(pow(%s, %s));\n", dsts[0], get_string(dinfo.dstconv), srcs[0], srcs[1]);
        break;
     case TGSI_OPCODE_CMP:
@@ -777,7 +1089,7 @@ index fe870b6b..586aa851 100644
        break;
     case TGSI_OPCODE_END:
        if (iter->processor.Processor == TGSI_PROCESSOR_VERTEX) {
-@@ -6324,6 +6335,17 @@ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *g
+@@ -6324,6 +6350,17 @@ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *g
  
        emit_hdr(glsl_strbufs, "precision highp float;\n");
        emit_hdr(glsl_strbufs, "precision highp int;\n");
@@ -795,3 +1107,15 @@ index fe870b6b..586aa851 100644
     } else {
        if (ctx->prog_type == TGSI_PROCESSOR_COMPUTE) {
           emit_ver_ext(glsl_strbufs, "#version 330\n");
+diff --git a/src/vrend/vrend_shader.h b/src/vrend/vrend_shader.h
+index 7f5897ba..53f9aea6 100644
+--- a/src/vrend/vrend_shader.h
++++ b/src/vrend/vrend_shader.h
+@@ -195,6 +195,7 @@ struct vrend_shader_key {
+          uint32_t coord_replace;
+          uint8_t swizzle_output_rgb_to_bgr;
+          uint8_t needs_manual_srgb_encode_bitmask;
++         uint8_t needs_manual_srgb_decode_bitmask;
+          uint8_t cbufs_are_a8_bitmask;
+          uint8_t cbufs_signed_int_bitmask;
+          uint8_t cbufs_unsigned_int_bitmask;

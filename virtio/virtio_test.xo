@@ -1606,6 +1606,110 @@ test "virtio-fs advertises guest-writable 0777/0666 modes on rw and 0555/0444 on
   expect(ac_ro_err == 0xffffffe2) // -EROFS (-30)
 }
 
+test "virtio-fs FUSE_INIT negotiates 1 MiB writeback cache and cached handle lifecycle" {
+  let mem = fake_mem_new(0x20000)
+  var v = virtio_fs_new(8, "visor")
+  expect(v.transport.queues[1].max_size == 512)
+  let mfs = mem_fs_backend_new(false)
+  let ro_mfs = mem_fs_backend_new(true)
+
+  let _ = v.mmio_write(0x16, 1, mem, mfs)
+  let _ = v.mmio_write(0x18, 16, mem, mfs)
+  let _ = v.mmio_write(0x20, 0x4000, mem, mfs)
+  let _ = v.mmio_write(0x28, 0x5000, mem, mfs)
+  let _ = v.mmio_write(0x30, 0x6000, mem, mfs)
+  let _ = v.mmio_write(0x1c, 1, mem, mfs)
+
+  // FUSE_INIT (opcode 26) offering ASYNC_READ|BIG_WRITES|DO_READDIRPLUS|WRITEBACK_CACHE|MAX_PAGES
+  let all_flags = 0x0001 | 0x0020 | 0x2000 | 0x10000 | 0x400000
+  var ini = BytesBuilder.new()
+  write_fuse_hdr(ini, 56, 26, 1, 0)
+  ini.write_le(7, 4)         // major
+  ini.write_le(31, 4)        // minor
+  ini.write_le(131072, 4)    // max_readahead
+  ini.write_le(all_flags, 4) // flags
+  let (_, ierr, ipay) = run_fs_req(v, mem, mfs, ini.freeze())
+  expect(ierr == 0)
+  let out_flags = Int(ipay[12]) | (Int(ipay[13]) << 8) | (Int(ipay[14]) << 16) | (Int(ipay[15]) << 24)
+  let out_max_write = Int(ipay[20]) | (Int(ipay[21]) << 8) | (Int(ipay[22]) << 16) | (Int(ipay[23]) << 24)
+  let out_max_pages = Int(ipay[28]) | (Int(ipay[29]) << 8)
+  expect(out_flags == all_flags)
+  expect(out_max_write == 1048576)
+  expect(out_max_pages == 256)
+
+  // Read-only backend must NOT advertise FUSE_WRITEBACK_CACHE (0x10000).
+  var ini_ro = BytesBuilder.new()
+  write_fuse_hdr(ini_ro, 56, 26, 2, 0)
+  ini_ro.write_le(7, 4)
+  ini_ro.write_le(31, 4)
+  ini_ro.write_le(131072, 4)
+  ini_ro.write_le(all_flags, 4)
+  let (_, ro_err, ro_pay) = run_fs_req(v, mem, ro_mfs, ini_ro.freeze())
+  expect(ro_err == 0)
+  let ro_flags = Int(ro_pay[12]) | (Int(ro_pay[13]) << 8) | (Int(ro_pay[14]) << 16) | (Int(ro_pay[15]) << 24)
+  expect((ro_flags & 0x10000) == 0)
+  expect((ro_flags & 0x400000) != 0)
+
+  // FUSE_CREATE + FUSE_WRITE + FUSE_FSYNC + FUSE_READ + FUSE_RELEASE
+  var cr = BytesBuilder.new()
+  write_fuse_hdr(cr, 56 + 9, 35, 3, 1)
+  cr.write_le(2, 4)     // flags O_RDWR
+  cr.write_le(0x1b6, 4) // mode
+  cr.write_le(0, 4)     // umask
+  cr.write_le(0, 4)     // open_flags
+  cr.write_str("fast.bin")
+  cr.write_byte(0)
+  let (_, cerr, cpay) = run_fs_req(v, mem, mfs, cr.freeze())
+  expect(cerr == 0)
+  let ino = UInt64(cpay[0]) | (UInt64(cpay[1]) << 8)
+  let fh = UInt64(cpay[128]) | (UInt64(cpay[129]) << 8)
+  expect(ino >= 2)
+  expect(fh >= 1)
+
+  let payload = "visor-fast-write-test".bytes()
+  var wr = BytesBuilder.new()
+  write_fuse_hdr(wr, 80 + payload.len(), 16, 4, ino)
+  wr.write_le(Int(fh), 8)
+  wr.write_le(0, 8)
+  wr.write_le(payload.len(), 4)
+  for _ in 0..5 { wr.write_le(0, 4) }
+  wr.write(payload)
+  let (_, werr, wpay) = run_fs_req(v, mem, mfs, wr.freeze())
+  expect(werr == 0)
+  let written = Int(wpay[0]) | (Int(wpay[1]) << 8) | (Int(wpay[2]) << 16) | (Int(wpay[3]) << 24)
+  expect(written == payload.len())
+
+  // FUSE_FSYNC (opcode 20)
+  var fsync_req = BytesBuilder.new()
+  write_fuse_hdr(fsync_req, 56, 20, 5, ino)
+  fsync_req.write_le(Int(fh), 8)
+  fsync_req.write_le(0, 4)
+  fsync_req.write_le(0, 4)
+  let (_, serr, _) = run_fs_req(v, mem, mfs, fsync_req.freeze())
+  expect(serr == 0)
+
+  // FUSE_READ (opcode 15) using the same cached handle
+  var rd = BytesBuilder.new()
+  write_fuse_hdr(rd, 80, 15, 6, ino)
+  rd.write_le(Int(fh), 8)
+  rd.write_le(0, 8)
+  rd.write_le(64, 4)
+  for _ in 0..5 { rd.write_le(0, 4) }
+  let (_, rerr, rpay) = run_fs_req(v, mem, mfs, rd.freeze())
+  expect(rerr == 0)
+  expect(rpay.to_str_lossy() == "visor-fast-write-test")
+
+  // FUSE_RELEASE (opcode 18)
+  var rel = BytesBuilder.new()
+  write_fuse_hdr(rel, 64, 18, 7, ino)
+  rel.write_le(Int(fh), 8)
+  rel.write_le(0, 4)
+  rel.write_le(0, 4)
+  rel.write_le(0, 8)
+  let (_, rel_err, _) = run_fs_req(v, mem, mfs, rel.freeze())
+  expect(rel_err == 0)
+}
+
 struct DummyScsiBackends {}
 fn (d: DummyScsiBackends) read_target(target_id: Int, offset: UInt64, n: Int) -> Bytes uses ffi {
   let _ = target_id
@@ -2675,4 +2779,72 @@ test "virtio-gpu vblank-paced RESOURCE_FLUSH parks, supersedes, retires on vblan
   expect(io.vblank_fences.len() == 1)
   expect(io.retire_stale_vblank_fences(mem, 2045, 40))
   expect(io.vblank_fences.len() == 0 && mem.read_u16(0x3002) == 3)
+}
+
+test "virtio-blk multi-queue VIRTIO_BLK_F_MQ and per-queue MSI-X vector routing" {
+  let mem = fake_mem_new(0x20000)
+  var raw = BytesBuilder.with_capacity(4096)
+  for i in 0..4096 { raw.write_byte(UInt8(i & 0xff)) }
+  let disk = mem_disk_new(raw.freeze(), false)
+  var blk = virtio_blk_new_mq(1, 4096, false, 4)
+
+  // Feature bit 12 (VIRTIO_BLK_F_MQ) set, num_queues = 4 in Common Config (0x12) and Device Config (0x3022)
+  let _ = blk.write_notify_queue(0x00, 0)
+  expect((blk.mmio_read(0x04, 4) & (UInt64(1) << 12)) != 0)
+  expect(blk.mmio_read(0x12, 2) == 4)
+  expect(blk.mmio_read(0x3022, 2) == 4)
+
+  // Configure queue 3 with MSI-X vector 4 (queue 0 gets vector 1, config gets vector 0)
+  let _ = blk.write_notify_queue(0x10, 0) // msix_config = 0
+  expect(blk.mmio_read(0x10, 2) == 0)
+  let _ = blk.write_notify_queue(0x16, 3) // queue_select = 3
+  let _ = blk.write_notify_queue(0x18, 16)
+  let _ = blk.write_notify_queue(0x1a, 4) // queue_msix_vector = 4
+  expect(blk.mmio_read(0x1a, 2) == 4)
+  let _ = blk.write_notify_queue(0x20, 0x1000)
+  let _ = blk.write_notify_queue(0x28, 0x2000)
+  let _ = blk.write_notify_queue(0x30, 0x3000)
+  let _ = blk.write_notify_queue(0x1c, 1)
+
+  // Submit a 512-byte read of sector 2 on queue 3 (notify offset 0x1000 + 3*4 = 0x100c)
+  let _ = mem.write_u32(0x4000, 0) // VIRTIO_BLK_T_IN
+  let _ = mem.write_u32(0x4004, 0)
+  let _ = mem.write_u32(0x4008, 2) // sector 2 (offset 1024)
+  let _ = mem.write_u32(0x400c, 0)
+
+  // Desc 0: header, Desc 1: data buf @ 0x5000, Desc 2: status @ 0x6000
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 16)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+
+  let _ = mem.write_u32(0x1010, 0x5000)
+  let _ = mem.write_u32(0x1018, 512)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x101e, 2)
+
+  let _ = mem.write_u32(0x1020, 0x6000)
+  let _ = mem.write_u32(0x1028, 1)
+  let _ = mem.write_u16(0x102c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x102e, 0)
+
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+
+  match blk.write_notify_queue(0x100c, 3) {
+    Some(qi) => expect(qi == 3)
+    None => expect(false)
+  }
+  let reqs = blk.pop_pending_reqs_q(3, mem)
+  expect(reqs.len() == 1)
+  let res = execute_blk_req_backend(reqs[0], false, mem, disk)
+  expect(blk.complete_reqs_q(3, mem, [res]))
+
+  // Verify status == OK, data matches sector 2, and MSI-X vector 4 was queued!
+  expect(mem.read_bytes(0x6000, 1)[0] == 0)
+  let got = mem.read_bytes(0x5000, 4)
+  expect(got[0] == 0 && got[1] == 1 && got[2] == 2 && got[3] == 3)
+  let vecs = blk.transport.take_pending_msix_vectors()
+  expect(vecs.len() == 1 && vecs[0] == 4)
+  expect(blk.transport.take_pending_msix_vectors().len() == 0)
 }

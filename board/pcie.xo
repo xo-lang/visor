@@ -18,6 +18,156 @@ pub const VIRTIO_GPU_SHM_ID_HOST_VISIBLE: Int = 1  // VirtIO 1.2 §5.7.6.10 (0 i
 // PCI INTx lines map 1:1 to dedicated GIC SPIs 3..17 (INTIDs 35..49) for slots 1..15.
 pub const PCIE_SPI_BASE_INTID: UInt32 = 35
 
+// GICv2m MSI frame IPA and PCIe MSI-X capability/BAR layout (BAR1, 4 KiB, 16 vectors).
+pub const GIC_MSI_BASE: UInt64 = 0x08020000
+pub const GIC_MSI_SIZE: UInt64 = 0x00010000
+pub const PCIE_MSIX_CAP_OFF: Int = 0x84
+pub const PCIE_MSIX_MAX_VECTORS: Int = 16
+pub const PCIE_MSIX_BAR_SIZE: UInt64 = 0x1000
+pub const PCIE_MSIX_PBA_OFF: UInt64 = 0x0800
+
+pub struct MsixEntry {
+  pub addr: UInt64
+  pub data: UInt32
+  pub masked: Bool
+}
+
+pub struct MsixState {
+  pub has_msix: Bool
+  pub enabled: Bool
+  pub func_masked: Bool
+  pub entries: List[MsixEntry]
+  pub pba: UInt64
+}
+
+pub fn msix_state_new(has_msix: Bool) -> MsixState {
+  var entries: List[MsixEntry] = []
+  for _ in 0..PCIE_MSIX_MAX_VECTORS {
+    // PCIe Base Spec §7.7.2.7: Vector Control bit 0 (Mask) initializes to 1 on reset.
+    entries.push(MsixEntry{addr: 0, data: 0, masked: true})
+  }
+  MsixState{
+    has_msix: has_msix,
+    enabled: false,
+    func_masked: false,
+    entries: entries,
+    pba: 0,
+  }
+}
+
+// Updates MSI-X Enable (bit 15) and Function Mask (bit 14) from PCI Message Control.
+// Returns any pending unmasked (addr, data) pairs that should fire immediately.
+pub fn (var m: MsixState) set_control(ctrl: UInt16) -> List[(UInt64, UInt32)] {
+  m.enabled = (ctrl & 0x8000) != 0
+  m.func_masked = (ctrl & 0x4000) != 0
+  var fire: List[(UInt64, UInt32)] = []
+  if !m.enabled || m.func_masked || m.pba == 0 {
+    return fire
+  }
+  for i in 0..m.entries.len() {
+    let bit = UInt64(1) << UInt64(i)
+    if (m.pba & bit) != 0 {
+      let e = m.entries[i]
+      if !e.masked && e.addr != 0 {
+        m.pba = m.pba & ~bit
+        fire.push((e.addr, e.data))
+      }
+    }
+  }
+  fire
+}
+
+// Reads MSI-X Table (0x0000..0x00FF) or PBA (0x0800..0x0807) in BAR1.
+pub fn (m: MsixState) read_bar(off: UInt64, width: Int) -> UInt64 {
+  if off >= PCIE_MSIX_PBA_OFF && off < PCIE_MSIX_PBA_OFF + 8 {
+    let shift = UInt64((off - PCIE_MSIX_PBA_OFF) * 8)
+    let raw = m.pba >> shift
+    return match width {
+      8 => raw
+      4 => raw & 0xffffffff
+      2 => raw & 0xffff
+      1 => raw & 0xff
+      _ => raw & 0xffffffff
+    }
+  }
+  let idx = Int(off / 16)
+  if idx < 0 || idx >= m.entries.len() { return 0 }
+  let e = m.entries[idx]
+  let field = Int(off & 15)
+  if width == 8 {
+    if field == 0 { return e.addr }
+    if field == 8 {
+      let ctrl: UInt64 = if e.masked { 1 } else { 0 }
+      return UInt64(e.data) | (ctrl << 32)
+    }
+  }
+  match field {
+    0 => e.addr & 0xffffffff
+    4 => (e.addr >> 32) & 0xffffffff
+    8 => UInt64(e.data)
+    12 => if e.masked { 1 } else { 0 }
+    _ => 0
+  }
+}
+
+// Writes MSI-X Table (0x0000..0x00FF) in BAR1.
+// Returns any pending (addr, data) that became unmasked and should fire immediately.
+pub fn (var m: MsixState) write_bar(off: UInt64, width: Int, val: UInt64) -> List[(UInt64, UInt32)] {
+  var fire: List[(UInt64, UInt32)] = []
+  let idx = Int(off / 16)
+  if idx < 0 || idx >= m.entries.len() { return fire }
+  var e = m.entries[idx]
+  let field = Int(off & 15)
+  var check_pending = false
+  if width == 8 {
+    if field == 0 {
+      e.addr = val & ~UInt64(3)
+    } else if field == 8 {
+      e.data = UInt32(val & 0xffffffff)
+      e.masked = ((val >> 32) & 1) != 0
+      check_pending = true
+    }
+  } else {
+    match field {
+      0 => { e.addr = (e.addr & 0xffffffff00000000) | (val & 0xfffffffc) }
+      4 => { e.addr = (e.addr & 0xffffffff) | ((val & 0xffffffff) << 32) }
+      8 => { e.data = UInt32(val & 0xffffffff) }
+      12 => {
+        e.masked = (val & 1) != 0
+        check_pending = true
+      }
+      _ => {}
+    }
+  }
+  m.entries[idx] = e
+  if check_pending && m.enabled && !m.func_masked && !e.masked && e.addr != 0 {
+    let bit = UInt64(1) << UInt64(idx)
+    if (m.pba & bit) != 0 {
+      m.pba = m.pba & ~bit
+      fire.push((e.addr, e.data))
+    }
+  }
+  fire
+}
+
+// Evaluates triggering MSI-X vector `vec`. Returns Some((addr, data)) if it should
+// be injected via GICv2m immediately, or records it in PBA if masked.
+pub fn (var m: MsixState) trigger_vector(vec: UInt16) -> (UInt64, UInt32)? {
+  let idx = Int(vec)
+  if !m.enabled || idx < 0 || idx >= m.entries.len() {
+    return None
+  }
+  let e = m.entries[idx]
+  if m.func_masked || e.masked {
+    m.pba = m.pba | (UInt64(1) << UInt64(idx))
+    return None
+  }
+  if e.addr == 0 {
+    return None
+  }
+  Some((e.addr, e.data))
+}
+
 pub struct PciBar {
   pub size: UInt64   // 0 = unused; power of 2 when present
   pub base: UInt64   // guest-programmed base address
@@ -28,6 +178,7 @@ pub struct PciBar {
 pub struct PciDevice {
   pub slot: Int       // 0..31 on bus 0
   pub present: Bool
+  pub has_msix: Bool
   pub cfg: Bytes      // 256-byte standard PCI config space
   pub bars: List[PciBar]
 }
@@ -62,6 +213,7 @@ pub fn pcie_new() -> PcieBus {
     devs.push(PciDevice{
       slot: slot,
       present: false,
+      has_msix: false,
       cfg: zero_bytes(256),
       bars: empty_bars(),
     })
@@ -77,6 +229,7 @@ pub fn pcie_new() -> PcieBus {
   bus.devs[0] = PciDevice{
     slot: 0,
     present: true,
+    has_msix: false,
     cfg: hb_cfg,
     bars: empty_bars(),
   }
@@ -138,21 +291,31 @@ pub fn (var b: PcieBus) add_virtio_pci(slot: Int, virtio_dev_id: Int, class_code
   cfg.put_le(0x6c, 0x2000, 4) // offset
   cfg.put_le(0x70, 0x1000, 4) // length
 
-  // Cap 4 @ 0x74 (len 16, next 0x00): VIRTIO_PCI_CAP_DEVICE_CFG (type 4)
+  // Cap 4 @ 0x74 (len 16, next 0x84): VIRTIO_PCI_CAP_DEVICE_CFG (type 4)
   cfg.put_le(0x74, 0x09, 1)
-  cfg.put_le(0x75, 0x00, 1)
+  cfg.put_le(0x75, PCIE_MSIX_CAP_OFF, 1)
   cfg.put_le(0x76, 16, 1)
   cfg.put_le(0x77, 4, 1)      // cfg_type = DEVICE_CFG
   cfg.put_le(0x78, 0, 1)      // bar = 0
   cfg.put_le(0x7c, 0x3000, 4) // offset
   cfg.put_le(0x80, 0x1000, 4) // length
 
+  // Cap 5 @ 0x84 (len 12, next 0x00): PCI_CAP_ID_MSIX (0x11)
+  // Table @ BAR1 + 0x0000 (16 entries x 16B = 256B), PBA @ BAR1 + 0x0800 (8B).
+  cfg.put_le(0x84, 0x11, 1)                      // Cap ID = MSI-X
+  cfg.put_le(0x85, 0x00, 1)                      // Next Cap Ptr
+  cfg.put_le(0x86, PCIE_MSIX_MAX_VECTORS - 1, 2) // Message Control: Table Size = 15 (16 vectors)
+  cfg.put_le(0x88, 0x00000001, 4)                // Table Offset 0x0000 | BIR = BAR1
+  cfg.put_le(0x8c, Int(PCIE_MSIX_PBA_OFF) | 1, 4) // PBA Offset 0x0800 | BIR = BAR1
+
   var bars = empty_bars()
   bars[0] = PciBar{size: 0x4000, base: 0, is_64: false, prefetch: false}
+  bars[1] = PciBar{size: PCIE_MSIX_BAR_SIZE, base: 0, is_64: false, prefetch: false}
 
   b.devs[slot] = PciDevice{
     slot: slot,
     present: true,
+    has_msix: true,
     cfg: cfg,
     bars: bars,
   }
@@ -169,18 +332,18 @@ pub fn (var b: PcieBus) add_virtio_pci_shm(slot: Int, virtio_dev_id: Int, class_
   dev.cfg.put_le(0x18, 0x0c, 4) // 64-bit (bit 2) + Prefetchable (bit 3)
   dev.cfg.put_le(0x1c, 0x00, 4)
 
-  // Chain Cap 5 @ 0x84 (len 24, next 0x00): VIRTIO_PCI_CAP_SHARED_MEMORY_CFG (type 8)
-  dev.cfg.put_le(0x75, 0x84, 1) // Cap 4 (DEVICE_CFG) cap_next -> 0x84
-  dev.cfg.put_le(0x84, 0x09, 1) // cap_vndr = Vendor-Specific
-  dev.cfg.put_le(0x85, 0x00, 1) // cap_next = end of list
-  dev.cfg.put_le(0x86, 24, 1)   // cap_len = 24 (virtio_pci_cap64)
-  dev.cfg.put_le(0x87, 8, 1)    // cfg_type = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
-  dev.cfg.put_le(0x88, 2, 1)    // bar = 2 (64-bit BAR2/BAR3)
-  dev.cfg.put_le(0x89, shm_id & 0xff, 1) // id = shm_id (1 = VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
-  dev.cfg.put_le(0x8c, 0, 4)    // offset (lo)
-  dev.cfg.put_le(0x90, Int(shm_size & UInt64(0xffffffff)), 4) // length (lo)
-  dev.cfg.put_le(0x94, 0, 4)    // offset_hi
-  dev.cfg.put_le(0x98, Int((shm_size >> 32) & UInt64(0xffffffff)), 4) // length_hi
+  // Chain Cap 6 @ 0x90 (len 24, next 0x00): VIRTIO_PCI_CAP_SHARED_MEMORY_CFG (type 8)
+  dev.cfg.put_le(0x85, 0x90, 1) // Cap 5 (MSI-X) cap_next -> 0x90
+  dev.cfg.put_le(0x90, 0x09, 1) // cap_vndr = Vendor-Specific
+  dev.cfg.put_le(0x91, 0x00, 1) // cap_next = end of list
+  dev.cfg.put_le(0x92, 24, 1)   // cap_len = 24 (virtio_pci_cap64)
+  dev.cfg.put_le(0x93, 8, 1)    // cfg_type = VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+  dev.cfg.put_le(0x94, 2, 1)    // bar = 2 (64-bit BAR2/BAR3)
+  dev.cfg.put_le(0x95, shm_id & 0xff, 1) // id = shm_id (1 = VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
+  dev.cfg.put_le(0x98, 0, 4)    // offset (lo)
+  dev.cfg.put_le(0x9c, Int(shm_size & UInt64(0xffffffff)), 4) // length (lo)
+  dev.cfg.put_le(0xa0, 0, 4)    // offset_hi
+  dev.cfg.put_le(0xa4, Int((shm_size >> 32) & UInt64(0xffffffff)), 4) // length_hi
   b.devs[slot] = dev
 }
 
@@ -205,6 +368,7 @@ pub fn (var b: PcieBus) add_xhci_pci(slot: Int) {
   b.devs[slot] = PciDevice{
     slot: slot,
     present: true,
+    has_msix: false,
     cfg: cfg,
     bars: bars,
   }
@@ -303,6 +467,37 @@ pub fn (var b: PcieBus) ecam_write(offset: UInt64, width: Int, val: UInt64) {
     b.devs[slot] = dev
     return
   }
+  // MSI-X Message Control (0x86..0x87): bits 15 (Enable) and 14 (Function Mask) are R/W;
+  // bits 10:0 (Table Size = N - 1) are read-only.
+  if dev.has_msix {
+    let ro_bits = PCIE_MSIX_MAX_VECTORS - 1
+    if reg == 0x86 && width == 2 {
+      let ctrl = (Int(val) & 0xc000) | ro_bits
+      dev.cfg.put_le(0x86, ctrl, 2)
+      b.devs[slot] = dev
+      return
+    }
+    if reg == 0x84 && width == 4 {
+      let ctrl = (Int((val >> 16) & 0xffff) & 0xc000) | ro_bits
+      dev.cfg.put_le(0x86, ctrl, 2)
+      b.devs[slot] = dev
+      return
+    }
+    if reg == 0x87 && width == 1 {
+      let hi = Int(val & 0xc0)
+      dev.cfg.put_le(0x87, hi, 1)
+      b.devs[slot] = dev
+      return
+    }
+  }
+}
+
+// Returns the current MSI-X Message Control word for `slot` (0 if no MSI-X capability).
+pub fn (b: PcieBus) slot_msix_ctrl(slot: Int) -> UInt16 {
+  if slot < 1 || slot >= b.devs.len() { return 0 }
+  let dev = b.devs[slot]
+  if !dev.present || !dev.has_msix { return 0 }
+  UInt16(read_cfg_le(dev.cfg, 0x86, 2) & 0xffff)
 }
 
 // Returns (base, size) for an enabled BAR on `slot` (or (0, 0) if unprogrammed/disabled).

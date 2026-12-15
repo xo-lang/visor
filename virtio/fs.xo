@@ -30,6 +30,17 @@ const FUSE_BATCH_FORGET: UInt32 = 42
 const FUSE_READDIRPLUS: UInt32 = 44
 const FUSE_RENAME2: UInt32 = 45
 
+// FUSE_INIT feature flags (Linux include/uapi/linux/fuse.h).
+const FUSE_ASYNC_READ: UInt32 = 1 << 0
+const FUSE_BIG_WRITES: UInt32 = 1 << 5
+const FUSE_DO_READDIRPLUS: UInt32 = 1 << 13
+const FUSE_WRITEBACK_CACHE: UInt32 = 1 << 16
+const FUSE_MAX_PAGES: UInt32 = 1 << 22
+
+// Maximum single FUSE_WRITE payload (1 MiB = 256 x 4 KiB pages).
+const FUSE_MAX_WRITE_BYTES: Int = 1048576
+const FUSE_MAX_PAGES_COUNT: Int = 256
+
 const FUSE_ROOT_ID: UInt64 = 1
 
 // Positive Linux errno magnitudes (negated in fuse_out_header.error).
@@ -65,11 +76,17 @@ pub struct FsDirItem {
 
 // Capability-confined filesystem backend interface for VirtIO-FS.
 // Non-var interface params avoid Xo's var-interface SSA issue; interior mutability
-// is held inside OS Fs handles or Mutex (MemFsBackend).
+// is held inside OS Fs handles or Mutex (HostFsBackend / MemFsBackend).
 pub interface FsBackend {
   fn is_read_only(self) -> Bool
   fn stat_path(self, rel_path: Str) -> FsNodeStat ! FsErr uses fs.read
   fn read_dir_items(self, rel_path: Str) -> List[FsDirItem] ! FsErr uses fs.read
+  fn open_handle(self, rel_path: Str, writable: Bool) -> UInt64 ! FsErr uses fs
+  fn close_handle(self, handle: UInt64) uses fs
+  fn close_all_handles(self) uses fs
+  fn read_handle(self, handle: UInt64, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read
+  fn write_handle(self, handle: UInt64, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write
+  fn sync_handle(self, handle: UInt64, rel_path: Str) -> () ! FsErr uses fs.write
   fn read_range(self, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read
   fn write_range(self, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write
   fn truncate_file(self, rel_path: Str, size: Int) -> () ! FsErr uses fs.write
@@ -90,15 +107,32 @@ fn sanitize_rel_path(rel: Str) -> Str? {
   Some(rel)
 }
 
+struct HostFsOpenFile {
+  file: File
+  writable: Bool
+}
+
+struct HostFsHandleTable {
+  next_id: UInt64
+  open: Map[UInt64, HostFsOpenFile]
+}
+
 // Host directory backend backed by capability-confined `os.fs.sub(dir)`.
+// Caches open host `File` handles across FUSE_OPEN/FUSE_CREATE .. FUSE_RELEASE
+// so streaming reads and writes avoid per-request APFS open/close syscalls.
 pub struct HostFsBackend {
   root: Fs
   read_only: Bool
+  handles: Mutex[HostFsHandleTable]
 }
 
 pub fn host_fs_backend_new(root_sub: Fs, read_only: Bool) -> HostFsBackend {
   let effective = if read_only { root_sub.read_only() } else { root_sub }
-  HostFsBackend{root: effective, read_only: read_only}
+  HostFsBackend{
+    root: effective,
+    read_only: read_only,
+    handles: Mutex.new(HostFsHandleTable{next_id: 1, open: {}}),
+  }
 }
 
 pub fn (h: HostFsBackend) is_read_only() -> Bool {
@@ -132,6 +166,98 @@ pub fn (h: HostFsBackend) read_dir_items(rel_path: Str) -> List[FsDirItem] ! FsE
     })
   }
   Ok(out)
+}
+
+pub fn (h: HostFsBackend) open_handle(rel_path: Str, writable: Bool) -> UInt64 ! FsErr uses fs {
+  if writable && h.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  // Open writable handles with open_rw (O_RDWR) so FUSE_WRITEBACK_CACHE can still
+  // issue FUSE_READ on O_WRONLY guest handles for partial-page read-modify-write.
+  let f = if writable { h.root.open_rw(sp)? } else { h.root.open(sp)? }
+  let id = h.handles.with(fn(var t) {
+    let hid = t.next_id
+    t.next_id = t.next_id + 1
+    t.open[hid] = HostFsOpenFile{file: f, writable: writable}
+    hid
+  })
+  Ok(id)
+}
+
+pub fn (h: HostFsBackend) close_handle(handle: UInt64) uses fs {
+  if handle == 0 { return }
+  let removed: HostFsOpenFile? = h.handles.with(fn(var t) {
+    let cur = t.open.get(handle)
+    if let Some(_) = cur { t.open.remove(handle) }
+    cur
+  })
+  if let Some(entry) = removed {
+    entry.file.close().ignore_err("close")
+  }
+}
+
+pub fn (h: HostFsBackend) close_all_handles() uses fs {
+  let to_close: List[File] = h.handles.with(fn(var t) {
+    var xs: List[File] = []
+    for (_, entry) in t.open {
+      xs.push(entry.file)
+    }
+    t.open = {}
+    xs
+  })
+  for f in to_close {
+    f.close().ignore_err("close")
+  }
+}
+
+pub fn (h: HostFsBackend) read_handle(handle: UInt64, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
+  if offset < 0 || max <= 0 { return Ok("".bytes()) }
+  if handle != 0 {
+    let cached: HostFsOpenFile? = h.handles.with_read(fn(t) { t.open.get(handle) })
+    if let Some(entry) = cached {
+      return match entry.file.read_at(offset, max) {
+        Ok(Some(b)) => Ok(b)
+        Ok(None) => Ok("".bytes())
+        Err(e) => Err(e)
+      }
+    }
+  }
+  h.read_range(rel_path, offset, max)
+}
+
+pub fn (h: HostFsBackend) write_handle(handle: UInt64, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write {
+  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  if offset < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative offset")) }
+  if handle != 0 {
+    let cached: HostFsOpenFile? = h.handles.with_read(fn(t) { t.open.get(handle) })
+    if let Some(entry) = cached {
+      if entry.writable {
+        entry.file.write_at(offset, data)?
+        return Ok(data.len())
+      }
+    }
+  }
+  h.write_range(rel_path, offset, data)
+}
+
+pub fn (h: HostFsBackend) sync_handle(handle: UInt64, rel_path: Str) -> () ! FsErr uses fs.write {
+  if h.read_only { return Ok(()) }
+  if handle != 0 {
+    let cached: HostFsOpenFile? = h.handles.with_read(fn(t) { t.open.get(handle) })
+    if let Some(entry) = cached {
+      return entry.file.sync()
+    }
+  }
+  let sp = match sanitize_rel_path(rel_path) {
+    Some(p) => p
+    None => return Err(FsErr.Denied(path: rel_path))
+  }
+  let f = h.root.open_rw(sp)?
+  let res = f.sync()
+  f.close().ignore_err("close")
+  res
 }
 
 pub fn (h: HostFsBackend) read_range(rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
@@ -323,6 +449,34 @@ pub fn (m: MemFsBackend) read_dir_items(rel_path: Str) -> List[FsDirItem] ! FsEr
   })
 }
 
+pub fn (m: MemFsBackend) open_handle(rel_path: Str, writable: Bool) -> UInt64 ! FsErr uses fs {
+  if writable && m.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let _ = m.stat_path(rel_path)?
+  Ok(1)
+}
+
+pub fn (m: MemFsBackend) close_handle(handle: UInt64) uses fs {
+  let _ = handle
+}
+
+pub fn (m: MemFsBackend) close_all_handles() uses fs {}
+
+pub fn (m: MemFsBackend) read_handle(handle: UInt64, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
+  let _ = handle
+  m.read_range(rel_path, offset, max)
+}
+
+pub fn (m: MemFsBackend) write_handle(handle: UInt64, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write {
+  let _ = handle
+  m.write_range(rel_path, offset, data)
+}
+
+pub fn (m: MemFsBackend) sync_handle(handle: UInt64, rel_path: Str) -> () ! FsErr uses fs.write {
+  let _ = handle
+  let _ = rel_path
+  Ok(())
+}
+
 pub fn (m: MemFsBackend) read_range(rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
   let sp = match sanitize_rel_path(rel_path) {
     Some(p) => p
@@ -479,6 +633,7 @@ pub struct VirtioFs {
   path_to_inode: Map[Str, UInt64]
   next_inode: UInt64
   handles: Map[UInt64, UInt64]
+  fh_backend: Map[UInt64, UInt64]
   next_fh: UInt64
   pub request_count: Int
   pub last_debug: Str
@@ -504,12 +659,13 @@ pub fn virtio_fs_new(pci_slot: Int, tag: Str) -> VirtioFs {
   VirtioFs{
     pci_slot: pci_slot,
     tag: tag,
-    transport: transport_new(0, 2, 128), // queue 0 = hiprio, queue 1 = request
+    transport: transport_new(0, 2, 512), // queue 0 = hiprio, queue 1 = request (512 fits 1 MiB / 256-page SG chains)
     config: cfg,
     inode_to_path: i2p,
     path_to_inode: p2i,
     next_inode: 2,
     handles: {},
+    fh_backend: {},
     next_fh: 1,
     request_count: 0,
     last_debug: "",
@@ -537,6 +693,11 @@ pub fn (var v: VirtioFs) mmio_write(
 ) -> Bool uses (ffi, fs) {
   if bar_off >= 0x3000 && bar_off < 0x4000 {
     return false
+  }
+  if bar_off == 0x14 && (val & 0xff) == 0 {
+    v.handles = {}
+    v.fh_backend = {}
+    backend.close_all_handles()
   }
   match v.transport.write_common_or_notify(bar_off, val) {
     Some(qidx) => {
@@ -690,7 +851,30 @@ fn child_join(parent_rel: Str, name: Str) -> Str? {
 }
 
 fn read_request_chain(descs: List[VringDesc], mem: GuestMem) -> Bytes uses ffi {
-  var req_b = BytesBuilder.new()
+  var total_in = 0
+  var in_count = 0
+  for d in descs {
+    if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+      total_in = total_in + Int(d.len)
+      in_count = in_count + 1
+    }
+  }
+  if total_in <= 0 { return "".bytes() }
+  if in_count >= 4 {
+    var eb = BytesBuilder.with_capacity(in_count * 16)
+    for d in descs {
+      if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+        write_u64_le(eb, d.addr)
+        eb.write_le(Int(d.len), 4)
+        eb.write_le(0, 4)
+      }
+    }
+    let gathered = mem.gather_bytes(eb.freeze(), 0, total_in)
+    if gathered.len() == total_in {
+      return gathered
+    }
+  }
+  var req_b = BytesBuilder.with_capacity(total_in)
   for d in descs {
     if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
       req_b.write(mem.read_bytes(d.addr, Int(d.len)))
@@ -718,7 +902,7 @@ fn pop_chain(var q: VirtQueue, mem: GuestMem, head: UInt16) -> List[VringDesc] u
   var descs: List[VringDesc] = []
   var idx = head
   var guard = 0
-  while guard < 256 {
+  while guard < 512 {
     guard = guard + 1
     let d = q.read_desc(mem, idx)
     descs.push(d)
@@ -737,7 +921,7 @@ fn (var v: VirtioFs) process_hiprio(mem: GuestMem) -> Bool uses ffi {
     completed = true
   }
   v.transport.queues[0] = q
-  if completed { v.transport.raise_irq() }
+  if completed { v.transport.raise_queue_irq(0) }
   completed
 }
 
@@ -757,23 +941,30 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     let guest_max_ra = fs_u32(req, 48)
     let guest_flags = fs_u32(req, 52)
     let minor = if guest_minor < 31 { guest_minor } else { UInt32(31) }
-    let out_flags = guest_flags & UInt32(0x2000) // FUSE_DO_READDIRPLUS
+    var want_flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES | FUSE_DO_READDIRPLUS | FUSE_MAX_PAGES
+    if !backend.is_read_only() {
+      want_flags = want_flags | FUSE_WRITEBACK_CACHE
+    }
+    let out_flags = guest_flags & want_flags
     var p = BytesBuilder.with_capacity(64)
-    p.write_le(7, 4)                     // major = 7
-    p.write_le(Int(minor), 4)            // minor
-    p.write_le(Int(guest_max_ra), 4)     // max_readahead
-    p.write_le(Int(out_flags), 4)        // flags
-    p.write_le(16, 2)                    // max_background
-    p.write_le(12, 2)                    // congestion_threshold
-    p.write_le(65536, 4)                 // max_write
-    p.write_le(1, 4)                     // time_gran
-    p.write_le(16, 2)                    // max_pages
-    p.write_le(0, 2)                     // map_alignment
-    for _ in 0..8 { p.write_le(0, 4) }   // flags2 + unused[7]
+    p.write_le(7, 4)                        // major = 7
+    p.write_le(Int(minor), 4)               // minor
+    p.write_le(Int(guest_max_ra), 4)        // max_readahead
+    p.write_le(Int(out_flags), 4)           // flags
+    p.write_le(64, 2)                       // max_background
+    p.write_le(48, 2)                       // congestion_threshold
+    p.write_le(FUSE_MAX_WRITE_BYTES, 4)     // max_write = 1 MiB
+    p.write_le(1, 4)                        // time_gran
+    p.write_le(FUSE_MAX_PAGES_COUNT, 2)     // max_pages = 256 (1 MiB)
+    p.write_le(0, 2)                        // map_alignment
+    for _ in 0..8 { p.write_le(0, 4) }      // flags2 + unused[7]
     return Some(fuse_ok_reply(unique, p.freeze()))
   }
 
   if opcode == FUSE_DESTROY {
+    v.handles = {}
+    v.fh_backend = {}
+    backend.close_all_handles()
     return Some(fuse_error_reply(unique, 0))
   }
 
@@ -831,15 +1022,24 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
   }
 
   if opcode == FUSE_OPEN || opcode == FUSE_OPENDIR {
-    if opcode == FUSE_OPEN && ro && req.len() >= 44 {
-      let open_flags = fs_u32(req, 40)
-      if (open_flags & 3) != 0 {
+    var bfh: UInt64 = 0
+    if opcode == FUSE_OPEN {
+      let open_flags = if req.len() >= 44 { fs_u32(req, 40) } else { UInt32(0) }
+      let wants_write = (open_flags & 3) != 0
+      if ro && wants_write {
         return Some(fuse_error_reply(unique, LINUX_EROFS))
+      }
+      match backend.open_handle(dir_or_path, wants_write) {
+        Ok(h) => { bfh = h }
+        Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
       }
     }
     let fh = v.next_fh
     v.next_fh = v.next_fh + 1
     v.handles[fh] = nodeid
+    if bfh != 0 {
+      v.fh_backend[fh] = bfh
+    }
     var p = BytesBuilder.with_capacity(16)
     write_u64_le(p, fh)
     p.write_le(0, 4) // open_flags
@@ -851,19 +1051,36 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     if req.len() >= 48 {
       let fh = fs_u64(req, 40)
       v.handles.remove(fh)
+      if let Some(bfh) = v.fh_backend.get(fh) {
+        v.fh_backend.remove(fh)
+        backend.close_handle(bfh)
+      }
     }
     return Some(fuse_error_reply(unique, 0))
   }
 
-  if opcode == FUSE_FLUSH || opcode == FUSE_FSYNC || opcode == FUSE_FSYNCDIR {
+  if opcode == FUSE_FLUSH || opcode == FUSE_FSYNCDIR {
+    return Some(fuse_error_reply(unique, 0))
+  }
+
+  if opcode == FUSE_FSYNC {
+    if !ro {
+      let fh = if req.len() >= 48 { fs_u64(req, 40) } else { UInt64(0) }
+      let bfh = v.fh_backend.get(fh) ?? UInt64(0)
+      if let Err(e) = backend.sync_handle(bfh, dir_or_path) {
+        return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+      }
+    }
     return Some(fuse_error_reply(unique, 0))
   }
 
   if opcode == FUSE_READ {
     if req.len() < 80 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let fh = fs_u64(req, 40)
     let offset = fs_u64(req, 48)
     let size = fs_u32(req, 56)
-    match backend.read_range(dir_or_path, Int(offset), Int(size)) {
+    let bfh = v.fh_backend.get(fh) ?? UInt64(0)
+    match backend.read_handle(bfh, dir_or_path, Int(offset), Int(size)) {
       Ok(data) => return Some(fuse_ok_reply(unique, data))
       Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
@@ -872,12 +1089,14 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
   if opcode == FUSE_WRITE {
     if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
     if req.len() < 80 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let fh = fs_u64(req, 40)
     let offset = fs_u64(req, 48)
     let size = Int(fs_u32(req, 56))
     let avail = req.len() - 80
     let take = if size < avail { size } else { avail }
-    let payload = if take > 0 { req[80..80 + take].clone() } else { "".bytes() }
-    match backend.write_range(dir_or_path, Int(offset), payload) {
+    let payload = if take > 0 { req[80..80 + take] } else { "".bytes() }
+    let bfh = v.fh_backend.get(fh) ?? UInt64(0)
+    match backend.write_handle(bfh, dir_or_path, Int(offset), payload) {
       Ok(written) => {
         var p = BytesBuilder.with_capacity(8)
         p.write_le(written, 4)
@@ -899,12 +1118,19 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     if let Err(e) = backend.create_file(child_rel) {
       return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
+    let bfh = match backend.open_handle(child_rel, true) {
+      Ok(h) => h
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
     match backend.stat_path(child_rel) {
       Ok(st) => {
         let ino = v.intern_path(child_rel)
         let fh = v.next_fh
         v.next_fh = v.next_fh + 1
         v.handles[fh] = ino
+        if bfh != 0 {
+          v.fh_backend[fh] = bfh
+        }
         var p = BytesBuilder.with_capacity(144)
         p.write(encode_entry_out(ino, st, ro))
         write_u64_le(p, fh)
@@ -912,7 +1138,10 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
         p.write_le(0, 4)
         return Some(fuse_ok_reply(unique, p.freeze()))
       }
-      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+      Err(e) => {
+        backend.close_handle(bfh)
+        return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+      }
     }
   }
 
@@ -1069,6 +1298,6 @@ fn (var v: VirtioFs) process_requests(mem: GuestMem, backend: FsBackend) -> Bool
     completed = true
   }
   v.transport.queues[1] = q
-  if completed { v.transport.raise_irq() }
+  if completed { v.transport.raise_queue_irq(1) }
   completed
 }

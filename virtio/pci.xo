@@ -189,6 +189,8 @@ pub struct VirtioTransport {
   pub config_gen: UInt8
   pub queue_select: UInt16
   pub isr_status: UInt8
+  pub pending_msix_queues: UInt32
+  pub pending_msix_config: Bool
   pub queues: List[VirtQueue]
 }
 
@@ -207,6 +209,8 @@ pub fn transport_new(features: UInt64, num_queues: Int, queue_size: UInt16) -> V
     config_gen: 0,
     queue_select: 0,
     isr_status: 0,
+    pending_msix_queues: 0,
+    pending_msix_config: false,
     queues: qs,
   }
 }
@@ -215,9 +219,12 @@ pub fn (var t: VirtioTransport) reset() {
   t.driver_features = 0
   t.device_feature_select = 0
   t.driver_feature_select = 0
+  t.msix_config = 0xffff
   t.status = 0
   t.queue_select = 0
   t.isr_status = 0
+  t.pending_msix_queues = 0
+  t.pending_msix_config = false
   for i in 0..t.queues.len() {
     let ms = t.queues[i].max_size
     t.queues[i] = virtqueue_new(ms)
@@ -229,7 +236,55 @@ pub fn (t: VirtioTransport) irq_level() -> Bool {
 }
 
 pub fn (var t: VirtioTransport) raise_irq() {
+  t.raise_queue_irq(0)
+}
+
+pub fn (var t: VirtioTransport) raise_queue_irq(qidx: Int) {
   t.isr_status = t.isr_status | 1
+  if qidx >= 0 && qidx < 32 {
+    t.pending_msix_queues = t.pending_msix_queues | (UInt32(1) << UInt32(qidx))
+  }
+}
+
+pub fn (var t: VirtioTransport) raise_config_irq() {
+  t.config_gen = UInt8((Int(t.config_gen) + 1) & 0xff)
+  t.isr_status = t.isr_status | 2
+  t.pending_msix_config = true
+}
+
+// Drains pending queue/config interrupt notifications and returns the distinct
+// MSI-X vector indices (< 16) that need edge MSI injection.
+pub fn (var t: VirtioTransport) take_pending_msix_vectors() -> List[UInt16] {
+  var out: List[UInt16] = []
+  var seen_mask: UInt32 = 0
+  if t.pending_msix_config {
+    t.pending_msix_config = false
+    let cv = t.msix_config
+    if cv < 16 {
+      let bit = UInt32(1) << UInt32(cv)
+      if (seen_mask & bit) == 0 {
+        seen_mask = seen_mask | bit
+        out.push(cv)
+      }
+    }
+  }
+  let qmask = t.pending_msix_queues
+  if qmask != 0 {
+    t.pending_msix_queues = 0
+    for qi in 0..t.queues.len() {
+      if qi < 32 && (qmask & (UInt32(1) << UInt32(qi))) != 0 {
+        let qv = t.queues[qi].msix_vector
+        if qv < 16 {
+          let bit = UInt32(1) << UInt32(qv)
+          if (seen_mask & bit) == 0 {
+            seen_mask = seen_mask | bit
+            out.push(qv)
+          }
+        }
+      }
+    }
+  }
+  out
 }
 
 // Reads from BAR0 Common Config (0x0000..0x0fff) or ISR (0x2000..0x2fff).
@@ -304,7 +359,10 @@ pub fn (var t: VirtioTransport) write_common_or_notify(bar_off: UInt64, val: UIn
         t.driver_features = (t.driver_features & 0xffffffff) | ((val & 0xffffffff) << 32)
       }
     }
-    0x10 => { t.msix_config = UInt16(val & 0xffff) }
+    0x10 => {
+      let v = UInt16(val & 0xffff)
+      t.msix_config = if v < 16 { v } else { 0xffff }
+    }
     0x14 => {
       let s = UInt8(val & 0xff)
       if s == 0 {
@@ -325,7 +383,8 @@ pub fn (var t: VirtioTransport) write_common_or_notify(bar_off: UInt64, val: UIn
     0x1a => {
       if has_q {
         var q = t.queues[qidx]
-        q.msix_vector = UInt16(val & 0xffff)
+        let v = UInt16(val & 0xffff)
+        q.msix_vector = if v < 16 { v } else { 0xffff }
         t.queues[qidx] = q
       }
     }

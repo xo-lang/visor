@@ -388,6 +388,12 @@ int64_t vhv_gic_set_spi(uint32_t intid, int64_t level) {
 int64_t vhv_gic_send_msi(uint64_t msi_addr, uint32_t intid) {
   hv_return_t rc = hv_gic_send_msi(msi_addr, intid);
   if (rc != HV_SUCCESS) {
+    static int err_logged = 0;
+    if (err_logged < 8) {
+      err_logged++;
+      fprintf(stderr, "visor: hv_gic_send_msi(addr=0x%llx, intid=%u) failed rc=0x%x\n",
+              (unsigned long long)msi_addr, intid, (unsigned)rc);
+    }
     set_err("hv_gic_send_msi", rc);
     return -1;
   }

@@ -191,6 +191,7 @@ pub fn build_virt_fdt(cfg: BoardConfig) -> Bytes {
 pub fn build_virt_fdt_linux(cfg: BoardConfig, boot: LinuxBootFdt) -> Bytes {
   let phandle_gic: UInt32 = 1
   let phandle_clk: UInt32 = 2
+  let phandle_v2m: UInt32 = 3
 
   var f = fdt_new()
   f.begin_node("")
@@ -240,15 +241,25 @@ pub fn build_virt_fdt_linux(cfg: BoardConfig, boot: LinuxBootFdt) -> Bytes {
   f.prop_str("method", "hvc")
   f.end_node()
 
-  // /intc@8000000 (GICv3)
+  // /intc@8000000 (GICv3 + GICv2m MSI frame)
   f.begin_node("intc@8000000")
   f.prop_str("compatible", "arm,gic-v3")
   f.prop_u32("#interrupt-cells", 3)
   f.prop_u32("#address-cells", 2)
   f.prop_u32("#size-cells", 2)
   f.prop_empty("interrupt-controller")
+  f.prop_empty("ranges")
   f.prop_u32("phandle", phandle_gic)
   f.prop_u64_list("reg", [cfg.gicd_base, cfg.gicd_size, cfg.gicr_base, cfg.gicr_size])
+
+  // /intc@8000000/v2m@8020000 (GICv2m MSI frame, SPIs 64..127)
+  f.begin_node("v2m@8020000")
+  f.prop_str("compatible", "arm,gic-v2m-frame")
+  f.prop_empty("msi-controller")
+  f.prop_u64_list("reg", [GIC_MSI_BASE, GIC_MSI_SIZE])
+  f.prop_u32("phandle", phandle_v2m)
+  f.end_node()
+
   f.end_node()
 
   // /timer (ARMv8 Generic Timer: PPIs 13, 14, 11, 10 -> INTIDs 29, 30, 27, 26)
@@ -323,6 +334,7 @@ pub fn build_virt_fdt_linux(cfg: BoardConfig, boot: LinuxBootFdt) -> Bytes {
   f.prop_u32("#size-cells", 2)
   f.prop_u32("#interrupt-cells", 1)
   f.prop_empty("dma-coherent")
+  f.prop_u32("msi-parent", phandle_v2m)
   f.prop_u32_list("bus-range", [0, 255])
   f.prop_u64_list("reg", [PCIE_ECAM_BASE, PCIE_ECAM_SIZE])
   // ranges: <child_hi child_mid child_lo  parent_hi parent_lo  size_hi size_lo>

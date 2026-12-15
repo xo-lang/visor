@@ -259,8 +259,7 @@ pub fn virtio_gpu_io_from(g: VirtioGpu) -> VirtioGpuIo {
 pub fn (var io: VirtioGpuIo) signal_display_resize() {
   let cur = Int(io.config[0]) | (Int(io.config[1]) << 8) | (Int(io.config[2]) << 16) | (Int(io.config[3]) << 24)
   io.config.put_le(0x00, cur | GPU_EVENT_DISPLAY, 4)
-  io.transport.config_gen = UInt8((Int(io.transport.config_gen) + 1) & 0xff)
-  io.transport.isr_status = io.transport.isr_status | 2
+  io.transport.raise_config_irq()
 }
 
 pub fn (var io: VirtioGpuIo) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
@@ -352,7 +351,7 @@ pub fn (var io: VirtioGpuIo) mmio_write_fast(bar_off: UInt64, val: UInt64, mem: 
         }
         io.transport.queues[1] = q
         if completed {
-          io.transport.raise_irq()
+          io.transport.raise_queue_irq(1)
         }
       }
     }
@@ -964,8 +963,7 @@ pub fn (var g: VirtioGpu) resize_display(width: Int, height: Int) {
   g.display_height = height
   let cur = Int(g.config[0]) | (Int(g.config[1]) << 8) | (Int(g.config[2]) << 16) | (Int(g.config[3]) << 24)
   g.config.put_le(0x00, cur | GPU_EVENT_DISPLAY, 4)
-  g.transport.config_gen = UInt8((Int(g.transport.config_gen) + 1) & 0xff)
-  g.transport.isr_status = g.transport.isr_status | 2 // Configuration change interrupt
+  g.transport.raise_config_irq()
 }
 
 pub fn (var g: VirtioGpu) set_display_refresh(hz: Int) {
@@ -2293,7 +2291,7 @@ fn (var g: VirtioGpu) process_cursorq(mem: GuestMem) -> Bool uses ffi {
   }
   g.transport.queues[1] = q
   if completed {
-    g.transport.raise_irq()
+    g.transport.raise_queue_irq(1)
   }
   dirty
 }
