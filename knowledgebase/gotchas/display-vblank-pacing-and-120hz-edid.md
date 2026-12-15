@@ -1,6 +1,6 @@
 # Host `CADisplayLink` Vblank Pacing and Auto-Matched 120 Hz EDID
 
-- **Status:** Observed 2026-12-14 (`v0.3.54` → `v0.3.57`)
+- **Status:** Observed 2026-12-14 (`v0.3.54` → `v0.3.59`)
 - **Affected components:** `ui/visor_ui_app.m`, `ui/visor_ui.m`, `ui/visor_ui.h`, `ui/ui.xo`, `hv/visor_virgl.c`, `virtio/gpu.xo`, `virtio/virtio_test.xo`, `vmm/vmconfig.xo`, `vmm/machine.xo`
 
 ## Symptom
@@ -30,9 +30,12 @@ On a 120 Hz host monitor (e.g. Dell 120 Hz / Apple ProMotion), Linux guests (Fed
 4. **Eliminate 120 Hz `VOP_CREATE_FENCE` / `vrend-sync` stalls and tighten vblank headroom (`hv/visor_virgl.c`, `ui/visor_ui_app.m`, `vmm/machine.xo`):**
    - `VOP_CREATE_FENCE` previously called `vr_create_fence()` + `vr_poll()`, which woke `virglrenderer`'s `vrend-sync` thread to execute blocking `glClientWaitSync(1s)` on a shared ANGLE Metal context solely to fire our no-op `cb_write_fence`. Whenever `plasmashell` or `kwin_wayland` had a pending GL query (`has_waiting_queries`), `vrend-sync` held `vrend_state.poll_mutex` and stalled `virgl_worker_main` up to `320 ms` (20–40 missed 120 Hz refreshes when new Vulkan windows opened). Replacing `vr_create_fence()` with direct `glFlush()` (~`70 µs`) followed by `vr_poll()` cut total slow RPC time from `834 ms` to `390 ms` and max fence stall from `320 ms` to `16.6 ms`.
    - `worker_present_iosurface()` now saves/restores the active `EGLContext` directly via `cb_make_current` without calling `vr_force_ctx_0()`, cutting EGL context switches from 4 to 2 per 120 Hz frame and keeping KWin's compositor context hot in `vrend`.
-   - `onDisplayLink:` now emits `EV_VBLANK` *before* calling `present_frame(latest)` so the guest receives its pageflip IRQ immediately at `t = 0` of the display vblank while Metal blits the triple-buffered IOSurface in parallel (saving `0.5–2.5 ms` of the `8.33 ms` 120 Hz budget), and keeps `CADisplayLink` warm for `1 s` of inactivity (up from `250 ms`) so newly opened windows do not pay an async display-link wakeup hitch.
+   - `onDisplayLink:` keeps `present_frame(latest)` **before** `emit_vblank_event(hz, have)` so `EV_VBLANK` stays strictly in phase with `CAMetalLayer` drawable commits (moving `emit_vblank_event` before `present_frame` in `v0.3.58` let the guest race ahead of triple-buffered IOSurface consumption and correlated with 120 Hz `vkcube` multi-refresh lockups on MacBook + external Dell 120 Hz). Keeps `CADisplayLink` warm for `1 s` of inactivity (up from `250 ms`), and uses an `8 ms` (1-refresh) drawable retry at `>= 100 Hz` instead of `16 ms`.
+   - `VOP_CREATE_FENCE` skips `vr_poll()` on `ctx_id == 0` (`RESOURCE_FLUSH`) and rate-limits `vr_poll()` to `>= 4 ms` intervals on VirGL contexts (`VOP_XFER_FROM_3D` still polls immediately before every query readback), cutting cross-context `vrend_renderer_check_queries()` stalls in `VOP_CREATE_FENCE` (`14` stalls up to `122 ms` → `3` stalls max `12.8 ms`).
+   - `gpu_ctrl_task` coalesces `gpu_kick_ch` to once per drained `ctrlq` batch (cap 16 cmds), cutting mid-batch `g_call_mu` contention between `VOP_PRESENT_IOSURFACE` and Venus `VOP_SUBMIT_3D` (`18.6 ms` lock wait → `< 0.3 ms`, `visor-present-slow` `count=0`).
+   - `input_task` tightens the vblank watchdog from `25 ms` poll / `40 ms` max age (`~50 ms` = `19.9 FPS` fallback if `EV_VBLANK` stops arriving, previously starved whenever input arrived within 25 ms) to `12 ms` poll / `22 ms` max age checked on every wake.
    - Guarded `pace_vblank` with `host_hz == 0 || host_hz >= guest_hz - 5` so a slower host display never throttles a faster overridden guest refresh mode.
-   - Added zero-overhead env-gated `VISOR_SLOW_RPC_US=<threshold>` logging in `run_rpc()` for future frame-pacing diagnostics.
+   - Added zero-overhead env-gated `VISOR_SLOW_RPC_US=<threshold>` logging in `run_rpc()`, `VOP_CREATE_FENCE` (`visor-fence-slow`), and `worker_present_iosurface` (`visor-present-slow`) for future frame-pacing diagnostics.
 
 ## Verification
 

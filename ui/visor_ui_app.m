@@ -620,7 +620,8 @@ static void present_frame(VuiFrameMsg msg) {
         atomic_fetch_add_explicit(&st->dropped_drawables, 1, memory_order_relaxed);
       }
       if (g_window && g_window.visible && !g_window.miniaturized) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        uint64_t retry_ms = (g_display_hz >= 100) ? 8ull : 16ull;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(retry_ms * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
           pthread_mutex_lock(&g_frame_mu);
           if (!g_has_pending_frame && (g_last_frame.magic == VUI_FRAME_MAGIC || g_last_frame.magic == VUI_IOSURF_MAGIC)) {
             g_pending_frame = g_last_frame;
@@ -1316,14 +1317,18 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
   }
   pthread_mutex_unlock(&g_frame_mu);
 
+  if (have) {
+    present_frame(latest);
+  }
+
   uint32_t want_ack = 0;
   if (g_shm) {
     VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
     want_ack = atomic_exchange_explicit(&st->vblank_want_ack, 0u, memory_order_acq_rel);
   }
-  // Emit the vblank ack BEFORE present_frame() so the guest compositor gets its pageflip
-  // completion immediately at t=0 of the display vblank while Metal blits the already-captured
-  // triple-buffered IOSurface/SHM frame in parallel (saves 0.5-2.5 ms of 120 Hz frame budget).
+  // Emit the vblank ack AFTER present_frame() commits the Metal blit so the guest
+  // compositor stays strictly in phase with CAMetalLayer drawable presentation and never
+  // races ahead of IOSurface triple-buffer consumption on 120 Hz displays.
   if (have || want_ack) {
     emit_vblank_event(hz, have);
   } else {
@@ -1339,10 +1344,6 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
       if (g_display_link) g_display_link.paused = YES;
     }
     pthread_mutex_unlock(&g_frame_mu);
-  }
-
-  if (have) {
-    present_frame(latest);
   }
 }
 

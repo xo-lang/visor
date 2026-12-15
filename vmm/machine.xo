@@ -2573,13 +2573,13 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let input_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !ucfg.gui { return }
     while !stopped.get() {
-      let ready = ui.wait_events(25)
+      let ready = ui.wait_events(12)
       if stopped.get() { break }
       if ready == 0 {
-        // Watchdog: retire any vblank-paced RESOURCE_FLUSH older than 40 ms so display
+        // Watchdog: retire any vblank-paced RESOURCE_FLUSH older than 22 ms so display
         // sleep or suspended CADisplayLink can never stall a guest compositor.
         let now_ms = os.clock.now().unix_millis()
-        if retire_stale_vblank_now(deps, now_ms, 40) {
+        if retire_stale_vblank_now(deps, now_ms, 22) {
           wake_vcpus(frozen, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
         }
         continue
@@ -2644,6 +2644,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       }
       if vblank_retired {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-vblank", os)
+      } else {
+        let now_ms = os.clock.now().unix_millis()
+        if retire_stale_vblank_now(deps, now_ms, 22) {
+          wake_vcpus(frozen, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
+        }
       }
       if had_input && !manual_paused.get() {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui-input", os)
@@ -2827,6 +2832,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       match deps.gpu_ctrl_kick_ch.recv() {
         None => break
         Some(_) => {
+          var batch_flushed = false
+          var batch_cmds = 0
           while !stopped.get() {
             let (do_reset, driver_feats, cur_dirty, cur_rid, cur_hx, cur_hy, req_opt) = deps.gpu_io_mu.with(fn(var io) {
               let rst = io.reset_pending
@@ -2901,7 +2908,13 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                   wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-ctrl", os)
                 }
                 if out.flushed && ucfg.gui {
+                  batch_flushed = true
+                }
+                batch_cmds = batch_cmds + 1
+                if batch_flushed && batch_cmds >= 16 {
                   let _ = gpu_kick_ch.try_send(1)
+                  batch_flushed = false
+                  batch_cmds = 0
                 }
                 if has_fences {
                   let _ = deps.fence_kick_ch.try_send(1)
@@ -2915,6 +2928,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 }
               }
             }
+          }
+          if batch_flushed && ucfg.gui {
+            let _ = gpu_kick_ch.try_send(1)
           }
         }
       }

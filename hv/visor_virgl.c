@@ -1370,6 +1370,15 @@ static void worker_do_destroy(void) {
   g_virgl_ready = false;
 }
 
+static int64_t visor_slow_rpc_us_threshold(void) {
+  static int64_t slow_rpc_us = -1;
+  if (slow_rpc_us < 0) {
+    const char *e = getenv("VISOR_SLOW_RPC_US");
+    slow_rpc_us = (e && e[0] != '\0') ? strtoll(e, NULL, 10) : 0;
+  }
+  return slow_rpc_us;
+}
+
 static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy, int64_t sw, int64_t sh) {
   static int iosurf_disabled = -1;
   if (iosurf_disabled < 0) {
@@ -1377,6 +1386,9 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
     iosurf_disabled = (e && e[0] != '\0' && strcmp(e, "0") != 0) ? 1 : 0;
   }
   if (iosurf_disabled || !g_virgl_ready || sw <= 0 || sh <= 0 || sw > 8192 || sh > 8192) return 0;
+
+  int64_t slow_thr = visor_slow_rpc_us_threshold();
+  uint64_t ts0 = slow_thr > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 
   struct virgl_renderer_resource_info info;
   memset(&info, 0, sizeof(info));
@@ -1389,6 +1401,7 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   if (prev != g_v.root_ctx) {
     cb_make_current(NULL, 0, g_v.root_ctx);
   }
+  uint64_t ts1 = slow_thr > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 
   int idx = g_v.iosurf_next;
   g_v.iosurf_next = (g_v.iosurf_next + 1) % IOSURF_SLOTS;
@@ -1411,6 +1424,7 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, info.tex_id, 0);
   GLenum read_st = g_v.glCheckFramebufferStatus(GL_READ_FRAMEBUFFER);
   uint32_t out_id = 0;
+  uint64_t ts2 = 0, ts3 = 0;
   if (read_st == GL_FRAMEBUFFER_COMPLETE) {
     g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->fbo);
     g_v.glBlitFramebuffer((GLint)sx, src_y0, (GLint)(sx + sw), src_y1,
@@ -1418,6 +1432,7 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
     GLenum blit_err = g_v.glGetError();
     g_v.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    ts2 = slow_thr > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     if (blit_err == 0) {
       // Flush (commit) ANGLE's Metal command buffer without stalling the CPU on glFinish().
       // IOSURF_SLOTS triple-buffers the surfaces and Metal orders cross-process IOSurface
@@ -1432,12 +1447,25 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
                 (unsigned)blit_err, res_id, info.virgl_format, (long long)sw, (long long)sh);
       }
     }
+    ts3 = slow_thr > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
   }
   g_v.glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
   g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 
   if (prev && prev != g_v.root_ctx) {
     cb_make_current(NULL, 0, prev);
+  }
+  if (slow_thr > 0) {
+    uint64_t ts4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t tot = (ts4 - ts0) / 1000ull;
+    if ((int64_t)tot >= slow_thr) {
+      fprintf(stderr, "visor-present-slow: res=%u tot=%lluus (mc1=%lluus blit=%lluus flush=%lluus mc2=%lluus)\n",
+              res_id, (unsigned long long)tot,
+              (unsigned long long)((ts1 - ts0) / 1000ull),
+              (unsigned long long)(ts2 > ts1 ? (ts2 - ts1) / 1000ull : 0),
+              (unsigned long long)(ts3 > ts2 ? (ts3 - ts2) / 1000ull : 0),
+              (unsigned long long)(ts3 > 0 ? (ts4 - ts3) / 1000ull : 0));
+    }
   }
   return out_id;
 }
@@ -2130,14 +2158,34 @@ static void worker_exec(virgl_req *req) {
     case VOP_CREATE_FENCE:
       // Legacy VirGL ctrlq fences retire immediately in gpu_ctrl_task (cb_write_fence is a no-op).
       // Skip vr_create_fence() so vrend-sync never runs blocking glClientWaitSync(1s) on a shared
-      // ANGLE Metal context (which held poll_mutex whenever a guest GL query was pending and caused
-      // up to 320 ms stalls). Flush ANGLE's active GL context (~70 us) and poll pending VirGL
-      // queries inline so Mesa's query wait loops retire promptly without vrend-sync contention.
+      // ANGLE Metal context. Flush ANGLE's active GL context (~70 us), and rate-limit vr_poll()
+      // to non-zero VirGL contexts at >= 4 ms intervals (VOP_XFER_FROM_3D still polls immediately
+      // before every query readback) so scanout flushes never trigger cross-context query waits.
       if (g_virgl_ready) {
+        static uint64_t last_vr_poll_ns = 0;
+        int64_t slow_thr = visor_slow_rpc_us_threshold();
+        uint64_t tf0 = slow_thr > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         if (g_v.eglGetCurrentContext() != EGL_NO_CONTEXT) {
           g_v.glFlush();
         }
-        g_v.vr_poll();
+        uint64_t tf1 = slow_thr > 0 ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+        if (req->u1 != 0) {
+          uint64_t now_ns = tf1 ? tf1 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+          if (now_ns - last_vr_poll_ns >= 4000000ull) {
+            last_vr_poll_ns = now_ns;
+            g_v.vr_poll();
+          }
+        }
+        if (slow_thr > 0) {
+          uint64_t tf2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+          uint64_t tot = (tf2 - tf0) / 1000ull;
+          if ((int64_t)tot >= slow_thr) {
+            fprintf(stderr, "visor-fence-slow: ctx=%u tot=%lluus (flush=%lluus poll=%lluus)\n",
+                    req->u1, (unsigned long long)tot,
+                    (unsigned long long)((tf1 - tf0) / 1000ull),
+                    (unsigned long long)((tf2 - tf1) / 1000ull));
+          }
+        }
       }
       break;
     case VOP_CTX_CREATE_FENCE:
