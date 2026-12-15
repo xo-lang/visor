@@ -206,6 +206,42 @@ test "virgl ANGLE Metal renderer initializes, reports capsets, and cleans up" {
     virgl_ctx_destroy(nctx)
   }
 
+  // Concurrent mixed-backend regression test (Windows 11 DWM on Neptune + Vulkan app on Venus, and reverse):
+  // Opening a Venus context while Neptune holds state.init_count > 0 (and vice versa) must lazily initialize
+  // the second backend instead of walking a NULL vkr_state.contexts / npt_state.contexts list.
+  expect(virgl_ctx_create_with_flags(60, 7, "neptune-live".bytes()) == 0)
+  expect(virgl_ctx_create_with_flags(61, 4, "venus-while-neptune".bytes()) == 0)
+  expect(virgl_ctx_create_fence(61, 0, 3001) == 0)
+  expect(virgl_ctx_create_fence(60, 0, 3002) == 0)
+  var mix1_ok = false
+  for _ in 0..20 {
+    if virgl_is_ctx_fence_done(61, 0, 3001) && virgl_is_ctx_fence_done(60, 0, 3002) {
+      mix1_ok = true
+      break
+    }
+    round_seq = virgl_wait_fence_event(round_seq, 50)
+  }
+  expect(mix1_ok)
+  virgl_ctx_destroy(61)
+  virgl_ctx_destroy(60)
+
+  // Reverse order after init_count drops back to 0: Venus first, then Neptune while Venus is live.
+  expect(virgl_ctx_create_with_flags(62, 4, "venus-live".bytes()) == 0)
+  expect(virgl_ctx_create_with_flags(63, 7, "neptune-while-venus".bytes()) == 0)
+  expect(virgl_ctx_create_fence(63, 0, 3003) == 0)
+  expect(virgl_ctx_create_fence(62, 0, 3004) == 0)
+  var mix2_ok = false
+  for _ in 0..20 {
+    if virgl_is_ctx_fence_done(63, 0, 3003) && virgl_is_ctx_fence_done(62, 0, 3004) {
+      mix2_ok = true
+      break
+    }
+    round_seq = virgl_wait_fence_event(round_seq, 50)
+  }
+  expect(mix2_ok)
+  virgl_ctx_destroy(63)
+  virgl_ctx_destroy(62)
+
   // Assert zero leaked blobs, IOVs, proxy contexts, ctx fences, or SHM mappings, and non-zero RPC telemetry.
   expect(virgl_diag_count(0) == 0)
   expect(virgl_diag_count(1) == 0)

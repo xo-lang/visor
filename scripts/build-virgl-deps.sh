@@ -276,7 +276,7 @@ if [ ! -d "$VIRGL_DIR/subprojects/directx-native/.git" ] && [ ! -d "$VIRGL_DIR/s
 fi
 
 # Reset any previously patched files so rerunning this script is always clean and idempotent.
-git -C "$VIRGL_DIR" checkout -- src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c
+git -C "$VIRGL_DIR" checkout -- server/render_state.c src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c
 
 # Patch virglrenderer so:
 #  (a) ANGLE Metal GLES 3.0 does not hit desktop-GL-only assumptions from utmapp/virglrenderer commit 83e9c58:
@@ -297,6 +297,9 @@ git -C "$VIRGL_DIR" checkout -- src/vrend/vrend_renderer.c src/vrend/vrend_forma
 #  (c) Venus vkr_library.c prefers bundled @rpath/libvulkan_kosmickrisp.dylib on macOS 26+ (Metal 4,
 #      supports nullDescriptor for Zink OpenGL 4.6), falling back to @rpath/libMoltenVK.dylib, and
 #      resolves vk_icdGetInstanceProcAddr when vkGetInstanceProcAddr is absent.
+#  (d) server/render_state.c lazily initializes Venus and Neptune independently in thread-worker mode
+#      so opening a Venus context while Neptune is active (or vice versa, e.g. Vulkan apps on Windows 11
+#      with Neptune DWM) does not walk an uninitialized NULL contexts list (SIGSEGV at -0x1068).
 git -C "$VIRGL_DIR" apply "$root/patches/virglrenderer-macos-venus-angle.patch"
 echo "applied patches/virglrenderer-macos-venus-angle.patch"
 
