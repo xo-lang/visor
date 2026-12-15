@@ -46,11 +46,22 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("visor-agent.desktop"))
   expect(lin_sh.contains("virtiofs"))
   let lin_un = linux_guest_tools_uninstall_sh()
-  expect(lin_sh.contains("MESA_LOADER_DRIVER_OVERRIDE=zink"))
-  expect(lin_sh.contains("/etc/environment.d/90-visor-zink.conf"))
+  // Zink via per-program driconf (session-wide override crashed gnome-shell on Debian 13).
+  expect(!lin_sh.contains("MESA_LOADER_DRIVER_OVERRIDE=zink"))
+  expect(lin_sh.contains("/usr/share/drirc.d/90-visor-zink.conf"))
+  expect(lin_sh.contains("rm -f /etc/environment.d/90-visor-zink.conf"))
+  expect(lin_sh.contains("zypper --non-interactive"))
+  let drirc = linux_zink_drirc()
+  expect(drirc.contains("<option name=\"dri_driver\" value=\"zink\" />"))
+  expect(drirc.contains("<option name=\"dri_driver\" value=\"virtio_gpu\" />"))
+  expect(linux_virgl_compositor_regexp().contains("gnome-shell"))
+  expect(linux_virgl_compositor_regexp().contains("kwin_wayland"))
+  expect(linux_virgl_compositor_regexp().contains("Xwayland"))
   expect(lin_sh.contains("VISOR_NO_ZINK"))
+  // Render node's device is the virtio PCI function on Debian 13 (driver virtio-pci, not virtio_gpu).
+  expect(lin_sh.contains("$n/device/vendor"))
   expect(lin_un.contains("rm -f /usr/local/bin/visor-agent"))
-  expect(lin_un.contains("rm -f /etc/environment.d/90-visor-zink.conf"))
+  expect(lin_un.contains("/usr/share/drirc.d/90-visor-zink.conf"))
 }
 
 test "VmConfig ramfb field defaults to true and round-trips false through JSON" {

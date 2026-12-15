@@ -294,6 +294,29 @@ fn guest_tools_readme() -> Str {
   "When a Mac folder is shared in Visor, browse http://10.0.2.2:5501/ in Windows.\r\n"
 }
 
+// Mesa driconf selecting Zink for applications on virtio-gpu while compositors, display
+// servers and greeters stay on VirGL (verified on Debian 13 GNOME, Mesa 25.0.7).
+pub fn linux_zink_drirc() -> Str {
+  "<?xml version=\"1.0\" standalone=\"yes\"?>\n" +
+  "<!-- Installed by Visor Guest Tools: apps use Zink (OpenGL 4.6 over Venus);\n" +
+  "     compositors and X servers stay on VirGL. Delete this file to use VirGL everywhere. -->\n" +
+  "<driconf>\n" +
+  "  <device driver=\"loader\" kernel_driver=\"virtio_gpu\">\n" +
+  "    <application name=\"Visor: apps on Zink\" executable_regexp=\".*\">\n" +
+  "      <option name=\"dri_driver\" value=\"zink\" />\n" +
+  "    </application>\n" +
+  "    <application name=\"Visor: compositors on VirGL\" executable_regexp=\"" + linux_virgl_compositor_regexp() + "\">\n" +
+  "      <option name=\"dri_driver\" value=\"virtio_gpu\" />\n" +
+  "    </application>\n" +
+  "  </device>\n" +
+  "</driconf>\n"
+}
+
+// Executables that must keep VirGL: compositors, display servers, shells and greeters.
+pub fn linux_virgl_compositor_regexp() -> Str {
+  "^(gnome-shell|mutter|gdm.*|Xorg|Xwayland|X|kwin_wayland|kwin_x11|kwin_wayland_wrapper|plasmashell|ksmserver|sddm.*|cosmic-comp|cosmic-greeter|sway|Hyprland|labwc|wayfire|weston|xfwm4|xfdesktop|lightdm.*|gnome-session.*)$"
+}
+
 pub fn linux_guest_tools_install_sh() -> Str {
   "#!/usr/bin/env bash\n" +
   "set -euo pipefail\n\n" +
@@ -332,6 +355,8 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "    dnf install -y -q wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v pacman >/dev/null 2>&1; then\n" +
   "    pacman -Sy --noconfirm wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "  elif command -v zypper >/dev/null 2>&1; then\n" +
+  "    zypper --non-interactive --quiet install wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v apk >/dev/null 2>&1; then\n" +
   "    apk add --no-cache wl-clipboard xclip python3 >/dev/null 2>&1 || true\n" +
   "  fi\n" +
@@ -386,17 +411,22 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "# Only when a 3D virtio-gpu render node exists (2D-only VMs have none). VISOR_NO_ZINK=1 skips it.\n" +
   "VIRTIO_3D=0\n" +
   "for n in /sys/class/drm/renderD*; do\n" +
-  "  if [ \"$(basename \"$(readlink -f \"$n/device/driver\" 2>/dev/null)\" 2>/dev/null)\" = virtio_gpu ]; then VIRTIO_3D=1; fi\n" +
+  "  # The node's device is the virtio PCI function (vendor 0x1af4) on most kernels, or the virtio_gpu child.\n" +
+  "  if [ \"$(cat \"$n/device/vendor\" 2>/dev/null)\" = 0x1af4 ] || [ \"$(basename \"$(readlink -f \"$n/device/driver\" 2>/dev/null)\" 2>/dev/null)\" = virtio_gpu ]; then VIRTIO_3D=1; fi\n" +
   "done\n" +
+  "# Per-program Mesa driconf: apps get Zink, compositors and X servers stay on VirGL.\n" +
+  "# A session-wide Zink loader override crashed gnome-shell on Debian 13 (Venus ring fatal).\n" +
+  "# Mesa reads /usr/share/drirc.d, not /etc/drirc.d. Older installers wrote /etc/environment.d.\n" +
+  "rm -f /etc/environment.d/90-visor-zink.conf\n" +
   "if [ \"$" + "{VISOR_NO_ZINK:-0}\" = 1 ]; then\n" +
-  "  rm -f /etc/environment.d/90-visor-zink.conf\n" +
+  "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
   "  echo '  Skipped (VISOR_NO_ZINK=1); apps use VirGL (OpenGL 3.0).'\n" +
   "elif [ \"$VIRTIO_3D\" = 1 ]; then\n" +
-  "  mkdir -p /etc/environment.d\n" +
-  "  printf '# Installed by Visor Guest Tools: OpenGL 4.6 via Zink over Venus. Delete to use VirGL.\\nMESA_LOADER_DRIVER_OVERRIDE=zink\\n' > /etc/environment.d/90-visor-zink.conf\n" +
-  "  echo '  OpenGL apps will use Zink (OpenGL 4.6) after you log out and back in.'\n" +
+  "  mkdir -p /usr/share/drirc.d\n" +
+  "  cat > /usr/share/drirc.d/90-visor-zink.conf <<'DRIRC'\n" + linux_zink_drirc() + "DRIRC\n" +
+  "  echo '  New OpenGL apps use Zink (OpenGL 4.6); the desktop compositor stays on VirGL.'\n" +
   "else\n" +
-  "  rm -f /etc/environment.d/90-visor-zink.conf\n" +
+  "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
   "  echo '  No 3D GPU found (enable 3D in Visor Settings and re-run); left OpenGL unchanged.'\n" +
   "fi\n\n" +
   "# Start visor-agent immediately in the active desktop session (no reboot required).\n" +
@@ -440,7 +470,7 @@ pub fn linux_guest_tools_uninstall_sh() -> Str {
   "pkill -f 'visor-clip-helper\\.py' 2>/dev/null || true\n" +
   "rm -f /usr/local/bin/visor-agent\n" +
   "rm -f /etc/polkit-1/rules.d/50-visor-agent.rules\n" +
-  "rm -f /etc/environment.d/90-visor-zink.conf\n" +
+  "rm -f /etc/environment.d/90-visor-zink.conf /usr/share/drirc.d/90-visor-zink.conf\n" +
   "rm -f \"$TARGET_HOME/.config/autostart/visor-agent.desktop\"\n" +
   "rm -rf \"$TARGET_HOME/.cache/visor\"\n" +
   "if [ -L \"$TARGET_HOME/Visor-Shared\" ]; then rm -f \"$TARGET_HOME/Visor-Shared\"; fi\n" +
@@ -464,9 +494,9 @@ pub fn linux_guest_tools_readme() -> Str {
   "  - Auto-mounted Mac shared folders at /mnt/visor (and ~/Visor-Shared).\n" +
   "  - Open URLs on your Mac browser: visor-agent open https://example.com\n" +
   "  - Graceful Shut Down / Restart from the Visor menu bar (via polkit rule for the installing user).\n" +
-  "  - OpenGL 4.6 by default on 3D-enabled VMs (Zink over Venus Vulkan, via\n" +
-  "    /etc/environment.d/90-visor-zink.conf; log out and back in). Install with\n" +
-  "    VISOR_NO_ZINK=1 to keep VirGL (OpenGL 3.0).\n" +
+  "  - OpenGL 4.6 for apps on 3D-enabled VMs (Zink over Venus Vulkan, via\n" +
+  "    /usr/share/drirc.d/90-visor-zink.conf); the desktop compositor stays on\n" +
+  "    VirGL. Install with VISOR_NO_ZINK=1 to keep VirGL (OpenGL 3.0) everywhere.\n" +
   "  - Host command execution (ExecReq) is disabled by default; pass --allow-exec to opt in.\n\n" +
   "Uninstall:\n" +
   "  sudo bash uninstall-visor-tools.sh\n"
