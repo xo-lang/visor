@@ -284,7 +284,7 @@ index dc1f42c4..78b9770d 100644
        goto fail;
     }
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 7ea111b6..b787bf05 100644
+index 7ea111b6..2a458074 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -326,7 +326,7 @@ static const  struct {
@@ -296,7 +296,31 @@ index 7ea111b6..b787bf05 100644
     FEAT(texture_query_lod, 40, UNAVAIL, "GL_ARB_texture_query_lod", "GL_EXT_texture_query_lod"),
     FEAT(texture_shadow_lod, UNAVAIL, UNAVAIL, "GL_EXT_texture_shadow_lod"),
     FEAT(texture_srgb_decode, UNAVAIL, UNAVAIL,  "GL_EXT_texture_sRGB_decode" ),
-@@ -1455,7 +1455,7 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
+@@ -1055,10 +1055,23 @@ vrend_resource_is_metal_native(const struct vrend_resource *res)
+ #endif
+ }
+ 
++static inline bool
++vrend_resource_has_metal_rb_swizzle(const struct vrend_resource *res)
++{
++#ifdef ENABLE_METAL
++   return res->metal_rb_swizzle;
++#else
++   (void)res;
++   return false;
++#endif
++}
++
+ static inline bool
+ vrend_resource_needs_redblue_swizzle(struct vrend_resource *res,
+                                      enum virgl_formats view_format)
+ {
++   if (vrend_resource_has_metal_rb_swizzle(res))
++      return true;
+    if (vrend_resource_is_metal_native(res))
+       return false;
+    return !vrend_resource_supports_view(res, view_format) &&
+@@ -1455,7 +1468,7 @@ static bool vrend_compile_shader(struct vrend_sub_context *sub_ctx,
      * Rewrite extension directives to use the ARB version. */
     for (int i = 0; i < shader->glsl_strings.num_strings; i++) {
        const char *src = shader->glsl_strings.strings[i].buf;
@@ -305,7 +329,48 @@ index 7ea111b6..b787bf05 100644
        
        if (ext_check) {
           /* Found GL_EXT_shader_texture_lod - replace with GL_ARB_shader_texture_lod */
-@@ -11930,7 +11930,12 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
+@@ -2858,6 +2871,17 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+    for (enum pipe_swizzle i = 0; i < 4; ++i)
+       view->gl_swizzle[i] = to_gl_swizzle(swizzle[i]);
+ 
++   if (vrend_resource_has_metal_rb_swizzle(res)) {
++      /* Underlying Metal texture uses RGB10A2Unorm for B10G10R10{A,X}2 bits so
++       * ANGLE considers it GL_LINEAR-filterable; swap R and B channels here. */
++      for (int i = 0; i < 4; ++i) {
++         if (view->gl_swizzle[i] == GL_RED)
++            view->gl_swizzle[i] = GL_BLUE;
++         else if (view->gl_swizzle[i] == GL_BLUE)
++            view->gl_swizzle[i] = GL_RED;
++      }
++   }
++
+    if (res->is_imported && !vrend_resource_is_metal_native(res) &&
+        vrend_format_is_bgra(view->texture->base.format)) {
+       /* Swap R/B channel for vulkan imported texture. */
+@@ -2925,7 +2949,8 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+          * back, and still benefit from automatic srgb decoding.
+          * If the red/blue swap is intended, we just let it happen and don't
+          * need to explicit change to the sampler's swizzle parameters. */
+-        if (vrend_resource_needs_redblue_swizzle(view->texture, view->format)) {
++        if (!vrend_resource_has_metal_rb_swizzle(view->texture) &&
++            vrend_resource_needs_redblue_swizzle(view->texture, view->format)) {
+               VREND_DEBUG(dbg_tex, ctx, "texture view with red/blue swizzle created for EGL-backed texture sampler"
+                           " (format: %s; view: %s)\n",
+                           util_format_name(view->texture->base.format),
+@@ -8771,6 +8796,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+    if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
+       return;
+ 
++   /* ANGLE's Metal backend marks MTLPixelFormatBGR10A2Unorm as non-filterable,
++    * so avoid wrapping B10G10R10{A,X}2 scanouts as native Metal EGL images. */
++   if (format == VIRGL_FORMAT_B10G10R10A2_UNORM ||
++       format == VIRGL_FORMAT_B10G10R10X2_UNORM)
++      return;
++
+    if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
+       goto fail;
+ 
+@@ -11930,7 +11961,12 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
     GLuint passed;
     GLuint64 pass64;
  
@@ -318,7 +383,7 @@ index 7ea111b6..b787bf05 100644
  
     if (!ready)
        return false;
-@@ -12704,10 +12709,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+@@ -12704,10 +12740,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
         * Special handling for ANGLE/Metal: ANGLE clamps reported values to ES spec minimums
         * (12 for UBOs) even though Metal backend supports 14. Detect ANGLE and report a
         * higher value to ensure Mesa gets enough after its adjustments. */
@@ -331,7 +396,7 @@ index 7ea111b6..b787bf05 100644
        } else {
           caps->v1.max_uniform_blocks = max + 1;
           virgl_debug("[VREND CAPS] feat_ubo=YES, GL_MAX_VERTEX_UNIFORM_BLOCKS=%d, reporting max_uniform_blocks=%d\n", 
-@@ -12848,7 +12851,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+@@ -12848,7 +12882,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
        caps->v1.max_viewports = 1;
     }
  
@@ -340,7 +405,7 @@ index 7ea111b6..b787bf05 100644
        caps->v1.bset.timer_query = 1;
     }
  
-@@ -12893,8 +12896,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+@@ -12893,8 +12927,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
      * run on an old virgl host. Use it also to indicate non-cap fixes on the
      * host that help enable features in the guest. */
     caps->v2.host_feature_check_version = 23;
@@ -350,3 +415,63 @@ index 7ea111b6..b787bf05 100644
  
     /* Forward host GL_RENDERER to the guest.
      *
+@@ -14134,7 +14167,25 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+           * exporter's own format wins where it is known.  metal_native
+           * below suppresses the compensating red/blue swizzle because a
+           * Metal-backed resource is expected to be channel-correct
+-          * already; this is what makes that hold. */
++          * already; this is what makes that hold.
++          *
++          * ANGLE's Metal backend marks MTLPixelFormatBGR10A2Unorm as
++          * non-filterable (GL_BGR10_A2_ANGLEX), so any GL_LINEAR sample
++          * (such as KWin compositing a Wayland XR30/AR30 dmabuf) treats
++          * the texture as incomplete and returns solid black (0,0,0,1).
++          * Wrap the identical 2-10-10-10 bit layout as RGB10A2Unorm
++          * (filterable GL_RGB10_A2) and apply a compensating R<->B
++          * swizzle via metal_rb_swizzle. */
++         uint32_t import_format = res->export_format ? res->export_format : args->format;
++         uint32_t metal_format = import_format;
++         bool rb_swizzle = false;
++         if (import_format == VIRGL_FORMAT_B10G10R10A2_UNORM) {
++            metal_format = VIRGL_FORMAT_R10G10B10A2_UNORM;
++            rb_swizzle = true;
++         } else if (import_format == VIRGL_FORMAT_B10G10R10X2_UNORM) {
++            metal_format = VIRGL_FORMAT_R10G10B10X2_UNORM;
++            rb_swizzle = true;
++         }
+          const struct vrend_metal_texture_description desc = {
+             .width = args->width,
+             .height = args->height,
+@@ -14142,7 +14193,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+             .offset = args->plane_offsets[0],
+             .bind = args->bind,
+             .usage = args->usage,
+-            .format = res->export_format ? res->export_format : args->format,
++            .format = metal_format,
+          };
+          MTLTexture_id texture;
+ 
+@@ -14161,6 +14212,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+          }
+ 
+          gr->metal_native = true;
++         gr->metal_rb_swizzle = rb_swizzle;
+          gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+ 
+          ret = vrend_resource_alloc_texture(gr, args->format, gr->egl_image);
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index 814eb7e3..8180f736 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -117,6 +117,11 @@ struct vrend_resource {
+     * in the correct channel order, so the red/blue compensation swizzle that
+     * other imported (vulkan/dmabuf) EGL images need must be skipped for them. */
+    bool metal_native;
++   /* Set when a B10G10R10{A,X}2_UNORM SHM resource was wrapped with
++    * MTLPixelFormatRGB10A2Unorm instead of MTLPixelFormatBGR10A2Unorm so that
++    * ANGLE treats it as GL_LINEAR-filterable; requires an R<->B swizzle when
++    * sampling, rendering, clearing, or blitting. */
++   bool metal_rb_swizzle;
+ #endif
+ 
+    uint64_t size;

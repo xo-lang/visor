@@ -21,12 +21,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <EGL/egl.h>
 #include <virgl/virglrenderer.h>
+
+struct virgl_box {
+   uint32_t x, y, z;
+   uint32_t w, h, d;
+};
 
 #ifndef EGL_PLATFORM_ANGLE_ANGLE
 #define EGL_PLATFORM_ANGLE_ANGLE 0x3202
@@ -298,6 +304,11 @@ main(int argc, char **argv)
    typedef void (*pfn_vr_ctx_destroy)(uint32_t);
    typedef int (*pfn_vr_ctx_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t);
    typedef int (*pfn_vr_res_create_blob)(const struct virgl_renderer_resource_create_blob_args *);
+   typedef int (*pfn_vr_res_import_blob)(const struct virgl_renderer_resource_import_blob_args *);
+   typedef int (*pfn_vr_res_create)(struct virgl_renderer_resource_create_args *, struct iovec *, uint32_t);
+   typedef int (*pfn_vr_submit_cmd)(void *, int, int);
+   typedef int (*pfn_vr_transfer_read_iov)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                           struct virgl_box *, uint64_t, struct iovec *, int);
    typedef void (*pfn_vr_res_unref)(uint32_t);
    typedef void (*pfn_vr_ctx_attach)(uint32_t, int);
    typedef void (*pfn_vr_ctx_detach)(uint32_t, int);
@@ -310,6 +321,10 @@ main(int argc, char **argv)
    pfn_vr_ctx_destroy vr_ctx_destroy = (pfn_vr_ctx_destroy)dlsym(hvirgl, "virgl_renderer_context_destroy");
    pfn_vr_ctx_create_fence vr_ctx_create_fence = (pfn_vr_ctx_create_fence)dlsym(hvirgl, "virgl_renderer_context_create_fence");
    pfn_vr_res_create_blob vr_res_create_blob = (pfn_vr_res_create_blob)dlsym(hvirgl, "virgl_renderer_resource_create_blob");
+   pfn_vr_res_import_blob vr_res_import_blob = (pfn_vr_res_import_blob)dlsym(hvirgl, "virgl_renderer_resource_import_blob");
+   pfn_vr_res_create vr_res_create = (pfn_vr_res_create)dlsym(hvirgl, "virgl_renderer_resource_create");
+   pfn_vr_submit_cmd vr_submit_cmd = (pfn_vr_submit_cmd)dlsym(hvirgl, "virgl_renderer_submit_cmd");
+   pfn_vr_transfer_read_iov vr_transfer_read_iov = (pfn_vr_transfer_read_iov)dlsym(hvirgl, "virgl_renderer_transfer_read_iov");
    pfn_vr_res_unref vr_res_unref = (pfn_vr_res_unref)dlsym(hvirgl, "virgl_renderer_resource_unref");
    pfn_vr_ctx_attach vr_ctx_attach = (pfn_vr_ctx_attach)dlsym(hvirgl, "virgl_renderer_ctx_attach_resource");
    pfn_vr_ctx_detach vr_ctx_detach = (pfn_vr_ctx_detach)dlsym(hvirgl, "virgl_renderer_ctx_detach_resource");
@@ -462,6 +477,118 @@ main(int argc, char **argv)
    vr_ctx_destroy(501);
    vr_ctx_destroy(500);
    printf("  [PASS] reset_and_post_reset_recovery\n");
+
+   /* 6. Cross-context Wayland SHM blob import + GL_LINEAR blit regression
+    *    (catches ANGLE Metal non-filterable BGR10A2Unorm black-window bug
+    *     and verifies R/G/B channel order for XR24, XB30, and XR30). */
+   {
+      const uint32_t vctx = 510;
+      const uint32_t dst_id = 700;
+      const uint32_t W = 64, H = 64;
+      CHECK(vr_ctx_create_flags(vctx, 1, 9, "shm-blit") == 0, "shm-blit ctx create failed");
+
+      uint8_t *dst_mem = (uint8_t *)calloc(W * H * 4, 1);
+      CHECK(dst_mem != NULL, "calloc dst_mem failed");
+      struct iovec dst_iov = { .iov_base = dst_mem, .iov_len = W * H * 4 };
+      struct virgl_renderer_resource_create_args dargs = {
+         .handle = dst_id,
+         .target = 2,   /* PIPE_TEXTURE_2D */
+         .format = 67,  /* VIRGL_FORMAT_R8G8B8A8_UNORM */
+         .bind = (1u << 1) | (1u << 3), /* RENDER_TARGET | SAMPLER_VIEW */
+         .width = W,
+         .height = H,
+         .depth = 1,
+         .array_size = 1,
+      };
+      CHECK(vr_res_create(&dargs, &dst_iov, 1) == 0, "dst RGBA8 resource create failed");
+      vr_ctx_attach(vctx, (int)dst_id);
+
+      /* Encode (R=255, G=128, B=32, X=0) in each Wayland dmabuf format */
+      struct {
+         const char *name;
+         uint32_t virgl_fmt;
+         uint32_t pixel;
+      } cases[3] = {
+         { "XR24 (B8G8R8X8)",    2,   0x00ff8020u },
+         { "XB30 (R10G10B10X2)", 308, (128u << 20) | (512u << 10) | 1023u },
+         { "XR30 (B10G10R10X2)", 233, (1023u << 20) | (512u << 10) | 128u },
+      };
+
+      for (int c = 0; c < 3; c++) {
+         uint32_t src_id = 710 + (uint32_t)c;
+         char tmpl[] = "/tmp/visor-virgl-shm-XXXXXX";
+         int fd = mkstemp(tmpl);
+         CHECK(fd >= 0, "mkstemp failed");
+         unlink(tmpl);
+         size_t map_sz = ((size_t)(W * H * 4) + 16383u) & ~16383u;
+         CHECK(ftruncate(fd, (off_t)map_sz) == 0, "ftruncate failed");
+         uint32_t *px = (uint32_t *)mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+         CHECK(px != MAP_FAILED, "mmap failed");
+         for (size_t i = 0; i < (size_t)(W * H); i++)
+            px[i] = cases[c].pixel;
+         munmap(px, map_sz);
+
+         struct virgl_renderer_resource_import_blob_args iargs = {
+            .res_handle = src_id,
+            .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
+            .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
+            .fd = fd,
+            .size = map_sz,
+         };
+         CHECK(vr_res_import_blob(&iargs) == 0, "%s import_blob failed", cases[c].name);
+         vr_ctx_attach(vctx, (int)src_id);
+
+         /* VIRGL_CCMD_PIPE_RESOURCE_SET_TYPE (cmd=49, len=10 for 1 plane) */
+         uint32_t set_type_cmd[11] = {
+            49u | (10u << 16),
+            src_id,
+            cases[c].virgl_fmt,
+            (1u << 1) | (1u << 3), /* PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW */
+            W,
+            H,
+            2, /* PIPE_USAGE_IMMUTABLE */
+            0, /* modifier_lo = DRM_FORMAT_MOD_LINEAR */
+            0, /* modifier_hi */
+            W * 4, /* stride */
+            0,     /* offset */
+         };
+         CHECK(vr_submit_cmd(set_type_cmd, (int)vctx, 11) == 0,
+               "%s PIPE_RESOURCE_SET_TYPE failed", cases[c].name);
+
+         /* VIRGL_CCMD_BLIT (cmd=16, len=21) with PIPE_TEX_FILTER_LINEAR (filter=1) */
+         memset(dst_mem, 0, W * H * 4);
+         uint32_t blit_cmd[22] = {
+            16u | (21u << 16),
+            0x0fu | (1u << 8), /* RGBA mask + PIPE_TEX_FILTER_LINEAR */
+            0, 0,
+            dst_id, 0, 67, /* dst = R8G8B8A8_UNORM */
+            0, 0, 0, W, H, 1,
+            src_id, 0, cases[c].virgl_fmt,
+            0, 0, 0, W, H, 1,
+         };
+         CHECK(vr_submit_cmd(blit_cmd, (int)vctx, 22) == 0,
+               "%s GL_LINEAR blit failed", cases[c].name);
+
+         struct virgl_box box = { .x = 0, .y = 0, .z = 0, .w = W, .h = H, .d = 1 };
+         CHECK(vr_transfer_read_iov(dst_id, vctx, 0, W * 4, W * H * 4, &box, 0, &dst_iov, 1) == 0,
+               "%s transfer_read_iov failed", cases[c].name);
+
+         const uint8_t *mid = dst_mem + ((H / 2) * W + (W / 2)) * 4;
+         CHECK(abs((int)mid[0] - 255) <= 2 && abs((int)mid[1] - 128) <= 2 &&
+                  abs((int)mid[2] - 32) <= 2,
+               "%s GL_LINEAR blit pixel mismatch: got RGBA=(%u,%u,%u,%u) want ~(255,128,32,*)",
+               cases[c].name, mid[0], mid[1], mid[2], mid[3]);
+
+         vr_ctx_detach(vctx, (int)src_id);
+         vr_res_unref(src_id);
+      }
+
+      vr_ctx_detach(vctx, (int)dst_id);
+      vr_res_unref(dst_id);
+      vr_ctx_destroy(vctx);
+      free(dst_mem);
+      printf("  [PASS] shm_import_wayland_formats_linear_filter (XR24, XB30, XR30 exact RGB)\n");
+   }
 
    vr_cleanup(&g_egl);
    g_egl.MakeCurrent(g_egl.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
