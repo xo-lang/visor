@@ -21,9 +21,117 @@ typedef HRESULT(STDMETHODCALLTYPE *PFN_D3D11CreateDevice)(
    UINT SDKVersion, ID3D11Device **ppDevice, D3D_FEATURE_LEVEL *pFeatureLevel,
    ID3D11DeviceContext **ppImmediateContext);
 
+static const IID kIID_IDXGIResource = {
+   0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b }
+};
 static const IID kIID_ID3D11Texture2D = {
    0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c }
 };
+
+struct dxmt_exported_peer {
+   ID3D11Device *dev;
+   ID3D11DeviceContext *ctx;
+   ID3D11Texture2D *tex;
+   IDXGIResource *dxgi_res;
+   void *shared_handle;
+};
+
+/* Creates a shared D3D11 BGRA8 texture via DXMT, fills it via ClearRenderTargetView +
+ * Flush() (verifying cross-queue Flush() sync), and returns its dxn_shared_texture handle
+ * for ID3D12Device::OpenSharedHandle testing. */
+extern "C" int
+dxmt_peer_create_shared_texture(const char *dxmt_path, uint32_t width, uint32_t height,
+                                float r, float g, float b, float a,
+                                void **out_handle, void **out_owner)
+{
+   void *h = dlopen(dxmt_path, RTLD_NOW | RTLD_LOCAL);
+   if (!h) {
+      fprintf(stderr, "dxmt_peer: dlopen(%s) failed: %s\n", dxmt_path, dlerror());
+      return -1;
+   }
+   auto pCreate = (PFN_D3D11CreateDevice)dlsym(h, "D3D11CreateDevice");
+   if (!pCreate)
+      return -1;
+
+   D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+   D3D_FEATURE_LEVEL fl = (D3D_FEATURE_LEVEL)0;
+   auto *owner = new dxmt_exported_peer{};
+   HRESULT hr = pCreate(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                        levels, 2, D3D11_SDK_VERSION, &owner->dev, &fl, &owner->ctx);
+   if (FAILED(hr) || !owner->dev || !owner->ctx) {
+      delete owner;
+      return -1;
+   }
+
+   D3D11_TEXTURE2D_DESC td = {};
+   td.Width = width;
+   td.Height = height;
+   td.MipLevels = 1;
+   td.ArraySize = 1;
+   td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   td.SampleDesc.Count = 1;
+   td.Usage = D3D11_USAGE_DEFAULT;
+   td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+   td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+   hr = owner->dev->CreateTexture2D(&td, nullptr, &owner->tex);
+   if (FAILED(hr) || !owner->tex) {
+      owner->ctx->Release();
+      owner->dev->Release();
+      delete owner;
+      return -1;
+   }
+
+   ID3D11RenderTargetView *rtv = nullptr;
+   hr = owner->dev->CreateRenderTargetView(owner->tex, nullptr, &rtv);
+   if (FAILED(hr) || !rtv) {
+      owner->tex->Release();
+      owner->ctx->Release();
+      owner->dev->Release();
+      delete owner;
+      return -1;
+   }
+   float col[4] = { r, g, b, a };
+   owner->ctx->ClearRenderTargetView(rtv, col);
+   owner->ctx->Flush();
+   rtv->Release();
+
+   hr = owner->tex->QueryInterface(kIID_IDXGIResource, (void **)&owner->dxgi_res);
+   if (FAILED(hr) || !owner->dxgi_res) {
+      owner->tex->Release();
+      owner->ctx->Release();
+      owner->dev->Release();
+      delete owner;
+      return -1;
+   }
+   HANDLE sh = nullptr;
+   hr = owner->dxgi_res->GetSharedHandle(&sh);
+   if (FAILED(hr) || !sh) {
+      owner->dxgi_res->Release();
+      owner->tex->Release();
+      owner->ctx->Release();
+      owner->dev->Release();
+      delete owner;
+      return -1;
+   }
+   owner->shared_handle = sh;
+   *out_handle = sh;
+   *out_owner = owner;
+   return 0;
+}
+
+extern "C" void
+dxmt_peer_release_shared_texture(void *owner_ptr)
+{
+   auto *owner = (dxmt_exported_peer *)owner_ptr;
+   if (!owner)
+      return;
+   if (owner->dxgi_res) owner->dxgi_res->Release();
+   if (owner->tex) owner->tex->Release();
+   if (owner->ctx) owner->ctx->Release();
+   if (owner->dev) owner->dev->Release();
+   delete owner;
+}
 
 extern "C" int
 dxmt_peer_verify_shared_texture(const char *dxmt_path, void *shared_handle,

@@ -542,10 +542,86 @@ index 088784f1..57b75ac6 100644
  
  # include <windows.h>
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 4b180e57..a025bff2 100644
+index 4b180e57..1193e9eb 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -8505,6 +8505,64 @@ HRESULT vkd3d_open_existing_heap_from_dmabuf(ID3D12Device *device_iface,
+@@ -7896,6 +7896,75 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+ 
+     FIXME("Opening shared handle type %s unsupported\n", debugstr_guid(riid));
+     return E_NOTIMPL;
++#elif defined(__APPLE__)
++    struct d3d12_device *device = impl_from_ID3D12Device(iface);
++    const dxn_shared_texture *pod;
++    D3D12_HEAP_PROPERTIES heap_props;
++    struct d3d12_resource *resource;
++    D3D12_RESOURCE_DESC1 desc;
++    HRESULT hr;
++
++    TRACE("iface %p, handle %p, riid %s, object %p\n",
++            iface, handle, debugstr_guid(riid), object);
++
++    if (!object)
++        return E_POINTER;
++    *object = NULL;
++
++    if (!IsEqualGUID(riid, &IID_ID3D12Resource))
++    {
++        FIXME("macOS OpenSharedHandle: unsupported interface %s.\n", debugstr_guid(riid));
++        return E_NOTIMPL;
++    }
++
++    pod = (const dxn_shared_texture *)(uintptr_t)handle;
++    if (!pod || !dxn_shared_check(pod, DXN_SHARED_TEXTURE_MAGIC, sizeof(*pod)) ||
++        pod->fd < 0 || pod->plane_count != 1 ||
++        !pod->meta.width || !pod->meta.height ||
++        pod->meta.mip_levels != 1 || pod->meta.array_size != 1 ||
++        pod->meta.sample_count > 1)
++    {
++        WARN("macOS OpenSharedHandle: invalid dxn_shared_texture handle %p.\n", handle);
++        return E_INVALIDARG;
++    }
++
++    memset(&heap_props, 0, sizeof(heap_props));
++    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = pod->meta.width;
++    desc.Height = pod->meta.height;
++    desc.DepthOrArraySize = pod->meta.array_size;
++    desc.MipLevels = pod->meta.mip_levels;
++    desc.Format = (DXGI_FORMAT)pod->meta.dxgi_format;
++    desc.SampleDesc.Count = pod->meta.sample_count ? pod->meta.sample_count : 1;
++    desc.SampleDesc.Quality = 0;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++
++    if (pod->meta.bind_flags & D3D11_BIND_RENDER_TARGET)
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    if (pod->meta.bind_flags & D3D11_BIND_DEPTH_STENCIL)
++    {
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
++        if (!(pod->meta.bind_flags & D3D11_BIND_SHADER_RESOURCE))
++            desc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
++    }
++    else
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
++    if (pod->meta.bind_flags & D3D11_BIND_UNORDERED_ACCESS)
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++
++    hr = d3d12_resource_create_committed(device, &desc, &heap_props,
++            D3D12_HEAP_FLAG_SHARED | VKD3D_HEAP_FLAG_EXPORT_LINEAR_DMABUF,
++            D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource);
++    if (FAILED(hr))
++    {
++        WARN("macOS OpenSharedHandle: failed to open shared ID3D12Resource, hr %#x.\n", (int)hr);
++        return hr;
++    }
++
++    return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
+ #else
+     FIXME("OpenSharedhandle can only be implemented in native Win32.\n");
+     return E_NOTIMPL;
+@@ -8505,6 +8574,64 @@ HRESULT vkd3d_open_existing_heap_from_dmabuf(ID3D12Device *device_iface,
  
      return return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, iid, heap);
  }
@@ -610,7 +686,7 @@ index 4b180e57..a025bff2 100644
  #endif /* !_WIN32 */
  
  static HRESULT STDMETHODCALLTYPE d3d12_device_OpenExistingHeapFromAddress(d3d12_device_iface *iface,
-@@ -10234,7 +10292,19 @@ static void d3d12_device_caps_init_feature_options(struct d3d12_device *device)
+@@ -10234,7 +10361,19 @@ static void d3d12_device_caps_init_feature_options(struct d3d12_device *device)
      options->MaxGPUVirtualAddressBitsPerResource = 40; /* XXX */
      options->StandardSwizzle64KBSupported = FALSE;
      options->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
@@ -630,7 +706,7 @@ index 4b180e57..a025bff2 100644
      options->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation =
              device->device_info.vulkan_1_2_features.shaderOutputViewportIndex &&
              device->device_info.vulkan_1_2_features.shaderOutputLayer;
-@@ -10611,7 +10681,9 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
+@@ -10611,7 +10750,9 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
          caps->max_feature_level = D3D_FEATURE_LEVEL_11_1;
  
      if (caps->max_feature_level >= D3D_FEATURE_LEVEL_11_1 &&
@@ -718,21 +794,23 @@ index 90aebf30..b260fbf3 100644
              handle.handle, (void*)fence, value);
  #else
 diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
-index 4e95f0d9..057fcd30 100644
+index 4e95f0d9..e21e74bc 100644
 --- a/libs/vkd3d/resource.c
 +++ b/libs/vkd3d/resource.c
-@@ -24,6 +24,10 @@
+@@ -24,6 +24,12 @@
  #ifndef _WIN32
  #include <unistd.h>
  #endif
 +#ifdef __APPLE__
++#include <fcntl.h>
 +#include <sys/mman.h>
++#include <sys/stat.h>
 +#include <directx-native/dxn_shm.h>
 +#endif
  
  #include "vkd3d_private.h"
  #include "vkd3d_d3dkmt.h"
-@@ -752,6 +756,13 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+@@ -752,6 +758,13 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
          external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
          external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
          vk_prepend_struct(image_info, external_info);
@@ -746,7 +824,7 @@ index 4e95f0d9..057fcd30 100644
  #else
          if (device->vk_info.KHR_external_memory_fd && device->vk_info.EXT_external_memory_dma_buf)
          {
-@@ -927,6 +938,12 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+@@ -927,6 +940,12 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
      if (resource && (resource->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT))
          image_info->tiling = VK_IMAGE_TILING_LINEAR;
  #endif
@@ -759,7 +837,7 @@ index 4e95f0d9..057fcd30 100644
  
      if (resource && (resource->flags & VKD3D_RESOURCE_COMMITTED) &&
              device->device_info.zero_initialize_device_memory_features.zeroInitializeDeviceMemory &&
-@@ -944,7 +961,13 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+@@ -944,7 +963,13 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
              return E_INVALIDARG;
          }
      }
@@ -774,7 +852,7 @@ index 4e95f0d9..057fcd30 100644
      {
          /* ROW_MAJOR is only supported for cross-adapter sharing, which we don't support */
          FIXME("Unsupported layout %#x.\n", desc->Layout);
-@@ -2611,7 +2634,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_Map(d3d12_resource_iface *iface,
+@@ -2611,7 +2636,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_Map(d3d12_resource_iface *iface,
          return E_INVALIDARG;
      }
  
@@ -788,7 +866,7 @@ index 4e95f0d9..057fcd30 100644
      {
          /* Cannot get pointer to mapped texture.
           * It is only possible to make UNKNOWN textures host visible,
-@@ -2773,6 +2801,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_WriteToSubresource(d3d12_resourc
+@@ -2773,6 +2803,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_WriteToSubresource(d3d12_resourc
      vkd3d_mapped_memory_range_align(device, &mapped_range, resource->mem.device_allocation.size);
      VK_CALL(vkFlushMappedMemoryRanges(device->vk_device, 1, &mapped_range));
  
@@ -801,7 +879,7 @@ index 4e95f0d9..057fcd30 100644
      return vkd3d_memory_transfer_queue_write_subresource(&device->memory_transfers,
              resource, dst_sub_resource, offset, extent);
  }
-@@ -3383,6 +3417,20 @@ HRESULT d3d12_resource_validate_desc(const D3D12_RESOURCE_DESC1 *desc,
+@@ -3383,6 +3419,20 @@ HRESULT d3d12_resource_validate_desc(const D3D12_RESOURCE_DESC1 *desc,
                      || !d3d12_resource_validate_texture_alignment(desc, format))
                  return E_INVALIDARG;
  
@@ -822,7 +900,7 @@ index 4e95f0d9..057fcd30 100644
              if (format->vk_aspect_mask & VK_IMAGE_ASPECT_PLANE_0_BIT)
              {
                  if (desc->MipLevels != 1)
-@@ -3462,6 +3510,13 @@ HRESULT d3d12_resource_validate_heap_properties(const D3D12_RESOURCE_DESC1 *desc
+@@ -3462,6 +3512,13 @@ HRESULT d3d12_resource_validate_heap_properties(const D3D12_RESOURCE_DESC1 *desc
           * See test_map_texture_validation() for details. */
          if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
          {
@@ -836,7 +914,7 @@ index 4e95f0d9..057fcd30 100644
              if (!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))
              {
                  WARN("ALLOW_CROSS_ADAPTER flag must be set to use ROW_MAJOR layout on textures.\n");
-@@ -3480,6 +3535,7 @@ HRESULT d3d12_resource_validate_heap_properties(const D3D12_RESOURCE_DESC1 *desc
+@@ -3480,6 +3537,7 @@ HRESULT d3d12_resource_validate_heap_properties(const D3D12_RESOURCE_DESC1 *desc
                  WARN("ROW_MAJOR textures cannot be CPU visible with CUSTOM heaps.\n");
                  return E_INVALIDARG;
              }
@@ -844,7 +922,7 @@ index 4e95f0d9..057fcd30 100644
          }
          else if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
                  desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-@@ -4037,6 +4093,20 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
+@@ -4037,6 +4095,20 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
      if ((resource->flags & VKD3D_RESOURCE_ALLOCATION) && resource->mem.device_allocation.vk_memory)
          vkd3d_free_memory(device, &device->memory_allocator, &resource->mem);
  
@@ -865,7 +943,7 @@ index 4e95f0d9..057fcd30 100644
      if (resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)
      {
          if (resource->private_mem.device_allocation.vk_memory)
-@@ -4254,13 +4324,25 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
+@@ -4254,13 +4326,25 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
      if (!(flags & VKD3D_RESOURCE_RESERVED) && d3d12_resource_is_texture(object) &&
              is_cpu_accessible_heap(heap_properties))
      {
@@ -896,7 +974,7 @@ index 4e95f0d9..057fcd30 100644
      }
  
      if ((flags & VKD3D_RESOURCE_COMMITTED) &&
-@@ -4347,6 +4429,27 @@ HRESULT d3d12_resource_create_borrowed(struct d3d12_device *device, const D3D12_
+@@ -4347,6 +4431,27 @@ HRESULT d3d12_resource_create_borrowed(struct d3d12_device *device, const D3D12_
      return hr;
  }
  
@@ -924,7 +1002,14 @@ index 4e95f0d9..057fcd30 100644
  HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc,
          const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_HEAP_FLAGS heap_flags, D3D12_RESOURCE_STATES initial_state,
          const D3D12_CLEAR_VALUE *optimized_clear_value,
-@@ -4396,6 +4499,11 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+@@ -4391,11 +4496,18 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+ 
+ #ifdef _WIN32
+         VkImportMemoryWin32HandleInfoKHR import_info;
++#elif defined(__APPLE__)
++        uint64_t darwin_bind_offset = 0;
+ #endif
+ 
          if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
              goto fail;
  
@@ -936,18 +1021,104 @@ index 4e95f0d9..057fcd30 100644
          image_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
          image_info.pNext = NULL;
          image_info.image = object->res.vk_image;
-@@ -4469,6 +4577,47 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+@@ -4469,6 +4581,133 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
                  export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
                  allocate_info.pNext = &export_info;
              }
 +#elif defined(__APPLE__)
 +            /* macOS: back linear shared textures with a zero-copy anonymous
 +             * POSIX shm object imported via VK_EXT_external_memory_host so
-+             * CreateSharedHandle can hand out a dxn_shared_texture consumable
-+             * by DXMT / Neptune / Visor scanout. */
++             * CreateSharedHandle and OpenSharedHandle exchange dxn_shared_texture
++             * descriptors seamlessly with DXMT / Neptune / Visor scanout. */
 +            dedicated_requirements.prefersDedicatedAllocation = VK_TRUE;
 +
-+            if ((object->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT) &&
++            if (shared_handle)
++            {
++                const dxn_shared_texture *pod = (const dxn_shared_texture *)(uintptr_t)shared_handle;
++                VkImageSubresource subresource;
++                VkSubresourceLayout layout;
++                uint64_t page_size, offset, map_floor, delta, logical_size, mapped_size;
++                struct stat st;
++                int dup_fd;
++                void *shm_ptr;
++
++                if (!device->vk_info.EXT_external_memory_host)
++                {
++                    FIXME("macOS OpenSharedHandle requires VK_EXT_external_memory_host.\n");
++                    hr = E_NOTIMPL;
++                    goto fail;
++                }
++                if (!dxn_shared_check(pod, DXN_SHARED_TEXTURE_MAGIC, sizeof(*pod)) ||
++                    pod->fd < 0 || pod->plane_count != 1)
++                {
++                    WARN("macOS OpenSharedHandle: invalid dxn_shared_texture descriptor.\n");
++                    hr = E_INVALIDARG;
++                    goto fail;
++                }
++
++                memset(&subresource, 0, sizeof(subresource));
++                subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++                VK_CALL(vkGetImageSubresourceLayout(device->vk_device, object->res.vk_image, &subresource, &layout));
++
++                if (!pod->planes[0].pitch || pod->planes[0].pitch != layout.rowPitch ||
++                    pod->size < layout.rowPitch * (uint64_t)desc->Height)
++                {
++                    WARN("macOS OpenSharedHandle: pitch/size mismatch (import pitch=%"PRIu64" size=%"PRIu64", vk rowPitch=%"PRIu64" height=%u).\n",
++                            pod->planes[0].pitch, pod->size, (uint64_t)layout.rowPitch, desc->Height);
++                    hr = E_INVALIDARG;
++                    goto fail;
++                }
++
++                page_size = dxn_shm_page_align(1);
++                offset = pod->planes[0].offset;
++                map_floor = offset & ~(page_size - 1);
++                delta = offset - map_floor;
++                logical_size = max(allocate_info.memory_requirements.size, pod->size);
++                if ((allocate_info.memory_requirements.alignment &&
++                     (delta % allocate_info.memory_requirements.alignment) != 0) ||
++                    logical_size > UINT64_MAX - delta)
++                {
++                    WARN("macOS OpenSharedHandle: import offset %"PRIu64" misaligned or out of range.\n", offset);
++                    hr = E_INVALIDARG;
++                    goto fail;
++                }
++                mapped_size = dxn_shm_page_align(delta + logical_size);
++
++                if (fstat(pod->fd, &st) != 0 || (uint64_t)st.st_size < map_floor + mapped_size)
++                {
++                    WARN("macOS OpenSharedHandle: shm fd %d smaller than required mapping (%"PRIu64").\n",
++                            pod->fd, map_floor + mapped_size);
++                    hr = E_INVALIDARG;
++                    goto fail;
++                }
++
++                dup_fd = fcntl(pod->fd, F_DUPFD_CLOEXEC, 0);
++                if (dup_fd < 0)
++                {
++                    ERR("macOS OpenSharedHandle: failed to dup shm fd %d.\n", pod->fd);
++                    hr = E_FAIL;
++                    goto fail;
++                }
++
++                shm_ptr = mmap(NULL, (size_t)mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, (off_t)map_floor);
++                if (shm_ptr == MAP_FAILED)
++                {
++                    ERR("macOS OpenSharedHandle: mmap failed for fd %d (size %"PRIu64").\n", dup_fd, mapped_size);
++                    close(dup_fd);
++                    hr = E_OUTOFMEMORY;
++                    goto fail;
++                }
++
++                object->darwin_shm_owned = true;
++                object->darwin_shm_fd = dup_fd;
++                object->darwin_shm_ptr = shm_ptr;
++                object->darwin_shm_size = (size_t)mapped_size;
++                object->darwin_shm_offset = offset;
++                allocate_info.memory_requirements.size = mapped_size;
++                allocate_info.host_ptr = shm_ptr;
++                darwin_bind_offset = delta;
++            }
++            else if ((object->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT) &&
 +                device->vk_info.EXT_external_memory_host)
 +            {
 +                uint64_t shm_size = dxn_shm_page_align(allocate_info.memory_requirements.size);
@@ -984,7 +1155,19 @@ index 4e95f0d9..057fcd30 100644
  #else
              /* Native: export the dedicated allocation as a dmabuf so that
               * CreateSharedHandle can hand out a dxn_shared_texture. */
-@@ -4617,44 +4766,58 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
+@@ -4529,7 +4768,11 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+         bind_info.pNext = NULL;
+         bind_info.image = object->res.vk_image;
+         bind_info.memory = allocation->device_allocation.vk_memory;
++#ifdef __APPLE__
++        bind_info.memoryOffset = allocation->offset + darwin_bind_offset;
++#else
+         bind_info.memoryOffset = allocation->offset;
++#endif
+ 
+         if ((vr = VK_CALL(vkBindImageMemory2(device->vk_device, 1, &bind_info))))
+         {
+@@ -4617,44 +4860,58 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
      const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
      dxn_shared_texture *descriptor;
      VkImageSubresource subresource;
@@ -1055,7 +1238,7 @@ index 4e95f0d9..057fcd30 100644
      memset(&fd_info, 0, sizeof(fd_info));
      fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
      fd_info.memory = resource->mem.device_allocation.vk_memory;
-@@ -4665,6 +4828,7 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
+@@ -4665,6 +4922,7 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
          ERR("Failed to export dmabuf from image memory, vr %d.\n", vr);
          return hresult_from_vk_result(vr);
      }
@@ -1063,13 +1246,14 @@ index 4e95f0d9..057fcd30 100644
  
      if (!(descriptor = vkd3d_calloc(1, sizeof(*descriptor))))
      {
-@@ -4695,7 +4859,13 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
+@@ -4695,7 +4953,14 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
      descriptor->plane_count = 1;
      descriptor->planes[0].offset = layout.offset;
      descriptor->planes[0].pitch = layout.rowPitch;
 +#ifdef __APPLE__
 +    /* macOS dxn_shared_texture contract: logical surface bytes (pitch * height),
 +     * NOT page-padded. */
++    descriptor->planes[0].offset = layout.offset + resource->darwin_shm_offset;
 +    descriptor->size = layout.rowPitch * (uint64_t)resource->desc.Height;
 +#else
      descriptor->size = resource->mem.device_allocation.size;
@@ -1077,7 +1261,7 @@ index 4e95f0d9..057fcd30 100644
      descriptor->fd = fd;
  
      *out_descriptor = descriptor;
-@@ -4827,6 +4997,11 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
+@@ -4827,6 +5092,11 @@ HRESULT d3d12_resource_create_placed(struct d3d12_device *device, const D3D12_RE
          if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
              goto fail;
  
@@ -1105,10 +1289,10 @@ index 5f2e9355..e6c02525 100644
      /* Ensure that we don't return fd 0 which would confuse the caller. */
      fd = dup(swapchain->frame_latency_event.fd);
 diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
-index 2d6880d7..48bd0c01 100644
+index 2d6880d7..81a667e7 100644
 --- a/libs/vkd3d/vkd3d_private.h
 +++ b/libs/vkd3d/vkd3d_private.h
-@@ -1226,8 +1226,14 @@ struct d3d12_resource
+@@ -1226,8 +1226,15 @@ struct d3d12_resource
  
  #ifndef _WIN32
      /* Lazily built descriptor returned by ID3D12Device::CreateSharedHandle on
@@ -1120,6 +1304,7 @@ index 2d6880d7..48bd0c01 100644
 +    int darwin_shm_fd;
 +    void *darwin_shm_ptr;
 +    size_t darwin_shm_size;
++    uint64_t darwin_shm_offset;
 +#endif
  #endif
  };

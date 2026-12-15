@@ -1,3 +1,29 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 46326e1..e38301f 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -12,6 +12,9 @@ struct ContextInternalState {
+   using device_mutex_t = d3d11_device_mutex;
+   CommandQueue &cmd_queue;
+   bool has_dirty_op_since_last_event = false;
++#ifndef _WIN32
++  uint64_t last_waited_shared_write_seq = 0;
++#endif
+ };
+ 
+ 
+@@ -500,6 +503,11 @@ public:
+       InvalidateCurrentPass(true);
+       Commit();
+     }
++#ifndef _WIN32
++    cmd_queue.DrainSharedTextureWrites(
++        cmd_queue.CurrentSeqId() - 1, ctx_state.last_waited_shared_write_seq
++    );
++#endif
+     if (hEvent) {
+       auto shared_event_listener = cmd_queue.GetSharedEventListener();
+       MTLSharedEvent_setWin32EventAtValue(
 diff --git a/src/d3d11/d3d11_inspection.cpp b/src/d3d11/d3d11_inspection.cpp
 index 8f2bd34..1151817 100644
 --- a/src/d3d11/d3d11_inspection.cpp
@@ -12,10 +38,10 @@ index 8f2bd34..1151817 100644
    // use dxvk values
    m_gpuVirtualAddress.MaxGPUVirtualAddressBitsPerProcess = 40;
 diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
-index 85ae23e..ad629b8 100644
+index 85ae23e..944dbcf 100644
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
-@@ -439,7 +439,15 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+@@ -439,7 +439,16 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
        if (FAILED(hr))
          return hr;
        texture = std::move(shm_texture);
@@ -29,6 +55,146 @@ index 85ae23e..ad629b8 100644
 +         * peer device opening and rendering into the shared texture. */
 +        texture->rename(std::move(shm_allocation));
 +      }
++      pDevice->GetDXMTDevice().queue().MarkHasSharedTexture();
        *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
            ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod, pDevice))
        );
+@@ -631,6 +640,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
+     return hr;
+   /* Contents come from the producer; no initialization. */
+   texture->rename(std::move(allocation));
++  pDevice->GetDXMTDevice().queue().MarkHasSharedTexture();
+ 
+   Com<DeviceTexture<tag_texture_2d>> device_texture =
+       ref(new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod, pDevice));
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index bcb2c83..35dcf78 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -61,8 +61,12 @@ AllocateShmLinearTexture2D(
+       ERR("shm texture: no linear layout for format ", finalDesc.Format);
+       return E_FAIL;
+     }
+-    stride = bytes_per_row;
+-    logical_size = bytes_per_image;
++    /* Align exported row pitch to at least 256 bytes (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
++     * so DXMT shared textures match KosmicKrisp/vkd3d-proton linear pitch for zero-copy
++     * D3D11 <-> D3D12 OpenSharedHandle interop while remaining a multiple of Metal's
++     * minimum linear texture alignment. */
++    stride = (bytes_per_row + 255u) & ~255u;
++    logical_size = stride * (uint64_t)finalDesc.Height;
+   }
+ 
+   /* The surface may start part-way into the object (a texture placed in a
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+index 89ffc37..a7e2363 100644
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -159,6 +159,12 @@ CommandQueue::CommitChunkInternal(CommandChunk &chunk, uint64_t seq) {
+   }
+   chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
+   cmdbuf.commit();
++#ifndef _WIN32
++  last_shared_write_seq_.store(
++      this->argument_encoding_ctx.lastSharedWriteSeq(), std::memory_order_release
++  );
++  encoded_seq_.signal(seq);
++#endif
+ 
+   ready_for_commit.fetch_add(1, std::memory_order_release);
+   ready_for_commit.notify_one();
+diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
+index e109af7..da9682e 100644
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
+@@ -165,6 +165,11 @@ private:
+   std::atomic_uint64_t chunk_ongoing = 0;
+   CpuFence cpu_coherent;
+   CpuFence frame_latency_fence_;
++#ifndef _WIN32
++  CpuFence encoded_seq_;
++  std::atomic_uint64_t last_shared_write_seq_ = 0;
++  std::atomic_bool has_shared_textures_ = false;
++#endif
+   std::atomic_bool stopped;
+ 
+   std::array<CommandChunk, kCommandChunkCount> chunks;
+@@ -281,6 +286,30 @@ public:
+     cpu_coherent.wait(seq);
+   };
+ 
++#ifndef _WIN32
++  void
++  MarkHasSharedTexture() {
++    has_shared_textures_.store(true, std::memory_order_release);
++  }
++
++  /* Wait until GPU writes to any native shm-backed shared texture in chunks
++   * up to `up_to_seq` have completed.  Metal provides no implicit cross-queue
++   * hazard tracking on untracked shm buffers, so peer devices (e.g. DWM or
++   * WinUI 3) reading after Flush() would otherwise race with dxmt-encode-thread
++   * and in-flight command buffers. */
++  void
++  DrainSharedTextureWrites(uint64_t up_to_seq, uint64_t &last_waited_seq) {
++    if (!has_shared_textures_.load(std::memory_order_acquire) || up_to_seq == 0)
++      return;
++    encoded_seq_.wait(up_to_seq);
++    uint64_t sw_seq = last_shared_write_seq_.load(std::memory_order_acquire);
++    if (sw_seq > last_waited_seq) {
++      cpu_coherent.wait(sw_seq);
++      last_waited_seq = sw_seq;
++    }
++  }
++#endif
++
+   std::tuple<WMT::Buffer, uint64_t>
+   AllocateStagingBuffer(size_t size, size_t alignment) {
+     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index c1f6f6c..f0a9a35 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -376,6 +376,11 @@ public:
+   access(Rc<Texture> const &texture, unsigned level, unsigned slice, int flags) {
+     auto allocation = texture->current();
+     retainAllocation(allocation);
++#ifndef _WIN32
++    if (unlikely((flags & ResourceAccess::Write) && allocation->flags().test(TextureAllocationFlag::Shared))) {
++      last_shared_write_seq_ = seq_id_;
++    }
++#endif
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+         track<stage>(allocation->fenceTrackers[0], flags);
+@@ -393,6 +398,11 @@ public:
+     assert(viewId);
+     auto allocation = texture->current();
+     retainAllocation(allocation);
++#ifndef _WIN32
++    if (unlikely((flags & ResourceAccess::Write) && allocation->flags().test(TextureAllocationFlag::Shared))) {
++      last_shared_write_seq_ = seq_id_;
++    }
++#endif
+     auto &view = texture->view(viewId, allocation);
+     if (!allocation->flags().test(TextureAllocationFlag::GpuReadonly)) {
+       if (likely(allocation->flags().test(TextureAllocationFlag::ShaderReadonly))) {
+@@ -805,6 +815,9 @@ public:
+   QueryReadbacks flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id);
+ 
+   uint64_t currentSeqId() {return seq_id_;}
++#ifndef _WIN32
++  uint64_t lastSharedWriteSeq() const { return last_shared_write_seq_; }
++#endif
+ 
+   uint64_t currentFrameId() {return frame_id_;}
+ 
+@@ -949,6 +962,9 @@ private:
+   uint64_t barrier_index_ = 0;
+ 
+   uint64_t intrapass_barrier_control_bits_ = 0;
++#ifndef _WIN32
++  uint64_t last_shared_write_seq_ = 0;
++#endif
+ 
+   WMT::Device device_;
+   CommandQueue& queue_;

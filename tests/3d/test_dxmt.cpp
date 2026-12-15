@@ -193,35 +193,51 @@ main(int argc, char **argv)
             row0[0], rowMid[W / 2], pat);
       ctxB->Unmap(stgB, 0);
 
-      /* Now ClearRenderTargetView on Device A, flush, and read updated color on Device B */
+      /* Now ClearRenderTargetView on Device A, call Flush() ONLY (no extra
+       * D3D11_QUERY_EVENT wait — matching real D3D11 / Direct2D / DWM contract),
+       * and immediately read the updated color on Device B. */
       ID3D11RenderTargetView *rtv = nullptr;
       hr = devA->CreateRenderTargetView(texA, nullptr, &rtv);
       CHECK(SUCCEEDED(hr) && rtv, "CreateRenderTargetView failed: 0x%x",
             (unsigned)hr);
-      float clearColor[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
+      float rVal = ((iter * 17 + 40) % 220) / 255.0f;
+      float gVal = ((iter * 29 + 60) % 220) / 255.0f;
+      float bVal = ((iter * 43 + 80) % 220) / 255.0f;
+      float clearColor[4] = { rVal, gVal, bVal, 1.0f };
       ctxA->ClearRenderTargetView(rtv, clearColor);
       ctxA->Flush();
-
-      /* Wait for Device A clear to settle before peer read (copy on A -> staging is sync, or flush B) */
-      ID3D11Query *evq = nullptr;
-      D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
-      hr = devA->CreateQuery(&qd, &evq);
-      CHECK(SUCCEEDED(hr) && evq, "CreateQuery failed");
-      ctxA->End(evq);
-      ctxA->Flush();
-      while (ctxA->GetData(evq, nullptr, 0, 0) == S_FALSE)
-         usleep(200);
-      evq->Release();
 
       ctxB->CopyResource(stgB, texB);
       hr = ctxB->Map(stgB, 0, D3D11_MAP_READ, 0, &mapped);
       CHECK(SUCCEEDED(hr) && mapped.pData, "Map staging 2 failed");
       const uint8_t *px = (const uint8_t *)mapped.pData;
-      /* BGRA: B=0.75(~191), G=0.50(~128), R=0.25(~64), A=255 */
-      CHECK(abs((int)px[0] - 191) <= 2 && abs((int)px[1] - 128) <= 2 &&
-               abs((int)px[2] - 64) <= 2 && px[3] == 255,
-            "iter %d ClearRTV peer readback mismatch: BGRA=(%u,%u,%u,%u)", iter,
-            px[0], px[1], px[2], px[3]);
+      int expB = (int)(bVal * 255.0f + 0.5f);
+      int expG = (int)(gVal * 255.0f + 0.5f);
+      int expR = (int)(rVal * 255.0f + 0.5f);
+      CHECK(abs((int)px[0] - expB) <= 2 && abs((int)px[1] - expG) <= 2 &&
+               abs((int)px[2] - expR) <= 2 && px[3] == 255,
+            "iter %d ClearRTV Flush-only peer race! BGRA=(%u,%u,%u,%u) want (%d,%d,%d,255)",
+            iter, px[0], px[1], px[2], px[3], expB, expG, expR);
+      ctxB->Unmap(stgB, 0);
+
+      /* Also test UpdateSubresource (Direct2D glyph-atlas upload path) + Flush-only
+       * cross-device visibility on the same shared texture! */
+      uint32_t updPat = 0xff000000u | ((uint32_t)(0xa0 + (iter & 0x3f)) << 16) |
+                        ((uint32_t)(0x50 + (iter & 0x3f)) << 8) |
+                        (uint32_t)(0x10 + (iter & 0x3f));
+      for (UINT i = 0; i < W * H; i++)
+         initPx[i] = updPat;
+      ctxA->UpdateSubresource(texA, 0, nullptr, initPx, W * 4, 0);
+      ctxA->Flush();
+
+      ctxB->CopyResource(stgB, texB);
+      hr = ctxB->Map(stgB, 0, D3D11_MAP_READ, 0, &mapped);
+      CHECK(SUCCEEDED(hr) && mapped.pData, "Map staging 3 failed");
+      row0 = (const uint32_t *)mapped.pData;
+      rowMid = (const uint32_t *)((const uint8_t *)mapped.pData + (H / 2) * mapped.RowPitch);
+      CHECK(row0[0] == updPat && rowMid[W / 2] == updPat,
+            "iter %d UpdateSubresource Flush-only peer race! got (0x%08x, 0x%08x) want 0x%08x",
+            iter, row0[0], rowMid[W / 2], updPat);
       ctxB->Unmap(stgB, 0);
 
       rtv->Release();
@@ -229,7 +245,38 @@ main(int argc, char **argv)
       dxgiRes->Release();
       texA->Release();
    }
-   printf("  [PASS] shared_shm_texture_race (50 iterations x 2-device init + RTV peer readback)\n");
+   printf("  [PASS] shared_shm_texture_race (50 iterations x 2-device init + ClearRTV + UpdateSubresource Flush-only peer readback)\n");
+
+   /* Verify 256-byte pitch alignment on non-power-of-two shared texture (D3D11 <-> D3D12 interop) */
+   {
+      D3D11_TEXTURE2D_DESC td = {};
+      td.Width = 100;
+      td.Height = 32;
+      td.MipLevels = 1;
+      td.ArraySize = 1;
+      td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_DEFAULT;
+      td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+      td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+      ID3D11Texture2D *tex = nullptr;
+      hr = devA->CreateTexture2D(&td, nullptr, &tex);
+      CHECK(SUCCEEDED(hr) && tex, "CreateTexture2D(100x32 shared) failed: 0x%x", (unsigned)hr);
+      IDXGIResource *dxgiRes = nullptr;
+      CHECK(SUCCEEDED(tex->QueryInterface(kIID_IDXGIResource, (void **)&dxgiRes)),
+            "QI IDXGIResource failed");
+      HANDLE sh = nullptr;
+      CHECK(SUCCEEDED(dxgiRes->GetSharedHandle(&sh)) && sh, "GetSharedHandle(100x32) failed");
+      const dxn_shared_texture *pod = (const dxn_shared_texture *)sh;
+      CHECK(dxn_shared_check(pod, DXN_SHARED_TEXTURE_MAGIC, sizeof(*pod)), "bad pod");
+      CHECK(pod->planes[0].pitch == 512 && (pod->planes[0].pitch % 256) == 0,
+            "expected 256-aligned pitch 512 for 100x32 BGRA8, got %llu",
+            (unsigned long long)pod->planes[0].pitch);
+      dxgiRes->Release();
+      tex->Release();
+      printf("  [PASS] shared_shm_pitch_256_aligned (100x32 BGRA8 pitch=512)\n");
+   }
 
    free(initPx);
    stgB->Release();

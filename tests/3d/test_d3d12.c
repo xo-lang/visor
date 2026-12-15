@@ -63,6 +63,10 @@ extern int dxmt_peer_verify_shared_texture(const char *dxmt_path, void *shared_h
                                            uint32_t width, uint32_t height,
                                            uint8_t exp_b, uint8_t exp_g,
                                            uint8_t exp_r, uint8_t exp_a);
+extern int dxmt_peer_create_shared_texture(const char *dxmt_path, uint32_t width, uint32_t height,
+                                           float r, float g, float b, float a,
+                                           void **out_handle, void **out_owner);
+extern void dxmt_peer_release_shared_texture(void *owner_ptr);
 
 static int
 count_open_fds(void)
@@ -339,6 +343,114 @@ main(int argc, char **argv)
    ID3D12RootSignature_Release(rs);
    printf("  [PASS] graphics_pso_dxbc_draw_to_dxmt (DXBC -> SPIR-V -> KosmicKrisp MSL -> DXMT green)\n");
 
+   /* 1c. macOS ID3D12Device::OpenSharedHandle (D3D12 -> D3D12 AND DXMT D3D11 -> D3D12) */
+   {
+      /* D3D12 -> D3D12 import of the green RT handle `sh` */
+      ID3D12Resource *imp12 = NULL;
+      hr = ID3D12Device_OpenSharedHandle(dev, sh, &IID_ID3D12Resource, (void **)&imp12);
+      CHECK(SUCCEEDED(hr) && imp12, "OpenSharedHandle(D3D12->D3D12) failed hr=0x%08x", (unsigned)hr);
+
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp12 = { 0 };
+      UINT nrows12 = 0;
+      UINT64 rowbytes12 = 0, total12 = 0;
+      ID3D12Device_GetCopyableFootprints(dev, &rt_desc, 0, 1, 0, &fp12, &nrows12, &rowbytes12, &total12);
+
+      D3D12_HEAP_PROPERTIES rb_hp = { .Type = D3D12_HEAP_TYPE_READBACK };
+      D3D12_RESOURCE_DESC rb_desc = {
+         .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+         .Width = total12, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
+         .Format = DXGI_FORMAT_UNKNOWN, .SampleDesc = { 1, 0 },
+         .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+      };
+      ID3D12Resource *rb12 = NULL;
+      CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(dev, &rb_hp, D3D12_HEAP_FLAG_NONE,
+                                                           &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                           NULL, &IID_ID3D12Resource, (void **)&rb12)),
+            "CreateCommittedResource(readback imp12) failed");
+
+      CHECK(SUCCEEDED(ID3D12CommandAllocator_Reset(alloc)), "Alloc Reset(imp12) failed");
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(cmd, alloc, NULL)), "Cmd Reset(imp12) failed");
+      D3D12_TEXTURE_COPY_LOCATION cl_dst12 = {
+         .pResource = rb12, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = fp12,
+      };
+      D3D12_TEXTURE_COPY_LOCATION cl_src12 = {
+         .pResource = imp12, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0,
+      };
+      ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &cl_dst12, 0, 0, 0, &cl_src12, NULL);
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(cmd)), "Close(imp12) failed");
+      ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 11)), "Signal(imp12) failed");
+      wait_fence_via_event(fence, 11, pEvtCreate, pEvtClose, pEvtDup);
+
+      void *rb_ptr = NULL;
+      CHECK(SUCCEEDED(ID3D12Resource_Map(rb12, 0, NULL, &rb_ptr)) && rb_ptr, "Map(rb12) failed");
+      const uint8_t *px12 = (const uint8_t *)rb_ptr + (H / 2) * fp12.Footprint.RowPitch + (W / 2) * 4;
+      CHECK(px12[0] == 0 && px12[1] == 255 && px12[2] == 0 && px12[3] == 255,
+            "OpenSharedHandle(D3D12->D3D12) pixel mismatch BGRA=(%u,%u,%u,%u)",
+            px12[0], px12[1], px12[2], px12[3]);
+      ID3D12Resource_Unmap(rb12, 0, NULL);
+      ID3D12Resource_Release(rb12);
+      ID3D12Resource_Release(imp12);
+
+      /* DXMT (D3D11) -> D3D12 import on non-power-of-two 100x32 BGRA8 */
+      const uint32_t DW = 100, DH = 32;
+      void *d11_sh = NULL, *d11_owner = NULL;
+      CHECK(dxmt_peer_create_shared_texture(dxmt_path, DW, DH, 0.40f, 0.60f, 0.80f, 1.0f,
+                                            &d11_sh, &d11_owner) == 0,
+            "dxmt_peer_create_shared_texture failed");
+      ID3D12Resource *imp11 = NULL;
+      hr = ID3D12Device_OpenSharedHandle(dev, d11_sh, &IID_ID3D12Resource, (void **)&imp11);
+      CHECK(SUCCEEDED(hr) && imp11, "OpenSharedHandle(DXMT D3D11->D3D12 100x32) failed hr=0x%08x", (unsigned)hr);
+
+      D3D12_RESOURCE_DESC d11_desc = {
+         .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+         .Width = DW, .Height = DH, .DepthOrArraySize = 1, .MipLevels = 1,
+         .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = { 1, 0 },
+         .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+      };
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp11 = { 0 };
+      UINT nrows11 = 0;
+      UINT64 rowbytes11 = 0, total11 = 0;
+      ID3D12Device_GetCopyableFootprints(dev, &d11_desc, 0, 1, 0, &fp11, &nrows11, &rowbytes11, &total11);
+      D3D12_RESOURCE_DESC rb11_desc = rb_desc;
+      rb11_desc.Width = total11;
+      ID3D12Resource *rb11 = NULL;
+      CHECK(SUCCEEDED(ID3D12Device_CreateCommittedResource(dev, &rb_hp, D3D12_HEAP_FLAG_NONE,
+                                                           &rb11_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                           NULL, &IID_ID3D12Resource, (void **)&rb11)),
+            "CreateCommittedResource(readback imp11) failed");
+
+      CHECK(SUCCEEDED(ID3D12CommandAllocator_Reset(alloc)), "Alloc Reset(imp11) failed");
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(cmd, alloc, NULL)), "Cmd Reset(imp11) failed");
+      D3D12_TEXTURE_COPY_LOCATION cl_dst11 = {
+         .pResource = rb11, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = fp11,
+      };
+      D3D12_TEXTURE_COPY_LOCATION cl_src11 = {
+         .pResource = imp11, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0,
+      };
+      ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &cl_dst11, 0, 0, 0, &cl_src11, NULL);
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(cmd)), "Close(imp11) failed");
+      ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 12)), "Signal(imp11) failed");
+      wait_fence_via_event(fence, 12, pEvtCreate, pEvtClose, pEvtDup);
+
+      void *rb11_ptr = NULL;
+      CHECK(SUCCEEDED(ID3D12Resource_Map(rb11, 0, NULL, &rb11_ptr)) && rb11_ptr, "Map(rb11) failed");
+      for (uint32_t y = 0; y < DH; y += 7) {
+         const uint8_t *px = (const uint8_t *)rb11_ptr + y * fp11.Footprint.RowPitch + (DW - 1) * 4;
+         /* RGBA(0.40, 0.60, 0.80, 1.0) -> BGRA(204, 153, 102, 255) */
+         CHECK(abs((int)px[0] - 204) <= 2 && abs((int)px[1] - 153) <= 2 &&
+               abs((int)px[2] - 102) <= 2 && px[3] == 255,
+               "OpenSharedHandle(DXMT->D3D12) pixel[99,%u] mismatch BGRA=(%u,%u,%u,%u)",
+               y, px[0], px[1], px[2], px[3]);
+      }
+      ID3D12Resource_Unmap(rb11, 0, NULL);
+      ID3D12Resource_Release(rb11);
+      ID3D12Resource_Release(imp11);
+      dxmt_peer_release_shared_texture(d11_owner);
+      printf("  [PASS] open_shared_handle_interop (D3D12->D3D12 + DXMT D3D11 100x32->D3D12 zero-copy verified)\n");
+   }
+
    /* 2. Zero-copy SHM heap import (vkd3d_open_existing_heap_from_fd + CreatePlacedResource) */
    const uint64_t heap_sz = 65536;
    int shm_fd = dxn_shm_create(heap_sz);
@@ -375,8 +487,8 @@ main(int argc, char **argv)
    ID3D12GraphicsCommandList_CopyBufferRegion(cmd, dst_buf, 0, src_buf, 0, 256);
    CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(cmd)), "Close(3) failed");
    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-   CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 11)), "Signal(heap) failed");
-   wait_fence_via_event(fence, 11, pEvtCreate, pEvtClose, pEvtDup);
+   CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 20)), "Signal(heap) failed");
+   wait_fence_via_event(fence, 20, pEvtCreate, pEvtClose, pEvtDup);
 
    uint32_t *rb_ptr = NULL;
    CHECK(SUCCEEDED(ID3D12Resource_Map(dst_buf, 0, NULL, (void **)&rb_ptr)) && rb_ptr, "Map readback failed");
@@ -453,8 +565,8 @@ main(int argc, char **argv)
       ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &cl_dst, 0, 0, 0, &cl_src, NULL);
       CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(cmd)), "Close(rm) failed");
       ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 12)), "Signal(rm) failed");
-      wait_fence_via_event(fence, 12, pEvtCreate, pEvtClose, pEvtDup);
+      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 21)), "Signal(rm) failed");
+      wait_fence_via_event(fence, 21, pEvtCreate, pEvtClose, pEvtDup);
 
       uint8_t *dst_map = NULL;
       hr = ID3D12Resource_Map(rm_dst, 0, NULL, (void **)&dst_map);
@@ -495,8 +607,8 @@ main(int argc, char **argv)
       ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &cl_placed, 0, 0, 0, &cl_src, NULL);
       CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(cmd)), "Close(rm2) failed");
       ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 13)), "Signal(rm2) failed");
-      wait_fence_via_event(fence, 13, pEvtCreate, pEvtClose, pEvtDup);
+      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 22)), "Signal(rm2) failed");
+      wait_fence_via_event(fence, 22, pEvtCreate, pEvtClose, pEvtDup);
 
       for (uint32_t y = 0; y < RH; y++) {
          const uint32_t *row = (const uint32_t *)(t_shm + (size_t)y * fp.Footprint.RowPitch);
