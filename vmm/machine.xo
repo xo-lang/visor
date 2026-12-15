@@ -496,6 +496,7 @@ struct MachineDeps {
   pcie_mu: Mutex[board.PcieBus]
   slot_bar0: List[Atomic[Int]]
   gpu_mu: Mutex[virtio.VirtioGpu]
+  gpu_io_mu: Mutex[virtio.VirtioGpuIo]
   blk_mu: Mutex[virtio.VirtioBlk]
   net_mu: Mutex[virtio.VirtioNet]
   xhci_mu: Mutex[usb.XhciController]
@@ -503,6 +504,7 @@ struct MachineDeps {
   cdrom_mu: Mutex[hv.FileDisk?]
   cdrom2_mu: Mutex[hv.FileDisk?]
   blk_kick_ch: Chan[Int]
+  gpu_ctrl_kick_ch: Chan[Int]
   fence_kick_ch: Chan[Int]
   ramfb_active: Atomic[Bool]
   os_display_active: Atomic[Bool]
@@ -842,8 +844,11 @@ fn save_gpu_png_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, os: Os, path:
 
 fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, agent_connected: Bool) -> Str uses (ffi, sync) {
   let exits = deps.total_exits.get()
-  let (flushes, scan_id, cur_res, cur_x, cur_y, cur_upd, pend_fences, gpu_3d, gpu_res) = deps.gpu_mu.with_read(fn(g) {
-    (g.flush_count, g.scanout_res_id, g.cursor_res_id, g.cursor_x, g.cursor_y, g.cursor_updates, g.pending_fences.len(), g.is_virgl_active(), g.resource_count())
+  let (cur_res, cur_x, cur_y, cur_upd, pend_fences) = deps.gpu_io_mu.with_read(fn(io) {
+    (io.cursor_res_id, io.cursor_x, io.cursor_y, io.cursor_updates, io.pending_fences.len())
+  })
+  let (flushes, scan_id, gpu_3d, gpu_res) = deps.gpu_mu.with_read(fn(g) {
+    (g.flush_count, g.scanout_res_id, g.is_virgl_active(), g.resource_count())
   })
   let gpu_diag = if gpu_3d {
     let b = hv.virgl_diag_count(0)
@@ -958,38 +963,20 @@ fn dispatch_mmio_write(
           return (false, "".bytes())
         }
         if deps.has_gpu && hit.slot == 2 {
-          let (dirty_gpu, cur_img_opt, cur_hot_x, cur_hot_y, send_cur_pos, cx, cy, cvis, os_disp, has_fences) = deps.gpu_mu.with(fn(var g) {
-            let img_before = g.cursor_img_seq
-            let pos_before = g.cursor_pos_seq
-            let d = g.mmio_write_sink_3d(hit.offset, wval, deps.gmem, deps.scanout_sink, deps.virgl)
-            set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
-            let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before { g.cursor_image_flat_3d(deps.gmem, deps.virgl) } else { None }
-            let pos_changed = deps.ucfg.gui && g.cursor_pos_seq != pos_before
-            let os_vis = if deps.os_display_active.get() {
-              true
-            } else if d || g.cursor_res_id != 0 {
-              g.has_visible_os_scanout_3d(deps.gmem, deps.virgl)
-            } else {
-              false
-            }
-            (d, img_opt, g.cursor_hot_x, g.cursor_hot_y, pos_changed, g.cursor_x, g.cursor_y, g.cursor_res_id != 0, os_vis, g.pending_fences.len() > 0)
+          // Fast non-blocking VirtIO-GPU MMIO path: never holds gpu_mu or invokes virglrenderer on
+          // a vCPU thread, so slow/blocking Venus/Metal commands can never stall vCPUs or ISR reads.
+          let (kick_ctrl, pos_changed, cx, cy, cvis) = deps.gpu_io_mu.with(fn(var io) {
+            let (kc, pc) = io.mmio_write_fast(hit.offset, wval, deps.gmem)
+            set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
+            (kc, pc, io.cursor_x, io.cursor_y, io.cursor_res_id != 0)
           })
-          if has_fences {
-            let _ = deps.fence_kick_ch.try_send(1)
+          if kick_ctrl {
+            let _ = deps.gpu_ctrl_kick_ch.try_send(1)
           }
-          // Latch os_display_active once VirtIO-GPU renders real OS content so screensavers /
-          // display blanking never flash the stale UEFI ramfb boot screen.
-          if os_disp && !deps.os_display_active.get() {
-            deps.os_display_active.set(true)
-          }
-          match cur_img_opt {
-            Some((cw, ch, cbgra, cpix)) => ui.set_cursor_image(cw, ch, cbgra, cur_hot_x, cur_hot_y, cpix)
-            None => {}
-          }
-          if send_cur_pos {
+          if pos_changed && deps.ucfg.gui {
             ui.set_cursor_pos(cx, cy, cvis)
           }
-          return (dirty_gpu, "".bytes())
+          return (false, "".bytes())
         }
         if hit.slot == 9 {
           let cd_opt = deps.cdrom_mu.with_read(fn(c) { c })
@@ -1245,9 +1232,9 @@ fn dispatch_mmio_read(
           })
         }
         if deps.has_gpu && hit.slot == 2 {
-          return deps.gpu_mu.with(fn(var g) {
-            let r = g.mmio_read(hit.offset, size)
-            set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+          return deps.gpu_io_mu.with(fn(var io) {
+            let r = io.mmio_read(hit.offset, size)
+            set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
             r
           })
         }
@@ -2147,6 +2134,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   }
 
   let pcie_mu = Mutex.new(pcie)
+  let gpu_io_mu = Mutex.new(virtio.virtio_gpu_io_from(gpu))
   let gpu_mu = Mutex.new(gpu)
   defer {
     gpu_mu.with(fn(var g) { g.destroy_surfaces(gmem) })
@@ -2265,6 +2253,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     pcie_mu: pcie_mu,
     slot_bar0: slot_bar0,
     gpu_mu: gpu_mu,
+    gpu_io_mu: gpu_io_mu,
     blk_mu: blk_mu,
     net_mu: net_mu,
     xhci_mu: xhci_mu,
@@ -2272,6 +2261,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     cdrom_mu: cdrom_mu,
     cdrom2_mu: cdrom2_mu,
     blk_kick_ch: blk_kick_ch,
+    gpu_ctrl_kick_ch: Chan.new(1),
     fence_kick_ch: Chan.new(1),
     ramfb_active: ramfb_active,
     os_display_active: os_display_active,
@@ -2690,7 +2680,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           match cur_seed {
             Some((cw, ch, cbgra, cpix)) => {
               cursor_seeded = true
-              let (cx, cy, chx, chy, cvis) = deps.gpu_mu.with_read(fn(g) { (g.cursor_x, g.cursor_y, g.cursor_hot_x, g.cursor_hot_y, g.cursor_res_id != 0) })
+              let (cx, cy, chx, chy, cvis) = deps.gpu_io_mu.with_read(fn(io) { (io.cursor_x, io.cursor_y, io.cursor_hot_x, io.cursor_hot_y, io.cursor_res_id != 0) })
               ui.set_cursor_image(cw, ch, cbgra, chx, chy, cpix)
               ui.set_cursor_pos(cx, cy, cvis)
             }
@@ -2783,9 +2773,107 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     }
   })
 
+  // Off-vCPU VirtIO-GPU ctrlq worker fiber (mirrors blk_task): pops ctrlq requests under
+  // gpu_io_mu (< 1 us), executes VirGL/Venus/Metal/2D commands under gpu_mu without ever
+  // stalling any vCPU thread or ISR read, then commits responses back to gpu_io_mu (< 1 us).
+  let gpu_ctrl_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+    if !has_gpu { return }
+    while !stopped.get() {
+      match deps.gpu_ctrl_kick_ch.recv() {
+        None => break
+        Some(_) => {
+          while !stopped.get() {
+            let (do_reset, driver_feats, cur_dirty, cur_rid, cur_hx, cur_hy, req_opt) = deps.gpu_io_mu.with(fn(var io) {
+              let rst = io.reset_pending
+              if rst {
+                io.reset_pending = false
+                return (true, io.transport.driver_features, false, io.cursor_res_id, io.cursor_hot_x, io.cursor_hot_y, None)
+              }
+              let cd = io.cursor_img_dirty
+              io.cursor_img_dirty = false
+              let crid = io.cursor_res_id
+              let chx = io.cursor_hot_x
+              let chy = io.cursor_hot_y
+              let feats = io.transport.driver_features
+              let item = io.pop_ctrl_req(deps.gmem)
+              (false, feats, cd, crid, chx, chy, item)
+            })
+            if do_reset {
+              deps.gpu_mu.with(fn(var g) { g.reset_device_state(deps.gmem, deps.virgl) })
+              continue
+            }
+            if cur_dirty {
+              let cur_img_opt = deps.gpu_mu.with(fn(var g) {
+                g.cursor_res_id = cur_rid
+                g.cursor_hot_x = cur_hx
+                g.cursor_hot_y = cur_hy
+                if deps.ucfg.gui && cur_rid != 0 {
+                  g.cursor_image_flat_3d(deps.gmem, deps.virgl)
+                } else {
+                  None
+                }
+              })
+              match cur_img_opt {
+                Some((cw, ch, cbgra, cpix)) => ui.set_cursor_image(cw, ch, cbgra, cur_hx, cur_hy, cpix)
+                None => {}
+              }
+            }
+            match req_opt {
+              None => break
+              Some(req) => {
+                let (out, cur_img_opt, os_disp) = deps.gpu_mu.with(fn(var g) {
+                  g.cursor_res_id = cur_rid
+                  g.cursor_hot_x = cur_hx
+                  g.cursor_hot_y = cur_hy
+                  let img_before = g.cursor_img_seq
+                  let res = g.exec_ctrl_req(req, driver_feats, deps.gmem, deps.scanout_sink, deps.virgl)
+                  let img_opt = if deps.ucfg.gui && g.cursor_img_seq != img_before && g.cursor_res_id != 0 {
+                    g.cursor_image_flat_3d(deps.gmem, deps.virgl)
+                  } else {
+                    None
+                  }
+                  let os_vis = if deps.os_display_active.get() {
+                    true
+                  } else if res.flushed || g.cursor_res_id != 0 {
+                    g.has_visible_os_scanout_3d(deps.gmem, deps.virgl)
+                  } else {
+                    false
+                  }
+                  (res, img_opt, os_vis)
+                })
+                let (irq_raised, has_fences) = deps.gpu_io_mu.with(fn(var io) {
+                  let (ir, hf) = io.complete_ctrl_outcome(deps.gmem, out)
+                  set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
+                  (ir, hf)
+                })
+                if irq_raised {
+                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-ctrl", os)
+                }
+                if out.flushed && ucfg.gui {
+                  let _ = gpu_kick_ch.try_send(1)
+                }
+                if has_fences {
+                  let _ = deps.fence_kick_ch.try_send(1)
+                }
+                if os_disp && !deps.os_display_active.get() {
+                  deps.os_display_active.set(true)
+                }
+                match cur_img_opt {
+                  Some((cw, ch, cbgra, cpix)) => ui.set_cursor_image(cw, ch, cbgra, cur_hx, cur_hy, cpix)
+                  None => {}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+
   // Event-driven Venus per-context ring fence completion fiber:
-  // parks on fence_kick_ch.recv() at 0% CPU and 0 blocked OS threads while idle (UEFI/GRUB/2D/VirGL),
-  // and drains retired Vulkan context fences back into ctrlq whenever pending_fences is non-empty.
+  // uses ONLY gpu_io_mu (< 1 us) + unlocked virgl.is_context_fence_done (g_fence_mu in C)
+  // so pending Venus fences always retire immediately even while gpu_ctrl_task is executing a
+  // slow Metal/Venus RPC under gpu_mu (breaking any fence <-> ring <-> ctrlq deadlock cycle).
   let gpu_fence_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !venus_active { return }
     var last_seq: UInt64 = 0
@@ -2794,15 +2882,33 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
         None => break
         Some(_) => {
           while !stopped.get() {
-            let (done, more) = deps.gpu_mu.with(fn(var g) {
-              if g.pending_fences.len() == 0 { return (false, false) }
-              let d = g.drain_completed_fences(deps.gmem, deps.virgl)
-              if d {
-                set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+            let pending = deps.gpu_io_mu.with_read(fn(io) { io.pending_fences })
+            if pending.len() == 0 { break }
+            var done_heads: List[UInt16] = []
+            for pf in pending {
+              var is_done = deps.virgl.is_context_fence_done(pf.ctx_id, pf.ring_idx, pf.fence_id)
+              if !is_done {
+                deps.virgl.context_poll(pf.ctx_id)
+                is_done = deps.virgl.is_context_fence_done(pf.ctx_id, pf.ring_idx, pf.fence_id)
               }
-              (d, g.pending_fences.len() > 0)
-            })
-            if done {
+              if is_done {
+                done_heads.push(pf.head)
+              }
+            }
+            var completed = false
+            var more = true
+            if done_heads.len() > 0 {
+              let (d, m) = deps.gpu_io_mu.with(fn(var io) {
+                let (cd, rem) = io.retire_fences(deps.gmem, done_heads)
+                if cd {
+                  set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
+                }
+                (cd, rem)
+              })
+              completed = d
+              more = m
+            }
+            if completed {
               wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-fence", os)
             }
             if !more { break }
@@ -2921,9 +3027,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
         }
         had_gui_ev = true
         if ev.kind == ui.EV_RESIZE {
-          deps.gpu_mu.with(fn(var g) {
-            g.resize_display(ev.x, ev.y)
-            set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+          deps.gpu_mu.with(fn(var g) { g.resize_display(ev.x, ev.y) })
+          deps.gpu_io_mu.with(fn(var io) {
+            io.signal_display_resize()
+            set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
           })
           let _ = agent_ch.send_msg(proto.AgentMsg.ResizeDisplay(width: ev.x, height: ev.y, dpi: ev.code))
           continue
@@ -3117,9 +3224,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               os.stdio.eprintln("visor: no --share directory configured")
             }
           } else if ev.code == ui.MENU_RES_PRESET && ev.x >= 640 && ev.y >= 480 {
-            deps.gpu_mu.with(fn(var g) {
-              g.resize_display(ev.x, ev.y)
-              set_slot_irq(deps.spi_high, 2, g.transport.irq_level())
+            deps.gpu_mu.with(fn(var g) { g.resize_display(ev.x, ev.y) })
+            deps.gpu_io_mu.with(fn(var io) {
+              io.signal_display_resize()
+              set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
             })
             os.stdio.eprintln("visor: requested guest display resolution ${ev.x}x${ev.y}")
           } else if ev.code == ui.MENU_DROP_FILE && ev.path != "" {
@@ -3437,6 +3545,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   }
 
   deps.blk_kick_ch.close()
+  deps.gpu_ctrl_kick_ch.close()
   deps.fence_kick_ch.close()
   gpu_kick_ch.close()
   nat_router.close()
@@ -3444,6 +3553,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   net_rx_task.await
   audio_task.await
   input_task.await
+  gpu_ctrl_task.await
   gpu_present_task.await
   gpu_fence_task.await
   for sch in start_chs { sch.close() }

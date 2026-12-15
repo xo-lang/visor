@@ -209,6 +209,271 @@ pub struct PendingGpuFence {
   pub fence_id: UInt64
 }
 
+pub struct GpuCtrlReq {
+  pub head: UInt16
+  pub req: Bytes
+  pub resp_descs: List[VringDesc]
+}
+
+pub struct GpuCtrlOutcome {
+  pub flushed: Bool
+  pub deferred: PendingGpuFence?
+  pub immediate: (UInt16, List[VringDesc], Bytes)?
+  pub destroy_ctx_id: UInt32
+}
+
+// Fast VirtIO-GPU MMIO/ISR/ring/cursor-pos transport state accessed by vCPU threads and
+// gpu_fence_task. NEVER held across virglrenderer, Venus, Metal, or scanout I/O so vCPU
+// threads always return to guest EL1 in < 1 us and can never stall on GPU RPCs.
+pub struct VirtioGpuIo {
+  pub transport: VirtioTransport
+  pub config: Bytes
+  pub reset_pending: Bool = false
+  pub ctrl_kicked: Bool = false
+  pub cursor_img_dirty: Bool = false
+  pub cursor_res_id: UInt32 = 0
+  pub cursor_x: Int = 0
+  pub cursor_y: Int = 0
+  pub cursor_hot_x: Int = 0
+  pub cursor_hot_y: Int = 0
+  pub cursor_updates: Int = 0
+  pub pending_fences: List[PendingGpuFence] = []
+}
+
+pub fn virtio_gpu_io_from(g: VirtioGpu) -> VirtioGpuIo {
+  VirtioGpuIo{
+    transport: g.transport,
+    config: g.config,
+  }
+}
+
+pub fn (var io: VirtioGpuIo) signal_display_resize() {
+  let cur = Int(io.config[0]) | (Int(io.config[1]) << 8) | (Int(io.config[2]) << 16) | (Int(io.config[3]) << 24)
+  io.config.put_le(0x00, cur | GPU_EVENT_DISPLAY, 4)
+  io.transport.config_gen = UInt8((Int(io.transport.config_gen) + 1) & 0xff)
+  io.transport.isr_status = io.transport.isr_status | 2
+}
+
+pub fn (var io: VirtioGpuIo) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > io.config.len() { return 0 }
+    var v: UInt64 = 0
+    for i in 0..width {
+      v = v | (UInt64(io.config[off + i]) << UInt64(i * 8))
+    }
+    return v
+  }
+  io.transport.read_common_or_isr(bar_off)
+}
+
+// Fast non-blocking VirtIO-GPU BAR0 write handler for vCPU threads.
+// Processes cursorq (queue 1) immediately (< 2 us, no virgl calls) so mouse movement
+// has zero wakeup latency, and returns (kick_ctrl_worker, cursor_pos_changed) so heavy
+// ctrlq / reset / cursor-image work executes off-vCPU on gpu_ctrl_task.
+pub fn (var io: VirtioGpuIo) mmio_write_fast(bar_off: UInt64, val: UInt64, mem: GuestMem) -> (Bool, Bool) uses ffi {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let off = Int(bar_off - 0x3000)
+    if off == 0x04 {
+      let cur = Int(io.config[0]) | (Int(io.config[1]) << 8) | (Int(io.config[2]) << 16) | (Int(io.config[3]) << 24)
+      let next = cur & (0xffffffff ^ Int(val & 0xffffffff))
+      io.config.put_le(0x00, next, 4)
+    }
+    return (false, false)
+  }
+  var kick_ctrl = false
+  var pos_changed = false
+  if bar_off == 0x14 && (val & 0xff) == 0 {
+    io.reset_pending = true
+    io.ctrl_kicked = false
+    io.cursor_img_dirty = false
+    io.cursor_res_id = 0
+    io.pending_fences = []
+    kick_ctrl = true
+    pos_changed = true
+  }
+  match io.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == 0 {
+        io.ctrl_kicked = true
+        kick_ctrl = true
+      } else if qidx == 1 {
+        var q = io.transport.queues[1]
+        var completed = false
+        while let Some(head) = q.pop_avail(mem) {
+          var req_b = BytesBuilder.new()
+          var idx = head
+          var guard = 0
+          while guard < 16 {
+            guard = guard + 1
+            let d = q.read_desc(mem, idx)
+            if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+              req_b.write(mem.read_bytes(d.addr, Int(d.len)))
+            }
+            if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+            idx = d.next
+          }
+          let req = req_b.freeze()
+          if req.len() >= 44 {
+            let cmd_type = read_u32_le(req, 0)
+            let cx = Int(read_u32_le(req, 28))
+            let cy = Int(read_u32_le(req, 32))
+            if cmd_type == GPU_CMD_UPDATE_CURSOR {
+              io.cursor_x = cx
+              io.cursor_y = cy
+              io.cursor_res_id = read_u32_le(req, 40)
+              if req.len() >= 52 {
+                io.cursor_hot_x = Int(read_u32_le(req, 44))
+                io.cursor_hot_y = Int(read_u32_le(req, 48))
+              }
+              io.cursor_updates = io.cursor_updates + 1
+              io.cursor_img_dirty = true
+              kick_ctrl = true
+              pos_changed = true
+            } else if cmd_type == GPU_CMD_MOVE_CURSOR {
+              io.cursor_x = cx
+              io.cursor_y = cy
+              io.cursor_updates = io.cursor_updates + 1
+              pos_changed = true
+            }
+          }
+          q.push_used(mem, head, 0)
+          completed = true
+        }
+        io.transport.queues[1] = q
+        if completed {
+          io.transport.raise_irq()
+        }
+      }
+    }
+    None => {}
+  }
+  (kick_ctrl, pos_changed)
+}
+
+// Pops a single descriptor chain from ctrlq (queue 0) under gpu_io_mu (< 1 us).
+pub fn (var io: VirtioGpuIo) pop_ctrl_req(mem: GuestMem) -> GpuCtrlReq? uses ffi {
+  var q = io.transport.queues[0]
+  match q.pop_avail(mem) {
+    None => {
+      io.ctrl_kicked = false
+      None
+    }
+    Some(head) => {
+      var descs: List[VringDesc] = []
+      var idx = head
+      var guard = 0
+      while guard < 256 {
+        guard = guard + 1
+        let d = q.read_desc(mem, idx)
+        descs.push(d)
+        if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+        idx = d.next
+      }
+      var req_b = BytesBuilder.new()
+      var resp_descs: List[VringDesc] = []
+      for d in descs {
+        if (d.flags & VRING_DESC_F_WRITE) != 0 {
+          resp_descs.push(d)
+        } else if d.len > 0 {
+          req_b.write(mem.read_bytes(d.addr, Int(d.len)))
+        }
+      }
+      io.transport.queues[0] = q
+      Some(GpuCtrlReq{head: head, req: req_b.freeze(), resp_descs: resp_descs})
+    }
+  }
+}
+
+fn write_gpu_resp_descs(mem: GuestMem, resp_descs: List[VringDesc], resp: Bytes) -> UInt32 uses ffi {
+  var written: UInt32 = 0
+  var r_off = 0
+  for rd in resp_descs {
+    if r_off >= resp.len() { break }
+    let cap = Int(rd.len)
+    if cap <= 0 { continue }
+    let rem = resp.len() - r_off
+    let take = if rem < cap { rem } else { cap }
+    let _ = mem.write_bytes(rd.addr, resp[r_off..(r_off + take)])
+    r_off = r_off + take
+    written = written + UInt32(take)
+  }
+  written
+}
+
+// Commits a completed ctrlq outcome back to queue 0 under gpu_io_mu (< 1 us).
+// Returns (irq_raised, has_pending_fences).
+pub fn (var io: VirtioGpuIo) complete_ctrl_outcome(mem: GuestMem, out: GpuCtrlOutcome) -> (Bool, Bool) uses ffi {
+  // If the guest reset the device while this command was in flight, drop stale completions.
+  if io.reset_pending {
+    return (false, io.pending_fences.len() > 0)
+  }
+  var q = io.transport.queues[0]
+  var completed = false
+  if out.destroy_ctx_id != 0 && io.pending_fences.len() > 0 {
+    var remaining: List[PendingGpuFence] = []
+    for pf in io.pending_fences {
+      if pf.ctx_id == out.destroy_ctx_id {
+        let w = write_gpu_resp_descs(mem, pf.resp_descs, pf.resp)
+        q.push_used(mem, pf.head, w)
+        completed = true
+      } else {
+        remaining.push(pf)
+      }
+    }
+    io.pending_fences = remaining
+  }
+  match out.deferred {
+    Some(pf) => io.pending_fences.push(pf)
+    None => {}
+  }
+  match out.immediate {
+    Some((head, resp_descs, resp)) => {
+      let w = write_gpu_resp_descs(mem, resp_descs, resp)
+      q.push_used(mem, head, w)
+      completed = true
+    }
+    None => {}
+  }
+  io.transport.queues[0] = q
+  if completed {
+    io.transport.raise_irq()
+  }
+  (completed, io.pending_fences.len() > 0)
+}
+
+// Retires any pending fences whose (ctx_id, ring_idx, fence_id) appear in done_keys.
+// Returns (completed_any, more_pending).
+pub fn (var io: VirtioGpuIo) retire_fences(mem: GuestMem, done_heads: List[UInt16]) -> (Bool, Bool) uses ffi {
+  if io.pending_fences.len() == 0 { return (false, false) }
+  if done_heads.len() == 0 { return (false, true) }
+  var q = io.transport.queues[0]
+  var remaining: List[PendingGpuFence] = []
+  var completed = false
+  for pf in io.pending_fences {
+    var is_done = false
+    for h in done_heads {
+      if pf.head == h {
+        is_done = true
+        break
+      }
+    }
+    if is_done {
+      let w = write_gpu_resp_descs(mem, pf.resp_descs, pf.resp)
+      q.push_used(mem, pf.head, w)
+      completed = true
+    } else {
+      remaining.push(pf)
+    }
+  }
+  io.pending_fences = remaining
+  io.transport.queues[0] = q
+  if completed {
+    io.transport.raise_irq()
+  }
+  (completed, io.pending_fences.len() > 0)
+}
+
 // Allocates a GPU resource partitioned into per-scanline Bytes chunks.
 pub fn gpu_resource_new(id: UInt32, format: UInt32, width: Int, height: Int, init_pixels: Bytes) -> GpuResource {
   let stride = width * 4
@@ -631,6 +896,35 @@ pub fn (var g: VirtioGpu) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
   g.transport.read_common_or_isr(bar_off)
 }
 
+// Resets VirtioGpu device resources/scanout/virgl state (called on status == 0 reset).
+pub fn (var g: VirtioGpu) reset_device_state(mem: GuestMem, virgl: VirglBackend) uses ffi {
+  g.reset_count = g.reset_count + 1
+  g.os_content_seen = false
+  g.scanout_res_id = 0
+  g.scanout_x = 0
+  g.scanout_y = 0
+  g.scanout_w = 0
+  g.scanout_h = 0
+  g.scanout_synced_res = 0
+  g.cursor_res_id = 0
+  g.cursor_pos_seq = g.cursor_pos_seq + 1
+  g.pending_fences = []
+  if g.virgl_enabled && virgl.is_active() {
+    if g.active_res_id != 0 && g.active_res.blob_mapped {
+      let _ = virgl.resource_unmap_blob(g.active_res_id)
+    }
+    for (rid, r) in g.resources {
+      if r.blob_mapped {
+        let _ = virgl.resource_unmap_blob(rid)
+      }
+    }
+  }
+  g.destroy_surfaces(mem)
+  if g.virgl_enabled && virgl.is_active() {
+    virgl.reset()
+  }
+}
+
 // Processes a VirtIO-GPU BAR0 write with optional scanout sink and VirGL 3D backend.
 // Returns true if a scanout flush occurred (cursor-only moves update cursor_pos_seq instead).
 pub fn (var g: VirtioGpu) mmio_write_sink_3d(bar_off: UInt64, val: UInt64, mem: GuestMem, sink: ScanoutSink, virgl: VirglBackend) -> Bool uses ffi {
@@ -645,31 +939,7 @@ pub fn (var g: VirtioGpu) mmio_write_sink_3d(bar_off: UInt64, val: UInt64, mem: 
     return false
   }
   if bar_off == 0x14 && (val & 0xff) == 0 {
-    g.reset_count = g.reset_count + 1
-    g.os_content_seen = false
-    g.scanout_res_id = 0
-    g.scanout_x = 0
-    g.scanout_y = 0
-    g.scanout_w = 0
-    g.scanout_h = 0
-    g.scanout_synced_res = 0
-    g.cursor_res_id = 0
-    g.cursor_pos_seq = g.cursor_pos_seq + 1
-    g.pending_fences = []
-    if g.virgl_enabled && virgl.is_active() {
-      if g.active_res_id != 0 && g.active_res.blob_mapped {
-        let _ = virgl.resource_unmap_blob(g.active_res_id)
-      }
-      for (rid, r) in g.resources {
-        if r.blob_mapped {
-          let _ = virgl.resource_unmap_blob(rid)
-        }
-      }
-    }
-    g.destroy_surfaces(mem)
-    if g.virgl_enabled && virgl.is_active() {
-      virgl.reset()
-    }
+    g.reset_device_state(mem, virgl)
   }
   match g.transport.write_common_or_notify(bar_off, val) {
     Some(qidx) => {
@@ -1140,84 +1410,42 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
   None
 }
 
-fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: VirglBackend) -> Bool uses ffi {
-  var q = g.transport.queues[0]
-  var completed = false
+// Executes a single popped ctrlq command against VirtioGpu + VirglBackend (called on gpu_ctrl_task
+// completely off-vCPU and without holding gpu_io_mu).
+pub fn (var g: VirtioGpu) exec_ctrl_req(
+  item: GpuCtrlReq,
+  driver_features: UInt64,
+  mem: GuestMem,
+  sink: ScanoutSink,
+  virgl: VirglBackend,
+) -> GpuCtrlOutcome uses ffi {
+  g.transport.driver_features = driver_features
+  let head = item.head
+  let req = item.req
+  let resp_descs = item.resp_descs
   var flushed = false
+  let cmd_type = read_u32_le(req, 0)
+  let cmd_flags = read_u32_le(req, 4)
+  let fence_id = read_u64_le(req, 8)
+  let ctx_id = read_u32_le(req, 16)
+  let ring_idx: UInt32 = if req.len() > 20 { UInt32(req[20]) } else { 0 }
+  let resp_flags: UInt32 = cmd_flags & (GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX)
+  let use_3d = g.is_virgl_active() && virgl.is_active()
 
-  while true {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        var descs: List[VringDesc] = []
-        var idx = head
-        var guard = 0
-        while guard < 256 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          descs.push(d)
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
-        }
+  var resp = make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx)
+  var handled_3d = false
+  match g.handle_ctrl_3d(cmd_type, req, resp_flags, fence_id, ctx_id, ring_idx, use_3d, virgl) {
+    Some(r3d) => {
+      resp = r3d
+      handled_3d = true
+    }
+    None => {}
+  }
 
-        // Gather all device-readable (request) descriptors into one contiguous buffer,
-        // and collect all device-writable (response) descriptors in order.
-        var req_b = BytesBuilder.new()
-        var resp_descs: List[VringDesc] = []
-        for d in descs {
-          if (d.flags & VRING_DESC_F_WRITE) != 0 {
-            resp_descs.push(d)
-          } else if d.len > 0 {
-            req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-          }
-        }
-        let req = req_b.freeze()
-        let cmd_type = read_u32_le(req, 0)
-        let cmd_flags = read_u32_le(req, 4)
-        let fence_id = read_u64_le(req, 8)
-        let ctx_id = read_u32_le(req, 16)
-        let ring_idx: UInt32 = if req.len() > 20 { UInt32(req[20]) } else { 0 }
-        let resp_flags: UInt32 = cmd_flags & (GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX)
-        let use_3d = g.is_virgl_active() && virgl.is_active()
-
-        var resp = make_ctrl_hdr_ring(GPU_RESP_OK_NODATA, resp_flags, fence_id, ctx_id, ring_idx)
-        var handled_3d = false
-        match g.handle_ctrl_3d(cmd_type, req, resp_flags, fence_id, ctx_id, ring_idx, use_3d, virgl) {
-          Some(r3d) => {
-            resp = r3d
-            handled_3d = true
-          }
-          None => {}
-        }
-
-        if handled_3d {
-          // On CTX_DESTROY, retire any deferred per-context fences for ctx_id so a closed
-          // Venus/VirGL context can never leave orphaned entries spinning gpu_fence_task.
-          if cmd_type == GPU_CMD_CTX_DESTROY && ctx_id != 0 && g.pending_fences.len() > 0 {
-            var remaining: List[PendingGpuFence] = []
-            for pf in g.pending_fences {
-              if pf.ctx_id == ctx_id {
-                var pf_written: UInt32 = 0
-                var pf_off = 0
-                for rd in pf.resp_descs {
-                  if pf_off >= pf.resp.len() { break }
-                  let cap = Int(rd.len)
-                  if cap <= 0 { continue }
-                  let rem = pf.resp.len() - pf_off
-                  let take = if rem < cap { rem } else { cap }
-                  let _ = mem.write_bytes(rd.addr, pf.resp[pf_off..(pf_off + take)])
-                  pf_off = pf_off + take
-                  pf_written = pf_written + UInt32(take)
-                }
-                q.push_used(mem, pf.head, pf_written)
-                completed = true
-              } else {
-                remaining.push(pf)
-              }
-            }
-            g.pending_fences = remaining
-          }
-        } else if cmd_type == GPU_CMD_GET_DISPLAY_INFO {
+  let destroy_ctx_id: UInt32 = if handled_3d && cmd_type == GPU_CMD_CTX_DESTROY { ctx_id } else { 0 }
+  if handled_3d {
+    // 3D command handled above; CTX_DESTROY fence cleanup is applied by caller on io/pending_fences.
+  } else if cmd_type == GPU_CMD_GET_DISPLAY_INFO {
           // 24-byte hdr + 16 * 24-byte virtio_gpu_display_one = 408 bytes.
           var b = BytesBuilder.with_capacity(408)
           b.write(make_ctrl_hdr(GPU_RESP_OK_DISPLAY_INFO, resp_flags, fence_id, ctx_id))
@@ -1640,44 +1868,98 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
           resp = make_ctrl_hdr(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id)
         }
 
-        let resp_type = read_u32_le(resp, 0)
-        if use_3d && resp_type < GPU_RESP_ERR_UNSPEC && (cmd_flags & GPU_FLAG_FENCE) != 0 {
-          if (cmd_flags & GPU_FLAG_INFO_RING_IDX) != 0 && ctx_id != 0 {
-            let frc = virgl.context_create_fence(ctx_id, ring_idx, fence_id)
-            if frc == 0 && !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
-              virgl.context_poll(ctx_id)
-              if !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
-                g.pending_fences.push(PendingGpuFence{
-                  head: head,
-                  resp_descs: resp_descs,
-                  resp: resp,
-                  ctx_id: ctx_id,
-                  ring_idx: ring_idx,
-                  fence_id: fence_id,
-                })
-                continue
-              }
-            }
-          } else {
-            // VOP_CREATE_FENCE polls retired vrend fences inline in the same RPC.
-            virgl.create_fence(UInt32(fence_id & 0xffffffff), ctx_id)
+  let resp_type = read_u32_le(resp, 0)
+  if use_3d && resp_type < GPU_RESP_ERR_UNSPEC && (cmd_flags & GPU_FLAG_FENCE) != 0 {
+    if (cmd_flags & GPU_FLAG_INFO_RING_IDX) != 0 && ctx_id != 0 {
+      let frc = virgl.context_create_fence(ctx_id, ring_idx, fence_id)
+      if frc == 0 && !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
+        virgl.context_poll(ctx_id)
+        if !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
+          return GpuCtrlOutcome{
+            flushed: flushed,
+            deferred: Some(PendingGpuFence{
+              head: head,
+              resp_descs: resp_descs,
+              resp: resp,
+              ctx_id: ctx_id,
+              ring_idx: ring_idx,
+              fence_id: fence_id,
+            }),
+            immediate: None,
+            destroy_ctx_id: destroy_ctx_id,
           }
         }
+      }
+    } else {
+      // VOP_CREATE_FENCE polls retired vrend fences inline in the same RPC.
+      virgl.create_fence(UInt32(fence_id & 0xffffffff), ctx_id)
+    }
+  }
 
-        var written: UInt32 = 0
-        var r_off = 0
-        for rd in resp_descs {
-          if r_off >= resp.len() { break }
-          let cap = Int(rd.len)
-          if cap <= 0 { continue }
-          let rem = resp.len() - r_off
-          let take = if rem < cap { rem } else { cap }
-          let _ = mem.write_bytes(rd.addr, resp[r_off..(r_off + take)])
-          r_off = r_off + take
-          written = written + UInt32(take)
+  GpuCtrlOutcome{
+    flushed: flushed,
+    deferred: None,
+    immediate: Some((head, resp_descs, resp)),
+    destroy_ctx_id: destroy_ctx_id,
+  }
+}
+
+fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: VirglBackend) -> Bool uses ffi {
+  var q = g.transport.queues[0]
+  var completed = false
+  var flushed = false
+  let feats = g.transport.driver_features
+
+  while true {
+    match q.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        var descs: List[VringDesc] = []
+        var idx = head
+        var guard = 0
+        while guard < 256 {
+          guard = guard + 1
+          let d = q.read_desc(mem, idx)
+          descs.push(d)
+          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+          idx = d.next
         }
-        q.push_used(mem, head, written)
-        completed = true
+        var req_b = BytesBuilder.new()
+        var resp_descs: List[VringDesc] = []
+        for d in descs {
+          if (d.flags & VRING_DESC_F_WRITE) != 0 {
+            resp_descs.push(d)
+          } else if d.len > 0 {
+            req_b.write(mem.read_bytes(d.addr, Int(d.len)))
+          }
+        }
+        let out = g.exec_ctrl_req(GpuCtrlReq{head: head, req: req_b.freeze(), resp_descs: resp_descs}, feats, mem, sink, virgl)
+        if out.flushed { flushed = true }
+        if out.destroy_ctx_id != 0 && g.pending_fences.len() > 0 {
+          var remaining: List[PendingGpuFence] = []
+          for pf in g.pending_fences {
+            if pf.ctx_id == out.destroy_ctx_id {
+              let w = write_gpu_resp_descs(mem, pf.resp_descs, pf.resp)
+              q.push_used(mem, pf.head, w)
+              completed = true
+            } else {
+              remaining.push(pf)
+            }
+          }
+          g.pending_fences = remaining
+        }
+        match out.deferred {
+          Some(pf) => g.pending_fences.push(pf)
+          None => {}
+        }
+        match out.immediate {
+          Some((ih, ird, iresp)) => {
+            let w = write_gpu_resp_descs(mem, ird, iresp)
+            q.push_used(mem, ih, w)
+            completed = true
+          }
+          None => {}
+        }
       }
     }
   }

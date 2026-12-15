@@ -2183,3 +2183,71 @@ test "virtio-gpu Neptune capset 7 enumeration (with Venus and Neptune-only)" {
   expect(read_u32_le(idx2_resp, 0) == 0x1102)
   expect(read_u32_le(idx2_resp, 24) == 7)
 }
+
+test "virtio-gpu async VirtioGpuIo splits fast MMIO/ISR/fence retirement from off-vCPU exec_ctrl_req" {
+  let mem = fake_mem_new(0x10000)
+  let mock = mock_virgl_new()
+  mock.fence_done_flag.with(fn(var v) { v = false })
+  var gpu = virtio_gpu_new_3d_venus(2, 1280, 800, true, true)
+  var io = virtio_gpu_io_from(gpu)
+
+  // Configure features and queue 0 entirely through fast VirtioGpuIo (zero VirglBackend calls).
+  let _ = io.mmio_write_fast(0x08, 0, mem)
+  let _ = io.mmio_write_fast(0x0c, 0x1b, mem)
+  let _ = io.mmio_write_fast(0x16, 0, mem)
+  let _ = io.mmio_write_fast(0x18, 256, mem)
+  let _ = io.mmio_write_fast(0x20, 0x1000, mem)
+  let _ = io.mmio_write_fast(0x28, 0x2000, mem)
+  let _ = io.mmio_write_fast(0x30, 0x3000, mem)
+  let _ = io.mmio_write_fast(0x1c, 1, mem)
+
+  // Queue a fenced CTX_CREATE (flags = FENCE | INFO_RING_IDX, fence_id = 42, ctx_id = 5, ring_idx = 1).
+  let req_addr: UInt64 = 0x5000
+  let resp_addr: UInt64 = 0x6000
+  var cc = BytesBuilder.new()
+  cc.write_le(0x0200, 4); cc.write_le(3, 4); cc.write_le(42, 8); cc.write_le(5, 4)
+  cc.write_byte(1); cc.write_byte(0); cc.write_byte(0); cc.write_byte(0)
+  cc.write_le(5, 4); cc.write_le(4, 4)
+  cc.write("venus".bytes())
+  for _ in 0..59 { cc.write_byte(0) }
+  let raw = cc.freeze()
+  let _ = mem.write_bytes(req_addr, raw)
+  let _ = mem.write_u32(0x1000, UInt32(req_addr))
+  let _ = mem.write_u32(0x1008, UInt32(raw.len()))
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, UInt32(resp_addr))
+  let _ = mem.write_u32(0x1018, 24)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE)
+  let _ = mem.write_u16(0x101e, 0)
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+
+  // vCPU notify only sets kick flag and returns immediately without touching VirglBackend.
+  let (kick, _) = io.mmio_write_fast(0x1000, 0, mem)
+  expect(kick)
+  expect(mock.events.with(fn(xs) { xs.len() }) == 0)
+
+  // Off-vCPU worker pops ctrlq item, executes under gpu_mu, and defers the unretired fence onto io.
+  let popped = io.pop_ctrl_req(mem)
+  expect(popped.is_some())
+  match popped {
+    Some(item) => {
+      let out = gpu.exec_ctrl_req(item, io.transport.driver_features, mem, NullScanoutSink{}, mock)
+      let (irq1, has_fences) = io.complete_ctrl_outcome(mem, out)
+      expect(!irq1 && has_fences && io.pending_fences.len() == 1)
+      expect(mem.read_u16(0x3002) == 0)
+
+      // Independent fence worker retires the fence on io without touching gpu_mu.
+      let (done, more) = io.retire_fences(mem, [item.head])
+      expect(done && !more && io.pending_fences.len() == 0)
+      expect(mem.read_u16(0x3002) == 1)
+      expect(read_u32_le(mem.read_bytes(resp_addr, 24), 0) == 0x1100)
+      // Reading ISR on io clears IRQ level without touching gpu_mu.
+      expect(io.transport.irq_level())
+      let isr = io.mmio_read(0x2000, 1)
+      expect(isr == 1 && !io.transport.irq_level())
+    }
+    None => expect(false)
+  }
+}
