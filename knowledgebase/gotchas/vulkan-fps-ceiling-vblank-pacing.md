@@ -57,6 +57,6 @@ As predicted, the new modes are not faster: FPS on this path swings 70-100 betwe
 
 ## Next experiments
 
-- Upstream the present-mode patch to `utmapp/mesa` so the signed `viogpu3d` package ships it (the patched DLL is unsigned and only for testing).
+- The present-mode patch stays local to Visor: the owner decided (2026-12-15) not to submit it to `utmapp/mesa` or upstream Mesa. The patched DLL is unsigned and only for testing.
 - Real throughput fix: a zero-copy present path for Venus on Windows (for example, export the swapchain image as a blob scanout and present it via `viogpu3d` instead of a GDI CPU copy).
 - Trace the per-frame Venus submit → `VIRTIO_GPU_CMD_SUBMIT_3D` → host fence path with `ui_presents` and fence timestamps to find where the ~11 ms goes at 120 Hz.
