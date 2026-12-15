@@ -44,18 +44,42 @@ cat > "$TMPDIR_3D/vk_probe.c" <<'EOF'
 
 typedef uint32_t VkBool32;
 typedef uint32_t VkFlags;
+typedef uint64_t VkDeviceSize;
 typedef int32_t VkResult;
 typedef void *VkInstance;
 typedef void *VkPhysicalDevice;
+typedef void *VkDevice;
+typedef void *VkQueue;
+typedef void *VkCommandBuffer;
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkBuffer;
+typedef uint64_t VkImage;
+typedef uint64_t VkCommandPool;
+typedef uint64_t VkFence;
 typedef void (*PFN_vkVoidFunction)(void);
 typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
+typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 
 #define VK_SUCCESS 0
 #define VK_STRUCTURE_TYPE_APPLICATION_INFO 0
 #define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
+#define VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO 2
+#define VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO 3
+#define VK_STRUCTURE_TYPE_SUBMIT_INFO 4
+#define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5
+#define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12
+#define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO 14
+#define VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO 39
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO 40
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO 42
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 1000059000
+#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT 1000178000
+#define VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT 1000178001
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT 1000287002
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT 1000286000
+#define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT 0x1u
+#define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x2u
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT 0x80u
 #define VK_MAKE_API_VERSION(v, maj, min, pat) (((v)<<29)|((maj)<<22)|((min)<<12)|(pat))
 #define VK_API_VERSION_MAJOR(v) (((v)>>22)&0x7fu)
 #define VK_API_VERSION_MINOR(v) (((v)>>12)&0x3ffu)
@@ -108,6 +132,359 @@ typedef struct {
   VkBool32 customBorderColors;
   VkBool32 customBorderColorWithoutFormat;
 } VkPhysicalDeviceCustomBorderColorFeaturesEXT;
+
+typedef struct {
+  VkFlags propertyFlags;
+  uint32_t heapIndex;
+} VkMemoryType;
+
+typedef struct {
+  VkDeviceSize size;
+  VkFlags flags;
+} VkMemoryHeap;
+
+typedef struct {
+  uint32_t memoryTypeCount;
+  VkMemoryType memoryTypes[32];
+  uint32_t memoryHeapCount;
+  VkMemoryHeap memoryHeaps[16];
+} VkPhysicalDeviceMemoryProperties;
+
+typedef struct {
+  int32_t sType; const void *pNext; VkFlags flags;
+  uint32_t queueFamilyIndex; uint32_t queueCount;
+  const float *pQueuePriorities;
+} VkDeviceQueueCreateInfo;
+
+typedef struct {
+  int32_t sType; const void *pNext; VkFlags flags;
+  uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo *pQueueCreateInfos;
+  uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames;
+  uint32_t enabledExtensionCount; const char *const *ppEnabledExtensionNames;
+  const VkPhysicalDeviceFeatures *pEnabledFeatures;
+} VkDeviceCreateInfo;
+
+typedef struct {
+  int32_t sType; void *pNext;
+  uint32_t memoryTypeBits;
+} VkMemoryHostPointerPropertiesEXT;
+
+typedef struct {
+  int32_t sType; const void *pNext;
+  uint32_t handleType;
+  void *pHostPointer;
+} VkImportMemoryHostPointerInfoEXT;
+
+typedef struct {
+  int32_t sType; const void *pNext;
+  VkDeviceSize allocationSize;
+  uint32_t memoryTypeIndex;
+} VkMemoryAllocateInfo;
+
+typedef struct {
+  VkDeviceSize size;
+  VkDeviceSize alignment;
+  uint32_t memoryTypeBits;
+} VkMemoryRequirements;
+
+typedef struct {
+  int32_t sType; const void *pNext; VkFlags flags;
+  VkDeviceSize size; VkFlags usage; uint32_t sharingMode;
+  uint32_t queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices;
+} VkBufferCreateInfo;
+
+typedef struct { uint32_t width, height, depth; } VkExtent3D;
+typedef struct { int32_t x, y, z; } VkOffset3D;
+
+typedef struct {
+  int32_t sType; const void *pNext; VkFlags flags;
+  uint32_t imageType; uint32_t format; VkExtent3D extent;
+  uint32_t mipLevels; uint32_t arrayLayers; uint32_t samples;
+  uint32_t tiling; VkFlags usage; uint32_t sharingMode;
+  uint32_t queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices;
+  uint32_t initialLayout;
+} VkImageCreateInfo;
+
+typedef struct {
+  int32_t sType; const void *pNext; VkFlags flags;
+  uint32_t queueFamilyIndex;
+} VkCommandPoolCreateInfo;
+
+typedef struct {
+  int32_t sType; const void *pNext;
+  VkCommandPool commandPool; uint32_t level; uint32_t commandBufferCount;
+} VkCommandBufferAllocateInfo;
+
+typedef struct {
+  int32_t sType; const void *pNext; VkFlags flags;
+  const void *pInheritanceInfo;
+} VkCommandBufferBeginInfo;
+
+typedef struct {
+  VkFlags aspectMask; uint32_t mipLevel; uint32_t baseArrayLayer; uint32_t layerCount;
+} VkImageSubresourceLayers;
+
+typedef struct {
+  VkDeviceSize bufferOffset; uint32_t bufferRowLength; uint32_t bufferImageHeight;
+  VkImageSubresourceLayers imageSubresource;
+  VkOffset3D imageOffset; VkExtent3D imageExtent;
+} VkBufferImageCopy;
+
+typedef struct {
+  int32_t sType; const void *pNext;
+  uint32_t waitSemaphoreCount; const uint64_t *pWaitSemaphores; const VkFlags *pWaitDstStageMask;
+  uint32_t commandBufferCount; const VkCommandBuffer *pCommandBuffers;
+  uint32_t signalSemaphoreCount; const uint64_t *pSignalSemaphores;
+} VkSubmitInfo;
+
+static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd) {
+  typedef void (*pfn_get_mem_props)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
+  typedef VkResult (*pfn_create_dev)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
+  typedef void (*pfn_destroy_dev)(VkDevice, const void *);
+  typedef void (*pfn_get_queue)(VkDevice, uint32_t, uint32_t, VkQueue *);
+  typedef VkResult (*pfn_queue_submit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
+  typedef VkResult (*pfn_queue_wait)(VkQueue);
+  typedef VkResult (*pfn_get_host_props)(VkDevice, uint32_t, const void *, VkMemoryHostPointerPropertiesEXT *);
+  typedef VkResult (*pfn_alloc_mem)(VkDevice, const VkMemoryAllocateInfo *, const void *, VkDeviceMemory *);
+  typedef void (*pfn_free_mem)(VkDevice, VkDeviceMemory, const void *);
+  typedef VkResult (*pfn_create_buf)(VkDevice, const VkBufferCreateInfo *, const void *, VkBuffer *);
+  typedef void (*pfn_destroy_buf)(VkDevice, VkBuffer, const void *);
+  typedef void (*pfn_get_buf_req)(VkDevice, VkBuffer, VkMemoryRequirements *);
+  typedef VkResult (*pfn_bind_buf)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+  typedef VkResult (*pfn_create_img)(VkDevice, const VkImageCreateInfo *, const void *, VkImage *);
+  typedef void (*pfn_destroy_img)(VkDevice, VkImage, const void *);
+  typedef void (*pfn_get_img_req)(VkDevice, VkImage, VkMemoryRequirements *);
+  typedef VkResult (*pfn_bind_img)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+  typedef VkResult (*pfn_create_pool)(VkDevice, const VkCommandPoolCreateInfo *, const void *, VkCommandPool *);
+  typedef void (*pfn_destroy_pool)(VkDevice, VkCommandPool, const void *);
+  typedef VkResult (*pfn_alloc_cb)(VkDevice, const VkCommandBufferAllocateInfo *, VkCommandBuffer *);
+  typedef VkResult (*pfn_begin_cb)(VkCommandBuffer, const VkCommandBufferBeginInfo *);
+  typedef VkResult (*pfn_end_cb)(VkCommandBuffer);
+  typedef void (*pfn_cmd_copy_i2b)(VkCommandBuffer, VkImage, uint32_t, VkBuffer, uint32_t, const VkBufferImageCopy *);
+
+  pfn_get_mem_props vkGetPhysicalDeviceMemoryProperties =
+    (pfn_get_mem_props)gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
+  pfn_create_dev vkCreateDevice = (pfn_create_dev)gipa(inst, "vkCreateDevice");
+  PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
+  if (!vkGetPhysicalDeviceMemoryProperties || !vkCreateDevice || !gdpa) {
+    fprintf(stderr, "FAIL: missing device/memory entrypoints\n");
+    return 1;
+  }
+
+  VkPhysicalDeviceMemoryProperties mp;
+  memset(&mp, 0, sizeof(mp));
+  vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+  if (mp.memoryTypeCount < 2 ||
+      (mp.memoryTypes[0].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0 ||
+      (mp.memoryTypes[0].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 ||
+      (mp.memoryTypes[1].propertyFlags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) !=
+        (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+    fprintf(stderr, "FAIL: KosmicKrisp memory types unexpected (count=%u, type0=0x%x, type1=0x%x)\n",
+            mp.memoryTypeCount, mp.memoryTypes[0].propertyFlags,
+            mp.memoryTypeCount > 1 ? mp.memoryTypes[1].propertyFlags : 0u);
+    return 1;
+  }
+
+  float prio = 1.0f;
+  VkDeviceQueueCreateInfo qci = {
+    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+    .queueFamilyIndex = 0,
+    .queueCount = 1,
+    .pQueuePriorities = &prio,
+  };
+  const char *dev_exts[] = { "VK_EXT_external_memory_host" };
+  VkDeviceCreateInfo dci = {
+    .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+    .queueCreateInfoCount = 1,
+    .pQueueCreateInfos = &qci,
+    .enabledExtensionCount = 1,
+    .ppEnabledExtensionNames = dev_exts,
+  };
+  VkDevice dev = NULL;
+  VkResult r = vkCreateDevice(pd, &dci, NULL, &dev);
+  if (r != VK_SUCCESS || !dev) {
+    fprintf(stderr, "FAIL: vkCreateDevice rc=%d\n", r);
+    return 1;
+  }
+
+  pfn_destroy_dev vkDestroyDevice = (pfn_destroy_dev)gdpa(dev, "vkDestroyDevice");
+  pfn_get_queue vkGetDeviceQueue = (pfn_get_queue)gdpa(dev, "vkGetDeviceQueue");
+  pfn_queue_submit vkQueueSubmit = (pfn_queue_submit)gdpa(dev, "vkQueueSubmit");
+  pfn_queue_wait vkQueueWaitIdle = (pfn_queue_wait)gdpa(dev, "vkQueueWaitIdle");
+  pfn_get_host_props vkGetMemoryHostPointerPropertiesEXT =
+    (pfn_get_host_props)gdpa(dev, "vkGetMemoryHostPointerPropertiesEXT");
+  pfn_alloc_mem vkAllocateMemory = (pfn_alloc_mem)gdpa(dev, "vkAllocateMemory");
+  pfn_free_mem vkFreeMemory = (pfn_free_mem)gdpa(dev, "vkFreeMemory");
+  pfn_create_buf vkCreateBuffer = (pfn_create_buf)gdpa(dev, "vkCreateBuffer");
+  pfn_destroy_buf vkDestroyBuffer = (pfn_destroy_buf)gdpa(dev, "vkDestroyBuffer");
+  pfn_get_buf_req vkGetBufferMemoryRequirements = (pfn_get_buf_req)gdpa(dev, "vkGetBufferMemoryRequirements");
+  pfn_bind_buf vkBindBufferMemory = (pfn_bind_buf)gdpa(dev, "vkBindBufferMemory");
+  pfn_create_img vkCreateImage = (pfn_create_img)gdpa(dev, "vkCreateImage");
+  pfn_destroy_img vkDestroyImage = (pfn_destroy_img)gdpa(dev, "vkDestroyImage");
+  pfn_get_img_req vkGetImageMemoryRequirements = (pfn_get_img_req)gdpa(dev, "vkGetImageMemoryRequirements");
+  pfn_bind_img vkBindImageMemory = (pfn_bind_img)gdpa(dev, "vkBindImageMemory");
+  pfn_create_pool vkCreateCommandPool = (pfn_create_pool)gdpa(dev, "vkCreateCommandPool");
+  pfn_destroy_pool vkDestroyCommandPool = (pfn_destroy_pool)gdpa(dev, "vkDestroyCommandPool");
+  pfn_alloc_cb vkAllocateCommandBuffers = (pfn_alloc_cb)gdpa(dev, "vkAllocateCommandBuffers");
+  pfn_begin_cb vkBeginCommandBuffer = (pfn_begin_cb)gdpa(dev, "vkBeginCommandBuffer");
+  pfn_end_cb vkEndCommandBuffer = (pfn_end_cb)gdpa(dev, "vkEndCommandBuffer");
+  pfn_cmd_copy_i2b vkCmdCopyImageToBuffer = (pfn_cmd_copy_i2b)gdpa(dev, "vkCmdCopyImageToBuffer");
+
+  void *host_img_ptr = NULL;
+  void *host_buf_ptr = NULL;
+  const size_t host_size = 65536;
+  if (posix_memalign(&host_img_ptr, 16384, host_size) != 0 ||
+      posix_memalign(&host_buf_ptr, 16384, host_size) != 0) {
+    fprintf(stderr, "FAIL: posix_memalign\n");
+    vkDestroyDevice(dev, NULL);
+    return 1;
+  }
+  memset(host_img_ptr, 0, host_size);
+  memset(host_buf_ptr, 0x5a, host_size);
+
+  VkMemoryHostPointerPropertiesEXT hp = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+  };
+  r = vkGetMemoryHostPointerPropertiesEXT(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host_img_ptr, &hp);
+  if (r != VK_SUCCESS || (hp.memoryTypeBits & 1u) != 0 || (hp.memoryTypeBits & 2u) == 0) {
+    fprintf(stderr, "FAIL: GetMemoryHostPointerPropertiesEXT rc=%d bits=0x%x (expected bit0=0, bit1=1)\n",
+            r, hp.memoryTypeBits);
+    free(host_img_ptr); free(host_buf_ptr);
+    vkDestroyDevice(dev, NULL);
+    return 1;
+  }
+
+  VkImageCreateInfo imci = {
+    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+    .imageType = 1, // VK_IMAGE_TYPE_2D
+    .format = 37,   // VK_FORMAT_R8G8B8A8_UNORM
+    .extent = { 64, 64, 1 },
+    .mipLevels = 1,
+    .arrayLayers = 1,
+    .samples = 1,
+    .tiling = 0,    // VK_IMAGE_TILING_OPTIMAL
+    .usage = 0x1u | 0x2u | 0x10u, // TRANSFER_SRC | TRANSFER_DST | COLOR_ATTACHMENT
+    .sharingMode = 0,
+    .initialLayout = 0,
+  };
+  VkImage img_dev = 0, img_host = 0;
+  VkMemoryRequirements ireq = {0};
+  if (vkCreateImage(dev, &imci, NULL, &img_dev) != VK_SUCCESS ||
+      vkCreateImage(dev, &imci, NULL, &img_host) != VK_SUCCESS) {
+    fprintf(stderr, "FAIL: vkCreateImage\n");
+    return 1;
+  }
+  vkGetImageMemoryRequirements(dev, img_dev, &ireq);
+
+  VkMemoryAllocateInfo mai_dev = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    .allocationSize = ireq.size,
+    .memoryTypeIndex = 0,
+  };
+  VkDeviceMemory mem_dev = 0;
+  r = vkAllocateMemory(dev, &mai_dev, NULL, &mem_dev);
+  if (r != VK_SUCCESS || vkBindImageMemory(dev, img_dev, mem_dev, 0) != VK_SUCCESS) {
+    fprintf(stderr, "FAIL: bind OPTIMAL image to DEVICE_LOCAL type 0 rc=%d\n", r);
+    return 1;
+  }
+
+  VkImportMemoryHostPointerInfoEXT imp_img = {
+    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    .pHostPointer = host_img_ptr,
+  };
+  VkMemoryAllocateInfo mai_host_img = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    .pNext = &imp_img,
+    .allocationSize = host_size,
+    .memoryTypeIndex = 1,
+  };
+  VkDeviceMemory mem_host_img = 0;
+  r = vkAllocateMemory(dev, &mai_host_img, NULL, &mem_host_img);
+  if (r != VK_SUCCESS || vkBindImageMemory(dev, img_host, mem_host_img, 0) != VK_SUCCESS) {
+    fprintf(stderr, "FAIL: bind OPTIMAL image to host-imported type 1 rc=%d\n", r);
+    return 1;
+  }
+
+  VkBufferCreateInfo bci = {
+    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    .size = 64 * 64 * 4,
+    .usage = 0x2u, // VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    .sharingMode = 0,
+  };
+  VkBuffer dst_buf = 0;
+  VkMemoryRequirements breq = {0};
+  if (vkCreateBuffer(dev, &bci, NULL, &dst_buf) != VK_SUCCESS) {
+    fprintf(stderr, "FAIL: vkCreateBuffer\n");
+    return 1;
+  }
+  vkGetBufferMemoryRequirements(dev, dst_buf, &breq);
+  VkImportMemoryHostPointerInfoEXT imp_buf = {
+    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    .pHostPointer = host_buf_ptr,
+  };
+  VkMemoryAllocateInfo mai_host_buf = {
+    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    .pNext = &imp_buf,
+    .allocationSize = host_size,
+    .memoryTypeIndex = 1,
+  };
+  VkDeviceMemory mem_host_buf = 0;
+  if (vkAllocateMemory(dev, &mai_host_buf, NULL, &mem_host_buf) != VK_SUCCESS ||
+      vkBindBufferMemory(dev, dst_buf, mem_host_buf, 0) != VK_SUCCESS) {
+    fprintf(stderr, "FAIL: bind dst buffer to host-imported type 1\n");
+    return 1;
+  }
+
+  VkQueue queue = NULL;
+  vkGetDeviceQueue(dev, 0, 0, &queue);
+  VkCommandPool pool = 0;
+  VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0 };
+  VkCommandBuffer cb = NULL;
+  if (vkCreateCommandPool(dev, &cpci, NULL, &pool) != VK_SUCCESS) { fprintf(stderr, "FAIL: vkCreateCommandPool\n"); return 1; }
+  VkCommandBufferAllocateInfo cbai = {
+    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    .commandPool = pool, .level = 0, .commandBufferCount = 1,
+  };
+  if (vkAllocateCommandBuffers(dev, &cbai, &cb) != VK_SUCCESS) { fprintf(stderr, "FAIL: vkAllocateCommandBuffers\n"); return 1; }
+
+  VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+  vkBeginCommandBuffer(cb, &cbbi);
+  VkBufferImageCopy region = {
+    .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0,
+    .imageSubresource = { .aspectMask = 1, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
+    .imageOffset = { 0, 0, 0 },
+    .imageExtent = { 64, 64, 1 },
+  };
+  vkCmdCopyImageToBuffer(cb, img_dev, 6, dst_buf, 1, &region);
+  vkCmdCopyImageToBuffer(cb, img_host, 6, dst_buf, 1, &region);
+  vkEndCommandBuffer(cb);
+
+  VkSubmitInfo si = {
+    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+    .commandBufferCount = 1,
+    .pCommandBuffers = &cb,
+  };
+  if (vkQueueSubmit(queue, 1, &si, 0) != VK_SUCCESS || vkQueueWaitIdle(queue) != VK_SUCCESS) {
+    fprintf(stderr, "FAIL: vkQueueSubmit / vkQueueWaitIdle for OPTIMAL copyImageToBuffer\n");
+    return 1;
+  }
+
+  vkDestroyCommandPool(dev, pool, NULL);
+  vkDestroyBuffer(dev, dst_buf, NULL);
+  vkDestroyImage(dev, img_host, NULL);
+  vkDestroyImage(dev, img_dev, NULL);
+  vkFreeMemory(dev, mem_host_buf, NULL);
+  vkFreeMemory(dev, mem_host_img, NULL);
+  vkFreeMemory(dev, mem_dev, NULL);
+  vkDestroyDevice(dev, NULL);
+  free(host_img_ptr);
+  free(host_buf_ptr);
+  printf("  KosmicKrisp OPTIMAL+host_import vkCmdCopyImageToBuffer regression check: PASS (memTypes=%u: 0x%x, 0x%x)\n",
+         mp.memoryTypeCount, mp.memoryTypes[0].propertyFlags, mp.memoryTypes[1].propertyFlags);
+  return 0;
+}
 
 static int probe_icd(const char *path, int require_kk_features) {
   void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -205,7 +582,13 @@ static int probe_icd(const char *path, int require_kk_features) {
          nexts, has_host_mem, has_rob2, rob2.nullDescriptor,
          has_cbc, cbc.customBorderColors, has_xfb, has_gs);
 
+  int kk_mem_rc = 0;
+  if (require_kk_features) {
+    kk_mem_rc = test_kk_optimal_host_import(gipa, inst, pd);
+  }
+
   vkDestroyInstance(inst, NULL);
+  if (kk_mem_rc != 0) return 1;
   if (!has_host_mem) {
     fprintf(stderr, "FAIL: %s missing VK_EXT_external_memory_host\n", path);
     return 1;

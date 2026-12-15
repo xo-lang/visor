@@ -20,6 +20,198 @@ index 0cd69877..c638af8b 100644
    link_with : libvtn,
    sources : [spirv_info_h],
  )
+diff --git a/src/kosmickrisp/vulkan/kk_bo.c b/src/kosmickrisp/vulkan/kk_bo.c
+index e12ee6b0..d652f6e9 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.c
++++ b/src/kosmickrisp/vulkan/kk_bo.c
+@@ -11,6 +11,7 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
++#include "util/u_atomic.h"
+ #include "util/u_memory.h"
+ 
+ #if DETECT_OS_APPLE
+@@ -92,14 +93,41 @@ fail_heap:
+    return result;
+ }
+ 
++VkResult
++kk_bo_ensure_heap(struct kk_device *dev, struct kk_bo *bo)
++{
++   if (p_atomic_read(&bo->mtl_handle) != NULL)
++      return VK_SUCCESS;
++
++   uint64_t size_B = bo->size_B;
++   uint64_t minimum_alignment = 0u;
++   mtl_heap_buffer_size_and_align_with_length(dev->mtl_handle, &size_B,
++                                              &minimum_alignment);
++   size_B = align64(size_B, MAX2(minimum_alignment, 16384u));
++
++   mtl_heap *heap =
++      mtl_new_heap(dev->mtl_handle, size_B, KK_MTL_RESOURCE_OPTIONS);
++   if (heap == NULL)
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Failed to allocate fallback MTLHeap for host-imported BO");
++
++   kk_device_add_heap_to_residency_set(dev, heap);
++   if (p_atomic_cmpxchg(&bo->mtl_handle, NULL, heap) != NULL) {
++      kk_device_remove_heap_from_residency_set(dev, heap);
++      mtl_release(heap);
++   }
++
++   return VK_SUCCESS;
++}
++
+ void
+ kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
+ {
+-   /* We may only have a mapped buffer, for example if the memory was imported
+-    * from a host pointer */
++   /* We may have a mapped buffer from host-pointer import, a Metal heap, or
++    * both (when an OPTIMAL image lazily allocates a fallback heap). */
+    if (bo->mtl_handle)
+       kk_device_remove_heap_from_residency_set(dev, bo->mtl_handle);
+-   else
++   if (bo->is_host_imported && bo->map)
+       kk_device_remove_buffer_from_residency_set(dev, bo->map);
+ 
+    mtl_release(bo->map);
+diff --git a/src/kosmickrisp/vulkan/kk_bo.h b/src/kosmickrisp/vulkan/kk_bo.h
+index d1590b99..c93d49f2 100644
+--- a/src/kosmickrisp/vulkan/kk_bo.h
++++ b/src/kosmickrisp/vulkan/kk_bo.h
+@@ -23,6 +23,7 @@ struct kk_bo {
+    uint64_t size_B;
+    uint64_t gpu; // GPU address
+    void *cpu;    // CPU address
++   bool is_host_imported;
+ };
+ 
+ struct kk_ptr {
+@@ -37,6 +38,8 @@ struct kk_ptr {
+ VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
+                      uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out);
+ 
++VkResult kk_bo_ensure_heap(struct kk_device *dev, struct kk_bo *bo);
++
+ void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo);
+ 
+ VkResult kk_bo_map_placed(struct kk_device *dev, struct kk_bo *bo, void **addr);
+diff --git a/src/kosmickrisp/vulkan/kk_buffer.c b/src/kosmickrisp/vulkan/kk_buffer.c
+index 73fd1f5b..8f014b81 100644
+--- a/src/kosmickrisp/vulkan/kk_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_buffer.c
+@@ -155,7 +155,7 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
+    VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
+    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+ 
+-   if (mem->bo->mtl_handle) {
++   if (mem->bo->mtl_handle && !mem->bo->is_host_imported) {
+       buffer->metal.handle = mtl_new_buffer_with_length(
+          mem->bo->mtl_handle, buffer->vk.size, info->memoryOffset);
+       buffer->metal.offset = 0u;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_copy.c b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+index 9f7ada9e..0267b90c 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_copy.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_copy.c
+@@ -101,6 +101,8 @@ kk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+       const uint8_t plane_index = kk_image_memory_aspects_to_plane(
+          image, region->imageSubresource.aspectMask);
+       struct kk_image_plane *plane = &image->planes[plane_index];
++      if (unlikely(!plane->mtl_handle || !buffer->metal.handle))
++         continue;
+       struct kk_buffer_image_copy_info info =
+          vk_buffer_image_copy_to_mtl_buffer_image_copy(region, plane);
+       info.mtl_data.buffer = buffer->metal.handle;
+@@ -133,6 +135,8 @@ kk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+       const uint8_t plane_index = kk_image_memory_aspects_to_plane(
+          image, region->imageSubresource.aspectMask);
+       struct kk_image_plane *plane = &image->planes[plane_index];
++      if (unlikely(!plane->mtl_handle || !buffer->metal.handle))
++         continue;
+       struct kk_buffer_image_copy_info info =
+          vk_buffer_image_copy_to_mtl_buffer_image_copy(region, plane);
+       info.mtl_data.buffer = buffer->metal.handle;
+@@ -309,6 +313,8 @@ copy_image(struct kk_cmd_buffer *cmd, struct kk_image *src, uint32_t src_index,
+    mtl_compute_encoder *encoder = cs_get_compute(cmd);
+    struct kk_image_plane *src_plane = &src->planes[src_index];
+    struct kk_image_plane *dst_plane = &dst->planes[dst_index];
++   if (unlikely(!src_plane->mtl_handle || !dst_plane->mtl_handle))
++      return;
+ 
+    /* From the Vulkan 1.3.217 spec:
+     *
+diff --git a/src/kosmickrisp/vulkan/kk_device_memory.c b/src/kosmickrisp/vulkan/kk_device_memory.c
+index 797175ef..a3b799c8 100644
+--- a/src/kosmickrisp/vulkan/kk_device_memory.c
++++ b/src/kosmickrisp/vulkan/kk_device_memory.c
+@@ -80,8 +80,13 @@ kk_GetMemoryHostPointerPropertiesEXT(
+    default:
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
+-   pMemoryHostPointerProperties->memoryTypeBits =
+-      BITFIELD_MASK(pdev->mem_type_count);
++   uint32_t memory_type_bits = 0;
++   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++      if (pdev->mem_types[i].propertyFlags &
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++         memory_type_bits |= BITFIELD_BIT(i);
++   }
++   pMemoryHostPointerProperties->memoryTypeBits = memory_type_bits;
+ 
+    return VK_SUCCESS;
+ }
+@@ -131,10 +136,18 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+          mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
+          kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
+       } else if (import_host) {
+-         /* We can't create a heap from a host pointer. The imported memory will
+-          * only be usable for buffers */
++         /* We can't create a heap from a host pointer. Buffers and linear
++          * images use bo->map directly; OPTIMAL images lazily allocate a
++          * fallback MTLHeap on bind via kk_bo_ensure_heap(). */
+          mem->bo->map = mtl_new_buffer_with_bytes_no_copy(
+             dev->mtl_handle, host_info->pHostPointer, mem->vk.size);
++         if (!mem->bo->map) {
++            FREE(mem->bo);
++            result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                               "Failed to import host pointer into Metal buffer");
++            goto fail_alloc;
++         }
++         mem->bo->is_host_imported = true;
+          mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
+          kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
+       }
+@@ -296,8 +309,9 @@ kk_GetMemoryMetalHandleEXT(
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
+    VK_FROM_HANDLE(kk_device_memory, mem, pGetMetalHandleInfo->memory);
+ 
+-   /* In some cases, such as host pointer imports, we don't have a MTLHeap */
+-   if (!mem->bo->mtl_handle)
++   /* In some cases, such as host pointer imports, we don't have a backing
++    * MTLHeap representing the imported memory. */
++   if (!mem->bo->mtl_handle || mem->bo->is_host_imported)
+       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 
+    /* From the Vulkan spec of vkGetMemoryMetalHandleEXT:
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index dd4ad75a..aa609da9 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -904,6 +904,12 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
+                                &plane_align_B);
+    *offset_B = align64(*offset_B, plane_align_B);
+ 
++   if (!plane->layout.linear) {
++      VkResult heap_res = kk_bo_ensure_heap(dev, mem->bo);
++      if (heap_res != VK_SUCCESS)
++         return heap_res;
++   }
++
+    assert(plane->layout.linear || mem->bo->mtl_handle);
+ 
+    plane->mem = mem;
 diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
 index e31bd928..12f94d04 100644
 --- a/src/kosmickrisp/vulkan/kk_image_layout.c
@@ -37,3 +229,19 @@ index e31bd928..12f94d04 100644
           return samples > 1u ? MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE
                               : MTL_TEXTURE_TYPE_2D_ARRAY;
        return samples > 1u ? MTL_TEXTURE_TYPE_2D_MULTISAMPLE
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index a6e4a1ca..f7d02680 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -1216,6 +1216,11 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+       .used = kk_get_sysmem_heap_used,
+    };
+ 
++   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
++      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
++      .heapIndex = sysmem_heap_idx,
++   };
++
+    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
