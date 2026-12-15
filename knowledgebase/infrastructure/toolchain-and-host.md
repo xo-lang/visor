@@ -12,7 +12,12 @@
 ```sh
 ./scripts/build.sh   # Builds hv/libvisorhv.dylib, ui/libvisorui.dylib, bin/visor, and bin/visor-agent.exe
 ./scripts/test.sh    # Runs xo test, visor probe/smp-probe/snapshot-probe, dtc FDT check, and EDK2 UEFI boot
+./scripts/test-3d-isolated.sh       # Host-only 3D tiers 1-3 (KosmicKrisp, DXMT, ANGLE, D3D12, virglrenderer, xo test ./virtio)
+./scripts/test-cts.sh               # Sampled Khronos Vulkan 1.4 + GLES 3.0 CTS (~45 s)
+./scripts/test-cts.sh --precision   # Full fp precision + float_controls Vulkan CTS (~14,200 cases); run after shader-compiler patches
 ```
+
+Automated guest tests launch VMs with `visor run <bundle> --no-audio` so guests do not play sound on the host.
 
 ## Codesigning & Entitlements
 

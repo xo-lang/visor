@@ -8,6 +8,8 @@
 #   ./scripts/test-cts.sh                  # fast curated mustpass (~45 s, ~4,000 tests)
 #   ./scripts/test-cts.sh --vk-only        # Vulkan 1.4 CTS only
 #   ./scripts/test-cts.sh --gles3-only     # GLES 3.0 CTS only
+#   ./scripts/test-cts.sh --precision      # full fp precision + float_controls sweep (~14,200 Vulkan tests, ~15 min);
+#                                          # guards patches/mesa-kosmickrisp-fast-transcendentals.patch
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,11 +17,13 @@ cd "$root"
 
 RUN_VK=1
 RUN_GLES3=1
+PRECISION=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --vk-only) RUN_GLES3=0; shift ;;
     --gles3-only) RUN_VK=0; shift ;;
-    *) echo "usage: $0 [--vk-only|--gles3-only]" >&2; exit 2 ;;
+    --precision) PRECISION=1; RUN_GLES3=0; shift ;;
+    *) echo "usage: $0 [--vk-only|--gles3-only|--precision]" >&2; exit 2 ;;
   esac
 done
 
@@ -97,6 +101,23 @@ if [ "$RUN_VK" -eq 1 ]; then
   }
 }
 EOF
+  if [ "$PRECISION" -eq 1 ]; then
+  # Every mustpass case for transcendental/geometric precision and SPIR-V float_controls
+  # (SignedZeroInfNanPreserve etc.), which the sampled curated list below barely touches.
+  python3 - "$CTS_SRC" "$TMPDIR_CTS/vk_curated.txt" <<'PY'
+import glob, os, re, sys
+mp = os.path.join(sys.argv[1], "external/vulkancts/mustpass/main/vk-default")
+fn = r"(sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|sqrt|inversesqrt|pow|exp|exp2|log|log2|length|distance|normalize|reflect|refract|degrees|radians)"
+cases = set()
+for p in glob.glob(os.path.join(mp, "**", "*.txt"), recursive=True):
+    for l in open(p):
+        l = l.strip()
+        if re.match(r"dEQP-VK\.glsl\.builtin\.precision.*\." + fn + r"\.", l) or "float_controls" in l:
+            cases.add(l)
+open(sys.argv[2], "w").write("\n".join(sorted(cases)) + "\n")
+print(f"==> Vulkan 1.4 CTS precision + float_controls: {len(cases)} cases")
+PY
+  else
   python3 - "$CTS_SRC" "$TMPDIR_CTS/vk_curated.txt" <<'PY'
 import glob, os, sys
 mp = os.path.join(sys.argv[1], "external/vulkancts/mustpass/main/vk-default")
@@ -137,6 +158,7 @@ cases = sorted(set(cases))
 open(out_path, "w").write("\n".join(cases) + "\n")
 print(f"==> Vulkan 1.4 CTS curated mustpass: {len(cases)} cases")
 PY
+  fi
   (cd "$(dirname "$DEQP_VK")" && \
    MESA_KK_EXPERIMENTAL=custom_border \
    VK_ICD_FILENAMES="$TMPDIR_CTS/kk_icd.json" \
