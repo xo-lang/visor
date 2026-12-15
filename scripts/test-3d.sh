@@ -53,6 +53,7 @@ typedef void *VkQueue;
 typedef void *VkCommandBuffer;
 typedef uint64_t VkDeviceMemory;
 typedef uint64_t VkBuffer;
+typedef uint64_t VkBufferView;
 typedef uint64_t VkImage;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
@@ -68,6 +69,7 @@ typedef PFN_vkVoidFunction (*PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 #define VK_STRUCTURE_TYPE_SUBMIT_INFO 4
 #define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5
 #define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12
+#define VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO 13
 #define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO 14
 #define VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO 39
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO 40
@@ -193,6 +195,17 @@ typedef struct {
   uint32_t queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices;
 } VkBufferCreateInfo;
 
+typedef struct {
+  int32_t sType; const void *pNext; VkFlags flags;
+  VkBuffer buffer; uint32_t format; VkDeviceSize offset; VkDeviceSize range;
+} VkBufferViewCreateInfo;
+
+typedef struct {
+  VkFlags linearTilingFeatures;
+  VkFlags optimalTilingFeatures;
+  VkFlags bufferFeatures;
+} VkFormatProperties;
+
 typedef struct { uint32_t width, height, depth; } VkExtent3D;
 typedef struct { int32_t x, y, z; } VkOffset3D;
 
@@ -239,6 +252,7 @@ typedef struct {
 
 static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, VkPhysicalDevice pd) {
   typedef void (*pfn_get_mem_props)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
+  typedef void (*pfn_get_fmt_props)(VkPhysicalDevice, uint32_t, VkFormatProperties *);
   typedef VkResult (*pfn_create_dev)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
   typedef void (*pfn_destroy_dev)(VkDevice, const void *);
   typedef void (*pfn_get_queue)(VkDevice, uint32_t, uint32_t, VkQueue *);
@@ -249,6 +263,8 @@ static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstanc
   typedef void (*pfn_free_mem)(VkDevice, VkDeviceMemory, const void *);
   typedef VkResult (*pfn_create_buf)(VkDevice, const VkBufferCreateInfo *, const void *, VkBuffer *);
   typedef void (*pfn_destroy_buf)(VkDevice, VkBuffer, const void *);
+  typedef VkResult (*pfn_create_bv)(VkDevice, const VkBufferViewCreateInfo *, const void *, VkBufferView *);
+  typedef void (*pfn_destroy_bv)(VkDevice, VkBufferView, const void *);
   typedef void (*pfn_get_buf_req)(VkDevice, VkBuffer, VkMemoryRequirements *);
   typedef VkResult (*pfn_bind_buf)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
   typedef VkResult (*pfn_create_img)(VkDevice, const VkImageCreateInfo *, const void *, VkImage *);
@@ -264,11 +280,26 @@ static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstanc
 
   pfn_get_mem_props vkGetPhysicalDeviceMemoryProperties =
     (pfn_get_mem_props)gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
+  pfn_get_fmt_props vkGetPhysicalDeviceFormatProperties =
+    (pfn_get_fmt_props)gipa(inst, "vkGetPhysicalDeviceFormatProperties");
   pfn_create_dev vkCreateDevice = (pfn_create_dev)gipa(inst, "vkCreateDevice");
   PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
-  if (!vkGetPhysicalDeviceMemoryProperties || !vkCreateDevice || !gdpa) {
-    fprintf(stderr, "FAIL: missing device/memory entrypoints\n");
+  if (!vkGetPhysicalDeviceMemoryProperties || !vkGetPhysicalDeviceFormatProperties || !vkCreateDevice || !gdpa) {
+    fprintf(stderr, "FAIL: missing device/memory/format entrypoints\n");
     return 1;
+  }
+
+  // Verify M1-M5 RGB32 uniform texel buffer support (required for Zink OpenGL 4.0-4.6 / GLES 3.2)
+  uint32_t rgb32_fmts[3] = { 104, 105, 106 }; // R32G32B32_{UINT,SINT,SFLOAT}
+  for (int k = 0; k < 3; k++) {
+    VkFormatProperties fp;
+    memset(&fp, 0, sizeof(fp));
+    vkGetPhysicalDeviceFormatProperties(pd, rgb32_fmts[k], &fp);
+    if ((fp.bufferFeatures & 0x8u) == 0) {
+      fprintf(stderr, "FAIL: KosmicKrisp missing UNIFORM_TEXEL_BUFFER_BIT for RGB32 fmt %u (bufferFeatures=0x%x)\n",
+              rgb32_fmts[k], fp.bufferFeatures);
+      return 1;
+    }
   }
 
   VkPhysicalDeviceMemoryProperties mp;
@@ -317,6 +348,8 @@ static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstanc
   pfn_free_mem vkFreeMemory = (pfn_free_mem)gdpa(dev, "vkFreeMemory");
   pfn_create_buf vkCreateBuffer = (pfn_create_buf)gdpa(dev, "vkCreateBuffer");
   pfn_destroy_buf vkDestroyBuffer = (pfn_destroy_buf)gdpa(dev, "vkDestroyBuffer");
+  pfn_create_bv vkCreateBufferView = (pfn_create_bv)gdpa(dev, "vkCreateBufferView");
+  pfn_destroy_bv vkDestroyBufferView = (pfn_destroy_bv)gdpa(dev, "vkDestroyBufferView");
   pfn_get_buf_req vkGetBufferMemoryRequirements = (pfn_get_buf_req)gdpa(dev, "vkGetBufferMemoryRequirements");
   pfn_bind_buf vkBindBufferMemory = (pfn_bind_buf)gdpa(dev, "vkBindBufferMemory");
   pfn_create_img vkCreateImage = (pfn_create_img)gdpa(dev, "vkCreateImage");
@@ -409,7 +442,7 @@ static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstanc
   VkBufferCreateInfo bci = {
     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
     .size = 64 * 64 * 4,
-    .usage = 0x2u, // VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    .usage = 0x2u | 0x4u, // VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
     .sharingMode = 0,
   };
   VkBuffer dst_buf = 0;
@@ -471,6 +504,23 @@ static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstanc
     return 1;
   }
 
+  // Verify RGB32_{UINT,SINT,SFLOAT} VkBufferView creation (including 1-elem non-16B-multiple range)
+  for (int k = 0; k < 3; k++) {
+    VkBufferViewCreateInfo bvci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+      .buffer = dst_buf,
+      .format = rgb32_fmts[k],
+      .offset = 16,
+      .range = 36,
+    };
+    VkBufferView bv = 0;
+    if (vkCreateBufferView(dev, &bvci, NULL, &bv) != VK_SUCCESS || !bv) {
+      fprintf(stderr, "FAIL: vkCreateBufferView for RGB32 fmt %u\n", rgb32_fmts[k]);
+      return 1;
+    }
+    vkDestroyBufferView(dev, bv, NULL);
+  }
+
   vkDestroyCommandPool(dev, pool, NULL);
   vkDestroyBuffer(dev, dst_buf, NULL);
   vkDestroyImage(dev, img_host, NULL);
@@ -481,7 +531,7 @@ static int test_kk_optimal_host_import(PFN_vkGetInstanceProcAddr gipa, VkInstanc
   vkDestroyDevice(dev, NULL);
   free(host_img_ptr);
   free(host_buf_ptr);
-  printf("  KosmicKrisp OPTIMAL+host_import vkCmdCopyImageToBuffer regression check: PASS (memTypes=%u: 0x%x, 0x%x)\n",
+  printf("  KosmicKrisp OPTIMAL+host_import + RGB32 TBO regression check: PASS (memTypes=%u: 0x%x, 0x%x, rgb32=1)\n",
          mp.memoryTypeCount, mp.memoryTypes[0].propertyFlags, mp.memoryTypes[1].propertyFlags);
   return 0;
 }
