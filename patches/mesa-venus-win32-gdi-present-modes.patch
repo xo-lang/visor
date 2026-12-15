@@ -1,0 +1,32 @@
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 7566a9f..6af5235 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -50,7 +50,9 @@
+ 
+ #if DETECT_OS_WINDOWS
+ #include <processthreadsapi.h>
++#ifndef __MINGW32__
+ typedef int pid_t;
++#endif
+ #else
+ #include <sys/syscall.h>
+ 
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index df41fd9..2189560 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -365,7 +365,13 @@ wsi_win32_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
+    return vk_outarray_status(&out);
+ }
+ 
++/* The GDI path copies and StretchBlt()s synchronously and never waits for
++ * vblank, so IMMEDIATE and MAILBOX behave like FIFO here. Advertising them
++ * lets apps that require a non-FIFO mode run on drivers without a D3D12 queue
++ * (e.g. Venus over virtio-gpu). */
+ static const VkPresentModeKHR present_modes_gdi[] = {
++   VK_PRESENT_MODE_IMMEDIATE_KHR,
++   VK_PRESENT_MODE_MAILBOX_KHR,
+    VK_PRESENT_MODE_FIFO_KHR,
+ };
+ static const VkPresentModeKHR present_modes_dxgi[] = {

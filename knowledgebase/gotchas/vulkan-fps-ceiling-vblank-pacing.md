@@ -1,4 +1,4 @@
-# Windows Venus vkcube "62 FPS Ceiling" Is Host-Display vblank Pacing (Plus FIFO-Only)
+# Windows Venus vkcube "62 FPS Ceiling" Is Host-Display vblank Pacing; FIFO-Only Is a GDI WSI Limit
 
 **Status:** Observed 2026-12-15
 
@@ -35,7 +35,20 @@ Source: `utmapp/mesa` `neptune` branch, `src/vulkan/wsi/wsi_common_win32.cpp`.
 - So "FIFO" on this path is already uncapped. Advertising IMMEDIATE/MAILBOX there (adding them to `present_modes_gdi`) is a compatibility fix for apps that require those modes, not a speed-up.
 - The per-frame cost (about 11 ms at 120 Hz) is this synchronous fence-wait + CPU copy + GDI blit + DWM composition. When Visor's vblank pacing is on, DWM back-pressure from the paced flush fences also slows it (70 vs 91 FPS).
 
-Building a patched `vulkan_virtio.dll` needs a Windows ARM64 toolchain (MSVC per Mesa's `.gitlab-ci/windows`, or llvm-mingw). That has not been done yet.
+**Patched and verified (2026-12-15).**
+- [patches/mesa-venus-win32-gdi-present-modes.patch](../../patches/mesa-venus-win32-gdi-present-modes.patch) adds IMMEDIATE and MAILBOX to `present_modes_gdi`. It also guards `vn_common.h`'s MSVC-only `typedef int pid_t`, which clashes with mingw's `_pid_t`.
+- [scripts/build-guest-venus-icd.sh](../../scripts/build-guest-venus-icd.sh) cross-builds `vulkan_virtio.dll` for Windows ARM64 on macOS with llvm-mingw. It uses WDK/SDK NuGet headers for `d3d10umddi.h`/`d3dkmthk.h`/..., because mingw has none of the WDDM DDI headers.
+- The pinned `utmapp/mesa` commit `68b837c` is the same `driverInfo` (`Mesa 26.1.0-devel (git-68b837cda8)`) as the installed `viogpu3d` v0.6 driver.
+- In a Windows 11 guest, loaded side by side with `VK_DRIVER_FILES` (the loader ignores it in elevated processes):
+
+| Driver | Present modes reported | vkcube FIFO | `--present_mode 0` (IMMEDIATE) | `--present_mode 1` (MAILBOX) |
+|---|---|---|---|---|
+| stock `viogpu3d` v0.6 | FIFO | 92.7 FPS | "Present mode specified is not supported" | same |
+| patched | IMMEDIATE, MAILBOX, FIFO | 102.1 FPS | runs, 73.6 FPS | runs, 72.1 FPS |
+
+As predicted, the new modes are not faster: FPS on this path swings 70-100 between runs. Their value is compatibility.
+
+## Implications
 
 ## Implications
 
@@ -44,6 +57,6 @@ Building a patched `vulkan_virtio.dll` needs a Windows ARM64 toolchain (MSVC per
 
 ## Next experiments
 
-- Add IMMEDIATE/MAILBOX to `present_modes_gdi` in `utmapp/mesa` (compatibility only, see above), build `vulkan_virtio.dll` for ARM64, and register it as a side-by-side ICD under `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` in a test clone.
+- Upstream the present-mode patch to `utmapp/mesa` so the signed `viogpu3d` package ships it (the patched DLL is unsigned and only for testing).
 - Real throughput fix: a zero-copy present path for Venus on Windows (for example, export the swapchain image as a blob scanout and present it via `viogpu3d` instead of a GDI CPU copy).
 - Trace the per-frame Venus submit → `VIRTIO_GPU_CMD_SUBMIT_3D` → host fence path with `ui_presents` and fence timestamps to find where the ~11 ms goes at 120 Hz.

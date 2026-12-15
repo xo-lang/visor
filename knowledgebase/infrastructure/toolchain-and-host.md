@@ -15,7 +15,10 @@
 ./scripts/test-3d-isolated.sh       # Host-only 3D tiers 1-3 (KosmicKrisp, DXMT, ANGLE, D3D12, virglrenderer, xo test ./virtio)
 ./scripts/test-cts.sh               # Sampled Khronos Vulkan 1.4 + GLES 3.0 CTS (~45 s)
 ./scripts/test-cts.sh --precision   # Full fp precision + float_controls Vulkan CTS (~14,200 cases); run after shader-compiler patches
+./scripts/build-guest-venus-icd.sh  # Cross-build the Windows ARM64 guest Venus ICD (utmapp/mesa + patches/mesa-venus-*.patch) with llvm-mingw + WDK NuGet headers
 ```
+
+The guest ICD build caches llvm-mingw, the WDK/SDK header NuGets and the Mesa checkout in `~/.cache/visor/guest-venus/` and writes an unsigned test `vulkan_virtio.dll` + `virtio_icd.json` to `build/guest-venus-icd/`. Load it in a guest from a **non-elevated** process with `set VK_DRIVER_FILES=<path>\virtio_icd.json` (the Vulkan loader ignores the variable in elevated processes). For a signed driver package, pass the directory as `VIOGPU_UMD_DIR` to `utmapp/viogpu-wddm`'s `build.bat`.
 
 Automated guest tests launch VMs with `visor run <bundle> --no-audio` so guests do not play sound on the host.
 
