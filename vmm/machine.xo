@@ -895,8 +895,8 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, 
   let ui_hz = ui.stat(5)
   let (net_tx, net_rx) = deps.net_mu.with_read(fn(n) { (n.tx_packets, n.rx_packets) })
   let blk_zc = deps.blk_mu.with_read(fn(b) { b.zero_copy_reads })
-  let (rfb, tab_rdy, kbd_rdy, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
-    (st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc)
+  let (rfb, tab_rdy, kbd_rdy, snd_tx, bal_rec, tpm_cmds, tpm_cc, vsock_diag) = bus_mu.with_read(fn(st) {
+    (st.fwcfg.ramfb, st.tablet.transport.queues[0].ready, st.kbd.transport.queues[0].ready, st.snd_dev.tx_packets, st.balloon.reclaimed_16k_count, st.tpm_dev.cmd_count, st.tpm_dev.last_cc, st.vsock.diag_summary())
   })
   let (xhci_cmds, xhci_xfers, usb_aud_f, usb_aud_b, aud_peak, aud_muted, aud_alt, aud_vol, aud_sc, aud_idt, aud_dbg) = deps.xhci_mu.with_read(fn(x) {
     (x.cmd_count, x.transfer_count, x.audio_tx_frames, x.audio_tx_bytes, x.audio_peak_sample, x.audio_muted, x.audio_alt_setting, x.audio_vol_l, x.audio_set_cur_count, x.audio_idt_count, x.audio_debug_summary(HvGuestMem{}))
@@ -904,7 +904,7 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, 
   let au_buf = ui.audio_stat(0)
   let au_ur = ui.audio_stat(1)
   let au_dr = ui.audio_stat(2)
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"gpu_3d\":${gpu_3d},\"pending_gpu_fences\":${pend_fences},\"gpu_diag\":\"${gpu_diag}\",\"ui_presents\":${ui_presents},\"ui_dropped_drawables\":${ui_dropped},\"ui_coalesced_drops\":${ui_coalesced},\"ui_sent_frames\":${ui_sent},\"ui_vblanks\":${ui_vblanks},\"display_hz\":${ui_hz},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"gpu_3d\":${gpu_3d},\"pending_gpu_fences\":${pend_fences},\"gpu_diag\":\"${gpu_diag}\",\"ui_presents\":${ui_presents},\"ui_dropped_drawables\":${ui_dropped},\"ui_coalesced_drops\":${ui_coalesced},\"ui_sent_frames\":${ui_sent},\"ui_vblanks\":${ui_vblanks},\"display_hz\":${ui_hz},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"vsock_diag\":\"${vsock_diag}\",\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -2318,91 +2318,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   }
   let done_ch: Chan[Str] = Chan.new(ncpus)
 
-  var tasks: List[Task[(), Never]] = []
-  for id in 0..ncpus {
-    let cpu_handle = cpus[id]
-    let sch = start_chs[id]
-    let wch = wake_chs[id]
-    let already_online = restored_online[id]
-    let t = os.tasks.spawn(fn() uses (ffi, fs, clock, stdio, sync, net, rand) {
-      if id > 0 && !already_online {
-        match sch.recv() {
-          Some((entry, ctx)) => {
-            cpu_handle.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).ignore_err("cpsr")
-            cpu_handle.set_reg(hv.REG_PC, entry).ignore_err("pc")
-            cpu_handle.set_reg(hv.REG_X0, ctx).ignore_err("ctx")
-          }
-          None => {
-            done_ch.send("")
-            return
-          }
-        }
-      }
-
-      var pending_set_pc = false
-      var pending_pc: UInt64 = 0
-      var pending_wr_reg = hv.NO_REG
-      var pending_wr_val: UInt64 = 0
-      var pending_unmask = false
-
-      while !stopped.get() {
-        while frozen.get() && !stopped.get() {
-          match wch.recv() {
-            Some(_) => {}
-            None => break
-          }
-        }
-        if stopped.get() { break }
-        match cpu_handle.step(pending_set_pc, pending_pc, pending_wr_reg, pending_wr_val, pending_unmask) {
-          Err(e) => {
-            if !stopped.get() {
-              stopped.set(true)
-              for c in cpus { c.exit_now().ignore_err("wake") }
-              done_ch.send("cpu ${id}: ${e.display()}")
-            } else {
-              done_ch.send("")
-            }
-            return
-          }
-          Ok(ex) => {
-            let out = handle_vcpu_exit(id, cpu_handle, ex, bus_mu, deps, os)
-            pending_set_pc = out.set_pc
-            pending_pc = out.next_pc
-            pending_wr_reg = out.wr_reg
-            pending_wr_val = out.wr_val
-            pending_unmask = out.unmask_vtimer
-            if out.active {
-              last_active_ms.set(os.clock.now().unix_millis())
-            }
-            if out.tx_bytes.len() > 0 && !ucfg.quiet_serial {
-              os.stdio.write(out.tx_bytes).ignore_err("stdout")
-            }
-            if out.dirty_gpu && ucfg.gui {
-              let _ = gpu_kick_ch.try_send(1)
-            }
-            for (tid, entry, ctx) in out.cpu_starts {
-              if tid > 0 && tid < start_chs.len() {
-                start_chs[tid].send((entry, ctx))
-              }
-            }
-            if out.stop_all {
-              stopped.set(true)
-              for c in cpus { c.exit_now().ignore_err("stop") }
-              done_ch.send(out.err_msg)
-              return
-            }
-            if !out.keep_running {
-              done_ch.send("")
-              return
-            }
-          }
-        }
-      }
-      done_ch.send("")
-    })
-    tasks.push(t)
-  }
-
   let has_ctl = ucfg.control_addr != ""
   let ctl_srv = if has_ctl {
     let srv = control_server_start(ucfg.control_addr, os)?
@@ -2478,10 +2393,102 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       os.stdio.eprintln("visor: warning: CoreAudio output open(48000, 2) failed")
     }
   }
-  // Async off-vCPU VirtIO-BLK worker fiber: pops pending requests under blk_mu, executes
+
+  // Pin every blocking vCPU and VirtIO I/O worker to its own OS thread (QOS_CLASS_USER_INTERACTIVE)
+  // so blocking C FFI calls (hv_vcpu_run, poll, virglrenderer) never starve Xo's cooperative fiber
+  // pool or force ~1 ms sysmon work-stealing latency on disk/network/GPU wakeups.
+  let first_err = scope vm_scope {
+    var tasks: List[Task[(), Never]] = []
+    for id in 0..ncpus {
+      let cpu_handle = cpus[id]
+      let sch = start_chs[id]
+      let wch = wake_chs[id]
+      let already_online = restored_online[id]
+      let t = vm_scope.spawn_pinned(fn() uses (ffi, fs, clock, stdio, sync, net, rand) {
+        hv.set_thread_qos_interactive()
+        if id > 0 && !already_online {
+          match sch.recv() {
+            Some((entry, ctx)) => {
+              cpu_handle.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).ignore_err("cpsr")
+              cpu_handle.set_reg(hv.REG_PC, entry).ignore_err("pc")
+              cpu_handle.set_reg(hv.REG_X0, ctx).ignore_err("ctx")
+            }
+            None => {
+              done_ch.send("")
+              return
+            }
+          }
+        }
+
+        var pending_set_pc = false
+        var pending_pc: UInt64 = 0
+        var pending_wr_reg = hv.NO_REG
+        var pending_wr_val: UInt64 = 0
+        var pending_unmask = false
+
+        while !stopped.get() {
+          while frozen.get() && !stopped.get() {
+            match wch.recv() {
+              Some(_) => {}
+              None => break
+            }
+          }
+          if stopped.get() { break }
+          match cpu_handle.step(pending_set_pc, pending_pc, pending_wr_reg, pending_wr_val, pending_unmask) {
+            Err(e) => {
+              if !stopped.get() {
+                stopped.set(true)
+                for c in cpus { c.exit_now().ignore_err("wake") }
+                done_ch.send("cpu ${id}: ${e.display()}")
+              } else {
+                done_ch.send("")
+              }
+              return
+            }
+            Ok(ex) => {
+              let out = handle_vcpu_exit(id, cpu_handle, ex, bus_mu, deps, os)
+              pending_set_pc = out.set_pc
+              pending_pc = out.next_pc
+              pending_wr_reg = out.wr_reg
+              pending_wr_val = out.wr_val
+              pending_unmask = out.unmask_vtimer
+              if out.active {
+                last_active_ms.set(os.clock.now().unix_millis())
+              }
+              if out.tx_bytes.len() > 0 && !ucfg.quiet_serial {
+                os.stdio.write(out.tx_bytes).ignore_err("stdout")
+              }
+              if out.dirty_gpu && ucfg.gui {
+                let _ = gpu_kick_ch.try_send(1)
+              }
+              for (tid, entry, ctx) in out.cpu_starts {
+                if tid > 0 && tid < start_chs.len() {
+                  start_chs[tid].send((entry, ctx))
+                }
+              }
+              if out.stop_all {
+                stopped.set(true)
+                for c in cpus { c.exit_now().ignore_err("stop") }
+                done_ch.send(out.err_msg)
+                return
+              }
+              if !out.keep_running {
+                done_ch.send("")
+                return
+              }
+            }
+          }
+        }
+        done_ch.send("")
+      })
+      tasks.push(t)
+    }
+
+  // Async off-vCPU VirtIO-BLK pinned worker thread: pops pending requests under blk_mu, executes
   // pread/pwrite/fsync completely unlocked so vCPUs/GPU/audio/net never stall on disk I/O.
-  let blk_task = os.tasks.spawn(fn() -> () uses (ffi, fs, sync, clock, stdio) {
+  let blk_task = vm_scope.spawn_pinned(fn() -> () uses (ffi, fs, sync, clock, stdio) {
     if !has_blk { return }
+    hv.set_thread_qos_interactive()
     match deps.blk_disk {
       None => return
       Some(fd) => {
@@ -2507,10 +2514,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     }
   })
 
-  // Event-driven VirtIO-NET RX delivery fiber: wakes in <0.1 ms whenever host TCP/UDP/DNS
+  // Event-driven VirtIO-NET RX delivery pinned thread: wakes in <10 us whenever host TCP/UDP/DNS
   // frames arrive, locking only net_mu (zero contention with GPU/BLK/xHCI).
-  let net_rx_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+  let net_rx_task = vm_scope.spawn_pinned(fn() -> () uses (ffi, sync, clock, stdio) {
     if !has_net { return }
+    hv.set_thread_qos_interactive()
     while !stopped.get() {
       let room = 384 - deps.net_mu.with_read(fn(n) { n.rx_pending_len() })
       if room <= 0 {
@@ -2574,10 +2582,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
 
   let manual_paused = Atomic.new(false)
   let gui_ctrl_ch: Chan[ui.UiEvent] = Chan.new(64)
-  // Event-driven GUI input fiber: blocks in kernel poll() on the visor-ui socketpair
-  // (0% idle CPU) and injects mouse/click/key/scroll events in <0.1 ms.
-  let input_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+  // Event-driven GUI input pinned thread: blocks in kernel poll() on the visor-ui socketpair
+  // (0% idle CPU) and injects mouse/click/key/scroll events in <10 us.
+  let input_task = vm_scope.spawn_pinned(fn() -> () uses (ffi, sync, clock, stdio) {
     if !ucfg.gui { return }
+    hv.set_thread_qos_interactive()
     while !stopped.get() {
       let ready = ui.wait_events(12)
       if stopped.get() { break }
@@ -2666,8 +2675,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   // Event-driven zero-copy GPU present fiber: wakes in <0.1 ms on RESOURCE_FLUSH / SET_SCANOUT,
   // paces bursts without dropping the latest frame, presents 3D scanouts via zero-copy GPU-to-GPU
   // IOSurface blits completely outside gpu_mu, and sleeps at 0% CPU when idle.
-  let gpu_present_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+  let gpu_present_task = vm_scope.spawn_pinned(fn() -> () uses (ffi, sync, clock, stdio) {
     if !ucfg.gui || !has_gpu { return }
+    hv.set_thread_qos_interactive()
     var last_present_ms = 0
     var cursor_seeded = false
     var last_fail_res: UInt32 = 0
@@ -2832,8 +2842,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   // Off-vCPU VirtIO-GPU ctrlq worker fiber (mirrors blk_task): pops ctrlq requests under
   // gpu_io_mu (< 1 us), executes VirGL/Venus/Metal/2D commands under gpu_mu without ever
   // stalling any vCPU thread or ISR read, then commits responses back to gpu_io_mu (< 1 us).
-  let gpu_ctrl_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+  let gpu_ctrl_task = vm_scope.spawn_pinned(fn() -> () uses (ffi, sync, clock, stdio) {
     if !has_gpu { return }
+    hv.set_thread_qos_interactive()
     while !stopped.get() {
       match deps.gpu_ctrl_kick_ch.recv() {
         None => break
@@ -2947,8 +2958,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   // uses ONLY gpu_io_mu (< 1 us) + unlocked virgl.is_context_fence_done (g_fence_mu in C)
   // so pending Venus fences always retire immediately even while gpu_ctrl_task is executing a
   // slow Metal/Venus RPC under gpu_mu (breaking any fence <-> ring <-> ctrlq deadlock cycle).
-  let gpu_fence_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
+  let gpu_fence_task = vm_scope.spawn_pinned(fn() -> () uses (ffi, sync, clock, stdio) {
     if !venus_active { return }
+    hv.set_thread_qos_interactive()
     var last_seq: UInt64 = 0
     while !stopped.get() {
       match deps.fence_kick_ch.recv() {
@@ -3056,6 +3068,19 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 inject_serial_input(bus_mu, text)
                 wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-serial", os)
                 req.reply_ch.send("{\"ok\":true,\"bytes\":${text.bytes().len()}}")
+              }
+              ControlCmd.DropFile(path) => {
+                if agent_ch.is_connected() {
+                  let drop_path = path
+                  let xid = host_xfer_id.add(1)
+                  let _ = os.tasks.spawn_background(fn() uses (clock, ffi, fs.read, stdio, sync) {
+                    stream_host_file_to_guest(os, agent_ch, xid, drop_path, "drop", false)
+                  })
+                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-drop", os)
+                  req.reply_ch.send("{\"ok\":true,\"id\":${xid}}")
+                } else {
+                  req.reply_ch.send("{\"ok\":false,\"error\":\"agent not connected\"}")
+                }
               }
               ControlCmd.Stats => {
                 req.reply_ch.send(query_stats_json(bus_mu, deps, frozen.get(), agent_ch.is_connected()))
@@ -3666,16 +3691,18 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   for wch in wake_chs { wch.close() }
   for c in cpus { c.exit_now().ignore_err("shutdown") }
 
-  var first_err = ""
+  var scope_err = ""
   for _ in 0..ncpus {
     match done_ch.recv() {
       Some(msg) => {
-        if msg != "" && first_err == "" { first_err = msg }
+        if msg != "" && scope_err == "" { scope_err = msg }
       }
       None => {}
     }
   }
   for t in tasks { t.await }
+  scope_err
+  }
 
   if ucfg.vars_path != "" {
     let vars_dirty = bus_mu.with_read(fn(st) { st.flash1.dirty })

@@ -440,14 +440,14 @@ test "virtio-vsock chunks large RX payloads, gates host port, and updates per-co
   let _ = vs.mmio_write(0x30, 0x6000, mem)
   let _ = vs.mmio_write(0x1c, 1, mem)
 
-  // 1. Large RX payload (9000 bytes) splits into 4000 + 4000 + 1000 chunks so Linux 4 KiB RX buffers never truncate.
-  var big_b = BytesBuilder.with_capacity(9000)
-  for i in 0..9000 { big_b.write_le(i & 0xff, 1) }
+  // 1. Large RX payload (5000 bytes) splits into 2048 + 2048 + 904 chunks so Linux sk_buff RX buffers never truncate.
+  var big_b = BytesBuilder.with_capacity(5000)
+  for i in 0..5000 { big_b.write_le(i & 0xff, 1) }
   vs.host_send(5500, 41000, big_b.freeze())
   expect(vs.rx_pending.len() == 3)
-  expect(vs.rx_pending[0].payload.len() == 4000)
-  expect(vs.rx_pending[1].payload.len() == 4000)
-  expect(vs.rx_pending[2].payload.len() == 1000)
+  expect(vs.rx_pending[0].payload.len() == 2048)
+  expect(vs.rx_pending[1].payload.len() == 2048)
+  expect(vs.rx_pending[2].payload.len() == 904)
   vs.rx_pending = []
 
   var tx_idx: UInt16 = 0
@@ -541,30 +541,30 @@ test "virtio-vsock enforces peer buf_alloc/fwd_cnt credit and avoids control HOL
   }
   let _ = mem.write_u16(0x2002, 16)
 
-  // Guest opens port 42000 with an 8192-byte receive buffer (buf_alloc=8192, fwd_cnt=0).
+  // Guest opens port 42000 with a 4200-byte receive buffer (buf_alloc=4200, fwd_cnt=0).
   var tx_idx: UInt16 = 0
   tx_idx = vsock_push_tx_credit(vs, mem, tx_idx, VsockPacket{
     src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500,
     op: VSOCK_OP_REQUEST, flags: 0, payload: "".bytes(),
-  }, 8192, 0)
+  }, 4200, 0)
   // Slot 0 received VSOCK_OP_RESPONSE.
   expect(mem.read_u16(0x3002) == 1)
   expect(vsock_u16(mem.read_bytes(0x20000, 44), 30) == VSOCK_OP_RESPONSE)
 
-  // Host sends a 14000-byte payload (splits into 4000 + 4000 + 4000 + 2000).
-  // Only the first 8000 bytes (2 packets) fit in buf_alloc=8192; packet 3 must pause
+  // Host sends a 7000-byte payload (splits into 2048 + 2048 + 2048 + 856).
+  // Only the first 4096 bytes (2 packets) fit in buf_alloc=4200; packet 3 must pause
   // and emit a single VSOCK_OP_CREDIT_REQUEST so the guest sends VSOCK_OP_CREDIT_UPDATE.
-  var payload_b = BytesBuilder.with_capacity(14000)
-  for i in 0..14000 { payload_b.write_le((i * 7) & 0xff, 1) }
+  var payload_b = BytesBuilder.with_capacity(7000)
+  for i in 0..7000 { payload_b.write_le((i * 7) & 0xff, 1) }
   let payload = payload_b.freeze()
   vs.host_send(5500, 42000, payload)
   expect(vs.flush_rx(mem))
-  // Used slots: 0=RESPONSE, 1=RW(4000), 2=RW(4000), 3=CREDIT_REQUEST.
+  // Used slots: 0=RESPONSE, 1=RW(2048), 2=RW(2048), 3=CREDIT_REQUEST.
   expect(mem.read_u16(0x3002) == 4)
   expect(vsock_u16(mem.read_bytes(0x21000, 44), 30) == VSOCK_OP_RW)
-  expect(vsock_u32(mem.read_bytes(0x21000, 44), 24) == 4000)
+  expect(vsock_u32(mem.read_bytes(0x21000, 44), 24) == 2048)
   expect(vsock_u16(mem.read_bytes(0x22000, 44), 30) == VSOCK_OP_RW)
-  expect(vsock_u32(mem.read_bytes(0x22000, 44), 24) == 4000)
+  expect(vsock_u32(mem.read_bytes(0x22000, 44), 24) == 2048)
   expect(vsock_u16(mem.read_bytes(0x23000, 44), 30) == VSOCK_OP_CREDIT_REQUEST)
   expect(vs.rx_pending_count() == 2)
 
@@ -572,31 +572,31 @@ test "virtio-vsock enforces peer buf_alloc/fwd_cnt credit and avoids control HOL
   tx_idx = vsock_push_tx_credit(vs, mem, tx_idx, VsockPacket{
     src_cid: 3, dst_cid: 2, src_port: 42001, dst_port: 5500,
     op: VSOCK_OP_REQUEST, flags: 0, payload: "".bytes(),
-  }, 8192, 0)
+  }, 4200, 0)
   expect(mem.read_u16(0x3002) == 5)
   expect(vsock_u16(mem.read_bytes(0x24000, 44), 30) == VSOCK_OP_RESPONSE)
   expect(vsock_u32(mem.read_bytes(0x24000, 44), 20) == 42001)
   expect(vs.rx_pending_count() == 2)
 
-  // Guest drains 8000 bytes and sends VSOCK_OP_CREDIT_UPDATE(buf_alloc=8192, fwd_cnt=8000).
-  // The remaining 4000 + 2000 bytes must flush immediately in exact order.
+  // Guest drains 4096 bytes and sends VSOCK_OP_CREDIT_UPDATE(buf_alloc=4200, fwd_cnt=4096).
+  // The remaining 2048 + 856 bytes must flush immediately in exact order.
   let _ = vsock_push_tx_credit(vs, mem, tx_idx, VsockPacket{
     src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500,
     op: VSOCK_OP_CREDIT_UPDATE, flags: 0, payload: "".bytes(),
-  }, 8192, 8000)
+  }, 4200, 4096)
   expect(mem.read_u16(0x3002) == 7)
   expect(vs.rx_pending_count() == 0)
   expect(vsock_u16(mem.read_bytes(0x25000, 44), 30) == VSOCK_OP_RW)
-  expect(vsock_u32(mem.read_bytes(0x25000, 44), 24) == 4000)
+  expect(vsock_u32(mem.read_bytes(0x25000, 44), 24) == 2048)
   expect(vsock_u16(mem.read_bytes(0x26000, 44), 30) == VSOCK_OP_RW)
-  expect(vsock_u32(mem.read_bytes(0x26000, 44), 24) == 2000)
+  expect(vsock_u32(mem.read_bytes(0x26000, 44), 24) == 856)
 
   // Reassemble all 4 RW chunks and verify byte-for-byte integrity.
-  var got = BytesBuilder.with_capacity(14000)
-  got.write(mem.read_bytes(0x21000 + 44, 4000))
-  got.write(mem.read_bytes(0x22000 + 44, 4000))
-  got.write(mem.read_bytes(0x25000 + 44, 4000))
-  got.write(mem.read_bytes(0x26000 + 44, 2000))
+  var got = BytesBuilder.with_capacity(7000)
+  got.write(mem.read_bytes(0x21000 + 44, 2048))
+  got.write(mem.read_bytes(0x22000 + 44, 2048))
+  got.write(mem.read_bytes(0x25000 + 44, 2048))
+  got.write(mem.read_bytes(0x26000 + 44, 856))
   expect(got.freeze() == payload)
 }
 

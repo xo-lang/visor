@@ -19,7 +19,10 @@ pub const VSOCK_OP_CREDIT_REQUEST: UInt16 = 7
 const VSOCK_HDR_LEN: Int = 44
 const VSOCK_BUF_ALLOC: UInt32 = 262144
 const VSOCK_CREDIT_STEP: UInt32 = 65536
-const VSOCK_MAX_RX_PAYLOAD: Int = 4000
+// Linux 6.1+ virtio_vsock posts 4 KiB sk_buff page fragments minus skb_shared_info (~320 B),
+// leaving ~3732 B of payload space; keep RX RW chunks <= 2048 B (and dynamically split if a
+// guest ever posts an even smaller RX descriptor chain) so no header->len ever exceeds desc_cap.
+const VSOCK_MAX_RX_PAYLOAD: Int = 2048
 
 pub struct VsockPacket {
   pub src_cid: UInt64
@@ -83,6 +86,17 @@ fn u32_wrap_sub(a: UInt32, b: UInt32) -> UInt32 {
 pub fn (v: VirtioVsock) rx_pending_count() -> Int {
   let rem = v.rx_pending.len() - v.rx_head
   if rem > 0 { rem } else { 0 }
+}
+
+pub fn (v: VirtioVsock) diag_summary() -> Str {
+  var parts = "pend=${v.rx_pending_count()}"
+  for (port, ba) in v.conn_peer_buf_alloc {
+    let pf = v.conn_peer_fwd_cnt.get(port) ?? UInt32(0)
+    let htx = v.conn_host_tx_cnt.get(port) ?? UInt32(0)
+    let creq = v.conn_credit_req_sent.get(port) ?? false
+    parts = "${parts} p${port}(ba=${ba},pf=${pf},htx=${htx},creq=${creq})"
+  }
+  parts
 }
 
 pub fn (var v: VirtioVsock) reset_credit_req_flags() {
@@ -225,27 +239,52 @@ fn vsock_u64(b: Bytes, off: Int) -> UInt64 {
   UInt64(vsock_u32(b, off)) | (UInt64(vsock_u32(b, off + 4)) << 32)
 }
 
-fn (v: VirtioVsock) write_rx_pkt(var q: VirtQueue, mem: GuestMem, pkt: VsockPacket) -> Bool uses ffi {
+fn (v: VirtioVsock) write_rx_pkt(var q: VirtQueue, mem: GuestMem, pkt: VsockPacket) -> (Bool, VsockPacket?) uses ffi {
   match q.pop_avail(mem) {
-    None => false
+    None => (false, None)
     Some(head) => {
       var descs: List[VringDesc] = []
       var idx = head
       var guard = 0
+      var total_cap = 0
       while guard < 64 {
         guard = guard + 1
         let d = q.read_desc(mem, idx)
         descs.push(d)
+        total_cap = total_cap + Int(d.len)
         if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
         idx = d.next
       }
-      let fwd = match v.conn_fwd_cnt.get(pkt.dst_port) {
+      var send_pkt = pkt
+      var remainder: VsockPacket? = None
+      if pkt.op == VSOCK_OP_RW && total_cap > VSOCK_HDR_LEN && VSOCK_HDR_LEN + pkt.payload.len() > total_cap {
+        let fit = total_cap - VSOCK_HDR_LEN
+        send_pkt = VsockPacket{
+          src_cid: pkt.src_cid,
+          dst_cid: pkt.dst_cid,
+          src_port: pkt.src_port,
+          dst_port: pkt.dst_port,
+          op: pkt.op,
+          flags: pkt.flags,
+          payload: pkt.payload[0..fit].clone(),
+        }
+        remainder = Some(VsockPacket{
+          src_cid: pkt.src_cid,
+          dst_cid: pkt.dst_cid,
+          src_port: pkt.src_port,
+          dst_port: pkt.dst_port,
+          op: pkt.op,
+          flags: pkt.flags,
+          payload: pkt.payload[fit..pkt.payload.len()].clone(),
+        })
+      }
+      let fwd = match v.conn_fwd_cnt.get(send_pkt.dst_port) {
         Some(c) => c
         None => v.host_fwd_cnt
       }
-      var full = BytesBuilder.with_capacity(VSOCK_HDR_LEN + pkt.payload.len())
-      full.write(encode_vsock_hdr(pkt, fwd))
-      if pkt.payload.len() > 0 { full.write(pkt.payload) }
+      var full = BytesBuilder.with_capacity(VSOCK_HDR_LEN + send_pkt.payload.len())
+      full.write(encode_vsock_hdr(send_pkt, fwd))
+      if send_pkt.payload.len() > 0 { full.write(send_pkt.payload) }
       let frame = full.freeze()
 
       var pos = 0
@@ -258,7 +297,7 @@ fn (v: VirtioVsock) write_rx_pkt(var q: VirtQueue, mem: GuestMem, pkt: VsockPack
         pos = pos + take
       }
       q.push_used(mem, head, UInt32(pos))
-      true
+      (true, remainder)
     }
   }
 }
@@ -294,7 +333,8 @@ pub fn (var v: VirtioVsock) flush_rx(mem: GuestMem) -> Bool uses ffi {
             flags: 0,
             payload: "".bytes(),
           }
-          if v.write_rx_pkt(q, mem, cred_req) {
+          let (sent_cr, _) = v.write_rx_pkt(q, mem, cred_req)
+          if sent_cr {
             v.conn_credit_req_sent.put(pkt.dst_port, true)
             delivered = true
           }
@@ -305,13 +345,26 @@ pub fn (var v: VirtioVsock) flush_rx(mem: GuestMem) -> Bool uses ffi {
       }
     }
 
-    if v.write_rx_pkt(q, mem, pkt) {
-      if pkt.op == VSOCK_OP_RW {
-        let prev_tx = v.conn_host_tx_cnt.get(pkt.dst_port) ?? UInt32(0)
-        v.conn_host_tx_cnt.put(pkt.dst_port, u32_wrap_add(prev_tx, UInt32(pkt.payload.len())))
+    let (wrote, rem_opt) = v.write_rx_pkt(q, mem, pkt)
+    if wrote {
+      match rem_opt {
+        Some(rem_pkt) => {
+          let sent_len = pkt.payload.len() - rem_pkt.payload.len()
+          if pkt.op == VSOCK_OP_RW {
+            let prev_tx = v.conn_host_tx_cnt.get(pkt.dst_port) ?? UInt32(0)
+            v.conn_host_tx_cnt.put(pkt.dst_port, u32_wrap_add(prev_tx, UInt32(sent_len)))
+          }
+          v.rx_pending[v.rx_head] = rem_pkt
+        }
+        None => {
+          if pkt.op == VSOCK_OP_RW {
+            let prev_tx = v.conn_host_tx_cnt.get(pkt.dst_port) ?? UInt32(0)
+            v.conn_host_tx_cnt.put(pkt.dst_port, u32_wrap_add(prev_tx, UInt32(pkt.payload.len())))
+          }
+          v.rx_head = v.rx_head + 1
+        }
       }
       delivered = true
-      v.rx_head = v.rx_head + 1
     } else {
       if deferred.len() > 0 {
         for i in v.rx_head..v.rx_pending.len() {

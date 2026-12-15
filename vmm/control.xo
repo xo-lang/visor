@@ -11,6 +11,7 @@ pub enum ControlCmd {
   MouseMove(x: Int, y: Int)
   MouseClick(button: Int, x: Int, y: Int)
   SerialSend(text: Str)
+  DropFile(path: Str)
   Stats
   PowerButton
   Shutdown

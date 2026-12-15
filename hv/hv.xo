@@ -674,6 +674,11 @@ pub fn host_cpu_brand() -> Str uses ffi {
   raw.vhv_host_cpu_brand()
 }
 
+// Raises the calling pinned OS thread to QOS_CLASS_USER_INTERACTIVE for P-core scheduling.
+pub fn set_thread_qos_interactive() uses ffi {
+  raw.vhv_set_thread_qos_interactive()
+}
+
 // ---- VirtIO-GPU 3D (VirGL + ANGLE on Metal) ----
 
 pub fn virgl_available() -> Bool uses ffi {

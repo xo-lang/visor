@@ -155,6 +155,10 @@ int64_t vhv_tty_poll_stdin(int64_t timeout_ms);
 // Host CPU brand string (e.g. "Apple M5 Ultra") from sysctlbyname("machdep.cpu.brand_string").
 const char *vhv_host_cpu_brand(void);
 
+// Raises the calling OS thread to QOS_CLASS_USER_INTERACTIVE so macOS XNU schedules
+// latency-critical vCPU and VirtIO I/O threads on Apple Silicon Performance (P) cores.
+void vhv_set_thread_qos_interactive(void);
+
 // Mutable host-side VirtIO-GPU 2D surfaces (avoids 4 MiB Xo Bytes CoW clones on partial blits).
 int64_t vhv_surf_create(int64_t width, int64_t height);
 void vhv_surf_destroy(int64_t surf_id);

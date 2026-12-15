@@ -1015,6 +1015,7 @@ static hv_return_t exec_step_on_thread(vcpu_slot *s, uint32_t set_pc, uint64_t n
 }
 
 static void *pinned_vcpu_thread(void *arg) {
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   vcpu_slot *s = (vcpu_slot *)arg;
   hv_return_t rc = hv_vcpu_create(&s->vcpu, &s->exit, NULL);
 
@@ -1636,6 +1637,10 @@ int64_t vhv_tty_poll_stdin(int64_t timeout_ms) {
   if (pfd.revents & POLLIN) return 1;
   if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return -1;
   return 0;
+}
+
+void vhv_set_thread_qos_interactive(void) {
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
 const char *vhv_host_cpu_brand(void) {
