@@ -46,7 +46,11 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("visor-agent.desktop"))
   expect(lin_sh.contains("virtiofs"))
   let lin_un = linux_guest_tools_uninstall_sh()
+  expect(lin_sh.contains("MESA_LOADER_DRIVER_OVERRIDE=zink"))
+  expect(lin_sh.contains("/etc/environment.d/90-visor-zink.conf"))
+  expect(lin_sh.contains("VISOR_NO_ZINK"))
   expect(lin_un.contains("rm -f /usr/local/bin/visor-agent"))
+  expect(lin_un.contains("rm -f /etc/environment.d/90-visor-zink.conf"))
 }
 
 test "VmConfig ramfb field defaults to true and round-trips false through JSON" {

@@ -308,7 +308,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "TARGET_HOME=\"$(getent passwd \"$TARGET_USER\" | cut -d: -f6)\"\n" +
   "TARGET_UID=\"$(id -u \"$TARGET_USER\")\"\n" +
   "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
-  "echo '[1/4] Installing /usr/local/bin/visor-agent...'\n" +
+  "echo '[1/5] Installing /usr/local/bin/visor-agent...'\n" +
   "pkill -TERM -x visor-agent 2>/dev/null || true\n" +
   "for _ in 1 2 3 4 5; do\n" +
   "  pgrep -x visor-agent >/dev/null 2>&1 || break\n" +
@@ -324,7 +324,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  exit 1\n" +
   "fi\n" +
   "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n\n" +
-  "echo '[2/4] Ensuring Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
+  "echo '[2/5] Ensuring Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
   "if ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
   "  if command -v apt-get >/dev/null 2>&1; then\n" +
   "    apt-get update -qq && apt-get install -y -qq wl-clipboard xclip >/dev/null 2>&1 || true\n" +
@@ -336,7 +336,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "    apk add --no-cache wl-clipboard xclip python3 >/dev/null 2>&1 || true\n" +
   "  fi\n" +
   "fi\n\n" +
-  "echo '[3/4] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +
+  "echo '[3/5] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +
   "AUTOSTART_DIR=\"$TARGET_HOME/.config/autostart\"\n" +
   "mkdir -p \"$AUTOSTART_DIR\"\n" +
   "cat > \"$AUTOSTART_DIR/visor-agent.desktop\" <<'EOF'\n" +
@@ -360,7 +360,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "});\n" +
   "EOF\n" +
   "fi\n\n" +
-  "echo '[4/4] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
+  "echo '[4/5] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
   "[ -d /mnt/visor ] || mkdir -p /mnt/visor || true\n" +
   "if grep -qE ' /mnt/visor virtiofs ' /proc/mounts 2>/dev/null || mount -t virtiofs visor /mnt/visor 2>/dev/null; then\n" +
   "  if ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
@@ -380,6 +380,24 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  fi\n" +
   "  systemctl daemon-reload 2>/dev/null || true\n" +
   "  echo '  No shared folder attached (add one in Visor Settings and re-run to auto-mount /mnt/visor).'\n" +
+  "fi\n\n" +
+  "echo '[5/5] Selecting Zink (OpenGL 4.6 over Venus Vulkan) as the default OpenGL driver...'\n" +
+  "# VirGL stops at OpenGL 3.0 on Visor's Metal host; Zink over Venus/KosmicKrisp exposes 4.6.\n" +
+  "# Only when a 3D virtio-gpu render node exists (2D-only VMs have none). VISOR_NO_ZINK=1 skips it.\n" +
+  "VIRTIO_3D=0\n" +
+  "for n in /sys/class/drm/renderD*; do\n" +
+  "  if [ \"$(basename \"$(readlink -f \"$n/device/driver\" 2>/dev/null)\" 2>/dev/null)\" = virtio_gpu ]; then VIRTIO_3D=1; fi\n" +
+  "done\n" +
+  "if [ \"$" + "{VISOR_NO_ZINK:-0}\" = 1 ]; then\n" +
+  "  rm -f /etc/environment.d/90-visor-zink.conf\n" +
+  "  echo '  Skipped (VISOR_NO_ZINK=1); apps use VirGL (OpenGL 3.0).'\n" +
+  "elif [ \"$VIRTIO_3D\" = 1 ]; then\n" +
+  "  mkdir -p /etc/environment.d\n" +
+  "  printf '# Installed by Visor Guest Tools: OpenGL 4.6 via Zink over Venus. Delete to use VirGL.\\nMESA_LOADER_DRIVER_OVERRIDE=zink\\n' > /etc/environment.d/90-visor-zink.conf\n" +
+  "  echo '  OpenGL apps will use Zink (OpenGL 4.6) after you log out and back in.'\n" +
+  "else\n" +
+  "  rm -f /etc/environment.d/90-visor-zink.conf\n" +
+  "  echo '  No 3D GPU found (enable 3D in Visor Settings and re-run); left OpenGL unchanged.'\n" +
   "fi\n\n" +
   "# Start visor-agent immediately in the active desktop session (no reboot required).\n" +
   "RUN_DIR=\"/run/user/$TARGET_UID\"\n" +
@@ -422,6 +440,7 @@ pub fn linux_guest_tools_uninstall_sh() -> Str {
   "pkill -f 'visor-clip-helper\\.py' 2>/dev/null || true\n" +
   "rm -f /usr/local/bin/visor-agent\n" +
   "rm -f /etc/polkit-1/rules.d/50-visor-agent.rules\n" +
+  "rm -f /etc/environment.d/90-visor-zink.conf\n" +
   "rm -f \"$TARGET_HOME/.config/autostart/visor-agent.desktop\"\n" +
   "rm -rf \"$TARGET_HOME/.cache/visor\"\n" +
   "if [ -L \"$TARGET_HOME/Visor-Shared\" ]; then rm -f \"$TARGET_HOME/Visor-Shared\"; fi\n" +
@@ -445,6 +464,9 @@ pub fn linux_guest_tools_readme() -> Str {
   "  - Auto-mounted Mac shared folders at /mnt/visor (and ~/Visor-Shared).\n" +
   "  - Open URLs on your Mac browser: visor-agent open https://example.com\n" +
   "  - Graceful Shut Down / Restart from the Visor menu bar (via polkit rule for the installing user).\n" +
+  "  - OpenGL 4.6 by default on 3D-enabled VMs (Zink over Venus Vulkan, via\n" +
+  "    /etc/environment.d/90-visor-zink.conf; log out and back in). Install with\n" +
+  "    VISOR_NO_ZINK=1 to keep VirGL (OpenGL 3.0).\n" +
   "  - Host command execution (ExecReq) is disabled by default; pass --allow-exec to opt in.\n\n" +
   "Uninstall:\n" +
   "  sudo bash uninstall-visor-tools.sh\n"
