@@ -1383,12 +1383,11 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   if (g_v.vr_res_get_info((int)res_id, &info) != 0 || info.tex_id == 0) return 0;
   if (sx < 0 || sy < 0 || sx + sw > (int64_t)info.width || sy + sh > (int64_t)info.height) return 0;
 
-  if (g_v.vr_force_ctx_0) {
-    g_v.vr_force_ctx_0();
-  }
+  // Save and restore the active EGLContext directly without vr_force_ctx_0() so vrend keeps
+  // KWin's compositor context hot across 120 Hz scanout blits (2 switches instead of 4/frame).
   EGLContext prev = g_v.eglGetCurrentContext();
   if (prev != g_v.root_ctx) {
-    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, g_v.root_ctx);
+    cb_make_current(NULL, 0, g_v.root_ctx);
   }
 
   int idx = g_v.iosurf_next;
@@ -1396,7 +1395,7 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   iosurf_slot *slot = &g_v.iosurfs[idx];
   if (!iosurf_slot_ensure(slot, sw, sh)) {
     if (prev && prev != g_v.root_ctx) {
-      g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
+      cb_make_current(NULL, 0, prev);
     }
     return 0;
   }
@@ -1438,7 +1437,7 @@ static uint32_t worker_present_iosurface(uint32_t res_id, int64_t sx, int64_t sy
   g_v.glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 
   if (prev && prev != g_v.root_ctx) {
-    g_v.eglMakeCurrent(g_v.dpy, g_v.pbuf, g_v.pbuf, prev);
+    cb_make_current(NULL, 0, prev);
   }
   return out_id;
 }
@@ -2129,8 +2128,15 @@ static void worker_exec(virgl_req *req) {
       break;
     }
     case VOP_CREATE_FENCE:
+      // Legacy VirGL ctrlq fences retire immediately in gpu_ctrl_task (cb_write_fence is a no-op).
+      // Skip vr_create_fence() so vrend-sync never runs blocking glClientWaitSync(1s) on a shared
+      // ANGLE Metal context (which held poll_mutex whenever a guest GL query was pending and caused
+      // up to 320 ms stalls). Flush ANGLE's active GL context (~70 us) and poll pending VirGL
+      // queries inline so Mesa's query wait loops retire promptly without vrend-sync contention.
       if (g_virgl_ready) {
-        g_v.vr_create_fence((int)req->u0, req->u1);
+        if (g_v.eglGetCurrentContext() != EGL_NO_CONTEXT) {
+          g_v.glFlush();
+        }
         g_v.vr_poll();
       }
       break;
@@ -2222,8 +2228,14 @@ static _Atomic uint64_t g_virgl_rpc_count = 0;
 static _Atomic uint64_t g_virgl_rpc_max_us = 0;
 
 static void run_rpc(virgl_req *req, vhv_bytes *out_tls) {
+  static int64_t slow_rpc_us = -1;
+  if (slow_rpc_us < 0) {
+    const char *e = getenv("VISOR_SLOW_RPC_US");
+    slow_rpc_us = (e && e[0] != '\0') ? strtoll(e, NULL, 10) : 0;
+  }
   uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   pthread_mutex_lock(&g_call_mu);
+  uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   ensure_worker_started();
 
   pthread_mutex_lock(&g_rpc_mu);
@@ -2255,7 +2267,15 @@ static void run_rpc(virgl_req *req, vhv_bytes *out_tls) {
   }
   pthread_mutex_unlock(&g_call_mu);
 
-  uint64_t dt_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
+  uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  uint64_t dt_us = (t2 - t0) / 1000ull;
+  if (slow_rpc_us > 0 && (int64_t)dt_us >= slow_rpc_us) {
+    uint64_t lock_us = (t1 - t0) / 1000ull;
+    uint64_t exec_us = (t2 - t1) / 1000ull;
+    fprintf(stderr, "visor-rpc-slow: op=%d dt=%lluus (lock=%lluus exec=%lluus) u0=%u u1=%u len=%lld rc=%lld\n",
+            (int)req->op, (unsigned long long)dt_us, (unsigned long long)lock_us, (unsigned long long)exec_us,
+            req->u0, req->u1, (long long)req->in_len, (long long)req->rc);
+  }
   atomic_fetch_add_explicit(&g_virgl_rpc_count, 1, memory_order_relaxed);
   uint64_t prev_max = atomic_load_explicit(&g_virgl_rpc_max_us, memory_order_relaxed);
   while (dt_us > prev_max &&

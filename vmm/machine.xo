@@ -2866,7 +2866,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             match req_opt {
               None => break
               Some(req) => {
-                let (out, cur_img_opt, os_disp) = deps.gpu_mu.with(fn(var g) {
+                let (out, cur_img_opt, os_disp, guest_hz) = deps.gpu_mu.with(fn(var g) {
                   g.cursor_res_id = cur_rid
                   g.cursor_hot_x = cur_hx
                   g.cursor_hot_y = cur_hy
@@ -2884,9 +2884,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                   } else {
                     false
                   }
-                  (res, img_opt, os_vis)
+                  (res, img_opt, os_vis, g.display_refresh_hz)
                 })
-                let pace_vblank = ucfg.gui && ui.stat(6) != 0
+                let host_hz = ui.stat(5)
+                let pace_vblank = ucfg.gui && ui.stat(6) != 0 && (host_hz == 0 || host_hz >= guest_hz - 5)
                 let flush_now_ms = if pace_vblank && out.vblank_paced { os.clock.now().unix_millis() } else { 0 }
                 let (irq_raised, has_fences, parked_vblank) = deps.gpu_io_mu.with(fn(var io) {
                   let (ir, hf, pv) = io.complete_ctrl_outcome_vblank(deps.gmem, out, pace_vblank, flush_now_ms)

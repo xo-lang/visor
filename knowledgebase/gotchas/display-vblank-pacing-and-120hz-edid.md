@@ -1,7 +1,7 @@
 # Host `CADisplayLink` Vblank Pacing and Auto-Matched 120 Hz EDID
 
-- **Status:** Observed 2026-12-14 (`v0.3.54` → next)
-- **Affected components:** `ui/visor_ui_app.m`, `ui/visor_ui.m`, `ui/visor_ui.h`, `ui/ui.xo`, `virtio/gpu.xo`, `virtio/virtio_test.xo`, `vmm/vmconfig.xo`, `vmm/machine.xo`
+- **Status:** Observed 2026-12-14 (`v0.3.54` → `v0.3.57`)
+- **Affected components:** `ui/visor_ui_app.m`, `ui/visor_ui.m`, `ui/visor_ui.h`, `ui/ui.xo`, `hv/visor_virgl.c`, `virtio/gpu.xo`, `virtio/virtio_test.xo`, `vmm/vmconfig.xo`, `vmm/machine.xo`
 
 ## Symptom
 
@@ -27,9 +27,15 @@ On a 120 Hz host monitor (e.g. Dell 120 Hz / Apple ProMotion), Linux guests (Fed
 3. **Auto-matched 120 Hz CVT-RB + DisplayID 1.2/1.3 EDID (`virtio/gpu.xo`, `vmm/vmconfig.xo`, `vmm/machine.xo`):**
    - Replaced `build_edid_128` with `build_edid(w, h, hz)` using VESA CVT Reduced Blanking (`hblank=80`, `vblank >= 460 µs`), rounded pixel clock (exact `120.00 Hz` at `1920x1080` and `2560x1440`), `60 Hz` fallback in DTD #2, raised range limits (`max H = 255 kHz`, `max pclk = 2550 MHz`), `120 Hz` Standard Timings (`1280x800@120`, `1920x1080@120`), and a 256-byte DisplayID 1.2/1.3 Type I extension block advertising up to 5 high-refresh modes across `1280x800`, `1920x1080`, `2560x1440`, `2560x1600`, and `3840x2160` whenever `hz > 60` (so guests get `120 Hz` at every desktop resolution, not only the initial `config.json` size).
    - Added `refresh_hz` to `VmConfig` (`0` = auto-match host display, explicit `60..240` overrides).
+4. **Eliminate 120 Hz `VOP_CREATE_FENCE` / `vrend-sync` stalls and tighten vblank headroom (`hv/visor_virgl.c`, `ui/visor_ui_app.m`, `vmm/machine.xo`):**
+   - `VOP_CREATE_FENCE` previously called `vr_create_fence()` + `vr_poll()`, which woke `virglrenderer`'s `vrend-sync` thread to execute blocking `glClientWaitSync(1s)` on a shared ANGLE Metal context solely to fire our no-op `cb_write_fence`. Whenever `plasmashell` or `kwin_wayland` had a pending GL query (`has_waiting_queries`), `vrend-sync` held `vrend_state.poll_mutex` and stalled `virgl_worker_main` up to `320 ms` (20–40 missed 120 Hz refreshes when new Vulkan windows opened). Replacing `vr_create_fence()` with direct `glFlush()` (~`70 µs`) followed by `vr_poll()` cut total slow RPC time from `834 ms` to `390 ms` and max fence stall from `320 ms` to `16.6 ms`.
+   - `worker_present_iosurface()` now saves/restores the active `EGLContext` directly via `cb_make_current` without calling `vr_force_ctx_0()`, cutting EGL context switches from 4 to 2 per 120 Hz frame and keeping KWin's compositor context hot in `vrend`.
+   - `onDisplayLink:` now emits `EV_VBLANK` *before* calling `present_frame(latest)` so the guest receives its pageflip IRQ immediately at `t = 0` of the display vblank while Metal blits the triple-buffered IOSurface in parallel (saving `0.5–2.5 ms` of the `8.33 ms` 120 Hz budget), and keeps `CADisplayLink` warm for `1 s` of inactivity (up from `250 ms`) so newly opened windows do not pay an async display-link wakeup hitch.
+   - Guarded `pace_vblank` with `host_hz == 0 || host_hz >= guest_hz - 5` so a slower host display never throttles a faster overridden guest refresh mode.
+   - Added zero-overhead env-gated `VISOR_SLOW_RPC_US=<threshold>` logging in `run_rpc()` for future frame-pacing diagnostics.
 
 ## Verification
 
 - **Unit tests (`virtio/virtio_test.xo`):** Verified 128-byte `1920x1080@120` + `60 Hz` fallback DTD, 256-byte `3840x2160@120` DisplayID extension block + checksums, and `vblank_fences` park/supersede/retire/watchdog lifecycle (`31 passed, 0 failed`).
-- **Live Fedora 45 clone (`1920x1080`, `refresh_hz: 120`, `gui: true`):** Linux `virtio-gpu` parsed `EDID len=128 DTD1=1920x1080@120.00Hz` + `DTD2=1920x1080@60.00Hz` into `card0-Virtual-1/modes`, with `ui_presents=2376`, `ui_vblanks=3430`, `ui_dropped_drawables=0`, and `pending_gpu_fences=0`.
-- **Full suites:** `./scripts/test.sh` (101 unit tests + probes + EDK2/SMP) and `./scripts/test-3d.sh` (Tiers 1–3 + live GRUB + Fedora 3D desktop) all passed.
+- **Live Fedora 45 clone (`1920x1080@120 Hz`):** VirGL steady-state wobble `0.17–0.23 ms` (`0` missed frames across secs 1–5), Zink `0.52–0.66 ms` (`1` missed frame across 720 frames), and 9/9 `vkcube --c 600` runs across Wayland, X11 FIFO, and X11 `FIFO_RELAXED` at `117.4–119.1 FPS` (`0` half-rate lockups, `op=23` max stall `320 ms` → `16.6 ms`).
+- **Full suites:** `./scripts/test.sh` and `./scripts/test-3d.sh` (Tiers 1–3 + live GRUB + Fedora 3D desktop) all passed.
