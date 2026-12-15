@@ -74,6 +74,8 @@ pub const EV_RESIZE: Int = 4
 pub const EV_VISIBILITY: Int = 5
 pub const EV_SCROLL: Int = 6
 pub const EV_MENU: Int = 7
+pub const EV_DISPLAY_HZ: Int = 8
+pub const EV_VBLANK: Int = 9
 
 pub const MENU_COPY: Int = 1
 pub const MENU_PASTE: Int = 2
@@ -196,6 +198,10 @@ pub fn audio_stat(which: Int) -> Int uses ffi {
 
 pub fn stat(which: Int) -> Int uses ffi {
   Int(raw.vui_stat(which))
+}
+
+pub fn request_vblank_ack() uses ffi {
+  raw.vui_request_vblank_ack()
 }
 
 pub fn audio_close() uses ffi {

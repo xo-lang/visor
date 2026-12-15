@@ -340,6 +340,7 @@ pub struct UefiConfig {
   pub gui: Bool = false
   pub gpu_width: Int = 1024
   pub gpu_height: Int = 768
+  pub gpu_refresh_hz: Int = 0
   pub screenshot_path: Str = ""
   pub share_dir: Str = ""
   pub share_tag: Str = "visor"
@@ -750,6 +751,26 @@ fn inject_scroll(deps: MachineDeps, delta: Int) uses (ffi, sync) {
   })
 }
 
+fn retire_vblank_now(deps: MachineDeps) -> Bool uses (ffi, sync) {
+  deps.gpu_io_mu.with(fn(var io) {
+    let ret = io.retire_vblank_fences(deps.gmem)
+    if ret {
+      set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
+    }
+    ret
+  })
+}
+
+fn retire_stale_vblank_now(deps: MachineDeps, now_ms: Int, max_age_ms: Int) -> Bool uses (ffi, sync) {
+  deps.gpu_io_mu.with(fn(var io) {
+    let ret = io.retire_stale_vblank_fences(deps.gmem, now_ms, max_age_ms)
+    if ret {
+      set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
+    }
+    ret
+  })
+}
+
 fn inject_serial_input(bus_mu: Mutex[MachineBus], text: Str) uses (ffi, sync) {
   let sb = text.bytes()
   if sb.len() == 0 { return }
@@ -866,6 +887,8 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, 
   let ui_dropped = ui.stat(1)
   let ui_coalesced = ui.stat(2)
   let ui_sent = ui.stat(3)
+  let ui_vblanks = ui.stat(4)
+  let ui_hz = ui.stat(5)
   let (net_tx, net_rx) = deps.net_mu.with_read(fn(n) { (n.tx_packets, n.rx_packets) })
   let blk_zc = deps.blk_mu.with_read(fn(b) { b.zero_copy_reads })
   let (rfb, tab_rdy, kbd_rdy, snd_tx, bal_rec, tpm_cmds, tpm_cc) = bus_mu.with_read(fn(st) {
@@ -877,7 +900,7 @@ fn query_stats_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, frozen: Bool, 
   let au_buf = ui.audio_stat(0)
   let au_ur = ui.audio_stat(1)
   let au_dr = ui.audio_stat(2)
-  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"gpu_3d\":${gpu_3d},\"pending_gpu_fences\":${pend_fences},\"gpu_diag\":\"${gpu_diag}\",\"ui_presents\":${ui_presents},\"ui_dropped_drawables\":${ui_dropped},\"ui_coalesced_drops\":${ui_coalesced},\"ui_sent_frames\":${ui_sent},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
+  "{\"ok\":true,\"exits\":${exits},\"gpu_flushes\":${flushes},\"scanout_res\":${scan_id},\"gpu_3d\":${gpu_3d},\"pending_gpu_fences\":${pend_fences},\"gpu_diag\":\"${gpu_diag}\",\"ui_presents\":${ui_presents},\"ui_dropped_drawables\":${ui_dropped},\"ui_coalesced_drops\":${ui_coalesced},\"ui_sent_frames\":${ui_sent},\"ui_vblanks\":${ui_vblanks},\"display_hz\":${ui_hz},\"cursor_res\":${cur_res},\"cursor_x\":${cur_x},\"cursor_y\":${cur_y},\"cursor_updates\":${cur_upd},\"ramfb_active\":${rfb.active},\"ramfb_width\":${rfb.width},\"ramfb_height\":${rfb.height},\"tablet_ready\":${tab_rdy},\"kbd_ready\":${kbd_rdy},\"xhci_cmds\":${xhci_cmds},\"xhci_xfers\":${xhci_xfers},\"usb_audio_frames\":${usb_aud_f},\"usb_audio_bytes\":${usb_aud_b},\"usb_audio_peak\":${aud_peak},\"usb_audio_muted\":${aud_muted},\"usb_audio_alt\":${aud_alt},\"usb_audio_vol_l\":${aud_vol},\"usb_audio_set_cur\":${aud_sc},\"usb_audio_idt\":${aud_idt},\"usb_audio_dbg\":\"${aud_dbg} au=${au_buf}/${au_ur}/${au_dr}\",\"net_tx\":${net_tx},\"net_rx\":${net_rx},\"blk_zc\":${blk_zc},\"snd_tx\":${snd_tx},\"balloon_reclaimed_16k\":${bal_rec},\"tpm_cmds\":${tpm_cmds},\"tpm_last_cc\":${tpm_cc},\"frozen\":${frozen},\"agent_connected\":${agent_connected}}"
 }
 
 fn read_guest_phys_u64(pa: UInt64, flash0: hv.MemRegion, ram: hv.MemRegion) -> UInt64? uses ffi {
@@ -1899,20 +1922,29 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     }
   }
   let virgl_backend = HvVirglBackend{active: virgl_active}
-  let gpu = virtio.virtio_gpu_new_3d_caps(2, gw, gh, virgl_active, venus_active, neptune_active)
+  var gpu = virtio.virtio_gpu_new_3d_caps(2, gw, gh, virgl_active, venus_active, neptune_active)
+  let init_hz = if ucfg.gpu_refresh_hz > 0 {
+    ucfg.gpu_refresh_hz
+  } else if ucfg.gui {
+    let host_hz = ui.stat(5)
+    if host_hz >= 60 { host_hz } else { 60 }
+  } else {
+    60
+  }
+  gpu.set_display_refresh(init_hz)
   if has_gpu {
     if venus_active || neptune_active {
       pcie.add_virtio_pci_shm(2, virtio.VIRTIO_ID_GPU, 0x038000, board.VIRTIO_GPU_SHM_SIZE, board.VIRTIO_GPU_SHM_ID_HOST_VISIBLE)
       var apis = "VirGL"
       if venus_active { apis = apis + " + Venus Vulkan" }
       if neptune_active { apis = apis + " + Neptune D3D11" }
-      os.stdio.eprintln("visor: attached virtio-gpu 3D (${apis} on Metal, 1 GiB SHM BAR, ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
+      os.stdio.eprintln("visor: attached virtio-gpu 3D (${apis} on Metal, 1 GiB SHM BAR, ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh}@${gpu.display_refresh_hz}Hz)")
     } else {
       pcie.add_virtio_pci(2, virtio.VIRTIO_ID_GPU, 0x038000)
       if virgl_active {
-        os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh})")
+        os.stdio.eprintln("visor: attached virtio-gpu 3D (VirGL + ${hv.virgl_renderer_name()}) at PCI 00:02.0 (${gw}x${gh}@${gpu.display_refresh_hz}Hz)")
       } else {
-        os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh})")
+        os.stdio.eprintln("visor: attached virtio-gpu 2D at PCI 00:02.0 (${gw}x${gh}@${gpu.display_refresh_hz}Hz)")
       }
     }
   }
@@ -2541,9 +2573,17 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   let input_task = os.tasks.spawn(fn() -> () uses (ffi, sync, clock, stdio) {
     if !ucfg.gui { return }
     while !stopped.get() {
-      let ready = ui.wait_events(50)
+      let ready = ui.wait_events(25)
       if stopped.get() { break }
-      if ready == 0 { continue }
+      if ready == 0 {
+        // Watchdog: retire any vblank-paced RESOURCE_FLUSH older than 40 ms so display
+        // sleep or suspended CADisplayLink can never stall a guest compositor.
+        let now_ms = os.clock.now().unix_millis()
+        if retire_stale_vblank_now(deps, now_ms, 40) {
+          wake_vcpus(frozen, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
+        }
+        continue
+      }
       if ready < 0 || !ui.poll() {
         bus_mu.with(fn(var st) {
           if st.stop_reason == "" { st.stop_reason = "window closed by user" }
@@ -2552,12 +2592,17 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
         break
       }
       var had_input = false
+      var vblank_retired = false
       var has_pending_move = false
       var pending_mx = 0
       var pending_my = 0
       while true {
         let ev = ui.next_event()
         if ev.kind == ui.EV_NONE { break }
+        if ev.kind == ui.EV_VBLANK {
+          if retire_vblank_now(deps) { vblank_retired = true }
+          continue
+        }
         if ev.kind == ui.EV_POINTER_MOVE {
           if !manual_paused.get() {
             pending_mx = ev.x
@@ -2587,12 +2632,18 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             had_input = true
           }
         } else {
+          if ev.kind == ui.EV_VISIBILITY && ev.value == 0 {
+            if retire_vblank_now(deps) { vblank_retired = true }
+          }
           let _ = gui_ctrl_ch.try_send(ev)
         }
       }
       if has_pending_move {
         inject_pointer_move(bus_mu, deps, pending_mx, pending_my)
         had_input = true
+      }
+      if vblank_retired {
+        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-vblank", os)
       }
       if had_input && !manual_paused.get() {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui-input", os)
@@ -2617,19 +2668,13 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
           if stopped.get() { break }
           let now_ms = os.clock.now().unix_millis()
           let dt = now_ms - last_present_ms
-          // Pace presents at 8 ms (125 Hz, matching Apple ProMotion 120 Hz): zero added latency on
-          // 60 Hz (16.6 ms) or 120 Hz (8.3 ms) guest frames while preventing unsynced benchmarks
-          // (glxgears/vkcube) and 2D/GRUB glyph storms from flooding virgl_worker_main / Metal.
-          let min_frame_ms = 8
+          // Keep burst kicks well below one host refresh interval (2 ms on >=100 Hz, 4 ms on 60 Hz):
+          // CADisplayLink in visor-ui locks final Metal presentation to the physical display vblank,
+          // so normal 60/120 Hz guest frames never sleep here while 2D/GRUB glyph storms stay bounded.
+          let host_hz = ui.stat(5)
+          let min_frame_ms = if host_hz >= 100 { 2 } else { 4 }
           if last_present_ms > 0 && dt >= 0 && dt < min_frame_ms {
-            let wait_ms = min_frame_ms - dt
-            if wait_ms >= 6 {
-              os.clock.sleep(6ms)
-            } else if wait_ms >= 3 {
-              os.clock.sleep(3ms)
-            } else {
-              os.clock.sleep(1ms)
-            }
+            os.clock.sleep(1ms)
           }
           // Drain any coalesced kick queued during pacing sleep.
           let _ = gpu_kick_ch.try_recv()
@@ -2841,11 +2886,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                   }
                   (res, img_opt, os_vis)
                 })
-                let (irq_raised, has_fences) = deps.gpu_io_mu.with(fn(var io) {
-                  let (ir, hf) = io.complete_ctrl_outcome(deps.gmem, out)
+                let pace_vblank = ucfg.gui && ui.stat(6) != 0
+                let flush_now_ms = if pace_vblank && out.vblank_paced { os.clock.now().unix_millis() } else { 0 }
+                let (irq_raised, has_fences, parked_vblank) = deps.gpu_io_mu.with(fn(var io) {
+                  let (ir, hf, pv) = io.complete_ctrl_outcome_vblank(deps.gmem, out, pace_vblank, flush_now_ms)
                   set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
-                  (ir, hf)
+                  (ir, hf, pv)
                 })
+                if parked_vblank {
+                  ui.request_vblank_ack()
+                }
                 if irq_raised {
                   wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-ctrl", os)
                 }
@@ -3033,6 +3083,25 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
           })
           let _ = agent_ch.send_msg(proto.AgentMsg.ResizeDisplay(width: ev.x, height: ev.y, dpi: ev.code))
+          continue
+        }
+        if ev.kind == ui.EV_DISPLAY_HZ {
+          if ucfg.gpu_refresh_hz == 0 && ev.code >= 60 {
+            let changed = deps.gpu_mu.with(fn(var g) {
+              if g.display_refresh_hz != ev.code {
+                g.set_display_refresh(ev.code)
+                true
+              } else {
+                false
+              }
+            })
+            if changed {
+              deps.gpu_io_mu.with(fn(var io) {
+                io.signal_display_resize()
+                set_slot_irq(deps.spi_high, 2, io.transport.irq_level())
+              })
+            }
+          }
           continue
         }
         if ev.kind == ui.EV_MENU {

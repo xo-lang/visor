@@ -13,6 +13,7 @@
 #import <Cocoa/Cocoa.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <errno.h>
@@ -44,12 +45,18 @@
 #define VUI_SHM_STATS_BYTES 16384u
 #define VUI_SHM_TOTAL_BYTES (VUI_SHM_FB_BYTES + VUI_SHM_STATS_BYTES)
 #define VUI_EV_MENU 7
+#define VUI_EV_DISPLAY_HZ 8
+#define VUI_EV_VBLANK 9
 #define VUI_EV_CLOSED 99
 
 typedef struct {
   _Atomic uint64_t presents;
   _Atomic uint64_t dropped_drawables;
   _Atomic uint64_t coalesced_drops;
+  _Atomic uint64_t vblank_seq;
+  _Atomic uint32_t display_hz;
+  _Atomic uint32_t display_visible;
+  _Atomic uint32_t vblank_want_ack;
 } VuiShmStats;
 
 #define VUI_MENU_COPY 1
@@ -122,6 +129,14 @@ static int32_t g_last_sent_ny = -1;
 static VuiFrameMsg g_last_frame = {0, 0, 0, 1, 0, 0};
 static BOOL g_closed = NO;
 static BOOL g_paused = NO;
+static CADisplayLink *g_display_link = nil;
+static uint32_t g_display_hz = 60;
+static BOOL g_window_visible = NO;
+static BOOL g_dl_paused = YES;
+static BOOL g_dl_wake_queued = NO;
+static int g_dl_idle_ticks = 0;
+static uint64_t g_dl_tick_gen = 0;
+static BOOL g_dl_fallback_armed = NO;
 static id<NSObject> g_ui_activity = nil;
 static NSMenuItem *g_pause_item = nil;
 static NSMenuItem *g_eject1_item = nil;
@@ -703,22 +718,105 @@ static void present_frame(VuiFrameMsg msg) {
   }
 }
 
+static uint32_t query_window_refresh_hz(NSWindow *win) {
+  NSScreen *scr = (win && win.screen) ? win.screen : [NSScreen mainScreen];
+  NSInteger fps = scr ? scr.maximumFramesPerSecond : 60;
+  if (fps < 60) fps = 60;
+  if (fps > 240) fps = 240;
+  return (uint32_t)fps;
+}
+
+static void update_display_visible_shm(BOOL vis) {
+  pthread_mutex_lock(&g_frame_mu);
+  g_window_visible = vis;
+  pthread_mutex_unlock(&g_frame_mu);
+  if (g_shm) {
+    VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+    atomic_store_explicit(&st->display_visible, vis ? 1u : 0u, memory_order_release);
+  }
+}
+
+static void emit_vblank_event(uint32_t hz, int presented) {
+  uint64_t seq = 0;
+  if (g_shm) {
+    VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+    seq = atomic_fetch_add_explicit(&st->vblank_seq, 1, memory_order_release) + 1;
+  }
+  vui_event ev = {
+    VUI_EV_VBLANK,
+    (int32_t)hz,
+    presented ? 1 : 0,
+    (int32_t)(seq & 0xffffffffu),
+    (int32_t)(seq >> 32),
+  };
+  send_ev(ev);
+}
+
 static void schedule_coalesced_present_locked(void) {
-  if (!g_present_scheduled && g_has_pending_frame) {
+  if (!g_has_pending_frame) return;
+  // When CADisplayLink is active on a visible window, let its hardware vblank tick
+  // drive present_frame() once per refresh — eliminating nextDrawable burst stalls
+  // and phase-locking guest frames directly to the display (e.g. 120 Hz Dell / ProMotion).
+  if (g_display_link && g_window_visible) {
+    g_dl_idle_ticks = 0;
+    if (g_dl_paused && !g_dl_wake_queued) {
+      g_dl_wake_queued = YES;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        pthread_mutex_lock(&g_frame_mu);
+        g_dl_wake_queued = NO;
+        g_dl_paused = NO;
+        g_dl_idle_ticks = 0;
+        pthread_mutex_unlock(&g_frame_mu);
+        if (g_display_link && !g_closed) {
+          g_display_link.paused = NO;
+        }
+      });
+    }
+    // Safety net: if macOS suspends CADisplayLink (e.g. display sleep / full occlusion
+    // before occlusionState updates), flush the pending frame after 33 ms so presentation
+    // never stalls.
+    if (!g_dl_fallback_armed) {
+      g_dl_fallback_armed = YES;
+      uint64_t expected_gen = g_dl_tick_gen;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        VuiFrameMsg latest;
+        int have = 0;
+        uint32_t hz = 60;
+        pthread_mutex_lock(&g_frame_mu);
+        g_dl_fallback_armed = NO;
+        if (g_has_pending_frame && g_dl_tick_gen == expected_gen) {
+          latest = g_pending_frame;
+          g_has_pending_frame = 0;
+          have = 1;
+          hz = g_display_hz;
+        }
+        pthread_mutex_unlock(&g_frame_mu);
+        if (have) {
+          present_frame(latest);
+          emit_vblank_event(hz, 1);
+        }
+      });
+    }
+    return;
+  }
+  if (!g_present_scheduled) {
     g_present_scheduled = 1;
     dispatch_async(dispatch_get_main_queue(), ^{
       VuiFrameMsg latest;
       int have = 0;
+      uint32_t hz = 60;
       pthread_mutex_lock(&g_frame_mu);
       if (g_has_pending_frame) {
         latest = g_pending_frame;
         g_has_pending_frame = 0;
         have = 1;
+        hz = g_display_hz;
       }
       g_present_scheduled = 0;
       pthread_mutex_unlock(&g_frame_mu);
       if (have) {
         present_frame(latest);
+        emit_vblank_event(hz, 1);
       }
     });
   }
@@ -1161,8 +1259,100 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
 
 @implementation VisorAppDelegate
 
+- (void)refreshDisplayLinkForce:(BOOL)forceRecreate notifyGuest:(BOOL)notifyGuest {
+  if (!g_window || g_closed) return;
+  uint32_t hz = query_window_refresh_hz(g_window);
+  BOOL hzChanged = (hz != g_display_hz);
+  pthread_mutex_lock(&g_frame_mu);
+  g_display_hz = hz;
+  pthread_mutex_unlock(&g_frame_mu);
+  if (g_shm) {
+    VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+    atomic_store_explicit(&st->display_hz, hz, memory_order_release);
+  }
+
+  if (forceRecreate || !g_display_link) {
+    if (g_display_link) {
+      [g_display_link invalidate];
+      g_display_link = nil;
+    }
+    CADisplayLink *dl = [g_window displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
+    if (dl) {
+      dl.preferredFrameRateRange = CAFrameRateRangeMake((float)hz, (float)hz, (float)hz);
+      dl.paused = NO;
+      [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+      pthread_mutex_lock(&g_frame_mu);
+      g_display_link = dl;
+      g_dl_paused = NO;
+      g_dl_idle_ticks = 0;
+      pthread_mutex_unlock(&g_frame_mu);
+    }
+  } else if (hzChanged && g_display_link) {
+    g_display_link.preferredFrameRateRange = CAFrameRateRangeMake((float)hz, (float)hz, (float)hz);
+  }
+
+  if (notifyGuest && hzChanged) {
+    vui_event ev = {VUI_EV_DISPLAY_HZ, (int32_t)hz, 0, 0, 0};
+    send_ev(ev);
+  }
+}
+
+- (void)onDisplayLink:(CADisplayLink *)link {
+  (void)link;
+  if (g_closed) return;
+  VuiFrameMsg latest;
+  int have = 0;
+  uint32_t hz = 60;
+  pthread_mutex_lock(&g_frame_mu);
+  g_dl_tick_gen++;
+  hz = g_display_hz;
+  if (g_has_pending_frame) {
+    latest = g_pending_frame;
+    g_has_pending_frame = 0;
+    have = 1;
+    g_dl_idle_ticks = 0;
+  } else {
+    g_dl_idle_ticks++;
+  }
+  pthread_mutex_unlock(&g_frame_mu);
+
+  if (have) {
+    present_frame(latest);
+  }
+
+  uint32_t want_ack = 0;
+  if (g_shm) {
+    VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+    want_ack = atomic_exchange_explicit(&st->vblank_want_ack, 0u, memory_order_acq_rel);
+  }
+  if (have || want_ack) {
+    emit_vblank_event(hz, have);
+  } else {
+    if (g_shm) {
+      VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+      atomic_fetch_add_explicit(&st->vblank_seq, 1, memory_order_release);
+    }
+    int idle_limit = (int)(hz / 4);
+    if (idle_limit < 15) idle_limit = 15;
+    pthread_mutex_lock(&g_frame_mu);
+    if (!g_has_pending_frame && g_dl_idle_ticks >= idle_limit) {
+      g_dl_paused = YES;
+      if (g_display_link) g_display_link.paused = YES;
+    }
+    pthread_mutex_unlock(&g_frame_mu);
+  }
+}
+
 - (void)windowDidBecomeKey:(NSNotification *)note { (void)note; refresh_cursor_rects(); }
 - (void)windowDidResignKey:(NSNotification *)note { (void)note; release_all_modifiers(); refresh_cursor_rects(); }
+- (void)windowDidChangeScreen:(NSNotification *)note {
+  (void)note;
+  [self refreshDisplayLinkForce:YES notifyGuest:YES];
+}
+- (void)windowDidChangeScreenProfile:(NSNotification *)note {
+  (void)note;
+  [self refreshDisplayLinkForce:NO notifyGuest:YES];
+}
 - (void)windowDidResize:(NSNotification *)note {
   (void)note;
   if (g_cur_rgba_cache) {
@@ -1637,6 +1827,14 @@ static void visor_apply_app_icon(NSString *badgeKind) {
   [g_window makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];
 
+  BOOL initialVis = ((g_window.occlusionState & NSWindowOcclusionStateVisible) != 0 && !g_window.miniaturized);
+  update_display_visible_shm(initialVis);
+  [self refreshDisplayLinkForce:YES notifyGuest:NO];
+  {
+    vui_event ev = {VUI_EV_DISPLAY_HZ, (int32_t)g_display_hz, 0, 0, 0};
+    send_ev(ev);
+  }
+
   // Background reader thread drains incoming VuiFrameMsg packets and dispatches
   // Metal presentation or window title updates onto the main thread.
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
@@ -1839,6 +2037,11 @@ static void visor_apply_app_icon(NSString *badgeKind) {
 
 - (void)windowWillClose:(NSNotification *)notification {
   (void)notification;
+  update_display_visible_shm(NO);
+  if (g_display_link) {
+    [g_display_link invalidate];
+    g_display_link = nil;
+  }
   if (!g_closed) {
     g_closed = YES;
     vui_event e = {VUI_EV_CLOSED, 0, 0, 0, 0};
@@ -1849,6 +2052,11 @@ static void visor_apply_app_icon(NSString *badgeKind) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
+  update_display_visible_shm(NO);
+  if (g_display_link) {
+    [g_display_link invalidate];
+    g_display_link = nil;
+  }
   if (g_ui_activity) {
     [[NSProcessInfo processInfo] endActivity:g_ui_activity];
     g_ui_activity = nil;
@@ -1862,12 +2070,21 @@ static void visor_apply_app_icon(NSString *badgeKind) {
 
 - (void)windowDidMiniaturize:(NSNotification *)notification {
   (void)notification;
+  update_display_visible_shm(NO);
+  if (g_display_link) {
+    pthread_mutex_lock(&g_frame_mu);
+    g_dl_paused = YES;
+    pthread_mutex_unlock(&g_frame_mu);
+    g_display_link.paused = YES;
+  }
   vui_event e = {5, 0, 0, 0, 0};
   send_ev(e);
 }
 
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
   (void)notification;
+  update_display_visible_shm(YES);
+  [self refreshDisplayLinkForce:NO notifyGuest:YES];
   vui_event e = {5, 0, 1, 0, 0};
   send_ev(e);
 }
@@ -1875,7 +2092,15 @@ static void visor_apply_app_icon(NSString *badgeKind) {
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification {
   NSWindow *win = notification.object;
   if (!win) return;
-  int32_t visible = ((win.occlusionState & NSWindowOcclusionStateVisible) != 0 && !win.miniaturized) ? 1 : 0;
+  BOOL vis = ((win.occlusionState & NSWindowOcclusionStateVisible) != 0 && !win.miniaturized);
+  update_display_visible_shm(vis);
+  if (!vis && g_display_link) {
+    pthread_mutex_lock(&g_frame_mu);
+    g_dl_paused = YES;
+    pthread_mutex_unlock(&g_frame_mu);
+    g_display_link.paused = YES;
+  }
+  int32_t visible = vis ? 1 : 0;
   vui_event e = {5, 0, visible, 0, 0};
   send_ev(e);
 }

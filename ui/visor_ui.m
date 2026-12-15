@@ -38,12 +38,18 @@ extern char **environ;
 #define VUI_SHM_STATS_BYTES 16384u
 #define VUI_SHM_TOTAL_BYTES (VUI_SHM_FB_BYTES + VUI_SHM_STATS_BYTES)
 #define VUI_EV_MENU 7
+#define VUI_EV_DISPLAY_HZ 8
+#define VUI_EV_VBLANK 9
 #define VUI_EV_CLOSED 99
 
 typedef struct {
   _Atomic uint64_t presents;
   _Atomic uint64_t dropped_drawables;
   _Atomic uint64_t coalesced_drops;
+  _Atomic uint64_t vblank_seq;
+  _Atomic uint32_t display_hz;
+  _Atomic uint32_t display_visible;
+  _Atomic uint32_t vblank_want_ack;
 } VuiShmStats;
 
 typedef struct {
@@ -264,6 +270,15 @@ int64_t vui_init_with_badge(const char *title, int64_t width, int64_t height, co
       g_vm_activity = [[NSProcessInfo processInfo]
           beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
                             reason:@"Running Visor ARM64 virtual machine"];
+    }
+  }
+  // Wait briefly for visor-ui to create its window and report the host monitor's refresh rate
+  // so VirtIO-GPU's initial EDID immediately matches 120 Hz / ProMotion displays at boot.
+  if (g_shm) {
+    VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+    for (int i = 0; i < 40; i++) {
+      if (atomic_load_explicit(&st->display_hz, memory_order_acquire) != 0) break;
+      usleep(5000);
     }
   }
   return 0;
@@ -651,9 +666,21 @@ int64_t vui_stat(int64_t which) {
     if (which == 0) val = (int64_t)atomic_load_explicit(&st->presents, memory_order_relaxed);
     else if (which == 1) val = (int64_t)atomic_load_explicit(&st->dropped_drawables, memory_order_relaxed);
     else if (which == 2) val = (int64_t)atomic_load_explicit(&st->coalesced_drops, memory_order_relaxed);
+    else if (which == 4) val = (int64_t)atomic_load_explicit(&st->vblank_seq, memory_order_acquire);
+    else if (which == 5) val = (int64_t)atomic_load_explicit(&st->display_hz, memory_order_acquire);
+    else if (which == 6) val = (int64_t)atomic_load_explicit(&st->display_visible, memory_order_acquire);
   }
   pthread_mutex_unlock(&g_shm_mu);
   return val;
+}
+
+void vui_request_vblank_ack(void) {
+  pthread_mutex_lock(&g_shm_mu);
+  if (g_shm) {
+    VuiShmStats *st = (VuiShmStats *)(void *)(g_shm + VUI_SHM_STATS_OFFSET);
+    atomic_store_explicit(&st->vblank_want_ack, 1u, memory_order_release);
+  }
+  pthread_mutex_unlock(&g_shm_mu);
 }
 
 int64_t vui_wait_events(int64_t timeout_ms) {

@@ -17,6 +17,7 @@ pub struct VmConfig {
   pub ramfb: Bool = true
   pub width: Int = 1280
   pub height: Int = 800
+  pub refresh_hz: Int = 0             // 0 = auto-match host display (e.g. 60/120 Hz); explicit 60..240 overrides
   pub audio: Bool = true
   pub fw_path: Str = ""
   pub vars_path: Str = ""
@@ -252,6 +253,7 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     gui: cfg.gui,
     gpu_width: if cfg.width >= 640 { cfg.width } else { 1280 },
     gpu_height: if cfg.height >= 480 { cfg.height } else { 800 },
+    gpu_refresh_hz: cfg.refresh_hz,
     share_dir: resolve_bundle_path(bundle_dir, home_dir, cfg.share_dir),
     share_tag: if cfg.share_tag != "" { cfg.share_tag } else { "visor" },
     share_ro: cfg.share_ro,

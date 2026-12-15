@@ -2444,3 +2444,101 @@ test "virtio-gpu Tier 3 torture: mid-flight device reset drops stale in-flight c
     None => expect(false)
   }
 }
+
+test "virtio-gpu build_edid emits valid 120 Hz CVT-RB, 60 Hz fallback, and DisplayID 1.2/1.3 for 4K@120" {
+  // 1. 1920x1080 @ 120 Hz fits in 128-byte EDID 1.4 base block with 60 Hz fallback in DTD #2.
+  let edid1080 = build_edid(1920, 1080, 120)
+  expect(edid1080.len() == 128)
+  expect(edid1080[0] == 0 && edid1080[1] == 0xff && edid1080[7] == 0)
+  expect(edid1080[126] == 0)
+  var sum1080 = 0
+  for i in 0..128 { sum1080 = sum1080 + Int(edid1080[i]) }
+  expect((sum1080 & 0xff) == 0)
+  // Decode DTD #1 (bytes 54..71): 1920x1080 @ 120 Hz
+  let pclk1 = Int(edid1080[54]) | (Int(edid1080[55]) << 8)
+  let w1 = Int(edid1080[56]) | ((Int(edid1080[58]) >> 4) << 8)
+  let hb1 = Int(edid1080[57]) | ((Int(edid1080[58]) & 0x0f) << 8)
+  let h1 = Int(edid1080[59]) | ((Int(edid1080[61]) >> 4) << 8)
+  let vb1 = Int(edid1080[60]) | ((Int(edid1080[61]) & 0x0f) << 8)
+  expect(w1 == 1920 && h1 == 1080)
+  let hz1 = (pclk1 * 10000 + ((w1 + hb1) * (h1 + vb1)) / 2) / ((w1 + hb1) * (h1 + vb1))
+  expect(hz1 == 120)
+  // Decode DTD #2 (bytes 72..89): 1920x1080 @ 60 Hz fallback
+  let pclk2 = Int(edid1080[72]) | (Int(edid1080[73]) << 8)
+  let w2 = Int(edid1080[74]) | ((Int(edid1080[76]) >> 4) << 8)
+  let hb2 = Int(edid1080[75]) | ((Int(edid1080[76]) & 0x0f) << 8)
+  let h2 = Int(edid1080[77]) | ((Int(edid1080[79]) >> 4) << 8)
+  let vb2 = Int(edid1080[78]) | ((Int(edid1080[79]) & 0x0f) << 8)
+  expect(w2 == 1920 && h2 == 1080)
+  let hz2 = (pclk2 * 10000 + ((w2 + hb2) * (h2 + vb2)) / 2) / ((w2 + hb2) * (h2 + vb2))
+  expect(hz2 == 60)
+  // Display Range Limits (bytes 108..125) allow >= 120 Hz and high H/pixel clocks.
+  expect(edid1080[111] == 0xfd && Int(edid1080[114]) >= 120 && edid1080[116] == 255 && edid1080[117] == 255)
+
+  // 2. 3840x2160 @ 120 Hz (> 655.35 MHz) emits 256-byte EDID with DisplayID 1.2/1.3 extension block.
+  let edid4k = build_edid(3840, 2160, 120)
+  expect(edid4k.len() == 256)
+  expect(edid4k[126] == 1)
+  var sum_b0 = 0
+  for i in 0..128 { sum_b0 = sum_b0 + Int(edid4k[i]) }
+  expect((sum_b0 & 0xff) == 0)
+  // Block 1 DisplayID tag, version, Type I preferred timing, section & block checksums.
+  expect(edid4k[128] == 0x70 && edid4k[129] == 0x12 && edid4k[133] == 0x03 && (edid4k[139] & 0x80) != 0)
+  let pclk4k = (Int(edid4k[136]) | (Int(edid4k[137]) << 8) | (Int(edid4k[138]) << 16)) + 1
+  let w4k = (Int(edid4k[140]) | (Int(edid4k[141]) << 8)) + 1
+  let hb4k = (Int(edid4k[142]) | (Int(edid4k[143]) << 8)) + 1
+  let h4k = (Int(edid4k[148]) | (Int(edid4k[149]) << 8)) + 1
+  let vb4k = (Int(edid4k[150]) | (Int(edid4k[151]) << 8)) + 1
+  expect(w4k == 3840 && h4k == 2160 && pclk4k > 65535)
+  let hz4k = (pclk4k * 10000 + ((w4k + hb4k) * (h4k + vb4k)) / 2) / ((w4k + hb4k) * (h4k + vb4k))
+  expect(hz4k == 120)
+  var sec_sum = 0
+  for i in 129..157 { sec_sum = sec_sum + Int(edid4k[i]) }
+  expect((sec_sum & 0xff) == 0)
+  var blk1_sum = 0
+  for i in 128..256 { blk1_sum = blk1_sum + Int(edid4k[i]) }
+  expect((blk1_sum & 0xff) == 0)
+}
+
+test "virtio-gpu vblank-paced RESOURCE_FLUSH parks, supersedes, retires on vblank, and expires on watchdog" {
+  let mem = fake_mem_new(0x10000)
+  var gpu = virtio_gpu_new_3d_venus(2, 1280, 800, true, true)
+  var io = virtio_gpu_io_from(gpu)
+
+  let _ = io.mmio_write_fast(0x16, 0, mem)
+  let _ = io.mmio_write_fast(0x18, 256, mem)
+  let _ = io.mmio_write_fast(0x20, 0x1000, mem)
+  let _ = io.mmio_write_fast(0x28, 0x2000, mem)
+  let _ = io.mmio_write_fast(0x30, 0x3000, mem)
+  let _ = io.mmio_write_fast(0x1c, 1, mem)
+
+  var ok_resp = BytesBuilder.with_capacity(24)
+  ok_resp.write_le(0x1100, 4)
+  for _ in 0..20 { ok_resp.write_byte(0) }
+  let resp = ok_resp.freeze()
+  let d0 = VringDesc{addr: 0x6000, len: 24, flags: VRING_DESC_F_WRITE, next: 0}
+  let d1 = VringDesc{addr: 0x6100, len: 24, flags: VRING_DESC_F_WRITE, next: 0}
+
+  // 1. First vblank-paced flush parks without raising IRQ or advancing used_idx.
+  let out1 = GpuCtrlOutcome{flushed: true, vblank_paced: true, deferred: None, immediate: Some((0, [d0], resp)), destroy_ctx_id: 0}
+  let (ir1, _, p1) = io.complete_ctrl_outcome_vblank(mem, out1, true, 1000)
+  expect(!ir1 && p1 && io.vblank_fences.len() == 1 && mem.read_u16(0x3002) == 0)
+
+  // 2. Second flush before vblank supersedes and retires the first, parking the second.
+  let out2 = GpuCtrlOutcome{flushed: true, vblank_paced: true, deferred: None, immediate: Some((1, [d1], resp)), destroy_ctx_id: 0}
+  let (ir2, _, p2) = io.complete_ctrl_outcome_vblank(mem, out2, true, 1004)
+  expect(ir2 && p2 && io.vblank_fences.len() == 1 && mem.read_u16(0x3002) == 1)
+
+  // 3. Host CADisplayLink vblank retires the parked flush and raises IRQ.
+  let _ = io.mmio_read(0x2000, 1) // clear ISR
+  expect(io.retire_vblank_fences(mem))
+  expect(io.vblank_fences.len() == 0 && mem.read_u16(0x3002) == 2 && io.transport.irq_level())
+
+  // 4. Watchdog retires stale flush once age >= max_age_ms, leaving fresh ones parked.
+  let (ir3, _, p3) = io.complete_ctrl_outcome_vblank(mem, out1, true, 2000)
+  expect(!ir3 && p3 && io.vblank_fences.len() == 1)
+  expect(!io.retire_stale_vblank_fences(mem, 2020, 40))
+  expect(io.vblank_fences.len() == 1)
+  expect(io.retire_stale_vblank_fences(mem, 2045, 40))
+  expect(io.vblank_fences.len() == 0 && mem.read_u16(0x3002) == 3)
+}

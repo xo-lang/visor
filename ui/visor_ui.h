@@ -62,7 +62,9 @@ int64_t vui_notify_drag_done(int64_t req_id, int64_t ok);
 //       4 = window resize (x=width, y=height, code=dpi),
 //       5 = visibility change (value=1 visible / 0 hidden or miniaturized),
 //       6 = scroll wheel (value=signed scroll delta),
-//       7 = menu action (code=VUI_MENU_*, x/y=optional preset size; optional path via vui_last_event_path).
+//       7 = menu action (code=VUI_MENU_*, x/y=optional preset size; optional path via vui_last_event_path),
+//       8 = display refresh rate change (code=refresh_hz, e.g. 60 or 120),
+//       9 = host display vblank tick (code=refresh_hz, value=1 if frame presented, x/y=vblank_seq lo/hi).
 typedef struct vui_event {
   int32_t kind;
   int32_t code;
@@ -104,8 +106,13 @@ int64_t vui_audio_write(const unsigned char *pcm, int64_t n);
 int64_t vui_audio_stat(int64_t which);
 void vui_audio_close(void);
 
-// Lock-free Metal display telemetry (0=presents, 1=dropped_drawables, 2=coalesced_drops, 3=sent_frames).
+// Lock-free Metal display telemetry:
+//   0=presents, 1=dropped_drawables, 2=coalesced_drops, 3=sent_frames,
+//   4=vblank_seq, 5=display_hz, 6=display_visible.
 int64_t vui_stat(int64_t which);
+
+// Requests a VUI_EV_VBLANK ack on the next host CADisplayLink tick (lock-free SHM flag).
+void vui_request_vblank_ack(void);
 
 // Closes the window and releases resources.
 void vui_close(void);

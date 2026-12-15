@@ -215,8 +215,16 @@ pub struct GpuCtrlReq {
   pub resp_descs: List[VringDesc]
 }
 
+pub struct PendingVblankFence {
+  pub head: UInt16
+  pub resp_descs: List[VringDesc]
+  pub resp: Bytes
+  pub queued_ms: Int
+}
+
 pub struct GpuCtrlOutcome {
   pub flushed: Bool
+  pub vblank_paced: Bool = false
   pub deferred: PendingGpuFence?
   pub immediate: (UInt16, List[VringDesc], Bytes)?
   pub destroy_ctx_id: UInt32
@@ -238,6 +246,7 @@ pub struct VirtioGpuIo {
   pub cursor_hot_y: Int = 0
   pub cursor_updates: Int = 0
   pub pending_fences: List[PendingGpuFence] = []
+  pub vblank_fences: List[PendingVblankFence] = []
 }
 
 pub fn virtio_gpu_io_from(g: VirtioGpu) -> VirtioGpuIo {
@@ -289,6 +298,7 @@ pub fn (var io: VirtioGpuIo) mmio_write_fast(bar_off: UInt64, val: UInt64, mem: 
     io.cursor_img_dirty = false
     io.cursor_res_id = 0
     io.pending_fences = []
+    io.vblank_fences = []
     kick_ctrl = true
     pos_changed = true
   }
@@ -404,12 +414,27 @@ fn write_gpu_resp_descs(mem: GuestMem, resp_descs: List[VringDesc], resp: Bytes)
 // Commits a completed ctrlq outcome back to queue 0 under gpu_io_mu (< 1 us).
 // Returns (irq_raised, has_pending_fences).
 pub fn (var io: VirtioGpuIo) complete_ctrl_outcome(mem: GuestMem, out: GpuCtrlOutcome) -> (Bool, Bool) uses ffi {
+  let (ir, hf, _) = io.complete_ctrl_outcome_vblank(mem, out, false, 0)
+  (ir, hf)
+}
+
+// Commits a completed ctrlq outcome back to queue 0 under gpu_io_mu (< 1 us),
+// optionally deferring a 3D scanout RESOURCE_FLUSH completion until the host display's
+// next CADisplayLink vblank tick so guest frame pacing phase-locks to the physical display.
+// Returns (irq_raised, has_pending_fences, parked_on_vblank).
+pub fn (var io: VirtioGpuIo) complete_ctrl_outcome_vblank(
+  mem: GuestMem,
+  out: GpuCtrlOutcome,
+  pace_vblank: Bool,
+  now_ms: Int,
+) -> (Bool, Bool, Bool) uses ffi {
   // If the guest reset the device while this command was in flight, drop stale completions.
   if io.reset_pending {
-    return (false, io.pending_fences.len() > 0)
+    return (false, io.pending_fences.len() > 0, false)
   }
   var q = io.transport.queues[0]
   var completed = false
+  var parked = false
   if out.destroy_ctx_id != 0 && io.pending_fences.len() > 0 {
     var remaining: List[PendingGpuFence] = []
     for pf in io.pending_fences {
@@ -429,9 +454,29 @@ pub fn (var io: VirtioGpuIo) complete_ctrl_outcome(mem: GuestMem, out: GpuCtrlOu
   }
   match out.immediate {
     Some((head, resp_descs, resp)) => {
-      let w = write_gpu_resp_descs(mem, resp_descs, resp)
-      q.push_used(mem, head, w)
-      completed = true
+      if pace_vblank && out.vblank_paced {
+        // Retire any superseded vblank flush so double/triple-buffered compositors
+        // never stall if two flushes arrive inside one refresh interval.
+        if io.vblank_fences.len() > 0 {
+          for vf in io.vblank_fences {
+            let w = write_gpu_resp_descs(mem, vf.resp_descs, vf.resp)
+            q.push_used(mem, vf.head, w)
+            completed = true
+          }
+          io.vblank_fences = []
+        }
+        io.vblank_fences.push(PendingVblankFence{
+          head: head,
+          resp_descs: resp_descs,
+          resp: resp,
+          queued_ms: now_ms,
+        })
+        parked = true
+      } else {
+        let w = write_gpu_resp_descs(mem, resp_descs, resp)
+        q.push_used(mem, head, w)
+        completed = true
+      }
     }
     None => {}
   }
@@ -439,7 +484,46 @@ pub fn (var io: VirtioGpuIo) complete_ctrl_outcome(mem: GuestMem, out: GpuCtrlOu
   if completed {
     io.transport.raise_irq()
   }
-  (completed, io.pending_fences.len() > 0)
+  (completed, io.pending_fences.len() > 0, parked)
+}
+
+// Retires all vblank-paced RESOURCE_FLUSH completions on a host CADisplayLink tick
+// (or when the window becomes hidden/minimized). Returns true if any completion raised an IRQ.
+pub fn (var io: VirtioGpuIo) retire_vblank_fences(mem: GuestMem) -> Bool uses ffi {
+  if io.vblank_fences.len() == 0 { return false }
+  var q = io.transport.queues[0]
+  for vf in io.vblank_fences {
+    let w = write_gpu_resp_descs(mem, vf.resp_descs, vf.resp)
+    q.push_used(mem, vf.head, w)
+  }
+  io.vblank_fences = []
+  io.transport.queues[0] = q
+  io.transport.raise_irq()
+  true
+}
+
+// Watchdog: retires any vblank-paced flush older than max_age_ms so display sleep or
+// unexpected CADisplayLink suspension can never stall a guest compositor.
+pub fn (var io: VirtioGpuIo) retire_stale_vblank_fences(mem: GuestMem, now_ms: Int, max_age_ms: Int) -> Bool uses ffi {
+  if io.vblank_fences.len() == 0 { return false }
+  var q = io.transport.queues[0]
+  var remaining: List[PendingVblankFence] = []
+  var completed = false
+  for vf in io.vblank_fences {
+    if now_ms - vf.queued_ms >= max_age_ms {
+      let w = write_gpu_resp_descs(mem, vf.resp_descs, vf.resp)
+      q.push_used(mem, vf.head, w)
+      completed = true
+    } else {
+      remaining.push(vf)
+    }
+  }
+  io.vblank_fences = remaining
+  io.transport.queues[0] = q
+  if completed {
+    io.transport.raise_irq()
+  }
+  completed
 }
 
 // Retires any pending fences whose (ctx_id, ring_idx, fence_id) appear in done_keys.
@@ -581,6 +665,7 @@ pub struct VirtioGpu {
   pub pci_slot: Int
   pub display_width: Int
   pub display_height: Int
+  pub display_refresh_hz: Int = 60
   pub transport: VirtioTransport
   pub config: Bytes
   pub resources: Map[UInt32, GpuResource]
@@ -883,6 +968,11 @@ pub fn (var g: VirtioGpu) resize_display(width: Int, height: Int) {
   g.transport.isr_status = g.transport.isr_status | 2 // Configuration change interrupt
 }
 
+pub fn (var g: VirtioGpu) set_display_refresh(hz: Int) {
+  let clamped = if hz < 60 { 60 } else if hz > 240 { 240 } else { hz }
+  g.display_refresh_hz = clamped
+}
+
 pub fn (var g: VirtioGpu) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
   if bar_off >= 0x3000 && bar_off < 0x4000 {
     let off = Int(bar_off - 0x3000)
@@ -1029,15 +1119,116 @@ fn read_backing_span(backing: List[GpuMemEntry], start_idx: Int, start_pos: UInt
   out.freeze()
 }
 
-// Generates a valid 128-byte VESA EDID 1.4 block advertising width x height @ 60 Hz
-// as Detailed Timing Descriptor #1 so Windows viogpudo.sys adopts the exact window resolution.
-pub fn build_edid_128(raw_w: Int, raw_h: Int) -> Bytes {
+// Computes VESA CVT Reduced Blanking (CVT-RB) timing parameters for w x h @ hz.
+// Returns (pclk_10khz, hblank, vblank, hsync_off, hsync_pw, vsync_off, vsync_pw).
+fn cvt_rb_timing(w: Int, h: Int, hz: Int) -> (Int, Int, Int, Int, Int, Int, Int) {
+  let hblank = 80
+  let hsync_off = 48
+  let hsync_pw = 32
+  let vsync_off = 3
+  let vsync_pw = 6
+  // CVT-RB requires >= 460 us vertical blanking: vblank = ceil(h * 460e-6 * hz / (1 - 460e-6 * hz)).
+  let denom = 100000 - (46 * hz)
+  let vb_calc = if denom > 0 { ((h * 46 * hz) / denom) + 1 } else { 64 }
+  let vblank = if vb_calc < 23 { 23 } else if vb_calc > 255 { 255 } else { vb_calc }
+  let pclk_10khz = ((w + hblank) * (h + vblank) * hz + 5000) / 10000
+  let pclk = if pclk_10khz < 1 { 1 } else { pclk_10khz }
+  (pclk, hblank, vblank, hsync_off, hsync_pw, vsync_off, vsync_pw)
+}
+
+fn write_edid_dtd(
+  in_e: Bytes,
+  off: Int,
+  w: Int,
+  h: Int,
+  h_mm: Int,
+  v_mm: Int,
+  pclk_10khz: Int,
+  hblank: Int,
+  vblank: Int,
+  hsync_off: Int,
+  hsync_pw: Int,
+  vsync_off: Int,
+  vsync_pw: Int,
+) -> Bytes {
+  var e = in_e
+  let pclk = if pclk_10khz > 65535 { 65535 } else { pclk_10khz }
+  e.put_le(off + 0, pclk, 2)
+  e.put_le(off + 2, w & 0xff, 1)
+  e.put_le(off + 3, hblank & 0xff, 1)
+  e.put_le(off + 4, (((w >> 8) & 0x0f) << 4) | ((hblank >> 8) & 0x0f), 1)
+  e.put_le(off + 5, h & 0xff, 1)
+  e.put_le(off + 6, vblank & 0xff, 1)
+  e.put_le(off + 7, (((h >> 8) & 0x0f) << 4) | ((vblank >> 8) & 0x0f), 1)
+  e.put_le(off + 8, hsync_off & 0xff, 1)
+  e.put_le(off + 9, hsync_pw & 0xff, 1)
+  e.put_le(off + 10, ((vsync_off & 0x0f) << 4) | (vsync_pw & 0x0f), 1)
+  e.put_le(off + 11, (((hsync_off >> 8) & 0x03) << 6) | (((hsync_pw >> 8) & 0x03) << 4) | (((vsync_off >> 4) & 0x03) << 2) | ((vsync_pw >> 4) & 0x03), 1)
+  e.put_le(off + 12, h_mm & 0xff, 1)
+  e.put_le(off + 13, v_mm & 0xff, 1)
+  e.put_le(off + 14, (((h_mm >> 8) & 0x0f) << 4) | ((v_mm >> 8) & 0x0f), 1)
+  e.put_le(off + 17, 0x1a, 1) // Digital separate +H/-V (CVT-RB)
+  e
+}
+
+// Builds a 128-byte VESA DisplayID 1.2/1.3 Extension Block (tag 0x70) with a
+// Type I Detailed Timing Descriptor (24-bit pixel clock) for modes exceeding the
+// 655.35 MHz EDID 1.4 base DTD ceiling (e.g. 3840x2160 @ 120 Hz).
+fn build_displayid_ext_128(
+  w: Int,
+  h: Int,
+  pclk_10khz: Int,
+  hblank: Int,
+  vblank: Int,
+  hsync_off: Int,
+  hsync_pw: Int,
+  vsync_off: Int,
+  vsync_pw: Int,
+) -> Bytes {
+  var d = gpu_zero_bytes(128)
+  d.put_le(0, 0x70, 1) // DisplayID extension tag
+  d.put_le(1, 0x12, 1) // DisplayID version 1.2
+  d.put_le(2, 23, 1)   // Section payload bytes: 3-byte block header + 20-byte Type I timing
+  d.put_le(3, 0x03, 1) // Primary use case: standalone display
+  d.put_le(4, 0x00, 1) // Extension count = 0
+  // Type I Detailed Timing Data Block (tag 0x03, rev 0, len 20)
+  d.put_le(5, 0x03, 1)
+  d.put_le(6, 0x00, 1)
+  d.put_le(7, 20, 1)
+  let pclk_m1 = pclk_10khz - 1
+  d.put_le(8, pclk_m1 & 0xff, 1)
+  d.put_le(9, (pclk_m1 >> 8) & 0xff, 1)
+  d.put_le(10, (pclk_m1 >> 16) & 0xff, 1)
+  d.put_le(11, 0x80, 1) // Preferred timing, progressive
+  d.put_le(12, w - 1, 2)
+  d.put_le(14, hblank - 1, 2)
+  d.put_le(16, (hsync_off - 1) | 0x8000, 2) // +H sync polarity
+  d.put_le(18, hsync_pw - 1, 2)
+  d.put_le(20, h - 1, 2)
+  d.put_le(22, vblank - 1, 2)
+  d.put_le(24, vsync_off - 1, 2)            // -V sync polarity (CVT-RB)
+  d.put_le(26, vsync_pw - 1, 2)
+  // DisplayID section checksum at byte 28 (sum of bytes 1..28 == 0 mod 256)
+  var sec_sum = 0
+  for i in 1..28 { sec_sum = sec_sum + Int(d[i]) }
+  d.put_le(28, (256 - (sec_sum & 0xff)) & 0xff, 1)
+  // EDID extension block checksum at byte 127 (sum of bytes 0..127 == 0 mod 256)
+  var blk_sum = 0
+  for i in 0..127 { blk_sum = blk_sum + Int(d[i]) }
+  d.put_le(127, (256 - (blk_sum & 0xff)) & 0xff, 1)
+  d
+}
+
+// Generates a valid VESA EDID 1.4 block (128 bytes, or 256 bytes with a DisplayID 1.2/1.3
+// extension block when pixel clock exceeds 655.35 MHz, e.g. 4K @ 120 Hz) advertising
+// width x height @ hz as the preferred timing, with a 60 Hz fallback timing when hz != 60.
+pub fn build_edid(raw_w: Int, raw_h: Int, raw_hz: Int) -> Bytes {
   let w = if raw_w < 640 { 640 } else if raw_w > 4088 { 4088 } else { raw_w & 0xfff8 }
   let h = if raw_h < 480 { 480 } else if raw_h > 4094 { 4094 } else { raw_h & 0xfffe }
-  let hblank = 160
-  let vblank = 35
-  let pclk_raw = ((w + hblank) * (h + vblank) * 60) / 10000
-  let pclk = if pclk_raw < 1 { 1 } else if pclk_raw > 65535 { 65535 } else { pclk_raw }
+  let hz = if raw_hz < 60 { 60 } else if raw_hz > 240 { 240 } else { raw_hz }
+  let (pclk_hi, hb_hi, vb_hi, hso_hi, hsw_hi, vso_hi, vsw_hi) = cvt_rb_timing(w, h, hz)
+  let (pclk_60, hb_60, vb_60, hso_60, hsw_60, vso_60, vsw_60) = cvt_rb_timing(w, h, 60)
+  let need_displayid = pclk_hi > 65535
   let h_mm = (w * 254) / 960
   let v_mm = (h * 254) / 960
   let h_cm = if h_mm / 10 < 1 { 1 } else if h_mm / 10 > 255 { 255 } else { h_mm / 10 }
@@ -1076,42 +1267,53 @@ pub fn build_edid_128(raw_w: Int, raw_h: Int) -> Bytes {
     e.put_le(38 + i * 2, 0x01, 1)
     e.put_le(38 + i * 2 + 1, 0x01, 1)
   }
-  // DTD #1 (bytes 54..71): Preferred Timing Mode = w x h @ 60 Hz
-  e.put_le(54, pclk, 2)
-  e.put_le(56, w & 0xff, 1)
-  e.put_le(57, hblank & 0xff, 1)
-  e.put_le(58, (((w >> 8) & 0x0f) << 4) | ((hblank >> 8) & 0x0f), 1)
-  e.put_le(59, h & 0xff, 1)
-  e.put_le(60, vblank & 0xff, 1)
-  e.put_le(61, (((h >> 8) & 0x0f) << 4) | ((vblank >> 8) & 0x0f), 1)
-  e.put_le(62, 48, 1)   // H sync offset
-  e.put_le(63, 32, 1)   // H sync pulse width
-  e.put_le(64, 0x36, 1) // V sync offset=3, pulse=6
-  e.put_le(65, 0, 1)
-  e.put_le(66, h_mm & 0xff, 1)
-  e.put_le(67, v_mm & 0xff, 1)
-  e.put_le(68, (((h_mm >> 8) & 0x0f) << 4) | ((v_mm >> 8) & 0x0f), 1)
-  e.put_le(71, 0x1e, 1) // Digital separate +H/+V
-  // Descriptor #2 (72..89): Monitor Name ("Visor Display")
-  e.put_le(75, 0xfc, 1)
+  // DTD #1 (bytes 54..71): Preferred Timing Mode (w x h @ hz, or @ 60 Hz if DisplayID carries hz)
+  if need_displayid {
+    e = write_edid_dtd(e, 54, w, h, h_mm, v_mm, pclk_60, hb_60, vb_60, hso_60, hsw_60, vso_60, vsw_60)
+  } else {
+    e = write_edid_dtd(e, 54, w, h, h_mm, v_mm, pclk_hi, hb_hi, vb_hi, hso_hi, hsw_hi, vso_hi, vsw_hi)
+  }
+  // Descriptor #2 (bytes 72..89): 60 Hz fallback DTD when hz != 60 and fits in base block, else dummy
+  if !need_displayid && hz != 60 {
+    e = write_edid_dtd(e, 72, w, h, h_mm, v_mm, pclk_60, hb_60, vb_60, hso_60, hsw_60, vso_60, vsw_60)
+  } else {
+    e.put_le(75, 0x10, 1)
+  }
+  // Descriptor #3 (bytes 90..107): Monitor Name ("Visor Display")
+  e.put_le(93, 0xfc, 1)
   let name_b = "Visor Display".bytes()
-  for i in 0..name_b.len() { e.put_le(77 + i, Int(name_b[i]), 1) }
-  // Descriptor #3 (90..107): Display Range Limits
-  e.put_le(93, 0xfd, 1)
-  e.put_le(95, 50, 1)  // Min V rate 50 Hz
-  e.put_le(96, 120, 1) // Max V rate 120 Hz
-  e.put_le(97, 30, 1)  // Min H rate 30 kHz
-  e.put_le(98, 160, 1) // Max H rate 160 kHz
-  e.put_le(99, 30, 1)  // Max pixel clock 300 MHz
-  e.put_le(101, 0x0a, 1)
-  for i in 102..108 { e.put_le(i, 0x20, 1) }
-  // Descriptor #4 (108..125): Dummy descriptor
-  e.put_le(111, 0x10, 1)
+  for i in 0..name_b.len() { e.put_le(95 + i, Int(name_b[i]), 1) }
+  // Descriptor #4 (bytes 108..125): Display Range Limits
+  let max_v = if hz > 120 { hz } else { 120 }
+  e.put_le(111, 0xfd, 1)
+  e.put_le(113, 48, 1)    // Min V rate 48 Hz
+  e.put_le(114, max_v, 1) // Max V rate (120..240 Hz)
+  e.put_le(115, 30, 1)    // Min H rate 30 kHz
+  e.put_le(116, 255, 1)   // Max H rate 255 kHz (supports up to 2560x1600@120 and 4K@120)
+  e.put_le(117, 255, 1)   // Max pixel clock 2550 MHz
+  e.put_le(119, 0x0a, 1)
+  for i in 120..126 { e.put_le(i, 0x20, 1) }
+  // Extension count at byte 126
+  if need_displayid {
+    e.put_le(126, 1, 1)
+  }
   // Checksum at byte 127
   var sum = 0
   for i in 0..127 { sum = sum + Int(e[i]) }
   e.put_le(127, (256 - (sum & 0xff)) & 0xff, 1)
-  e
+  if !need_displayid {
+    return e
+  }
+  let ext = build_displayid_ext_128(w, h, pclk_hi, hb_hi, vb_hi, hso_hi, hsw_hi, vso_hi, vsw_hi)
+  var full = BytesBuilder.with_capacity(256)
+  full.write(e)
+  full.write(ext)
+  full.freeze()
+}
+
+// Generates a valid 128-byte VESA EDID 1.4 block advertising width x height @ 60 Hz.
+pub fn build_edid_128(raw_w: Int, raw_h: Int) -> Bytes {
+  build_edid(raw_w, raw_h, 60)
 }
 
 // Returns the enabled capset ID at enumeration index `idx`, or 0 if out of range.
@@ -1853,11 +2055,11 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
           var b = BytesBuilder.with_capacity(1056)
           b.write(make_ctrl_hdr(GPU_RESP_OK_EDID, resp_flags, fence_id, ctx_id))
           if scanout == 0 {
-            let edid = build_edid_128(g.display_width, g.display_height)
-            b.write_le(128, 4)
+            let edid = build_edid(g.display_width, g.display_height, g.display_refresh_hz)
+            b.write_le(edid.len(), 4)
             b.write_le(0, 4)
             b.write(edid)
-            b.write(gpu_zero_bytes(1024 - 128))
+            b.write(gpu_zero_bytes(1024 - edid.len()))
           } else {
             b.write_le(0, 4)
             b.write_le(0, 4)
@@ -1869,6 +2071,7 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
         }
 
   let resp_type = read_u32_le(resp, 0)
+  let vblank_paced = flushed && use_3d && resp_type < GPU_RESP_ERR_UNSPEC && cmd_type == GPU_CMD_RESOURCE_FLUSH
   if use_3d && resp_type < GPU_RESP_ERR_UNSPEC && (cmd_flags & GPU_FLAG_FENCE) != 0 {
     if (cmd_flags & GPU_FLAG_INFO_RING_IDX) != 0 && ctx_id != 0 {
       let frc = virgl.context_create_fence(ctx_id, ring_idx, fence_id)
@@ -1877,6 +2080,7 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
         if !virgl.is_context_fence_done(ctx_id, ring_idx, fence_id) {
           return GpuCtrlOutcome{
             flushed: flushed,
+            vblank_paced: false,
             deferred: Some(PendingGpuFence{
               head: head,
               resp_descs: resp_descs,
@@ -1898,6 +2102,7 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
 
   GpuCtrlOutcome{
     flushed: flushed,
+    vblank_paced: vblank_paced,
     deferred: None,
     immediate: Some((head, resp_descs, resp)),
     destroy_ctx_id: destroy_ctx_id,
