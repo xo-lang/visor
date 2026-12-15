@@ -93,3 +93,15 @@ test "agent clipboard helper handles WM_QUERYENDSESSION and WM_CLIPBOARDUPDATE" 
   expect(proto.sanitize_transfer_filename("C:\\Users\\bob\\notes:1*.txt") == "notes_1_.txt")
   expect(proto.sanitize_transfer_filename("...") == "visor-file")
 }
+
+test "helper scripts prefer the per-user LOCALAPPDATA dir over ProgramData" {
+  // Regression: helpers in C:\ProgramData\Visor written by an elevated install are read-only
+  // to the logon agent, which silently disabled clipboard sync.
+  let d = helper_script_dirs("C:\\Users\\Joe\\AppData\\Local")
+  expect(d.len() == 2)
+  expect(d[0] == "C:\\Users\\Joe\\AppData\\Local\\Visor")
+  expect(d[1] == "C:\\ProgramData\\Visor")
+  let fallback = helper_script_dirs("")
+  expect(fallback.len() == 1)
+  expect(fallback[0] == "C:\\ProgramData\\Visor")
+}

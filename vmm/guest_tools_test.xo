@@ -36,6 +36,9 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(upd_ps1.contains("visor-agent.exe"))
   expect(upd_ps1.contains("Launch-Visor-Agent.vbs"))
   expect(!upd_ps1.contains("Restart-Computer"))
+  // Regression: the non-elevated logon agent must be able to rewrite its helper scripts.
+  expect(upd_ps1.contains("icacls $destDir /grant '*S-1-5-32-545:(OI)(CI)M'"))
+  expect(ps1.contains("icacls $destDir /grant '*S-1-5-32-545:(OI)(CI)M'"))
 
   let lin_sh = linux_guest_tools_install_sh()
   expect(lin_sh.contains("/usr/local/bin/visor-agent"))

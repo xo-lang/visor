@@ -296,13 +296,49 @@ fn unique_dest_path(os: Os, dir: Str, safe_name: Str) -> Str uses fs.read {
   first
 }
 
-fn spawn_clip_helper(os: Os) -> Child? uses (fs, proc) {
-  let helper_dir = "C:\\ProgramData\\Visor"
-  os.fs.create_dir_all(helper_dir).ignore_err("mkdir visor dir")
-  let helper_path = "${helper_dir}\\visor-clip-helper.ps1"
-  match os.fs.write(helper_path, clip_helper_ps1_script().bytes()) {
-    Ok(_) => {}
-    Err(_) => return None
+// Directories tried, in order, for the agent's PowerShell helper scripts. The per-user
+// %LOCALAPPDATA%\Visor comes first: files an elevated installer leaves in
+// C:\ProgramData\Visor are read-only to the non-elevated logon agent, which used to make
+// the helper rewrite fail and silently disable clipboard sync.
+pub fn helper_script_dirs(local_app_data: Str) -> List[Str] {
+  var dirs: List[Str] = []
+  if local_app_data != "" {
+    dirs.push("${local_app_data}\\Visor")
+  }
+  dirs.push("C:\\ProgramData\\Visor")
+  dirs
+}
+
+// Writes a helper script and returns its path. If a directory's copy cannot be rewritten
+// but already holds the same content, that copy is used as is.
+fn install_helper_script(os: Os, name: Str, content: Str) -> Str? uses (env, fs, stdio) {
+  let lad = os.env.get("LOCALAPPDATA") ?? ""
+  for dir in helper_script_dirs(lad) {
+    os.fs.create_dir_all(dir).ignore_err("mkdir helper dir")
+    let path = "${dir}\\${name}"
+    match os.fs.write(path, content.bytes()) {
+      Ok(_) => return Some(path)
+      Err(e) => {
+        match os.fs.read(path) {
+          Ok(have) => {
+            if have.to_str_lossy() == content { return Some(path) }
+          }
+          Err(_) => {}
+        }
+        os.stdio.eprintln("visor-agent: cannot write ${path}: ${e.display()}")
+      }
+    }
+  }
+  None
+}
+
+fn spawn_clip_helper(os: Os) -> Child? uses (env, fs, proc, stdio) {
+  let helper_path = match install_helper_script(os, "visor-clip-helper.ps1", clip_helper_ps1_script()) {
+    Some(p) => p
+    None => {
+      os.stdio.eprintln("visor-agent: clipboard helper unavailable; clipboard sync disabled")
+      return None
+    }
   }
   match os.proc.cmd("powershell.exe", [
     "-NoProfile", "-WindowStyle", "Hidden", "-STA",
@@ -470,13 +506,10 @@ fn (c: AgentConn) close_graceful() uses (net, proc) {
   }
 }
 
-fn dial_vsock(os: Os, port: Int) -> AgentConn? uses (fs, proc) {
-  let helper_dir = "C:\\ProgramData\\Visor"
-  os.fs.create_dir_all(helper_dir).ignore_err("mkdir visor dir")
-  let bridge_path = "${helper_dir}\\visor-vsock-bridge.ps1"
-  match os.fs.write(bridge_path, vsock_bridge_ps1_script().bytes()) {
-    Ok(_) => {}
-    Err(_) => return None
+fn dial_vsock(os: Os, port: Int) -> AgentConn? uses (env, fs, proc, stdio) {
+  let bridge_path = match install_helper_script(os, "visor-vsock-bridge.ps1", vsock_bridge_ps1_script()) {
+    Some(p) => p
+    None => return None
   }
   match os.proc.cmd("powershell.exe", [
     "-NoProfile", "-WindowStyle", "Hidden",
@@ -505,7 +538,7 @@ fn dial_vsock(os: Os, port: Int) -> AgentConn? uses (fs, proc) {
   }
 }
 
-fn dial_agent(os: Os, explicit_addr: Str) -> AgentConn? uses (fs, net, proc) {
+fn dial_agent(os: Os, explicit_addr: Str) -> AgentConn? uses (env, fs, net, proc, stdio) {
   if explicit_addr != "" {
     return match os.net.dial_timeout(explicit_addr, 5s) {
       Ok(conn) => Some(AgentConn.Tcp(conn: conn))

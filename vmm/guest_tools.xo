@@ -159,6 +159,8 @@ pub fn guest_tools_ps1_script() -> Str {
   "  Write-Host '[3/3] Installing Visor Guest Agent (clipboard & OpenURL bridge)...' -ForegroundColor Yellow\r\n" +
   "  $destDir = 'C:\\ProgramData\\Visor'\r\n" +
   "  New-Item -ItemType Directory -Force -Path $destDir | Out-Null\r\n" +
+  "  # Elevated installs create files ordinary users can only read; the logon agent rewrites its helpers here.\r\n" +
+  "  icacls $destDir /grant '*S-1-5-32-545:(OI)(CI)M' /T /C /Q | Out-Null\r\n" +
   "  Get-Process -Name 'visor-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n" +
   "  Start-Sleep -Milliseconds 300\r\n" +
   "  $destExe = Join-Path $destDir 'visor-agent.exe'\r\n" +
@@ -255,6 +257,8 @@ pub fn guest_tools_update_agent_ps1_script() -> Str {
   "}\r\n" +
   "$destDir = 'C:\\ProgramData\\Visor'\r\n" +
   "New-Item -ItemType Directory -Force -Path $destDir | Out-Null\r\n" +
+  "# Elevated installs create files ordinary users can only read; the logon agent rewrites its helpers here.\r\n" +
+  "icacls $destDir /grant '*S-1-5-32-545:(OI)(CI)M' /T /C /Q | Out-Null\r\n" +
   "Write-Host '[1/3] Stopping running Visor Guest Agent...' -ForegroundColor Yellow\r\n" +
   "Get-Process -Name 'visor-agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n" +
   "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*visor-clip-helper.ps1*' -or $_.CommandLine -like '*visor-vsock-bridge.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\r\n" +
