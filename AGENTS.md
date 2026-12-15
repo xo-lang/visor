@@ -26,6 +26,7 @@ Follow [ADR 0003](knowledgebase/decisions/0003-language-boundary-xo-vs-c-objc.md
 - Prefer `--backend=llvm` for performance-critical VMM benchmarks and release builds; run unit/device tests with `xo test` before committing.
 - Whenever you fix a bug in MMIO decoding, VirtIO ring handling, ACPI table generation, PCIe ECAM, or guest-agent framing, **add a targeted regression test** in the same commit.
 - Never claim a guest boot, benchmark, or memory number without running and verifying it directly.
+- **GitHub Releases (`scripts/release.sh`):** Always include a curated `## What's New in Visor vX.Y.Z` section (via `--notes-file` / `--notes`) plus the `**Full Changelog**` link when publishing a release; never publish a release with only an empty auto-generated compare link.
 
 ## 4. Repository & Security Hygiene
 

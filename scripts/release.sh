@@ -5,12 +5,12 @@
 # Examples:
 #   ./scripts/release.sh v0.1.0
 #   XO_SIGN_IDENTITY="Developer ID Application: ..." XO_NOTARY_PROFILE="xo-notary" \
-#     ./scripts/release.sh v0.1.0 --sign --notarize --publish
+#     ./scripts/release.sh v0.1.0 --sign --notarize --publish --notes-file notes.md
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 if [ $# -lt 1 ]; then
-  echo "usage: release.sh <vX.Y.Z> [--sign] [--notarize] [--publish]" >&2
+  echo "usage: release.sh <vX.Y.Z> [--sign] [--notarize] [--publish] [--notes <md>|--notes-file <path>]" >&2
   exit 2
 fi
 
@@ -20,12 +20,16 @@ version="${tag#v}"
 do_sign=0
 do_notarize=0
 do_publish=0
+notes_text=""
+notes_file=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --sign) do_sign=1; shift ;;
     --notarize) do_sign=1; do_notarize=1; shift ;;
     --publish) do_publish=1; shift ;;
+    --notes) notes_text="$2"; shift 2 ;;
+    --notes-file) notes_file="$2"; shift 2 ;;
     *) echo "release.sh: unknown flag $1" >&2; exit 2 ;;
   esac
 done
@@ -76,8 +80,31 @@ tar -C "$dist" -czf "$cli_tar" "visor-${tag}-darwin-arm64"
 cat "$dist/SHA256SUMS"
 
 if [ "$do_publish" -eq 1 ]; then
-  gh release create "$tag" \
-    "$app_zip" "$cli_tar" "$dist/SHA256SUMS" \
-    --title "Visor $tag" \
-    --generate-notes
+  if [ -n "$notes_file" ]; then
+    gh release create "$tag" \
+      "$app_zip" "$cli_tar" "$dist/SHA256SUMS" \
+      --title "Visor $tag" \
+      --notes-file "$notes_file"
+  elif [ -n "$notes_text" ]; then
+    gh release create "$tag" \
+      "$app_zip" "$cli_tar" "$dist/SHA256SUMS" \
+      --title "Visor $tag" \
+      --notes "$notes_text"
+  else
+    prev_tag=$(git -C "$root" describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+    auto_notes="$dist/RELEASE_NOTES.md"
+    {
+      printf "## What's New in Visor %s\n\n" "$tag"
+      if [ -n "$prev_tag" ]; then
+        git -C "$root" log --no-merges --format='- %s' "${prev_tag}..HEAD"
+        printf "\n**Full Changelog**: https://github.com/xo-lang/visor/compare/%s...%s\n" "$prev_tag" "$tag"
+      else
+        git -C "$root" log -n 10 --no-merges --format='- %s'
+      fi
+    } > "$auto_notes"
+    gh release create "$tag" \
+      "$app_zip" "$cli_tar" "$dist/SHA256SUMS" \
+      --title "Visor $tag" \
+      --notes-file "$auto_notes"
+  fi
 fi
