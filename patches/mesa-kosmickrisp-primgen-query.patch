@@ -1,0 +1,393 @@
+diff --git a/src/kosmickrisp/libkk/kk_query.cl b/src/kosmickrisp/libkk/kk_query.cl
+index 464f1dab..660a680b 100644
+--- a/src/kosmickrisp/libkk/kk_query.cl
++++ b/src/kosmickrisp/libkk/kk_query.cl
+@@ -7,6 +7,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "compiler/libcl/libcl_vk.h"
++#include "poly/geometry.h"
+ 
+ #include "kk_query.h"
+ 
+@@ -62,6 +63,29 @@ libkk_write_u32(global uint32_t *address, uint32_t value)
+    *address = value;
+ }
+ 
++KERNEL(1)
++libkk_add_u64(global uint64_t *dst, uint64_t value)
++{
++   *dst += value;
++}
++
++KERNEL(1)
++libkk_add_u32_to_u64(global uint64_t *dst, constant uint32_t *src)
++{
++   *dst += (uint64_t)(*src);
++}
++
++KERNEL(1)
++libkk_add_prims_indirect(global uint64_t *dst, constant uint32_t *draw,
++                         uint32_t mode)
++{
++   uint32_t count = draw[0];
++   uint32_t instances = draw[1];
++   uint64_t prims = (uint64_t)u_decomposed_prims_for_vertices(mode, count) *
++                    (uint64_t)instances;
++   *dst += prims;
++}
++
+ /* Copy buffer offsets; use zero when the source is NULL. */
+ KERNEL(1)
+ libkk_copy_xfb_counters(constant struct libkk_xfb_counter_copy *copy)
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index f1ef53d6..6e6c427d 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -195,8 +195,14 @@ struct kk_graphics_state {
+       struct kk_addr_range index;
+       uint32_t index_count;
+       uint32_t instance_count;
++      /* Per-stream temporary u32 counters written by pre_gs when a
++       * VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT query is active. */
++      uint64_t primgen_tmp[POLY_MAX_VERTEX_STREAMS];
+    } gs;
+ 
++   /* Active VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT query report addresses */
++   uint64_t primgen_queries[POLY_MAX_VERTEX_STREAMS];
++
+    /* Transform feedback */
+    struct {
+       struct kk_addr_range buffers[POLY_MAX_SO_BUFFERS];
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 30e85960..807caf37 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1369,6 +1369,16 @@ kk_gs_in_prim(struct kk_cmd_buffer *cmd)
+       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+ }
+ 
++static bool
++kk_has_active_primgen_query(const struct kk_graphics_state *gfx)
++{
++   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
++      if (gfx->primgen_queries[i])
++         return true;
++   }
++   return false;
++}
++
+ static uint64_t
+ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+                           const struct kk_draw_data *draw, bool restart)
+@@ -1390,7 +1400,10 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+    struct poly_geometry_params params;
+    poly_geometry_params_init(&params, mode, wg_size);
+ 
+-   if (gs->xfb) {
++   bool has_primgen = kk_has_active_primgen_query(gfx);
++   memset(gfx->gs.primgen_tmp, 0, sizeof(gfx->gs.primgen_tmp));
++
++   if (gs->xfb || has_primgen) {
+       if (!gfx->xfb.scratch) {
+          const uint32_t zero[2] = {0u};
+          gfx->xfb.scratch = kk_pool_upload(cmd, zero, sizeof(zero), 4).gpu;
+@@ -1399,8 +1412,14 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+       uint64_t zero = gfx->xfb.scratch;
+       uint64_t scratch = gfx->xfb.scratch + sizeof(uint32_t);
+ 
++      uint64_t pg_tmp_base = 0;
++      if (has_primgen) {
++         const uint32_t zeros[POLY_MAX_VERTEX_STREAMS] = {0u};
++         pg_tmp_base = kk_pool_upload(cmd, zeros, sizeof(zeros), 4).gpu;
++      }
++
+       for (unsigned i = 0; i < POLY_MAX_SO_BUFFERS; ++i) {
+-         if (gfx->xfb.enabled) {
++         if (gs->xfb && gfx->xfb.enabled) {
+             params.xfb_base_original[i] = gfx->xfb.buffers[i].addr;
+             params.xfb_size[i] = gfx->xfb.buffers[i].range;
+             params.xfb_offs_ptrs[i] = gfx->xfb.offsets + i * sizeof(uint32_t);
+@@ -1410,14 +1429,32 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+       }
+ 
+       for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
+-         uint64_t q = gfx->xfb.enabled ? gfx->xfb.queries[i] : 0;
+-         params.xfb_prims_generated_counter[i] = q ? q : scratch;
+-         params.prims_generated_counter[i] = q ? q + sizeof(uint64_t) : scratch;
++         uint64_t xfb_q =
++            (gs->xfb && gfx->xfb.enabled) ? gfx->xfb.queries[i] : 0;
++         uint64_t pg_q = gfx->primgen_queries[i];
++
++         params.xfb_prims_generated_counter[i] = xfb_q ? xfb_q : scratch;
++         if (pg_q) {
++            gfx->gs.primgen_tmp[i] = pg_tmp_base + i * sizeof(uint32_t);
++            params.prims_generated_counter[i] = gfx->gs.primgen_tmp[i];
++         } else if (xfb_q) {
++            params.prims_generated_counter[i] = xfb_q + sizeof(uint64_t);
++         } else {
++            params.prims_generated_counter[i] = scratch;
++         }
+          params.xfb_overflow[i] = scratch;
+       }
+ 
+       params.xfb_any_overflow = scratch;
+       params.count_buffer_stride = gs->count_words * sizeof(uint32_t);
++
++      /* Non-XFB dynamic GS count shaders atomically accumulate into a single
++       * count_words-sized row when prefix_sum is disabled. */
++      if (!gs->prefix_sum && gs->count_words) {
++         const uint32_t count_zeros[POLY_MAX_VERTEX_STREAMS] = {0u};
++         params.count_buffer =
++            kk_pool_upload(cmd, count_zeros, params.count_buffer_stride, 4).gpu;
++      }
+    }
+ 
+    if (indirect) {
+@@ -2139,6 +2176,11 @@ requires_unroll(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+    if (data->prim == MESA_PRIM_TRIANGLE_FAN)
+       return true;
+ 
++   /* Unroll primitive restart when counting generated primitives on indexed
++    * draws so the resulting indirect draw has the exact post-restart count. */
++   if (cmd->state.gfx.primgen_queries[0] && data->restart && data->indexed)
++      return true;
++
+    /* Check for remaining unroll conditions */
+    return requires_unroll_index_promotion(data) ||
+           requires_unroll_robustness(cmd, data) ||
+@@ -2454,7 +2496,8 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+    /* Prefix sum the dynamic counts to find each primitive's capture offset.
+     * Pre-GS limits capture to the buffer space and updates offsets and queries.
+     * This doesn't limit rasterization. */
+-   if (gs->xfb) {
++   bool has_primgen = kk_has_active_primgen_query(gfx);
++   if (gs->xfb || has_primgen) {
+       if (gs->count_words) {
+          mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+                                           MTL_STAGE_DISPATCH,
+@@ -2478,6 +2521,27 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+       mtl_compute_set_pipeline_state(enc, vs->pipeline.gfx.pre_gs);
+       mtl_dispatch_threads(enc, (struct mtl_size){1u, 1u, 1u},
+                            (struct mtl_size){1u, 1u, 1u});
++
++      if (has_primgen) {
++         mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH,
++                                        MTL_STAGE_DISPATCH,
++                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
++                                          MTL_STAGE_DISPATCH,
++                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
++            if (!gfx->primgen_queries[i])
++               continue;
++            libkk_add_u32_to_u64(cmd, kk_grid_1d(1u), true,
++                                 gfx->primgen_queries[i],
++                                 gfx->gs.primgen_tmp[i]);
++            if (gs->xfb && gfx->xfb.enabled && gfx->xfb.queries[i]) {
++               libkk_add_u32_to_u64(cmd, kk_grid_1d(1u), true,
++                                    gfx->xfb.queries[i] + sizeof(uint64_t),
++                                    gfx->gs.primgen_tmp[i]);
++            }
++         }
++      }
+    }
+ 
+    mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
+@@ -2548,6 +2612,47 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+    return draw;
+ }
+ 
++static void
++kk_record_primgen_query(struct kk_cmd_buffer *cmd,
++                        const struct kk_draw_data *draw_data,
++                        enum mesa_prim prim)
++{
++   uint64_t q = cmd->state.gfx.primgen_queries[0];
++   if (!q)
++      return;
++
++   if (kk_grid_is_indirect(draw_data->grid)) {
++      mtl_compute_encoder *enc = cs_get_compute(cmd);
++      mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH,
++                                     MTL_STAGE_DISPATCH,
++                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++      if (mtl_compute_used_stages(enc) & MTL_STAGE_DISPATCH) {
++         mtl_barrier_after_encoder_stages(enc, MTL_STAGE_DISPATCH,
++                                          MTL_STAGE_DISPATCH,
++                                          MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++      }
++      libkk_add_prims_indirect(cmd, kk_grid_1d(1u), true, q,
++                               draw_data->grid.addr, prim);
++   } else if (draw_data->grid.size.x > 0u && draw_data->grid.size.y > 0u) {
++      uint64_t prims =
++         (uint64_t)u_decomposed_prims_for_vertices(prim,
++                                                   draw_data->grid.size.x) *
++         (uint64_t)draw_data->grid.size.y;
++      if (prims > 0u) {
++         mtl_compute_encoder *enc = cs_get_compute(cmd);
++         mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH,
++                                        MTL_STAGE_DISPATCH,
++                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         if (mtl_compute_used_stages(enc) & MTL_STAGE_DISPATCH) {
++            mtl_barrier_after_encoder_stages(
++               enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
++               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         }
++         libkk_add_u64(cmd, kk_grid_1d(1u), true, q, prims);
++      }
++   }
++}
++
+ static void
+ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+ {
+@@ -2648,6 +2753,12 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       if (geom)
+          draw_data = kk_launch_gs_prerast(cmd, data, draw_data, gs_restart);
+ 
++      if (!geom && cmd->state.gfx.primgen_queries[0]) {
++         enum mesa_prim count_prim =
++            tess ? cmd->state.gfx.tess.prim : data->prim;
++         kk_record_primgen_query(cmd, &draw_data, count_prim);
++      }
++
+       if (tess || geom) {
+          mtl_compute_encoder *enc = cs_get_compute(cmd);
+          mtl_barrier_after_stages(enc, MTL_STAGE_DISPATCH,
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index ed7fe710..d4509a0f 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -195,6 +195,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_post_depth_coverage = true,
+       .EXT_primitive_restart_index = true,
+       .EXT_primitive_topology_list_restart = true,
++      .EXT_primitives_generated_query = true,
+       .EXT_provoking_vertex = true,
+       .EXT_robustness2 = true,
+       .EXT_sample_locations = true,
+@@ -514,6 +515,11 @@ kk_get_device_features(
+       .shaderSharedFloat32AtomicAdd =
+          info->msl_version >= MTL_LANGUAGE_VERSION_4_1,
+ 
++      /* VK_EXT_primitives_generated_query */
++      .primitivesGeneratedQuery = true,
++      .primitivesGeneratedQueryWithRasterizerDiscard = true,
++      .primitivesGeneratedQueryWithNonZeroStreams = true,
++
+       /* VK_EXT_transform_feedback */
+       .transformFeedback = true,
+       .geometryStreams = true,
+diff --git a/src/kosmickrisp/vulkan/kk_query_pool.c b/src/kosmickrisp/vulkan/kk_query_pool.c
+index 55f862e1..4bd30191 100644
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -37,6 +37,7 @@ kk_reports_per_query(struct kk_query_pool *pool)
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_TIMESTAMP:
++   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+       return 1;
+    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+       /* Primitives written, then primitives needed */
+@@ -509,6 +510,14 @@ kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+       return;
+    }
+ 
++   if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
++      if (index < POLY_MAX_VERTEX_STREAMS) {
++         cmd->state.gfx.primgen_queries[index] =
++            kk_query_report_addr(dev, pool, query);
++      }
++      return;
++   }
++
+    cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
+                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
+                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
+@@ -526,11 +535,35 @@ kk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+ 
+    if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+       cmd->state.gfx.xfb.queries[index] = 0u;
++   } else if (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
++      if (index < POLY_MAX_VERTEX_STREAMS)
++         cmd->state.gfx.primgen_queries[index] = 0u;
+    } else {
+       cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+       cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
+    }
+ 
++   /* Ensure prior compute query counter updates are visible before marking the
++    * query available, both when deferred to post_render_writes and when emitted
++    * immediately outside a render encoder. */
++   if (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ||
++       pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) {
++      if (cmd->metal.render) {
++         cmd->barrier.pending.after |= MTL_STAGE_DISPATCH;
++         cmd->barrier.pending.before |= MTL_STAGE_DISPATCH;
++      } else {
++         struct mtl_compute_encoder *enc = cs_get_compute(cmd);
++         mtl_barrier_after_queue_stages(enc, MTL_STAGE_DISPATCH,
++                                        MTL_STAGE_DISPATCH,
++                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         if (mtl_compute_used_stages(enc) & MTL_STAGE_DISPATCH) {
++            mtl_barrier_after_encoder_stages(
++               enc, MTL_STAGE_DISPATCH, MTL_STAGE_DISPATCH,
++               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         }
++      }
++   }
++
+    /* Make the query available. The Vulkan spec states:
+     * If queries are used while executing a render pass instance that has
+     * multiview enabled, the query uses N consecutive query indices in the
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 8a503943..f8a19f31 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1182,20 +1182,14 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+       NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre_gs,
+                &shader->info.gs);
+ 
+-      /* Keep these for XFB. KK doesn't expose pipeline statistics. */
+-      if (shader->info.gs.xfb) {
+-         if (count) {
+-            count->info.stage = MESA_SHADER_COMPUTE;
+-            memset(&count->info.cs, 0, sizeof(count->info.cs));
+-            count->xfb_info = NULL;
+-            kk_compile_msl(pdev, count, state, &shader->gs_count,
+-                           apply_wa19);
+-         }
+-         kk_compile_msl(pdev, pre_gs, state, &shader->pre_gs, false);
+-      } else {
+-         ralloc_free(count);
+-         ralloc_free(pre_gs);
++      /* Keep count and pre_gs for both XFB and VK_EXT_primitives_generated_query. */
++      if (count) {
++         count->info.stage = MESA_SHADER_COMPUTE;
++         memset(&count->info.cs, 0, sizeof(count->info.cs));
++         count->xfb_info = NULL;
++         kk_compile_msl(pdev, count, state, &shader->gs_count, apply_wa19);
+       }
++      kk_compile_msl(pdev, pre_gs, state, &shader->pre_gs, false);
+ 
+       nir->info.stage = MESA_SHADER_COMPUTE;
+       memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+@@ -2118,13 +2112,12 @@ kk_has_gs_main(const struct kk_shader_info *info)
+             BITFIELD_BIT(MESA_SHADER_GEOMETRY)));
+ }
+ 
+-/* An XFB GS needs pre-GS, plus a count shader if its counts aren't static. */
++/* Every GS carries pre-GS (for XFB and VK_EXT_primitives_generated_query),
++ * plus a count shader if its counts aren't static. */
+ static bool
+ kk_has_pre_gs(const struct kk_shader_info *info)
+ {
+-   const struct poly_gs_info *gs =
+-      info->stage == MESA_SHADER_GEOMETRY ? &info->gs : &info->vs.gs;
+-   return kk_has_gs_main(info) && gs->xfb;
++   return kk_has_gs_main(info);
+ }
+ 
+ static bool

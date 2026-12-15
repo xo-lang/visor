@@ -233,6 +233,10 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
   # so guest Zink over Venus reaches full desktop OpenGL 4.x (instead of stopping at OpenGL 2.1).
   git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-xfb-mr44928.patch"
   echo "applied patches/mesa-kosmickrisp-xfb-mr44928.patch"
+  # Implement VK_EXT_primitives_generated_query on top of libpoly/libkk so Zink OpenGL 4.6
+  # GL_PRIMITIVES_GENERATED queries (VS, tessellation, GS, indirect, restart, discard) work.
+  git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-primgen-query.patch"
+  echo "applied patches/mesa-kosmickrisp-primgen-query.patch"
   echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_COMMIT} Vulkan 1.4 on Metal 4)..."
   rm -rf "$deps/build-kosmickrisp"
   PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \
