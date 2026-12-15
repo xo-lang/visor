@@ -1171,64 +1171,70 @@ fn write_edid_dtd(
   e
 }
 
-// Builds a 128-byte VESA DisplayID 1.2/1.3 Extension Block (tag 0x70) with a
-// Type I Detailed Timing Descriptor (24-bit pixel clock) for modes exceeding the
-// 655.35 MHz EDID 1.4 base DTD ceiling (e.g. 3840x2160 @ 120 Hz).
-fn build_displayid_ext_128(
-  w: Int,
-  h: Int,
-  pclk_10khz: Int,
-  hblank: Int,
-  vblank: Int,
-  hsync_off: Int,
-  hsync_pw: Int,
-  vsync_off: Int,
-  vsync_pw: Int,
-) -> Bytes {
+// Writes one 20-byte VESA DisplayID 1.2/1.3 Type I Detailed Timing Descriptor at byte offset `off`.
+fn write_displayid_type1(in_d: Bytes, off: Int, w: Int, h: Int, hz: Int, preferred: Bool) -> Bytes {
+  var d = in_d
+  let (pclk_10khz, hblank, vblank, hsync_off, hsync_pw, vsync_off, vsync_pw) = cvt_rb_timing(w, h, hz)
+  let pclk_m1 = pclk_10khz - 1
+  d.put_le(off + 0, pclk_m1 & 0xff, 1)
+  d.put_le(off + 1, (pclk_m1 >> 8) & 0xff, 1)
+  d.put_le(off + 2, (pclk_m1 >> 16) & 0xff, 1)
+  d.put_le(off + 3, if preferred { 0x80 } else { 0x00 }, 1) // Preferred bit, progressive
+  d.put_le(off + 4, w - 1, 2)
+  d.put_le(off + 6, hblank - 1, 2)
+  d.put_le(off + 8, (hsync_off - 1) | 0x8000, 2) // +H sync polarity
+  d.put_le(off + 10, hsync_pw - 1, 2)
+  d.put_le(off + 12, h - 1, 2)
+  d.put_le(off + 14, vblank - 1, 2)
+  d.put_le(off + 16, vsync_off - 1, 2)           // -V sync polarity (CVT-RB)
+  d.put_le(off + 18, vsync_pw - 1, 2)
+  d
+}
+
+// Builds a 128-byte VESA DisplayID 1.2/1.3 Extension Block (tag 0x70) with up to 5
+// Type I Detailed Timing Descriptors (24-bit pixel clock) so high-refresh modes across
+// 1080p, 1440p, 1600p, and 4K are all available regardless of the initial window size.
+fn build_displayid_ext_128(modes: List[(Int, Int, Int, Bool)]) -> Bytes {
   var d = gpu_zero_bytes(128)
-  d.put_le(0, 0x70, 1) // DisplayID extension tag
-  d.put_le(1, 0x12, 1) // DisplayID version 1.2
-  d.put_le(2, 23, 1)   // Section payload bytes: 3-byte block header + 20-byte Type I timing
-  d.put_le(3, 0x03, 1) // Primary use case: standalone display
-  d.put_le(4, 0x00, 1) // Extension count = 0
-  // Type I Detailed Timing Data Block (tag 0x03, rev 0, len 20)
+  let count = if modes.len() > 5 { 5 } else { modes.len() }
+  let payload_len = count * 20
+  let sec_payload = 3 + payload_len
+  d.put_le(0, 0x70, 1)        // DisplayID extension tag
+  d.put_le(1, 0x12, 1)        // DisplayID version 1.2
+  d.put_le(2, sec_payload, 1) // Section payload bytes: 3-byte block header + Type I timings
+  d.put_le(3, 0x03, 1)        // Primary use case: standalone display
+  d.put_le(4, 0x00, 1)        // Extension count = 0
+  // Type I Detailed Timing Data Block (tag 0x03, rev 0)
   d.put_le(5, 0x03, 1)
   d.put_le(6, 0x00, 1)
-  d.put_le(7, 20, 1)
-  let pclk_m1 = pclk_10khz - 1
-  d.put_le(8, pclk_m1 & 0xff, 1)
-  d.put_le(9, (pclk_m1 >> 8) & 0xff, 1)
-  d.put_le(10, (pclk_m1 >> 16) & 0xff, 1)
-  d.put_le(11, 0x80, 1) // Preferred timing, progressive
-  d.put_le(12, w - 1, 2)
-  d.put_le(14, hblank - 1, 2)
-  d.put_le(16, (hsync_off - 1) | 0x8000, 2) // +H sync polarity
-  d.put_le(18, hsync_pw - 1, 2)
-  d.put_le(20, h - 1, 2)
-  d.put_le(22, vblank - 1, 2)
-  d.put_le(24, vsync_off - 1, 2)            // -V sync polarity (CVT-RB)
-  d.put_le(26, vsync_pw - 1, 2)
-  // DisplayID section checksum at byte 28 (sum of bytes 1..28 == 0 mod 256)
+  d.put_le(7, payload_len, 1)
+  for i in 0..count {
+    let (mw, mh, mhz, mpref) = modes[i]
+    d = write_displayid_type1(d, 8 + i * 20, mw, mh, mhz, mpref)
+  }
+  // DisplayID section checksum at byte (8 + payload_len): sum(bytes[1..chk_off]) == 0 mod 256
+  let chk_off = 8 + payload_len
   var sec_sum = 0
-  for i in 1..28 { sec_sum = sec_sum + Int(d[i]) }
-  d.put_le(28, (256 - (sec_sum & 0xff)) & 0xff, 1)
-  // EDID extension block checksum at byte 127 (sum of bytes 0..127 == 0 mod 256)
+  for i in 1..chk_off { sec_sum = sec_sum + Int(d[i]) }
+  d.put_le(chk_off, (256 - (sec_sum & 0xff)) & 0xff, 1)
+  // EDID extension block checksum at byte 127: sum(bytes[0..127]) == 0 mod 256
   var blk_sum = 0
   for i in 0..127 { blk_sum = blk_sum + Int(d[i]) }
   d.put_le(127, (256 - (blk_sum & 0xff)) & 0xff, 1)
   d
 }
 
-// Generates a valid VESA EDID 1.4 block (128 bytes, or 256 bytes with a DisplayID 1.2/1.3
-// extension block when pixel clock exceeds 655.35 MHz, e.g. 4K @ 120 Hz) advertising
-// width x height @ hz as the preferred timing, with a 60 Hz fallback timing when hz != 60.
+// Generates a valid VESA EDID 1.4 block (128 bytes at 60 Hz, or 256 bytes with a DisplayID 1.2/1.3
+// extension block at > 60 Hz) advertising width x height @ hz as the preferred timing, with 60 Hz
+// fallback and high-refresh modes across standard desktop resolutions (1080p, 1440p, 1600p, 4K).
 pub fn build_edid(raw_w: Int, raw_h: Int, raw_hz: Int) -> Bytes {
   let w = if raw_w < 640 { 640 } else if raw_w > 4088 { 4088 } else { raw_w & 0xfff8 }
   let h = if raw_h < 480 { 480 } else if raw_h > 4094 { 4094 } else { raw_h & 0xfffe }
   let hz = if raw_hz < 60 { 60 } else if raw_hz > 240 { 240 } else { raw_hz }
   let (pclk_hi, hb_hi, vb_hi, hso_hi, hsw_hi, vso_hi, vsw_hi) = cvt_rb_timing(w, h, hz)
   let (pclk_60, hb_60, vb_60, hso_60, hsw_60, vso_60, vsw_60) = cvt_rb_timing(w, h, 60)
-  let need_displayid = pclk_hi > 65535
+  let need_displayid_for_native = pclk_hi > 65535
+  let emit_displayid = need_displayid_for_native || hz > 60
   let h_mm = (w * 254) / 960
   let v_mm = (h * 254) / 960
   let h_cm = if h_mm / 10 < 1 { 1 } else if h_mm / 10 > 255 { 255 } else { h_mm / 10 }
@@ -1258,23 +1264,32 @@ pub fn build_edid(raw_w: Int, raw_h: Int, raw_hz: Int) -> Bytes {
   // Established timings: 800x600@60, 1024x768@60
   e.put_le(35, 0x21, 1)
   e.put_le(36, 0x08, 1)
-  // Standard timings: 1280x800@60 (16:10), 1920x1080@60 (16:9), rest unused (0x01, 0x01)
+  // Standard timings: 1280x800@60 (16:10), 1920x1080@60 (16:9), plus @hz when 60 < hz <= 123
   e.put_le(38, 0x81, 1)
   e.put_le(39, 0x00, 1)
   e.put_le(40, 0xd1, 1)
   e.put_le(41, 0xc0, 1)
-  for i in 2..8 {
+  var std_next = 2
+  if hz > 60 && hz <= 123 {
+    let rate_bits = (hz - 60) & 0x3f
+    e.put_le(42, 0x81, 1)
+    e.put_le(43, rate_bits, 1)
+    e.put_le(44, 0xd1, 1)
+    e.put_le(45, 0xc0 | rate_bits, 1)
+    std_next = 4
+  }
+  for i in std_next..8 {
     e.put_le(38 + i * 2, 0x01, 1)
     e.put_le(38 + i * 2 + 1, 0x01, 1)
   }
-  // DTD #1 (bytes 54..71): Preferred Timing Mode (w x h @ hz, or @ 60 Hz if DisplayID carries hz)
-  if need_displayid {
+  // DTD #1 (bytes 54..71): Preferred Timing Mode (w x h @ hz, or @ 60 Hz if DisplayID carries native hz)
+  if need_displayid_for_native {
     e = write_edid_dtd(e, 54, w, h, h_mm, v_mm, pclk_60, hb_60, vb_60, hso_60, hsw_60, vso_60, vsw_60)
   } else {
     e = write_edid_dtd(e, 54, w, h, h_mm, v_mm, pclk_hi, hb_hi, vb_hi, hso_hi, hsw_hi, vso_hi, vsw_hi)
   }
   // Descriptor #2 (bytes 72..89): 60 Hz fallback DTD when hz != 60 and fits in base block, else dummy
-  if !need_displayid && hz != 60 {
+  if !need_displayid_for_native && hz != 60 {
     e = write_edid_dtd(e, 72, w, h, h_mm, v_mm, pclk_60, hb_60, vb_60, hso_60, hsw_60, vso_60, vsw_60)
   } else {
     e.put_le(75, 0x10, 1)
@@ -1294,17 +1309,27 @@ pub fn build_edid(raw_w: Int, raw_h: Int, raw_hz: Int) -> Bytes {
   e.put_le(119, 0x0a, 1)
   for i in 120..126 { e.put_le(i, 0x20, 1) }
   // Extension count at byte 126
-  if need_displayid {
+  if emit_displayid {
     e.put_le(126, 1, 1)
   }
   // Checksum at byte 127
   var sum = 0
   for i in 0..127 { sum = sum + Int(e[i]) }
   e.put_le(127, (256 - (sum & 0xff)) & 0xff, 1)
-  if !need_displayid {
+  if !emit_displayid {
     return e
   }
-  let ext = build_displayid_ext_128(w, h, pclk_hi, hb_hi, vb_hi, hso_hi, hsw_hi, vso_hi, vsw_hi)
+  var did_modes: List[(Int, Int, Int, Bool)] = []
+  if need_displayid_for_native {
+    did_modes.push((w, h, hz, true))
+  }
+  let presets: List[(Int, Int)] = [(1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160), (1280, 800)]
+  for (pw, ph) in presets {
+    if did_modes.len() >= 5 { break }
+    if pw == w && ph == h { continue }
+    did_modes.push((pw, ph, hz, false))
+  }
+  let ext = build_displayid_ext_128(did_modes)
   var full = BytesBuilder.with_capacity(256)
   full.write(e)
   full.write(ext)

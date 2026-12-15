@@ -2446,43 +2446,55 @@ test "virtio-gpu Tier 3 torture: mid-flight device reset drops stale in-flight c
 }
 
 test "virtio-gpu build_edid emits valid 120 Hz CVT-RB, 60 Hz fallback, and DisplayID 1.2/1.3 for 4K@120" {
-  // 1. 1920x1080 @ 120 Hz fits in 128-byte EDID 1.4 base block with 60 Hz fallback in DTD #2.
-  let edid1080 = build_edid(1920, 1080, 120)
-  expect(edid1080.len() == 128)
-  expect(edid1080[0] == 0 && edid1080[1] == 0xff && edid1080[7] == 0)
-  expect(edid1080[126] == 0)
-  var sum1080 = 0
-  for i in 0..128 { sum1080 = sum1080 + Int(edid1080[i]) }
-  expect((sum1080 & 0xff) == 0)
-  // Decode DTD #1 (bytes 54..71): 1920x1080 @ 120 Hz
-  let pclk1 = Int(edid1080[54]) | (Int(edid1080[55]) << 8)
-  let w1 = Int(edid1080[56]) | ((Int(edid1080[58]) >> 4) << 8)
-  let hb1 = Int(edid1080[57]) | ((Int(edid1080[58]) & 0x0f) << 8)
-  let h1 = Int(edid1080[59]) | ((Int(edid1080[61]) >> 4) << 8)
-  let vb1 = Int(edid1080[60]) | ((Int(edid1080[61]) & 0x0f) << 8)
-  expect(w1 == 1920 && h1 == 1080)
-  let hz1 = (pclk1 * 10000 + ((w1 + hb1) * (h1 + vb1)) / 2) / ((w1 + hb1) * (h1 + vb1))
-  expect(hz1 == 120)
-  // Decode DTD #2 (bytes 72..89): 1920x1080 @ 60 Hz fallback
-  let pclk2 = Int(edid1080[72]) | (Int(edid1080[73]) << 8)
-  let w2 = Int(edid1080[74]) | ((Int(edid1080[76]) >> 4) << 8)
-  let hb2 = Int(edid1080[75]) | ((Int(edid1080[76]) & 0x0f) << 8)
-  let h2 = Int(edid1080[77]) | ((Int(edid1080[79]) >> 4) << 8)
-  let vb2 = Int(edid1080[78]) | ((Int(edid1080[79]) & 0x0f) << 8)
-  expect(w2 == 1920 && h2 == 1080)
-  let hz2 = (pclk2 * 10000 + ((w2 + hb2) * (h2 + vb2)) / 2) / ((w2 + hb2) * (h2 + vb2))
-  expect(hz2 == 60)
-  // Display Range Limits (bytes 108..125) allow >= 120 Hz and high H/pixel clocks.
-  expect(edid1080[111] == 0xfd && Int(edid1080[114]) >= 120 && edid1080[116] == 255 && edid1080[117] == 255)
+  // 0. 60 Hz stays a compact 128-byte EDID 1.4 block.
+  let edid60 = build_edid(1280, 800, 60)
+  expect(edid60.len() == 128 && edid60[126] == 0)
 
-  // 2. 3840x2160 @ 120 Hz (> 655.35 MHz) emits 256-byte EDID with DisplayID 1.2/1.3 extension block.
+  // 1. 1280x800 @ 120 Hz emits 256-byte EDID: Block 0 DTD #1 = 1280x800@120, DTD #2 = 1280x800@60,
+  //    plus Block 1 DisplayID carrying 1920x1080, 2560x1440, 2560x1600, and 3840x2160 @ 120 Hz.
+  let edid1280 = build_edid(1280, 800, 120)
+  expect(edid1280.len() == 256 && edid1280[126] == 1)
+  expect(edid1280[0] == 0 && edid1280[1] == 0xff && edid1280[7] == 0)
+  var sum0 = 0
+  for i in 0..128 { sum0 = sum0 + Int(edid1280[i]) }
+  expect((sum0 & 0xff) == 0)
+  // Standard timings include 1920x1080@120 (0xd1, 0xfc) alongside 1920x1080@60 (0xd1, 0xc0).
+  expect(edid1280[44] == 0xd1 && edid1280[45] == 0xfc)
+  // Decode DTD #1 (1280x800@120) and DTD #2 (1280x800@60).
+  let pclk1 = Int(edid1280[54]) | (Int(edid1280[55]) << 8)
+  let w1 = Int(edid1280[56]) | ((Int(edid1280[58]) >> 4) << 8)
+  let hb1 = Int(edid1280[57]) | ((Int(edid1280[58]) & 0x0f) << 8)
+  let h1 = Int(edid1280[59]) | ((Int(edid1280[61]) >> 4) << 8)
+  let vb1 = Int(edid1280[60]) | ((Int(edid1280[61]) & 0x0f) << 8)
+  expect(w1 == 1280 && h1 == 800)
+  expect((pclk1 * 10000 + ((w1 + hb1) * (h1 + vb1)) / 2) / ((w1 + hb1) * (h1 + vb1)) == 120)
+  let pclk2 = Int(edid1280[72]) | (Int(edid1280[73]) << 8)
+  let w2 = Int(edid1280[74]) | ((Int(edid1280[76]) >> 4) << 8)
+  let hb2 = Int(edid1280[75]) | ((Int(edid1280[76]) & 0x0f) << 8)
+  let h2 = Int(edid1280[77]) | ((Int(edid1280[79]) >> 4) << 8)
+  let vb2 = Int(edid1280[78]) | ((Int(edid1280[79]) & 0x0f) << 8)
+  expect(w2 == 1280 && h2 == 800)
+  expect((pclk2 * 10000 + ((w2 + hb2) * (h2 + vb2)) / 2) / ((w2 + hb2) * (h2 + vb2)) == 60)
+  // Block 1 DisplayID carries 4 extra presets (80 bytes payload, section checksum at 128+88=216).
+  expect(edid1280[128] == 0x70 && edid1280[129] == 0x12 && edid1280[133] == 0x03 && edid1280[135] == 80)
+  let d1_w = (Int(edid1280[140]) | (Int(edid1280[141]) << 8)) + 1
+  let d1_h = (Int(edid1280[148]) | (Int(edid1280[149]) << 8)) + 1
+  expect(d1_w == 1920 && d1_h == 1080)
+  var sec_sum1 = 0
+  for i in 129..217 { sec_sum1 = sec_sum1 + Int(edid1280[i]) }
+  expect((sec_sum1 & 0xff) == 0)
+  var blk_sum1 = 0
+  for i in 128..256 { blk_sum1 = blk_sum1 + Int(edid1280[i]) }
+  expect((blk_sum1 & 0xff) == 0)
+  // Display Range Limits (bytes 108..125) allow >= 120 Hz and high H/pixel clocks.
+  expect(edid1280[111] == 0xfd && Int(edid1280[114]) >= 120 && edid1280[116] == 255 && edid1280[117] == 255)
+
+  // 2. 3840x2160 @ 120 Hz (> 655.35 MHz) puts 4K@120 preferred first in DisplayID Block 1 + 4K@60 in Block 0 DTD #1.
   let edid4k = build_edid(3840, 2160, 120)
-  expect(edid4k.len() == 256)
-  expect(edid4k[126] == 1)
+  expect(edid4k.len() == 256 && edid4k[126] == 1)
   var sum_b0 = 0
   for i in 0..128 { sum_b0 = sum_b0 + Int(edid4k[i]) }
   expect((sum_b0 & 0xff) == 0)
-  // Block 1 DisplayID tag, version, Type I preferred timing, section & block checksums.
   expect(edid4k[128] == 0x70 && edid4k[129] == 0x12 && edid4k[133] == 0x03 && (edid4k[139] & 0x80) != 0)
   let pclk4k = (Int(edid4k[136]) | (Int(edid4k[137]) << 8) | (Int(edid4k[138]) << 16)) + 1
   let w4k = (Int(edid4k[140]) | (Int(edid4k[141]) << 8)) + 1
@@ -2492,8 +2504,9 @@ test "virtio-gpu build_edid emits valid 120 Hz CVT-RB, 60 Hz fallback, and Displ
   expect(w4k == 3840 && h4k == 2160 && pclk4k > 65535)
   let hz4k = (pclk4k * 10000 + ((w4k + hb4k) * (h4k + vb4k)) / 2) / ((w4k + hb4k) * (h4k + vb4k))
   expect(hz4k == 120)
+  let chk4k = 128 + 8 + Int(edid4k[135])
   var sec_sum = 0
-  for i in 129..157 { sec_sum = sec_sum + Int(edid4k[i]) }
+  for i in 129..(chk4k + 1) { sec_sum = sec_sum + Int(edid4k[i]) }
   expect((sec_sum & 0xff) == 0)
   var blk1_sum = 0
   for i in 128..256 { blk1_sum = blk1_sum + Int(edid4k[i]) }

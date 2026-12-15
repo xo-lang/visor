@@ -25,7 +25,7 @@ On a 120 Hz host monitor (e.g. Dell 120 Hz / Apple ProMotion), Linux guests (Fed
    - Added `VirtioGpuIo.vblank_fences` with `complete_ctrl_outcome_vblank`, `retire_vblank_fences`, and `retire_stale_vblank_fences` (40 ms watchdog).
    - 3D scanout `RESOURCE_FLUSH` completions park until `EV_VBLANK` arrives (superseding any prior parked flush so double/triple-buffered compositors never stall, and retiring immediately when the window minimizes/hides or on device reset).
 3. **Auto-matched 120 Hz CVT-RB + DisplayID 1.2/1.3 EDID (`virtio/gpu.xo`, `vmm/vmconfig.xo`, `vmm/machine.xo`):**
-   - Replaced `build_edid_128` with `build_edid(w, h, hz)` using VESA CVT Reduced Blanking (`hblank=80`, `vblank >= 460 µs`), rounded pixel clock (exact `120.00 Hz` at `1920x1080` and `2560x1440`), `60 Hz` fallback in DTD #2, raised range limits (`max H = 255 kHz`, `max pclk = 2550 MHz`), and an automatic 256-byte DisplayID 1.2/1.3 Type I extension block whenever pixel clock exceeds 655.35 MHz (e.g. `3840x2160 @ 120 Hz`).
+   - Replaced `build_edid_128` with `build_edid(w, h, hz)` using VESA CVT Reduced Blanking (`hblank=80`, `vblank >= 460 µs`), rounded pixel clock (exact `120.00 Hz` at `1920x1080` and `2560x1440`), `60 Hz` fallback in DTD #2, raised range limits (`max H = 255 kHz`, `max pclk = 2550 MHz`), `120 Hz` Standard Timings (`1280x800@120`, `1920x1080@120`), and a 256-byte DisplayID 1.2/1.3 Type I extension block advertising up to 5 high-refresh modes across `1280x800`, `1920x1080`, `2560x1440`, `2560x1600`, and `3840x2160` whenever `hz > 60` (so guests get `120 Hz` at every desktop resolution, not only the initial `config.json` size).
    - Added `refresh_hz` to `VmConfig` (`0` = auto-match host display, explicit `60..240` overrides).
 
 ## Verification
