@@ -596,3 +596,176 @@ index b6039438..401e35a6 100644
  
  bool kk_nir_lower_vs_multiview(nir_shader *nir, uint32_t view_mask);
  bool kk_nir_lower_fs_multiview(nir_shader *nir, uint32_t view_mask);
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 5509318f..ba2dcc87 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -23,12 +23,36 @@ struct kk_commit_data {
+    struct kk_cmd_buffer *cmd;
+ };
+ 
++#include <inttypes.h>
++#include <stdio.h>
++#include <time.h>
++
+ static void
+ kk_queue_wait_for_commits(struct kk_queue *queue)
+ {
++   struct kk_device *dev = kk_queue_device(queue);
+    mtx_lock(&queue->mutex);
+-   while (queue->commits_in_flight > 0u)
+-      cnd_wait(&queue->cond, &queue->mutex);
++   int waited_ms = 0;
++   while (queue->commits_in_flight > 0u) {
++      struct timespec ts;
++      timespec_get(&ts, TIME_UTC);
++      ts.tv_nsec += 250000000L;
++      if (ts.tv_nsec >= 1000000000L) {
++         ts.tv_sec += 1;
++         ts.tv_nsec -= 1000000000L;
++      }
++      int rc = cnd_timedwait(&queue->cond, &queue->mutex, &ts);
++      if (rc == thrd_timedout) {
++         waited_ms += 250;
++         if (waited_ms >= 10000) {
++            fprintf(stderr,
++                    "kosmickrisp: kk_queue_wait_for_commits timed out after 10s (in_flight=%u lost=%d)\n",
++                    queue->commits_in_flight, (int)vk_device_is_lost(&dev->vk));
++            vk_device_set_lost(&dev->vk, "kk_queue_wait_for_commits timed out");
++            break;
++         }
++      }
++   }
+    mtx_unlock(&queue->mutex);
+ }
+ 
+@@ -44,6 +68,10 @@ static void
+ check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
+ {
+    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
++      fprintf(stderr,
++              "kosmickrisp: command queue error %s (%d): %s\n",
++              mtl_command_queue_error_to_string(data->error), (int)data->error,
++              data->error_message ? data->error_message : "(null)");
+       vk_device_set_lost(
+          &dev->vk, "Command queue error: %s, with message \"%s\"",
+          mtl_command_queue_error_to_string(data->error), data->error_message);
+@@ -313,3 +341,58 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
+ 
+    vk_queue_finish(&queue->vk);
+ }
++
++VKAPI_ATTR VkResult VKAPI_CALL
++kk_QueueWaitIdle(VkQueue _queue)
++{
++   VK_FROM_HANDLE(vk_queue, vk_q, _queue);
++   struct kk_queue *queue = container_of(vk_q, struct kk_queue, vk);
++   struct kk_device *dev = kk_queue_device(queue);
++
++   if (vk_device_is_lost(&dev->vk))
++      return VK_ERROR_DEVICE_LOST;
++
++   mtl_shared_event *ev = mtl_new_shared_event(dev->mtl_handle);
++   if (ev == NULL)
++      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   mtl_shared_event_set_signaled_value(ev, 0u);
++   mtl_signal_event(queue->mtl_handle, ev, 1u);
++
++   /* Metal 4 MTL4CommandQueue does not signal subsequent events after a GPU
++    * timeout/fault, so waiting with timeoutMS=UINT64_MAX hangs forever in
++    * IOSurfaceSharedEvent. Poll in 250ms slices up to 10s (2x Apple's 5s GPU
++    * watchdog), waking immediately on completion or device loss. */
++   const uint64_t k_slice_ms = 250u;
++   const uint64_t k_watchdog_ms = 10000u;
++   uint64_t waited_ms = 0u;
++   VkResult res = VK_SUCCESS;
++   for (;;) {
++      if (mtl_shared_event_wait_until_signaled_value(ev, 1u, k_slice_ms) != 0)
++         break;
++      if (vk_device_is_lost(&dev->vk)) {
++         res = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++      waited_ms += k_slice_ms;
++      if (waited_ms >= k_watchdog_ms) {
++         uint64_t cur = mtl_shared_event_get_signaled_value(ev);
++         fprintf(stderr,
++                 "kosmickrisp: kk_QueueWaitIdle timed out after %" PRIu64
++                 " ms (signaled=%" PRIu64 " want=1) — marking device lost\n",
++                 waited_ms, cur);
++         vk_device_set_lost(&dev->vk,
++                            "QueueWaitIdle timed out on MTL4CommandQueue");
++         res = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++   }
++
++   mtl_release(ev);
++
++   VkResult device_status = vk_device_check_status(&dev->vk);
++   if (device_status != VK_SUCCESS)
++      return device_status;
++
++   return res;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+index f44200c3..f1034ce8 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -60,26 +60,37 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
+ 
+-   /* abs_timeout_ns is the point in time when we should stop waiting, not the
+-    * absolute time in ns. Therefore, we need to compute the delta from now to
+-    * when we should stop waiting and convert to ms for Metal to be happy
+-    * (Similar to what dzn does).
+-    */
+-   uint64_t timeout_ms = 0u;
+-   if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
+-      timeout_ms = OS_TIMEOUT_INFINITE;
+-   } else {
+-      uint64_t cur_time = os_time_get_nano();
+-      uint64_t rel_timeout_ns =
+-         abs_timeout_ns > cur_time ? abs_timeout_ns - cur_time : 0;
++   /* Slice waits > 250ms so a lost Metal command queue (vk_device_set_lost)
++    * wakes up promptly instead of blocking forever in IOSurfaceSharedEvent
++    * waitUntilSignaledValue:timeoutMS:UINT64_MAX. */
++   const uint64_t k_slice_ms = 250u;
++   for (;;) {
++      if (vk_device_is_lost(device))
++         return VK_ERROR_DEVICE_LOST;
+ 
+-      timeout_ms =
+-         (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
+-   }
+-   int completed = mtl_shared_event_wait_until_signaled_value(
+-      timeline->mtl_handle, wait_value, timeout_ms);
++      uint64_t timeout_ms = k_slice_ms;
++      bool last_slice = false;
++      if (abs_timeout_ns != OS_TIMEOUT_INFINITE) {
++         uint64_t cur_time = os_time_get_nano();
++         uint64_t rel_timeout_ns =
++            abs_timeout_ns > cur_time ? abs_timeout_ns - cur_time : 0;
++         uint64_t rem_ms =
++            (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
++         if (rem_ms <= k_slice_ms) {
++            timeout_ms = rem_ms;
++            last_slice = true;
++         }
++      }
+ 
+-   return completed != 0 ? VK_SUCCESS : VK_TIMEOUT;
++      int completed = mtl_shared_event_wait_until_signaled_value(
++         timeline->mtl_handle, wait_value, timeout_ms);
++      if (completed != 0)
++         return VK_SUCCESS;
++      if (vk_device_is_lost(device))
++         return VK_ERROR_DEVICE_LOST;
++      if (last_slice)
++         return VK_TIMEOUT;
++   }
+ }
+ 
+ const struct vk_sync_type kk_sync_type = {

@@ -2171,8 +2171,21 @@ static void run_rpc(virgl_req *req, vhv_bytes *out_tls) {
   g_req_done = false;
   g_req_pending = true;
   pthread_cond_signal(&g_rpc_req_cv);
+  int slow_sec = 0;
   while (!g_req_done) {
-    pthread_cond_wait(&g_rpc_done_cv, &g_rpc_mu);
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct timespec ts;
+    ts.tv_sec = tv.tv_sec + 5;
+    ts.tv_nsec = (long)tv.tv_usec * 1000L;
+    int wrc = pthread_cond_timedwait(&g_rpc_done_cv, &g_rpc_mu, &ts);
+    if (wrc == ETIMEDOUT && !g_req_done) {
+      slow_sec += 5;
+      if (slow_sec <= 30 || (slow_sec % 30) == 0) {
+        fprintf(stderr, "visor: virgl rpc slow (>%ds): op=%d u0=%u u1=%u u2=%u\n",
+                slow_sec, (int)req->op, req->u0, req->u1, req->u2);
+      }
+    }
   }
   *req = g_req;
   pthread_mutex_unlock(&g_rpc_mu);

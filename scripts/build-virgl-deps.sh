@@ -276,7 +276,7 @@ if [ ! -d "$VIRGL_DIR/subprojects/directx-native/.git" ] && [ ! -d "$VIRGL_DIR/s
 fi
 
 # Reset any previously patched files so rerunning this script is always clean and idempotent.
-git -C "$VIRGL_DIR" checkout -- server/render_state.c src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c
+git -C "$VIRGL_DIR" checkout -- server/render_state.c src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c src/venus/vkr_device.c
 
 # Patch virglrenderer so:
 #  (a) ANGLE Metal GLES 3.0 does not hit desktop-GL-only assumptions from utmapp/virglrenderer commit 83e9c58:
