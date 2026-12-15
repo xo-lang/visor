@@ -1,9 +1,7 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  # Temporarily disabled on automatic tag push (releases are cut locally via scripts/package-app.sh).
   workflow_dispatch:
     inputs:
       tag:

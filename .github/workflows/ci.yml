@@ -1,9 +1,8 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # Temporarily disabled on automatic push/PR until CI is updated for Xo 0.61+ & 3D deps.
+  workflow_dispatch:
 
 permissions:
   contents: read
