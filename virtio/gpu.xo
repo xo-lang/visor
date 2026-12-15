@@ -1257,7 +1257,7 @@ pub fn build_edid(raw_w: Int, raw_h: Int, raw_hz: Int) -> Bytes {
   e.put_le(21, h_cm, 1)
   e.put_le(22, v_cm, 1)
   e.put_le(23, 120, 1)
-  e.put_le(24, 0x06, 1)
+  e.put_le(24, if need_displayid_for_native { 0x04 } else { 0x06 }, 1)
   // Standard sRGB chromaticity
   let chroma: List[Int] = [0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54]
   for i in 0..chroma.len() { e.put_le(25 + i, chroma[i], 1) }
@@ -1282,9 +1282,11 @@ pub fn build_edid(raw_w: Int, raw_h: Int, raw_hz: Int) -> Bytes {
     e.put_le(38 + i * 2, 0x01, 1)
     e.put_le(38 + i * 2 + 1, 0x01, 1)
   }
-  // DTD #1 (bytes 54..71): Preferred Timing Mode (w x h @ hz, or @ 60 Hz if DisplayID carries native hz)
+  // DTD #1 (bytes 54..71): Preferred Timing Mode (w x h @ hz), or dummy (0x10) when DisplayID
+  // carries native > 655.35 MHz timing so Windows viogpu3d.sys ParseEdidTiming() falls through
+  // to Block 1 DisplayID instead of latching a 60 Hz base DTD.
   if need_displayid_for_native {
-    e = write_edid_dtd(e, 54, w, h, h_mm, v_mm, pclk_60, hb_60, vb_60, hso_60, hsw_60, vso_60, vsw_60)
+    e.put_le(57, 0x10, 1)
   } else {
     e = write_edid_dtd(e, 54, w, h, h_mm, v_mm, pclk_hi, hb_hi, vb_hi, hso_hi, hsw_hi, vso_hi, vsw_hi)
   }
@@ -1322,6 +1324,9 @@ pub fn build_edid(raw_w: Int, raw_h: Int, raw_hz: Int) -> Bytes {
   var did_modes: List[(Int, Int, Int, Bool)] = []
   if need_displayid_for_native {
     did_modes.push((w, h, hz, true))
+    if hz != 60 {
+      did_modes.push((w, h, 60, false))
+    }
   }
   let presets: List[(Int, Int)] = [(1920, 1080), (2560, 1440), (2560, 1600), (3840, 2160), (1280, 800)]
   for (pw, ph) in presets {

@@ -2489,9 +2489,13 @@ test "virtio-gpu build_edid emits valid 120 Hz CVT-RB, 60 Hz fallback, and Displ
   // Display Range Limits (bytes 108..125) allow >= 120 Hz and high H/pixel clocks.
   expect(edid1280[111] == 0xfd && Int(edid1280[114]) >= 120 && edid1280[116] == 255 && edid1280[117] == 255)
 
-  // 2. 3840x2160 @ 120 Hz (> 655.35 MHz) puts 4K@120 preferred first in DisplayID Block 1 + 4K@60 in Block 0 DTD #1.
+  // 2. 3840x2160 @ 120 Hz (> 655.35 MHz) leaves Block 0 DTD #1..#2 dummy (PixelClock == 0) so
+  //    Windows viogpu3d.sys ParseEdidTiming() falls through to DisplayID Block 1 (4K@120 preferred + 4K@60 fallback).
   let edid4k = build_edid(3840, 2160, 120)
   expect(edid4k.len() == 256 && edid4k[126] == 1)
+  expect(edid4k[24] == 0x04)
+  expect(edid4k[54] == 0 && edid4k[55] == 0 && edid4k[57] == 0x10)
+  expect(edid4k[72] == 0 && edid4k[73] == 0 && edid4k[75] == 0x10)
   var sum_b0 = 0
   for i in 0..128 { sum_b0 = sum_b0 + Int(edid4k[i]) }
   expect((sum_b0 & 0xff) == 0)
