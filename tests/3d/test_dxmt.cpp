@@ -278,6 +278,115 @@ main(int argc, char **argv)
       printf("  [PASS] shared_shm_pitch_256_aligned (100x32 BGRA8 pitch=512)\n");
    }
 
+   /* Neptune cannot carry pInitialData, so the guest creates IMMUTABLE resources
+    * empty and fills them with UpdateSubresource, then immediately copies from
+    * them (DirectComposition's 1x1 white swatch into its shared atlas, which DWM
+    * tints for every text run and solid fill).  DXMT used to mark such textures
+    * GpuReadonly and skip hazard tracking, so the copy could read zeros before
+    * the upload landed: blank UAC / WinUI text.  Assert the copy sees the upload. */
+   {
+      D3D11_TEXTURE2D_DESC dd = {};
+      dd.Width = 64;
+      dd.Height = 64;
+      dd.MipLevels = 1;
+      dd.ArraySize = 1;
+      dd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      dd.SampleDesc.Count = 1;
+      dd.Usage = D3D11_USAGE_DEFAULT;
+      dd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+      dd.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      ID3D11Texture2D *atlas = nullptr;
+      hr = devA->CreateTexture2D(&dd, nullptr, &atlas);
+      CHECK(SUCCEEDED(hr) && atlas, "CreateTexture2D(atlas) failed: 0x%x", (unsigned)hr);
+
+      D3D11_TEXTURE2D_DESC sd = dd;
+      sd.Width = 1;
+      sd.Height = 1;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.BindFlags = 0;
+      sd.MiscFlags = 0;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ID3D11Texture2D *stg1 = nullptr;
+      hr = devA->CreateTexture2D(&sd, nullptr, &stg1);
+      CHECK(SUCCEEDED(hr) && stg1, "CreateTexture2D(staging 1x1) failed: 0x%x", (unsigned)hr);
+
+      /* Many swatches per command buffer, interleaved with a large unrelated
+       * upload, so the GPU has independent blit encoders to overlap; that is
+       * what exposes a missing fence between an upload and the copy reading it. */
+      const int kIters = 60, kPerIter = 48;
+      ID3D11Texture2D *big = nullptr;
+      {
+         D3D11_TEXTURE2D_DESC bd = dd;
+         bd.Width = 1024;
+         bd.Height = 1024;
+         bd.MiscFlags = 0;
+         hr = devA->CreateTexture2D(&bd, nullptr, &big);
+         CHECK(SUCCEEDED(hr) && big, "CreateTexture2D(big) failed: 0x%x", (unsigned)hr);
+      }
+      uint32_t *bigPx = (uint32_t *)malloc(1024 * 1024 * 4);
+      CHECK(bigPx, "malloc big");
+      D3D11_TEXTURE2D_DESC rb = dd;
+      rb.Usage = D3D11_USAGE_STAGING;
+      rb.BindFlags = 0;
+      rb.MiscFlags = 0;
+      rb.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ID3D11Texture2D *stgAtlas = nullptr;
+      hr = devA->CreateTexture2D(&rb, nullptr, &stgAtlas);
+      CHECK(SUCCEEDED(hr) && stgAtlas, "CreateTexture2D(staging atlas) failed: 0x%x", (unsigned)hr);
+      int failures = 0;
+      for (int iter = 0; iter < kIters; iter++) {
+         uint32_t pats[kPerIter];
+         for (int k = 0; k < kPerIter; k++) {
+            D3D11_TEXTURE2D_DESC id = {};
+            id.Width = 1;
+            id.Height = 1;
+            id.MipLevels = 1;
+            id.ArraySize = 1;
+            id.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            id.SampleDesc.Count = 1;
+            id.Usage = D3D11_USAGE_IMMUTABLE;
+            id.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture2D *swatch = nullptr;
+            hr = devA->CreateTexture2D(&id, nullptr, &swatch);
+            CHECK(SUCCEEDED(hr) && swatch, "iter %d CreateTexture2D(IMMUTABLE, no init) failed: 0x%x", iter,
+                  (unsigned)hr);
+            pats[k] = 0xff000000u | (uint32_t)(((iter * kPerIter + k) * 2654435761u) & 0x00ffffffu) | 0x00010101u;
+            for (int i = 0; i < 1024 * 16; i++)
+               bigPx[i] = pats[k] ^ (uint32_t)i;
+            D3D11_BOX bigBox = { 0, (UINT)((k * 16) % 1024), 0, 1024, (UINT)((k * 16) % 1024 + 16), 1 };
+            ctxA->UpdateSubresource(big, 0, &bigBox, bigPx, 1024 * 4, 0);
+            ctxA->UpdateSubresource(swatch, 0, nullptr, &pats[k], 4, 0);
+            D3D11_BOX box = { 0, 0, 0, 1, 1, 1 };
+            ctxA->CopySubresourceRegion(atlas, 0, (UINT)(k % 64), (UINT)(k / 64), 0, swatch, 0, &box);
+            swatch->Release();
+         }
+         ctxA->CopyResource(stgAtlas, atlas);
+         D3D11_MAPPED_SUBRESOURCE m = {};
+         hr = ctxA->Map(stgAtlas, 0, D3D11_MAP_READ, 0, &m);
+         CHECK(SUCCEEDED(hr) && m.pData, "iter %d Map(staging atlas) failed", iter);
+         for (int k = 0; k < kPerIter; k++) {
+            uint32_t got = ((const uint32_t *)((const uint8_t *)m.pData + (k / 64) * m.RowPitch))[k % 64];
+            if (got != pats[k]) {
+               if (failures < 5)
+                  fprintf(stderr, "  iter %d swatch %d: atlas=0x%08x want 0x%08x\n", iter, k, got, pats[k]);
+               failures++;
+            }
+         }
+         ctxA->Unmap(stgAtlas, 0);
+      }
+      free(bigPx);
+      stgAtlas->Release();
+      big->Release();
+      CHECK(failures == 0,
+            "IMMUTABLE upload->copy race: %d of %d swatches read stale data "
+            "(GpuReadonly skipped hazard tracking on an UpdateSubresource-initialized immutable)",
+            failures, kIters * kPerIter);
+      stg1->Release();
+      atlas->Release();
+      printf("  [PASS] immutable_update_then_copy (%d swatches: IMMUTABLE no-init + UpdateSubresource + copy into shared atlas)\n",
+             kIters * kPerIter);
+   }
+
    free(initPx);
    stgB->Release();
    ctxB->Release();

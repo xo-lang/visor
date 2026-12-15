@@ -13,6 +13,8 @@ pub enum ControlCmd {
   SerialSend(text: Str)
   DropFile(path: Str)
   Stats
+  Pause
+  Resume
   PowerButton
   Shutdown
 } derive Json(tag: "cmd")

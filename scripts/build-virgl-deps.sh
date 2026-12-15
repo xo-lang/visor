@@ -181,6 +181,8 @@ if [ ! -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" ] || [ "${VISOR_REBUILD_DX
     src/d3d11/d3d11_texture_device.cpp \
     src/d3d11/d3d11_texture_shared_native.cpp \
     src/d3d11/d3d11_context_imm.cpp \
+    src/d3d11/d3d11_buffer.cpp \
+    src/d3d11/d3d11_texture_linear.cpp \
     src/dxmt/dxmt_context.hpp \
     src/dxmt/dxmt_command_queue.hpp \
     src/dxmt/dxmt_command_queue.cpp
@@ -189,6 +191,11 @@ if [ ! -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" ] || [ "${VISOR_REBUILD_DX
   # and advertise D3D11_SHARED_RESOURCE_TIER_3 (matching upstream 3Shain/dxmt 7ef898c2 & faa73e4a).
   git -C "$deps/dxmt" apply "$root/patches/dxmt-macos-shared-tex-init.patch"
   echo "applied patches/dxmt-macos-shared-tex-init.patch"
+  # Neptune cannot carry pInitialData, so guests create IMMUTABLE resources empty and fill them
+  # with UpdateSubresource; keep hazard tracking on those (fixes blank text/fills in UAC and
+  # other DComp UIs when the 1x1 white swatch copy raced its upload).
+  git -C "$deps/dxmt" apply "$root/patches/dxmt-macos-immutable-upload-tracking.patch"
+  echo "applied patches/dxmt-macos-immutable-upload-tracking.patch"
   DXMT_DEV_DIR="${DEVELOPER_DIR:-}"
   if ! xcrun -sdk macosx -f metal >/dev/null 2>&1; then
     if [ -d "/Applications/Xcode.app/Contents/Developer" ] && \
@@ -363,7 +370,7 @@ if [ ! -d "$VIRGL_DIR/subprojects/directx-native/.git" ] && [ ! -d "$VIRGL_DIR/s
 fi
 
 # Reset any previously patched files so rerunning this script is always clean and idempotent.
-git -C "$VIRGL_DIR" checkout -- server/render_state.c src/vrend/vrend_renderer.c src/vrend/vrend_renderer.h src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c src/venus/vkr_device.c src/neptune/npt_library_names.h src/neptune/npt_library.h src/neptune/npt_library.c src/neptune/npt_event.h src/neptune/npt_event.c
+git -C "$VIRGL_DIR" checkout -- server/render_state.c src/vrend/vrend_renderer.c src/vrend/vrend_renderer.h src/vrend/vrend_shader.c src/vrend/vrend_shader.h src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c src/venus/vkr_device.c src/neptune/npt_library_names.h src/neptune/npt_library.h src/neptune/npt_library.c src/neptune/npt_event.h src/neptune/npt_event.c
 
 # Patch virglrenderer so:
 #  (a) ANGLE Metal GLES 3.0 does not hit desktop-GL-only assumptions from utmapp/virglrenderer commit 83e9c58:

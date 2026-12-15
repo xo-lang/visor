@@ -784,7 +784,7 @@ env["VISOR_VIRGL_DIR"] = virgl_lib
 
 t0 = time.monotonic()
 proc = subprocess.Popen(
-    [visor_bin, "run", clone_dir],
+    [visor_bin, "run", clone_dir, "--no-audio"],
     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=env
 )
 fd = proc.stdout.fileno()

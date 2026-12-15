@@ -163,7 +163,7 @@ env = os.environ.copy()
 env["VISOR_VIRGL_DIR"] = virgl_lib
 ef = open(err_log, "w+b")
 proc = subprocess.Popen(
-    [visor_bin, "run", clone_dir],
+    [visor_bin, "run", clone_dir, "--no-audio"],
     stdin=subprocess.DEVNULL,
     stdout=subprocess.PIPE,
     stderr=ef,

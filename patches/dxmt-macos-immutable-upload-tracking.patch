@@ -1,0 +1,64 @@
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index 8ed8a4e..8b53fe0 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -94,7 +94,9 @@ public:
+     if (!m_parent->IsTraced() && pDesc->Usage == D3D11_USAGE_DYNAMIC)
+       flags.set(BufferAllocationFlag::CpuWriteCombined);
+     // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
+-    if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
++    /* See CreateDeviceTextureInternal: IMMUTABLE without initial data is
++     * filled later by UpdateSubresource and must keep hazard tracking. */
++    if (pDesc->Usage == D3D11_USAGE_IMMUTABLE && pInitialData)
+       flags.set(BufferAllocationFlag::GpuReadonly);
+     if (pDesc->Usage != D3D11_USAGE_DYNAMIC) {
+       if (pInitialData)
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 944dbcf..0d9927e 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -523,7 +523,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+   flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
+   if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+     flags.set(TextureAllocationFlag::ShaderReadonly);
+-  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
++  /* An IMMUTABLE resource created without initial data (directx-native /
++   * Neptune cannot carry pInitialData, so the guest uploads it afterwards
++   * with UpdateSubresource) is written on the GPU timeline after creation.
++   * GpuReadonly would skip fence tracking, letting that upload race a
++   * following copy or draw that reads it. */
++  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE && pInitialData)
+     flags.set(TextureAllocationFlag::GpuReadonly);
+   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
+     Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
+diff --git a/src/d3d11/d3d11_texture_linear.cpp b/src/d3d11/d3d11_texture_linear.cpp
+index e250d6e..7aec278 100644
+--- a/src/d3d11/d3d11_texture_linear.cpp
++++ b/src/d3d11/d3d11_texture_linear.cpp
+@@ -51,7 +51,9 @@ TDynamicLinearTexture(
+     if (!this->m_parent->IsTraced() && pDesc->Usage == D3D11_USAGE_DYNAMIC)
+       flags.set(TextureAllocationFlag::CpuWriteCombined);
+     // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
+-    if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
++    /* See CreateDeviceTextureInternal: IMMUTABLE without initial data is
++     * filled later by UpdateSubresource and must keep hazard tracking. */
++    if (pDesc->Usage == D3D11_USAGE_IMMUTABLE && pInitialData)
+       flags.set(TextureAllocationFlag::GpuReadonly);
+     if (pDesc->Usage != D3D11_USAGE_DYNAMIC)
+       flags.set(TextureAllocationFlag::GpuManaged);
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index 35dcf78..dcb6d40 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -128,8 +128,9 @@ AllocateShmLinearTexture2D(
+ 
+   Flags<TextureAllocationFlag> flags;
+   flags.set(TextureAllocationFlag::Shared);
+-  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
+-    flags.set(TextureAllocationFlag::GpuReadonly);
++  /* Never GpuReadonly: a shared surface can be written by peer devices, and
++   * Neptune creates IMMUTABLE textures without initial data and fills them
++   * with UpdateSubresource, so skipping fence tracking races that upload. */
+   if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+     flags.set(TextureAllocationFlag::ShaderReadonly);
+ 

@@ -1,5 +1,7 @@
 // Unit tests for Visor MCP policy enforcement and tool schema registry.
 
+use github.com/xo-lang/visor/vmm
+
 test "mcp_validate_subdir blocks directory traversal and absolute escapes" {
   expect(mcp_validate_subdir("/work/repo", "") == Ok("/work/repo"))
   expect(mcp_validate_subdir("/work/repo", ".") == Ok("/work/repo"))
@@ -61,4 +63,33 @@ test "mcp_initialize_result propagates detected Visor version dynamically" {
   expect(res.contains("\"name\":\"visor\""))
   expect(res.contains("\"version\":\"0.3.29\""))
   expect(!res.contains("\"version\":\"0.3.2\""))
+}
+
+test "mcp VM tool requests decode as vmm.ControlCmd on the control server" {
+  match vmm.decode_control_cmd(mcp_key_event_json(36, true)) {
+    Ok(vmm.ControlCmd.Key(code, down)) => {
+      expect(code == 36)
+      expect(down)
+    }
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_type_text_json("hi")) {
+    Ok(vmm.ControlCmd.TypeText(text)) => expect(text == "hi")
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_mouse_move_json(10, 20)) {
+    Ok(vmm.ControlCmd.MouseMove(x, y)) => expect(x == 10 && y == 20)
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_mouse_click_json(1, 3, 4)) {
+    Ok(vmm.ControlCmd.MouseClick(b, x, y)) => expect(b == 1 && x == 3 && y == 4)
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_screenshot_json("/tmp/s.png")) {
+    Ok(vmm.ControlCmd.Screenshot(p)) => expect(p == "/tmp/s.png")
+    _ => expect(false)
+  }
+  expect(vmm.decode_control_cmd(MCP_CTL_STATUS_JSON) == Ok(vmm.ControlCmd.Stats))
+  expect(vmm.decode_control_cmd(MCP_CTL_PAUSE_JSON) == Ok(vmm.ControlCmd.Pause))
+  expect(vmm.decode_control_cmd(MCP_CTL_RESUME_JSON) == Ok(vmm.ControlCmd.Resume))
 }

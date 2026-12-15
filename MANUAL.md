@@ -179,6 +179,7 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 
 - `--dir DIR`: Library directory (default `~/Visor`).
 - `--gui` / `--headless`: Override saved GUI mode for this run.
+- `--no-audio` / `--audio`: Override the saved audio setting for this run only (use `--no-audio` for automated tests). Unknown flags are ignored with a warning.
 - `--cdrom PATH`: Override or attach an ISO for this run.
 - `--timeout-ms N`: Stop automatically after `N` ms (useful for CI/scripts).
 - `--control-addr HOST:PORT`: Bind the JSON control server to an explicit address (defaults to ephemeral `127.0.0.1:0`).
@@ -427,20 +428,21 @@ Visor includes a pure-Xo virtual network stack that requires no root privileges 
 Passing `--control-addr 127.0.0.1:PORT` (enabled automatically on an ephemeral port for `visor run` bundles) exposes a newline-delimited JSON TCP API on loopback for scripting and autonomous testing:
 
 ```json
-{"cmd":"Status"}
+{"cmd":"Stats"}
 {"cmd":"Screenshot","path":"work/screen.png"}
 {"cmd":"TypeText","text":"hello\n"}
-{"cmd":"KeyEvent","keycode":36,"down":true}
+{"cmd":"Key","code":36,"down":true}
 {"cmd":"MouseMove","x":16384,"y":16384}
 {"cmd":"MouseClick","button":0,"x":16384,"y":16384}
+{"cmd":"SerialSend","text":"root\n"}
+{"cmd":"DropFile","path":"/Users/me/file.png"}
 {"cmd":"Pause"}
 {"cmd":"Resume"}
-{"cmd":"SaveSnapshot","dir":"work/snap1"}
-{"cmd":"RestoreSnapshot","dir":"work/snap1"}
+{"cmd":"PowerButton"}
 {"cmd":"Shutdown"}
 ```
 
-Mouse coordinates use normalized absolute tablet units `0..32767`.
+The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anything else returns an `invalid json command` error. `Key.code` is a macOS virtual keycode (36 = Return, 53 = Escape, 55 = Command/Windows). Mouse coordinates use normalized absolute tablet units `0..32767`. `TypeText` queues keystrokes and can drop characters when long strings are sent back to back in a busy Windows guest; send one character per request with a short delay when exact input matters (passwords). There is no live snapshot command: snapshot a stopped bundle with an APFS clone (`cp -c -R`).
 
 ---
 

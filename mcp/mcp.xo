@@ -30,6 +30,32 @@ fn j_bool(b: Bool) -> json.Value { json.Value.Bool(b: b) }
 fn j_list(xs: List[json.Value]) -> json.Value { json.Value.List(items: xs) }
 fn j_obj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Object(fields: fields) }
 
+// JSON requests sent to a running VM's control server (vmm.ControlCmd, tag "cmd").
+// Every one must decode with vmm.decode_control_cmd; see mcp_test.xo.
+pub const MCP_CTL_STATUS_JSON = "{\"cmd\":\"Stats\"}"
+pub const MCP_CTL_PAUSE_JSON = "{\"cmd\":\"Pause\"}"
+pub const MCP_CTL_RESUME_JSON = "{\"cmd\":\"Resume\"}"
+
+pub fn mcp_key_event_json(code: Int, down: Bool) -> Str {
+  j_obj([("cmd", j_str("Key")), ("code", j_int(code)), ("down", j_bool(down))]).encode()
+}
+
+pub fn mcp_type_text_json(text: Str) -> Str {
+  j_obj([("cmd", j_str("TypeText")), ("text", j_str(text))]).encode()
+}
+
+pub fn mcp_mouse_move_json(x: Int, y: Int) -> Str {
+  j_obj([("cmd", j_str("MouseMove")), ("x", j_int(x)), ("y", j_int(y))]).encode()
+}
+
+pub fn mcp_mouse_click_json(button: Int, x: Int, y: Int) -> Str {
+  j_obj([("cmd", j_str("MouseClick")), ("button", j_int(button)), ("x", j_int(x)), ("y", j_int(y))]).encode()
+}
+
+pub fn mcp_screenshot_json(path: Str) -> Str {
+  j_obj([("cmd", j_str("Screenshot")), ("path", j_str(path))]).encode()
+}
+
 fn j_str_list(xs: List[Str]) -> json.Value {
   var out: List[json.Value] = []
   for x in xs { out.push(j_str(x)) }
@@ -609,14 +635,14 @@ fn dispatch_mcp_tool(
     }
 
     if tool_name == "vm_status" {
-      match vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Status\"}") {
+      match vmm.send_vm_control_cmd(os, ctl, MCP_CTL_STATUS_JSON) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_status failed: ${e.display()}", true)
       }
     }
     if tool_name == "vm_screenshot" {
       let tmp_png = "${bdir}/.mcp-screenshot-${os.clock.now().unix_millis()}.png"
-      let req_json = j_obj([("cmd", j_str("Screenshot")), ("path", j_str(tmp_png))]).encode()
+      let req_json = mcp_screenshot_json(tmp_png)
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => {
           match os.fs.read(tmp_png) {
@@ -638,7 +664,7 @@ fn dispatch_mcp_tool(
     }
     if tool_name == "vm_type_text" {
       let text = arg_str(args, "text", "")
-      let req_json = j_obj([("cmd", j_str("TypeText")), ("text", j_str(text))]).encode()
+      let req_json = mcp_type_text_json(text)
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_type_text failed: ${e.display()}", true)
@@ -650,11 +676,7 @@ fn dispatch_mcp_tool(
         return mcp_text_result("vm_key_event requires non-negative integer 'keycode'", true)
       }
       let down = arg_bool(args, "down", true)
-      let req_json = j_obj([
-        ("cmd", j_str("KeyEvent")),
-        ("keycode", j_int(kc)),
-        ("down", j_bool(down)),
-      ]).encode()
+      let req_json = mcp_key_event_json(kc, down)
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_key_event failed: ${e.display()}", true)
@@ -663,7 +685,7 @@ fn dispatch_mcp_tool(
     if tool_name == "vm_mouse_move" {
       let x = arg_int(args, "x", 0)
       let y = arg_int(args, "y", 0)
-      let req_json = j_obj([("cmd", j_str("MouseMove")), ("x", j_int(x)), ("y", j_int(y))]).encode()
+      let req_json = mcp_mouse_move_json(x, y)
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_mouse_move failed: ${e.display()}", true)
@@ -673,25 +695,20 @@ fn dispatch_mcp_tool(
       let x = arg_int(args, "x", 0)
       let y = arg_int(args, "y", 0)
       let btn = arg_int(args, "button", 0)
-      let req_json = j_obj([
-        ("cmd", j_str("MouseClick")),
-        ("button", j_int(btn)),
-        ("x", j_int(x)),
-        ("y", j_int(y)),
-      ]).encode()
+      let req_json = mcp_mouse_click_json(btn, x, y)
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_mouse_click failed: ${e.display()}", true)
       }
     }
     if tool_name == "vm_pause" {
-      match vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Pause\"}") {
+      match vmm.send_vm_control_cmd(os, ctl, MCP_CTL_PAUSE_JSON) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_pause failed: ${e.display()}", true)
       }
     }
     if tool_name == "vm_resume" {
-      match vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Resume\"}") {
+      match vmm.send_vm_control_cmd(os, ctl, MCP_CTL_RESUME_JSON) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_resume failed: ${e.display()}", true)
       }
@@ -701,17 +718,14 @@ fn dispatch_mcp_tool(
       if snap_raw == "" {
         return mcp_text_result("${tool_name} requires 'snapshot'", true)
       }
-      let safe_snap = vmm.sanitize_bundle_name(snap_raw)
-      let snap_dir = "${bdir}/snapshots/${safe_snap}"
-      if tool_name == "vm_snapshot_save" {
-        os.fs.create_dir_all(snap_dir).ignore_err("mkdir snapshot dir")
-      }
-      let cmd_name = if tool_name == "vm_snapshot_save" { "SaveSnapshot" } else { "RestoreSnapshot" }
-      let req_json = j_obj([("cmd", j_str(cmd_name)), ("dir", j_str(snap_dir))]).encode()
-      match vmm.send_vm_control_cmd(os, ctl, req_json) {
-        Ok(resp) => return mcp_text_result(resp, false)
-        Err(e) => return mcp_text_result("${tool_name} failed: ${e.display()}", true)
-      }
+      // The control server has no live snapshot command: storage.save_vm_snapshot
+      // covers RAM + vCPU registers only, not VirtIO/xHCI/GPU device state, so a
+      // running GUI VM cannot be captured or restored consistently yet.
+      return mcp_text_result(
+        "${tool_name} is not supported for running GUI VMs yet (no device-state snapshot in the VMM); " +
+          "use vm_pause/vm_resume, or an APFS clone of the stopped .visorvm bundle (cp -c)",
+        true,
+      )
     }
   }
 

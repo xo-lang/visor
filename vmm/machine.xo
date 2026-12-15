@@ -3174,6 +3174,26 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
               ControlCmd.Stats => {
                 req.reply_ch.send(query_stats_json(bus_mu, deps, frozen.get(), agent_ch.is_connected()))
               }
+              ControlCmd.Pause => {
+                if !manual_paused.get() {
+                  manual_paused.set(true)
+                  if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "ctl pause", os) {
+                    freeze_count = freeze_count + 1
+                  }
+                  if ucfg.gui { ui.set_title("${win_title} [Paused]") }
+                  os.stdio.eprintln("visor: VM paused (0% CPU)")
+                }
+                req.reply_ch.send("{\"ok\":true,\"paused\":true}")
+              }
+              ControlCmd.Resume => {
+                if manual_paused.get() {
+                  manual_paused.set(false)
+                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl resume", os)
+                  if ucfg.gui { ui.set_title(win_title) }
+                  os.stdio.eprintln("visor: VM resumed")
+                }
+                req.reply_ch.send("{\"ok\":true,\"paused\":false}")
+              }
               ControlCmd.PowerButton => {
                 os.stdio.eprintln("visor: asserting ACPI GED power button (SPI ${board.GED_SPI_INTID})")
                 deps.ged_mu.with(fn(var ev) {
