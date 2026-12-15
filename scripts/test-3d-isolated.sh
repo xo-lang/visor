@@ -64,7 +64,35 @@ if [ -f "$VIRGL_LIB/libvulkan_kosmickrisp.dylib" ] && [ -d "$root/work/virgl-dep
     -I"$root/work/virgl-deps/mesa/include" \
     "$root/tests/3d/test_kosmickrisp.c" \
     -o "$TMPDIR_ISO/test_kosmickrisp"
-  run_with_env "$TMPDIR_ISO/test_kosmickrisp" "$VIRGL_LIB/libvulkan_kosmickrisp.dylib"
+  VK_LOADER_LIB=""
+  VK_LAYER_DIR=""
+  for p in /opt/homebrew/opt/vulkan-loader/lib/libvulkan.1.dylib /usr/local/opt/vulkan-loader/lib/libvulkan.1.dylib; do
+    [ -f "$p" ] && VK_LOADER_LIB="$p" && break
+  done
+  for d in /opt/homebrew/opt/vulkan-validationlayers/share/vulkan/explicit_layer.d /usr/local/opt/vulkan-validationlayers/share/vulkan/explicit_layer.d; do
+    [ -d "$d" ] && VK_LAYER_DIR="$d" && break
+  done
+  if [ -n "$VK_LOADER_LIB" ] && [ -n "$VK_LAYER_DIR" ]; then
+    cat > "$TMPDIR_ISO/kk_icd.json" <<EOF
+{
+  "file_format_version": "1.0.0",
+  "ICD": {
+    "library_path": "$VIRGL_LIB/libvulkan_kosmickrisp.dylib",
+    "api_version": "1.4.0"
+  }
+}
+EOF
+    VK_LAYER_LIB="$(dirname "$(dirname "$(dirname "$VK_LAYER_DIR")")")/lib"
+    run_with_env env \
+      VISOR_VK_VALIDATE=1 \
+      VK_ICD_FILENAMES="$TMPDIR_ISO/kk_icd.json" \
+      VK_DRIVER_FILES="$TMPDIR_ISO/kk_icd.json" \
+      VK_LAYER_PATH="$VK_LAYER_DIR" \
+      DYLD_FALLBACK_LIBRARY_PATH="$VK_LAYER_LIB:${DYLD_FALLBACK_LIBRARY_PATH:-}" \
+      "$TMPDIR_ISO/test_kosmickrisp" "$VK_LOADER_LIB"
+  else
+    run_with_env "$TMPDIR_ISO/test_kosmickrisp" "$VIRGL_LIB/libvulkan_kosmickrisp.dylib"
+  fi
 else
   echo "==> Skipping Tier 1a: KosmicKrisp dylib or mesa Vulkan headers not present"
 fi

@@ -1,0 +1,113 @@
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -29,6 +29,7 @@
+    struct kk_cmd_pool *cmd_pool;
+    struct util_dynarray free_cmd_buffers;
+    uint32_t commits_in_flight;
++   uint32_t pending_commits;
+    mtx_t mutex;
+    cnd_t cond;
+ };
+@@ -44,5 +45,7 @@
+                        uint32_t index_in_family);
+ 
+ void kk_queue_finish(struct kk_device *dev, struct kk_queue *queue);
++void kk_queue_wait_for_commits(struct kk_queue *queue);
++bool kk_queue_has_commits_in_flight(struct kk_queue *queue);
+ 
+ #endif
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -27,13 +27,22 @@
+ #include <stdio.h>
+ #include <time.h>
+ 
+-static void
++bool
++kk_queue_has_commits_in_flight(struct kk_queue *queue)
++{
++   mtx_lock(&queue->mutex);
++   bool in_flight = queue->pending_commits > 0u || queue->commits_in_flight > 0u;
++   mtx_unlock(&queue->mutex);
++   return in_flight;
++}
++
++void
+ kk_queue_wait_for_commits(struct kk_queue *queue)
+ {
+    struct kk_device *dev = kk_queue_device(queue);
+    mtx_lock(&queue->mutex);
+    int waited_ms = 0;
+-   while (queue->commits_in_flight > 0u) {
++   while (queue->commits_in_flight > 0u || queue->pending_commits > 0u) {
+       struct timespec ts;
+       timespec_get(&ts, TIME_UTC);
+       ts.tv_nsec += 250000000L;
+@@ -81,7 +90,15 @@
+ static void
+ commit_callback(struct mtl_feedback_data *data)
+ {
+-   check_device_lost((struct kk_device *)data->user_data, data);
++   struct kk_queue *queue = (struct kk_queue *)data->user_data;
++   struct kk_device *dev = kk_queue_device(queue);
++   check_device_lost(dev, data);
++
++   mtx_lock(&queue->mutex);
++   assert(queue->pending_commits > 0u);
++   if (--queue->pending_commits == 0u)
++      cnd_broadcast(&queue->cond);
++   mtx_unlock(&queue->mutex);
+ }
+ 
+ static void
+@@ -105,6 +122,9 @@
+                           kk_cmd_pool_to_handle(queue->cmd_pool), 0u);
+       cnd_broadcast(&queue->cond);
+    }
++   assert(queue->pending_commits > 0u);
++   if (--queue->pending_commits == 0u)
++      cnd_broadcast(&queue->cond);
+ 
+    mtx_unlock(&queue->mutex);
+ 
+@@ -188,6 +208,7 @@
+    kk_device_make_resources_resident(dev);
+ 
+    queue->commits_in_flight++;
++   queue->pending_commits++;
+    kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
+ 
+    mtx_unlock(&queue->mutex);
+@@ -238,7 +259,10 @@
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+-         kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
++         mtx_lock(&queue->mutex);
++         queue->pending_commits++;
++         mtx_unlock(&queue->mutex);
++         kk_queue_commit(queue, cmd_buffer, commit_callback, queue);
+       }
+ 
+       cmd_buffer->submitted = true;
+--- a/src/kosmickrisp/vulkan/kk_query_pool.c
++++ b/src/kosmickrisp/vulkan/kk_query_pool.c
+@@ -656,6 +656,18 @@
+             return status;
+ 
+          available = true;
++      }
++
++      /* On Apple Silicon Metal 4, MTL4RenderCommandEncoder visibility results
++       * in dev->occlusion_queries.bo are only guaranteed CPU-coherent once the
++       * submitted Metal commit finishes, even after post-render libkk_write_u32
++       * sets pool->bo available = 1. Drain in-flight commits when WAIT_BIT is set. */
++      if (available && kk_pool_is_oq(pool) &&
++          (flags & VK_QUERY_RESULT_WAIT_BIT) && dev->has_queue &&
++          kk_queue_has_commits_in_flight(&dev->queue)) {
++         kk_queue_wait_for_commits(&dev->queue);
++         if (vk_device_is_lost(&dev->vk))
++            return VK_ERROR_DEVICE_LOST;
+       }
+ 
+       bool write_results = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);

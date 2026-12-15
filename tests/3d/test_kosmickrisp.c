@@ -124,6 +124,25 @@ struct vk_api {
 static struct vk_api g_vk;
 static VkInstance g_inst;
 static VkPhysicalDevice g_pd;
+static VkDebugUtilsMessengerEXT g_dbg_msgr = VK_NULL_HANDLE;
+static _Atomic uint32_t g_vk_val_errors = 0;
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL
+vk_val_cb(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+          VkDebugUtilsMessageTypeFlagsEXT types,
+          const VkDebugUtilsMessengerCallbackDataEXT *data,
+          void *user_data)
+{
+   (void)types;
+   (void)user_data;
+   if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+      atomic_fetch_add(&g_vk_val_errors, 1u);
+      fprintf(stderr, "VVL ERROR [%s]: %s\n",
+              data && data->pMessageIdName ? data->pMessageIdName : "?",
+              data && data->pMessage ? data->pMessage : "");
+   }
+   return VK_FALSE;
+}
 
 static void
 load_vk(const char *icd_path)
@@ -138,15 +157,39 @@ load_vk(const char *icd_path)
    g_vk.CreateInstance = (PFN_vkCreateInstance)g_vk.gipa(NULL, "vkCreateInstance");
    CHECK(g_vk.CreateInstance != NULL, "missing vkCreateInstance");
 
+   const char *val_env = getenv("VISOR_VK_VALIDATE");
+   int use_val = (val_env && val_env[0] == '1');
+   const char *layers[1] = { "VK_LAYER_KHRONOS_validation" };
+   const char *exts[1] = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME };
+
+   VkDebugUtilsMessengerCreateInfoEXT dci = {
+      .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+      .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+      .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
+      .pfnUserCallback = vk_val_cb,
+   };
    VkApplicationInfo app = {
       .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .apiVersion = VK_API_VERSION_1_4,
    };
    VkInstanceCreateInfo ici = {
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pNext = use_val ? &dci : NULL,
       .pApplicationInfo = &app,
+      .enabledLayerCount = use_val ? 1u : 0u,
+      .ppEnabledLayerNames = use_val ? layers : NULL,
+      .enabledExtensionCount = use_val ? 1u : 0u,
+      .ppEnabledExtensionNames = use_val ? exts : NULL,
    };
    VK_CHECK(g_vk.CreateInstance(&ici, NULL, &g_inst));
+   if (use_val) {
+      PFN_vkCreateDebugUtilsMessengerEXT create_dbg =
+         (PFN_vkCreateDebugUtilsMessengerEXT)g_vk.gipa(g_inst, "vkCreateDebugUtilsMessengerEXT");
+      if (create_dbg)
+         VK_CHECK(create_dbg(g_inst, &dci, NULL, &g_dbg_msgr));
+   }
 
 #define L(name)                                                                   \
    do {                                                                           \
@@ -364,15 +407,23 @@ test_optimal_host_import_and_copy(void)
          "host import memoryTypeBits must exclude type 0 and include type 1, got 0x%x",
          hpp.memoryTypeBits);
 
+   /* Under Vulkan Validation Layers, VK_EXT_external_memory_host requires
+    * VkExternalMemoryImageCreateInfo + LINEAR tiling; direct ICD mode also
+    * exercises KosmicKrisp's Venus fallback MTLHeap for OPTIMAL images. */
+   VkExternalMemoryImageCreateInfo emici = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+   };
    VkImageCreateInfo ici = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = &emici,
       .imageType = VK_IMAGE_TYPE_2D,
       .format = VK_FORMAT_R8G8B8A8_UNORM,
       .extent = { 64, 64, 1 },
       .mipLevels = 1,
       .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT,
-      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .tiling = g_dbg_msgr != VK_NULL_HANDLE ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
       .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
    };
@@ -538,12 +589,13 @@ test_rgb32_tbo_views(void)
          .buffer = buf,
          .format = fmts[i],
          .offset = 0,
-         .range = 14, /* unaligned tail: 1 complete 12-byte element + 2 trailing bytes */
+         .range = 12, /* exact 1-element 12-byte range */
       };
       VkBufferView bv = VK_NULL_HANDLE;
       VK_CHECK(g_vk.CreateBufferView(dev, &bvci, NULL, &bv));
       g_vk.DestroyBufferView(dev, bv, NULL);
 
+      /* VK_WHOLE_SIZE on a 14-byte buffer: 1 complete 12-byte element + 2 trailing bytes */
       bvci.range = VK_WHOLE_SIZE;
       VK_CHECK(g_vk.CreateBufferView(dev, &bvci, NULL, &bv));
       g_vk.DestroyBufferView(dev, bv, NULL);
@@ -1213,8 +1265,10 @@ test_primitives_generated_query(void)
    g_vk.CmdDraw(cb, 6, 1, 0, 0);
    g_vk.CmdEndQueryIndexedEXT(cb, qpool, 7, 1);
 
-   /* Q6: Query begun inside render pass and ended outside render pass: 5 tris */
+   /* Q6: Query begun outside render pass, spanning a render pass, ended outside: 5 tris */
+   g_vk.CmdEndRendering(cb);
    g_vk.CmdBeginQueryIndexedEXT(cb, qpool, 6, 0, 0);
+   g_vk.CmdBeginRendering(cb, &ri);
    g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_tri_list);
    g_vk.CmdDraw(cb, 15, 1, 0, 0);
    g_vk.CmdEndRendering(cb);
@@ -1672,6 +1726,20 @@ test_fragment_shader_interlock(void)
    VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
    VK_CHECK(g_vk.BeginCommandBuffer(cb, &cbbi));
 
+   VkImageMemoryBarrier ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = color_img,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+   };
+   g_vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
+                           NULL, 0, NULL, 1, &ib);
+
    VkRenderingAttachmentInfo catt = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = cview,
@@ -1745,7 +1813,16 @@ main(int argc, char **argv)
    test_fragment_shader_interlock();
    test_vkcube_rerecord_and_waitidle_stress();
    test_multi_device_concurrency();
+   if (g_dbg_msgr != VK_NULL_HANDLE) {
+      PFN_vkDestroyDebugUtilsMessengerEXT destroy_dbg =
+         (PFN_vkDestroyDebugUtilsMessengerEXT)g_vk.gipa(g_inst, "vkDestroyDebugUtilsMessengerEXT");
+      if (destroy_dbg)
+         destroy_dbg(g_inst, g_dbg_msgr, NULL);
+   }
    g_vk.DestroyInstance(g_inst, NULL);
-   printf("OK: KosmicKrisp Tier 1a passed\n");
+   uint32_t val_errs = atomic_load(&g_vk_val_errors);
+   CHECK(val_errs == 0, "Vulkan Validation Layers reported %u error(s)", val_errs);
+   printf("OK: KosmicKrisp Tier 1a passed%s\n",
+          g_dbg_msgr != VK_NULL_HANDLE ? " (VK_LAYER_KHRONOS_validation: 0 errors)" : "");
    return 0;
 }

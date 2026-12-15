@@ -258,6 +258,10 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
   # and 256-byte linear 2D texture row pitch alignment (for D3D12 ROW_MAJOR textures).
   git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-interlock-and-linear-pitch.patch"
   echo "applied patches/mesa-kosmickrisp-interlock-and-linear-pitch.patch"
+  # Drain in-flight Metal commits in vkGetQueryPoolResults(..., VK_QUERY_RESULT_WAIT_BIT) for occlusion queries
+  # so Apple Silicon MTL4RenderCommandEncoder visibility results are CPU-coherent before readback.
+  git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-oq-cpu-coherency.patch"
+  echo "applied patches/mesa-kosmickrisp-oq-cpu-coherency.patch"
   echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_COMMIT} Vulkan 1.4 on Metal 4)..."
   rm -rf "$deps/build-kosmickrisp"
   PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \
