@@ -93,6 +93,210 @@ index f0f54873..02763906 100644
           ok = npt_renderer_create_context(ctx->ctx_id, flags, name_len, name);
           if (ok)
              ctx->backend = RENDER_BACKEND_NEPTUNE;
+diff --git a/src/neptune/npt_event.c b/src/neptune/npt_event.c
+index d10982d6..caa89754 100644
+--- a/src/neptune/npt_event.c
++++ b/src/neptune/npt_event.c
+@@ -22,20 +22,25 @@
+ #endif
+ 
+ static int
+-event_fd_create(struct npt_event_fd *out)
++event_fd_create(struct npt_event_fd *out, UNUSED bool is_d3d12)
+ {
+ #if defined(__linux__)
+    out->fd = eventfd(0, EFD_CLOEXEC);
+    return out->fd < 0 ? -1 : 0;
+ #elif defined(__APPLE__)
+    struct npt_d3d_library *lib = npt_renderer_get_library();
+-   if (!lib || !lib->pfn_event_create) {
++   PFN_dxn_event_create pfn =
++      (lib && is_d3d12 && lib->pfn_d3d12_event_create)
++         ? lib->pfn_d3d12_event_create
++         : (lib ? lib->pfn_event_create : NULL);
++   if (!pfn) {
+       npt_log("event: backend event API unavailable");
+       return -1;
+    }
+    /* Manual-reset matches Win32's default for guest-created HANDLEs
+     * (we don't auto-clear on read). */
+-   out->handle = lib->pfn_event_create(/*manual_reset=*/1, /*initial_state=*/0);
++   out->is_d3d12 = is_d3d12;
++   out->handle = pfn(/*manual_reset=*/1, /*initial_state=*/0);
+    return out->handle ? 0 : -1;
+ #else
+    /* Prefer pipe2(O_CLOEXEC) where available (Linux, FreeBSD) to
+@@ -76,9 +81,14 @@ event_fd_destroy(struct npt_event_fd *fd)
+ #elif defined(__APPLE__)
+    if (fd->handle) {
+       struct npt_d3d_library *lib = npt_renderer_get_library();
+-      if (lib && lib->pfn_event_close)
+-         lib->pfn_event_close(fd->handle);
++      PFN_dxn_event_close pfn =
++         (lib && fd->is_d3d12 && lib->pfn_d3d12_event_close)
++            ? lib->pfn_d3d12_event_close
++            : (lib ? lib->pfn_event_close : NULL);
++      if (pfn)
++         pfn(fd->handle);
+       fd->handle = NULL;
++      fd->is_d3d12 = false;
+    }
+ #else
+    if (fd->read_fd >= 0) {
+@@ -120,8 +130,11 @@ event_fd_dup_wait_fd(const struct npt_event_fd *fd)
+    int wait_fd = dup(fd->fd);
+ #elif defined(__APPLE__)
+    struct npt_d3d_library *lib = npt_renderer_get_library();
+-   int wait_fd = (lib && lib->pfn_event_dup_fd)
+-                    ? lib->pfn_event_dup_fd(fd->handle) : -1;
++   PFN_dxn_event_dup_fd pfn =
++      (lib && fd->is_d3d12 && lib->pfn_d3d12_event_dup_fd)
++         ? lib->pfn_d3d12_event_dup_fd
++         : (lib ? lib->pfn_event_dup_fd : NULL);
++   int wait_fd = pfn ? pfn(fd->handle) : -1;
+ #else
+    int wait_fd = dup(fd->read_fd);
+ #endif
+@@ -144,6 +157,7 @@ event_fd_init_invalid(struct npt_event_fd *fd)
+    fd->fd = -1;
+ #elif defined(__APPLE__)
+    fd->handle = NULL;
++   fd->is_d3d12 = false;
+ #else
+    fd->read_fd = -1;
+    fd->write_fd = -1;
+@@ -293,7 +307,7 @@ event_proxy_create_locked(struct npt_context *ctx, uint64_t token,
+ {
+    struct npt_event_fd hfd;
+    event_fd_init_invalid(&hfd);
+-   if (event_fd_create(&hfd) < 0) {
++   if (event_fd_create(&hfd, /*is_d3d12=*/false) < 0) {
+       npt_log("event: fd create failed: %s", strerror(errno));
+       return NULL;
+    }
+@@ -463,7 +477,7 @@ npt_event_gate_wait(struct npt_context *ctx, void *fence, uint64_t value,
+ 
+    mtx_lock(&ctx->event_mutex);
+    struct npt_event_fd *gate = &ctx->gate_ring[ring_idx];
+-   if (!event_fd_is_valid(gate) && event_fd_create(gate) < 0) {
++   if (!event_fd_is_valid(gate) && event_fd_create(gate, /*is_d3d12=*/true) < 0) {
+       event_fd_init_invalid(gate);
+       mtx_unlock(&ctx->event_mutex);
+       npt_log("gate_wait: gate event create failed: %s", strerror(errno));
+diff --git a/src/neptune/npt_event.h b/src/neptune/npt_event.h
+index 8ab9fcd9..675037f2 100644
+--- a/src/neptune/npt_event.h
++++ b/src/neptune/npt_event.h
+@@ -24,6 +24,7 @@ struct npt_event_fd {
+    int fd;
+ #elif defined(__APPLE__)
+    void *handle;
++   bool is_d3d12;
+ #else
+    int read_fd;
+    int write_fd;
+diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
+index dd047825..7b8976dd 100644
+--- a/src/neptune/npt_library.c
++++ b/src/neptune/npt_library.c
+@@ -180,10 +180,65 @@ npt_library_load_embedder_api(struct npt_d3d_library *lib)
+          ((union { void *p; PFN_dxn_set_executable_path f; }){
+             .p = npt_library_embedder_sym_optional(
+                mod, prefix, DXN_SYM_SET_EXECUTABLE_PATH) }).f;
+-      return true;
++      break;
+    }
+-   npt_log("backend embedder API (dmn_/dxmt_" DXN_SYM_NATIVE_ABI_VERSION
+-           ") not found");
++
++   /* On arm64 macOS, D3D12 can be provided by a separate native library
++    * (libvkd3d-proton-d3d12.dylib exporting vkd3d_*) alongside DXMT for
++    * D3D11/DXGI.  Probe its embedder API independently so D3D12 events and
++    * SHM heap imports route to vkd3d-proton. */
++   if (lib->d3d12_module && lib->d3d12_module != mod) {
++      dlerror();
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wpedantic"
++      void *vabi = dlsym(lib->d3d12_module, "vkd3d_" DXN_SYM_NATIVE_ABI_VERSION);
++#pragma GCC diagnostic pop
++      dlerror();
++      if (vabi) {
++         if (!npt_library_check_abi(lib->d3d12_module, "vkd3d_", "D3D12")) {
++            dlclose(lib->d3d12_module);
++            lib->d3d12_module = NULL;
++            lib->pfn_D3D12CreateDevice = NULL;
++            lib->pfn_D3D12SerializeRootSignature = NULL;
++            lib->pfn_D3D12SerializeVersionedRootSignature = NULL;
++         } else {
++            lib->pfn_d3d12_event_create =
++               ((union { void *p; PFN_dxn_event_create f; }){
++                  .p = npt_library_embedder_sym_optional(
++                     lib->d3d12_module, "vkd3d_", DXN_SYM_EVENT_CREATE) }).f;
++            lib->pfn_d3d12_event_close =
++               ((union { void *p; PFN_dxn_event_close f; }){
++                  .p = npt_library_embedder_sym_optional(
++                     lib->d3d12_module, "vkd3d_", DXN_SYM_EVENT_CLOSE) }).f;
++            lib->pfn_d3d12_event_dup_fd =
++               ((union { void *p; PFN_dxn_event_dup_fd f; }){
++                  .p = npt_library_embedder_sym_optional(
++                     lib->d3d12_module, "vkd3d_", DXN_SYM_EVENT_DUP_FD) }).f;
++            if (!lib->pfn_darwin_open_existing_heap_from_fd) {
++               lib->pfn_darwin_open_existing_heap_from_fd =
++                  ((union { void *p; PFN_dxn_open_existing_heap_from_fd f; }){
++                     .p = npt_library_embedder_sym_optional(
++                        lib->d3d12_module, "vkd3d_",
++                        DXN_SYM_OPEN_EXISTING_HEAP_FROM_FD) }).f;
++            }
++            if (!lib->pfn_event_create) {
++               lib->pfn_event_create = lib->pfn_d3d12_event_create;
++               lib->pfn_event_close = lib->pfn_d3d12_event_close;
++               lib->pfn_event_dup_fd = lib->pfn_d3d12_event_dup_fd;
++            }
++         }
++      }
++   }
++
++   if (!lib->pfn_d3d12_event_create) {
++      lib->pfn_d3d12_event_create = lib->pfn_event_create;
++      lib->pfn_d3d12_event_close = lib->pfn_event_close;
++      lib->pfn_d3d12_event_dup_fd = lib->pfn_event_dup_fd;
++   }
++
++   if (lib->backend == NPT_BACKEND_UNKNOWN && !lib->pfn_d3d12_event_create)
++      npt_log("backend embedder API (dmn_/dxmt_/vkd3d_" DXN_SYM_NATIVE_ABI_VERSION
++              ") not found");
+    return true;
+ }
+ #endif /* __APPLE__ */
+diff --git a/src/neptune/npt_library.h b/src/neptune/npt_library.h
+index 42ee39da..97d91409 100644
+--- a/src/neptune/npt_library.h
++++ b/src/neptune/npt_library.h
+@@ -83,6 +83,11 @@ struct npt_d3d_library {
+    PFN_dxn_event_create pfn_event_create;
+    PFN_dxn_event_close pfn_event_close;
+    PFN_dxn_event_dup_fd pfn_event_dup_fd;
++   /* Darwin D3D12-specific event API when D3D12 is served by a separate
++    * library (e.g. libvkd3d-proton-d3d12.dylib alongside libdxmt-native.dylib). */
++   PFN_dxn_event_create pfn_d3d12_event_create;
++   PFN_dxn_event_close pfn_d3d12_event_close;
++   PFN_dxn_event_dup_fd pfn_d3d12_event_dup_fd;
+    /* Darwin: CloseHandle analog for the NT-style handles the backend's
+     * CreateSharedHandle family vends (each owns its own fd).  NULL on a
+     * backend without one (dxmt has no NT-style handles). */
+diff --git a/src/neptune/npt_library_names.h b/src/neptune/npt_library_names.h
+index c8ba9780..1efc600a 100644
+--- a/src/neptune/npt_library_names.h
++++ b/src/neptune/npt_library_names.h
+@@ -25,7 +25,7 @@
+ #if defined(__APPLE__) && defined(__aarch64__)
+ #define NPT_D3D11_LIBRARY_DEFAULT "libdxmt-native.dylib"
+ #define NPT_DXGI_LIBRARY_DEFAULT  "libdxmt-native.dylib"
+-#define NPT_D3D12_LIBRARY_DEFAULT "libdxmt-native.dylib"
++#define NPT_D3D12_LIBRARY_DEFAULT "libvkd3d-proton-d3d12.dylib"
+ #elif defined(__APPLE__)
+ #define NPT_D3D11_LIBRARY_DEFAULT "libd3dmetal-native.dylib"
+ #define NPT_DXGI_LIBRARY_DEFAULT  "libd3dmetal-native.dylib"
 diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
 index 81c694cf..ea198714 100644
 --- a/src/venus/vkr_device.c

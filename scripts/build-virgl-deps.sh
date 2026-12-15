@@ -1,10 +1,12 @@
 #!/bin/sh
-# Builds lean arm64 macOS dylibs for VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal + Neptune D3D11/DXGI on Metal):
+# Builds lean arm64 macOS dylibs for VirtIO-GPU 3D (VirGL + Venus Vulkan on Metal + Neptune D3D11/D3D12/DXGI on Metal):
 #   work/virgl/lib/libEGL.dylib
 #   work/virgl/lib/libGLESv2.dylib
 #   work/virgl/lib/libvulkan_kosmickrisp.dylib
 #   work/virgl/lib/libMoltenVK.dylib
 #   work/virgl/lib/libdxmt-native.dylib
+#   work/virgl/lib/libvkd3d-proton-d3d12.dylib
+#   work/virgl/lib/libvkd3d-proton-d3d12core.dylib
 #   work/virgl/lib/libepoxy.0.dylib
 #   work/virgl/lib/libvirglrenderer.1.dylib
 #
@@ -34,6 +36,10 @@ DXMT_REPO="https://github.com/utmapp/dxmt.git"
 DXMT_COMMIT="1fe2e752c98207518a99c9322482f63ebb9f0232"
 DIRECTX_NATIVE_REPO="https://github.com/osy/directx-native.git"
 DIRECTX_NATIVE_COMMIT="942bd55dc51c06ec6b905bbf64ebab8e913aed43"
+VKD3D_REPO="https://github.com/osy/vkd3d-proton.git"
+VKD3D_COMMIT="a8b7cd423d85ff2759a395fd12aae9f0bf123dcc"
+MINGW_WIDL_REPO="https://github.com/mingw-w64/mingw-w64.git"
+MINGW_WIDL_COMMIT="6bbf64ca2c67b4571e8bd46024f6cdfe2f9c4875"
 VIRGL_REPO="https://github.com/utmapp/virglrenderer.git"
 VIRGL_COMMIT="dd0652b13e589c4c124ea79123a3adcd85173f4f"
 
@@ -237,6 +243,10 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
   # GL_PRIMITIVES_GENERATED queries (VS, tessellation, GS, indirect, restart, discard) work.
   git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-primgen-query.patch"
   echo "applied patches/mesa-kosmickrisp-primgen-query.patch"
+  # Implement storageTexelBufferOffsetSingleTexelAlignment + uniformTexelBufferOffsetSingleTexelAlignment
+  # on Metal's 16-byte texture buffer alignment via view offset rounding + NIR coord shift (required by vkd3d-proton D3D12).
+  git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-single-texel-align.patch"
+  echo "applied patches/mesa-kosmickrisp-single-texel-align.patch"
   echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_COMMIT} Vulkan 1.4 on Metal 4)..."
   rm -rf "$deps/build-kosmickrisp"
   PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \
@@ -266,6 +276,59 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
     ninja -C "$deps/build-kosmickrisp" src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib
 fi
 
+# 4d. Build standalone widl + native arm64 vkd3d-proton (D3D12 -> KosmicKrisp Vulkan 1.4 on Metal 4).
+if [ ! -x "$deps/widl-bin/bin/widl" ] && ! command -v widl >/dev/null 2>&1; then
+  if [ ! -d "$deps/mingw-w64-widl/.git" ]; then
+    echo "==> Sparse-cloning mingw-w64 widl (${MINGW_WIDL_COMMIT})..."
+    git clone --depth 1 --filter=blob:none --sparse "$MINGW_WIDL_REPO" "$deps/mingw-w64-widl"
+    git -C "$deps/mingw-w64-widl" sparse-checkout set mingw-w64-tools/widl
+  fi
+  echo "==> Building standalone widl..."
+  rm -rf "$deps/build-widl" "$deps/widl-bin"
+  mkdir -p "$deps/build-widl" "$deps/widl-bin"
+  (
+    cd "$deps/build-widl"
+    "$deps/mingw-w64-widl/mingw-w64-tools/widl/configure" \
+      --target=x86_64-w64-mingw32 --program-prefix="" --prefix="$deps/widl-bin" >/dev/null
+    make -j"$(sysctl -n hw.ncpu)" >/dev/null
+    make install >/dev/null
+  )
+fi
+
+if [ ! -d "$deps/vkd3d-proton/.git" ]; then
+  echo "==> Cloning vkd3d-proton (${VKD3D_COMMIT})..."
+  git clone --branch neptune "$VKD3D_REPO" "$deps/vkd3d-proton"
+  git -C "$deps/vkd3d-proton" checkout "$VKD3D_COMMIT"
+  git -C "$deps/vkd3d-proton" submodule update --init --recursive --depth 1
+fi
+if [ ! -d "$deps/vkd3d-proton/subprojects/directx-native/include" ]; then
+  if [ -d "$deps/virglrenderer-venus/subprojects/directx-native/include" ]; then
+    cp -R "$deps/virglrenderer-venus/subprojects/directx-native" "$deps/vkd3d-proton/subprojects/directx-native"
+  else
+    git clone --filter=blob:none "$DIRECTX_NATIVE_REPO" "$deps/vkd3d-proton/subprojects/directx-native"
+    git -C "$deps/vkd3d-proton/subprojects/directx-native" checkout "$DIRECTX_NATIVE_COMMIT"
+  fi
+fi
+if [ ! -f "$deps/build-vkd3d/libs/d3d12/libvkd3d-proton-d3d12.dylib" ] || [ ! -f "$deps/build-vkd3d/libs/d3d12core/libvkd3d-proton-d3d12core.dylib" ] || [ "${VISOR_REBUILD_VKD3D:-0}" = "1" ]; then
+  git -C "$deps/vkd3d-proton" checkout -- .
+  git -C "$deps/vkd3d-proton" apply "$root/patches/vkd3d-proton-macos-neptune.patch"
+  echo "applied patches/vkd3d-proton-macos-neptune.patch"
+  echo "==> Building libvkd3d-proton-d3d12.dylib + libvkd3d-proton-d3d12core.dylib (native arm64 D3D12)..."
+  rm -rf "$deps/build-vkd3d"
+  PATH="$deps/widl-bin/bin:$PATH" \
+    meson setup "$deps/build-vkd3d" "$deps/vkd3d-proton" \
+      --prefix="$deps/vkd3d-stage" \
+      --buildtype=release \
+      -Denable_tests=false \
+      -Denable_extras=false \
+      -Dc_args="-mmacosx-version-min=15.0" \
+      -Dcpp_args="-mmacosx-version-min=15.0" \
+      -Dc_link_args="-mmacosx-version-min=15.0 -Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path" \
+      -Dcpp_link_args="-mmacosx-version-min=15.0 -Wl,-headerpad_max_install_names -Wl,-rpath,@loader_path"
+  PATH="$deps/widl-bin/bin:$PATH" ninja -C "$deps/build-vkd3d"
+  PATH="$deps/widl-bin/bin:$PATH" ninja -C "$deps/build-vkd3d" install
+fi
+
 # 5. Clone & build macOS-enabled virglrenderer (VirGL on ANGLE Metal + in-process Venus on KosmicKrisp/MoltenVK + Neptune on DXMT).
 VIRGL_DIR="$deps/virglrenderer-venus"
 if [ ! -d "$VIRGL_DIR/.git" ]; then
@@ -280,7 +343,7 @@ if [ ! -d "$VIRGL_DIR/subprojects/directx-native/.git" ] && [ ! -d "$VIRGL_DIR/s
 fi
 
 # Reset any previously patched files so rerunning this script is always clean and idempotent.
-git -C "$VIRGL_DIR" checkout -- server/render_state.c src/vrend/vrend_renderer.c src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c src/venus/vkr_device.c
+git -C "$VIRGL_DIR" checkout -- server/render_state.c src/vrend/vrend_renderer.c src/vrend/vrend_renderer.h src/vrend/vrend_formats.c src/venus/vkr_library.c src/venus/vkr_device_memory.c src/venus/vkr_device.c src/neptune/npt_library_names.h src/neptune/npt_library.h src/neptune/npt_library.c src/neptune/npt_event.h src/neptune/npt_event.c
 
 # Patch virglrenderer so:
 #  (a) ANGLE Metal GLES 3.0 does not hit desktop-GL-only assumptions from utmapp/virglrenderer commit 83e9c58:
@@ -329,22 +392,25 @@ PKG_CONFIG_PATH="$out/lib/pkgconfig:$deps/pkgconfig" \
 ninja -C "$deps/build-virgl"
 ninja -C "$deps/build-virgl" install
 
-# 6. Copy ANGLE + KosmicKrisp + MoltenVK + DXMT dylibs and headers into work/virgl/.
+# 6. Copy ANGLE + KosmicKrisp + MoltenVK + DXMT + vkd3d-proton dylibs and headers into work/virgl/.
 cp -f "$deps/angle/libEGL.dylib" "$out/lib/libEGL.dylib"
 cp -f "$deps/angle/libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
 cp -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib" "$out/lib/libvulkan_kosmickrisp.dylib"
 cp -f "$deps/moltenvk/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
 cp -f "$deps/dxmt-stage/lib/libdxmt-native.dylib" "$out/lib/libdxmt-native.dylib"
+cp -f "$deps/build-vkd3d/libs/d3d12/libvkd3d-proton-d3d12.dylib" "$out/lib/libvkd3d-proton-d3d12.dylib"
+cp -f "$deps/build-vkd3d/libs/d3d12core/libvkd3d-proton-d3d12core.dylib" "$out/lib/libvkd3d-proton-d3d12core.dylib"
 cp -R "$deps/angle/include/EGL" "$out/include/"
 cp -R "$deps/angle/include/GLES2" "$out/include/"
 cp -R "$deps/angle/include/GLES3" "$out/include/"
 cp -R "$deps/angle/include/KHR" "$out/include/"
 
-# 7. Normalize install names & rpaths so all 7 dylibs are relocatable (@rpath + @loader_path).
+# 7. Normalize install names & rpaths so all 9 dylibs are relocatable (@rpath + @loader_path).
 echo "==> Normalizing Mach-O install names..."
 chmod u+w "$out/lib/libEGL.dylib" "$out/lib/libGLESv2.dylib" \
           "$out/lib/libvulkan_kosmickrisp.dylib" "$out/lib/libMoltenVK.dylib" \
           "$out/lib/libdxmt-native.dylib" \
+          "$out/lib/libvkd3d-proton-d3d12.dylib" "$out/lib/libvkd3d-proton-d3d12core.dylib" \
           "$out/lib/libepoxy.0.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
 # Prebuilt ANGLE dylibs have tight Mach-O header pads; keep their short IDs (they are dlopen'd).
@@ -353,11 +419,13 @@ install_name_tool -id "libGLESv2.dylib" "$out/lib/libGLESv2.dylib"
 install_name_tool -id "@rpath/libvulkan_kosmickrisp.dylib" "$out/lib/libvulkan_kosmickrisp.dylib"
 install_name_tool -id "@rpath/libMoltenVK.dylib" "$out/lib/libMoltenVK.dylib"
 install_name_tool -id "@rpath/libdxmt-native.dylib" "$out/lib/libdxmt-native.dylib"
+install_name_tool -id "@rpath/libvkd3d-proton-d3d12.dylib" "$out/lib/libvkd3d-proton-d3d12.dylib"
+install_name_tool -id "@rpath/libvkd3d-proton-d3d12core.dylib" "$out/lib/libvkd3d-proton-d3d12core.dylib"
 install_name_tool -id "@rpath/libepoxy.0.dylib" "$out/lib/libepoxy.0.dylib"
 install_name_tool -id "@rpath/libvirglrenderer.1.dylib" "$out/lib/libvirglrenderer.1.dylib"
 
 # Rewrite any non-@rpath references between our built libraries.
-for lib in libvulkan_kosmickrisp.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libvulkan_kosmickrisp.dylib libdxmt-native.dylib libvkd3d-proton-d3d12.dylib libvkd3d-proton-d3d12core.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   path="$out/lib/$lib"
   for dep in $(otool -L "$path" | tail -n +2 | awk '{print $1}'); do
     case "$dep" in
@@ -373,6 +441,9 @@ for lib in libvulkan_kosmickrisp.dylib libdxmt-native.dylib libepoxy.0.dylib lib
       *libvirglrenderer*.dylib)
         [ "$dep" != "@rpath/libvirglrenderer.1.dylib" ] && install_name_tool -change "$dep" "@rpath/libvirglrenderer.1.dylib" "$path"
         ;;
+      *libvkd3d-proton-d3d12core*.dylib)
+        [ "$dep" != "@rpath/libvkd3d-proton-d3d12core.dylib" ] && install_name_tool -change "$dep" "@rpath/libvkd3d-proton-d3d12core.dylib" "$path"
+        ;;
     esac
   done
   if ! otool -l "$path" | grep -q "@loader_path"; then
@@ -380,14 +451,14 @@ for lib in libvulkan_kosmickrisp.dylib libdxmt-native.dylib libepoxy.0.dylib lib
   fi
 done
 
-for lib in libEGL.dylib libGLESv2.dylib libvulkan_kosmickrisp.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libvulkan_kosmickrisp.dylib libMoltenVK.dylib libdxmt-native.dylib libvkd3d-proton-d3d12.dylib libvkd3d-proton-d3d12core.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   codesign --force --sign - "$out/lib/$lib" >/dev/null 2>&1
 done
 
 # 8. Verify zero Homebrew or absolute workspace dependencies remain.
 echo "==> Verifying dependencies:"
 bad=0
-for lib in libEGL.dylib libGLESv2.dylib libvulkan_kosmickrisp.dylib libMoltenVK.dylib libdxmt-native.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
+for lib in libEGL.dylib libGLESv2.dylib libvulkan_kosmickrisp.dylib libMoltenVK.dylib libdxmt-native.dylib libvkd3d-proton-d3d12.dylib libvkd3d-proton-d3d12core.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
   echo "  $lib ($(du -h "$out/lib/$lib" | awk '{print $1}')):"
   otool -L "$out/lib/$lib" | tail -n +2 | sed 's/^/    /'
   if otool -L "$out/lib/$lib" | tail -n +2 | grep -E '/opt/homebrew|/usr/local|work/virgl' >/dev/null; then
@@ -397,4 +468,4 @@ for lib in libEGL.dylib libGLESv2.dylib libvulkan_kosmickrisp.dylib libMoltenVK.
 done
 [ "$bad" -eq 0 ]
 
-echo "OK: VirGL + Venus + Neptune (ANGLE + KosmicKrisp + MoltenVK + DXMT) dylibs ready in $out/lib/"
+echo "OK: VirGL + Venus + Neptune (ANGLE + KosmicKrisp + MoltenVK + DXMT + vkd3d-proton) dylibs ready in $out/lib/"

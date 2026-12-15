@@ -1,0 +1,934 @@
+diff --git a/include/meson.build b/include/meson.build
+index 45b486db..b7bd4fb1 100644
+--- a/include/meson.build
++++ b/include/meson.build
+@@ -27,7 +27,7 @@ foreach idl_file : vkd3d_idl
+   header_file = idl_generator.process(idl_file)
+   vkd3d_header_files += header_file
+ 
+-  if target_machine.system() == 'linux'
++  if target_machine.system() == 'linux' or target_machine.system() == 'darwin'
+     header_name = idl_file.split('.')[0] + '.h'
+     custom_target('install_' + header_name,
+         input : header_file,
+diff --git a/include/private/vkd3d_native_sync_handle.h b/include/private/vkd3d_native_sync_handle.h
+index 1e5eb62c..016c7c31 100644
+--- a/include/private/vkd3d_native_sync_handle.h
++++ b/include/private/vkd3d_native_sync_handle.h
+@@ -28,6 +28,10 @@ enum vkd3d_native_sync_handle_type
+ 
+ #ifdef _WIN32
+ typedef struct { HANDLE handle; enum vkd3d_native_sync_handle_type type; } vkd3d_native_sync_handle;
++#elif defined(__APPLE__)
++#include <directx-native/dxn_event.h>
++#include <dispatch/dispatch.h>
++typedef struct { void *handle; enum vkd3d_native_sync_handle_type type; } vkd3d_native_sync_handle;
+ #else
+ #include <sys/eventfd.h>
+ #include <sys/poll.h>
+@@ -37,7 +41,7 @@ typedef struct { int fd; enum vkd3d_native_sync_handle_type type; } vkd3d_native
+ 
+ static inline bool vkd3d_native_sync_handle_eq(vkd3d_native_sync_handle a, vkd3d_native_sync_handle b)
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     return a.handle == b.handle;
+ #else
+     return a.fd == b.fd;
+@@ -48,7 +52,7 @@ static inline vkd3d_native_sync_handle vkd3d_native_sync_handle_wrap(HANDLE os_h
+         enum vkd3d_native_sync_handle_type type)
+ {
+     vkd3d_native_sync_handle handle;
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     handle.handle = os_handle;
+     handle.type = os_handle ? type : VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE;
+ #else
+@@ -88,6 +92,21 @@ static inline int vkd3d_native_sync_handle_release(vkd3d_native_sync_handle hand
+     }
+     else
+         return -1;
++#elif defined(__APPLE__)
++    if (handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
++    {
++        UINT i;
++        for (i = 0; i < count; i++)
++            dispatch_semaphore_signal((dispatch_semaphore_t)handle.handle);
++        return 0;
++    }
++    else if (handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT)
++    {
++        dxn_event_signal(handle.handle);
++        return 0;
++    }
++    else
++        return -1;
+ #else
+     if (handle.type != VKD3D_NATIVE_SYNC_HANDLE_TYPE_NONE)
+     {
+@@ -116,6 +135,10 @@ static inline bool vkd3d_native_sync_handle_acquire(vkd3d_native_sync_handle han
+     {
+ #ifdef _WIN32
+         return WaitForSingleObject(handle.handle, INFINITE) == WAIT_OBJECT_0;
++#elif defined(__APPLE__)
++        if (handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
++            return dispatch_semaphore_wait((dispatch_semaphore_t)handle.handle, DISPATCH_TIME_FOREVER) == 0;
++        return dxn_event_wait(handle.handle, DXN_WAIT_INFINITE) == DXN_WAIT_SIGNALED;
+ #else
+         uint64_t dummy;
+         return (size_t) read(handle.fd, &dummy, sizeof(dummy)) == sizeof(dummy);
+@@ -132,6 +155,13 @@ static inline bool vkd3d_native_sync_handle_acquire_timeout(vkd3d_native_sync_ha
+     {
+ #ifdef _WIN32
+         return WaitForSingleObject(handle.handle, mills) == WAIT_OBJECT_0;
++#elif defined(__APPLE__)
++        if (handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
++        {
++            dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)mills * 1000000LL);
++            return dispatch_semaphore_wait((dispatch_semaphore_t)handle.handle, timeout) == 0;
++        }
++        return dxn_event_wait(handle.handle, (uint64_t)mills * 1000000ULL) == DXN_WAIT_SIGNALED;
+ #else
+         struct pollfd pfd;
+         uint64_t dummy;
+@@ -174,6 +204,19 @@ static inline HRESULT vkd3d_native_sync_handle_create(UINT initial,
+         if (!(handle->handle = CreateEventA(NULL, FALSE, FALSE, NULL)))
+             hr = HRESULT_FROM_WIN32(GetLastError());
+     }
++#elif defined(__APPLE__)
++    if (type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
++    {
++        handle->handle = (void *)dispatch_semaphore_create((long)initial);
++        if (!handle->handle)
++            hr = E_OUTOFMEMORY;
++    }
++    else
++    {
++        handle->handle = dxn_event_create(0, initial ? 1 : 0);
++        if (!handle->handle)
++            hr = E_OUTOFMEMORY;
++    }
+ #else
+     flags = EFD_CLOEXEC;
+     if (type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
+@@ -191,6 +234,11 @@ static inline void vkd3d_native_sync_handle_destroy(vkd3d_native_sync_handle han
+     {
+ #ifdef _WIN32
+         CloseHandle(handle.handle);
++#elif defined(__APPLE__)
++        if (handle.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_SEMAPHORE)
++            dispatch_release((dispatch_semaphore_t)handle.handle);
++        else
++            dxn_event_close(handle.handle);
+ #else
+         close(handle.fd);
+ #endif
+diff --git a/include/private/vkd3d_threads.h b/include/private/vkd3d_threads.h
+index 98ea074b..f70ddb32 100644
+--- a/include/private/vkd3d_threads.h
++++ b/include/private/vkd3d_threads.h
+@@ -304,7 +304,11 @@ static inline void pthread_once(pthread_once_t *once, void (*func)(void))
+ 
+ static inline void vkd3d_set_thread_name(const char *name)
+ {
++#ifdef __APPLE__
++    pthread_setname_np(name);
++#else
+     pthread_setname_np(pthread_self(), name);
++#endif
+ }
+ 
+ typedef struct rwlock
+@@ -349,6 +353,9 @@ typedef struct condvar_reltime
+ 
+ static inline int condvar_reltime_init(condvar_reltime_t *cond)
+ {
++#ifdef __APPLE__
++    return pthread_cond_init(&cond->cond, NULL);
++#else
+     pthread_condattr_t attr;
+     int rc;
+ 
+@@ -358,6 +365,7 @@ static inline int condvar_reltime_init(condvar_reltime_t *cond)
+     pthread_condattr_destroy(&attr);
+ 
+     return rc;
++#endif
+ }
+ 
+ static inline void condvar_reltime_destroy(condvar_reltime_t *cond)
+@@ -375,11 +383,17 @@ static inline int condvar_reltime_wait_timeout_seconds(condvar_reltime_t *cond,
+     struct timespec ts;
+     int rc;
+ 
++#ifdef __APPLE__
++    ts.tv_sec = seconds;
++    ts.tv_nsec = 0;
++    rc = pthread_cond_timedwait_relative_np(&cond->cond, lock, &ts);
++#else
+     clock_gettime(CLOCK_MONOTONIC, &ts);
+     ts.tv_sec += seconds;
+ 
+     /* This is absolute time. */
+     rc = pthread_cond_timedwait(&cond->cond, lock, &ts);
++#endif
+ 
+     if (rc == ETIMEDOUT)
+         return 1;
+@@ -404,6 +418,10 @@ static inline unsigned int vkd3d_get_current_thread_id(void)
+     return GetCurrentThreadId();
+ #elif defined(__linux__)
+     return syscall(__NR_gettid);
++#elif defined(__APPLE__)
++    uint64_t tid = 0;
++    pthread_threadid_np(NULL, &tid);
++    return (unsigned int)tid;
+ #else
+     return 0;
+ #endif
+diff --git a/include/vkd3d_sonames.h b/include/vkd3d_sonames.h
+index 1b561231..3d6e47f8 100644
+--- a/include/vkd3d_sonames.h
++++ b/include/vkd3d_sonames.h
+@@ -28,8 +28,8 @@
+ #define SONAME_LIBVULKAN "libvulkan.so.1"
+ #define SONAME_D3D12CORE "libvkd3d-proton-d3d12core.so"
+ #elif defined(__APPLE__)
+-#define SONAME_LIBVULKAN "libvulkan.1.dylib"
+-#define SONAME_D3D12CORE "vkd3d-proton-d3d12core.dylib"
++#define SONAME_LIBVULKAN "@rpath/libvulkan_kosmickrisp.dylib"
++#define SONAME_D3D12CORE "@rpath/libvkd3d-proton-d3d12core.dylib"
+ #else
+ #error "Unrecognized platform."
+ #endif
+diff --git a/include/vkd3d_windows.h b/include/vkd3d_windows.h
+index f17eb407..6b6cb45c 100644
+--- a/include/vkd3d_windows.h
++++ b/include/vkd3d_windows.h
+@@ -92,8 +92,13 @@ typedef void *HANDLE;
+ typedef const CHAR* LPCSTR;
+ typedef const WCHAR* LPCWSTR;
+ 
++#ifdef __APPLE__
++#define _fseeki64(a, b, c) fseeko(a, b, c)
++#define _ftelli64(a) ftello(a)
++#else
+ #define _fseeki64(a, b, c) fseeko64(a, b, c)
+ #define _ftelli64(a) ftello64(a)
++#endif
+ 
+ /* GUID */
+ # ifdef __WIDL__
+diff --git a/libs/d3d12/main.c b/libs/d3d12/main.c
+index 8069196e..1b696f22 100644
+--- a/libs/d3d12/main.c
++++ b/libs/d3d12/main.c
+@@ -52,6 +52,7 @@
+ #endif
+ 
+ #include <inttypes.h>
++#include <stdio.h>
+ 
+ static pthread_once_t library_once = PTHREAD_ONCE_INIT;
+ 
+@@ -118,6 +119,27 @@ static void load_d3d12core_once(void)
+     bool ret;
+ 
+     ret = load_d3d12core_module(SONAME_D3D12CORE);
++#ifdef __APPLE__
++    if (!ret)
++    {
++        Dl_info dli;
++        if (dladdr((const void *)load_d3d12core_once, &dli) && dli.dli_fname)
++        {
++            const char *slash = strrchr(dli.dli_fname, '/');
++            if (slash)
++            {
++                char buf[VKD3D_PATH_MAX];
++                size_t dir_len = (size_t)(slash - dli.dli_fname);
++                if (dir_len + 64 < sizeof(buf))
++                {
++                    memcpy(buf, dli.dli_fname, dir_len);
++                    snprintf(buf + dir_len, sizeof(buf) - dir_len, "/libvkd3d-proton-d3d12core.dylib");
++                    ret = load_d3d12core_module(buf);
++                }
++            }
++        }
++    }
++#endif
+ #ifdef _WIN32
+     if (!ret)
+     {
+@@ -190,6 +212,73 @@ HRESULT DLLEXPORT vkd3d_open_existing_heap_from_dmabuf(ID3D12Device *device,
+ 
+     return pfn(device, dmabuf_fd, size, iid, heap);
+ }
++
++#ifdef __APPLE__
++typedef HRESULT (*PFN_vkd3d_open_existing_heap_from_fd_fwd)(void *device,
++        int fd, uint64_t offset, uint64_t size, uint32_t heap_type,
++        uint32_t heap_flags, const void *iid, void **heap);
++typedef void *(*PFN_vkd3d_event_create_fwd)(int manual_reset, int initial_state);
++typedef void (*PFN_vkd3d_event_close_fwd)(void *handle);
++typedef int (*PFN_vkd3d_event_dup_fd_fwd)(void *handle);
++
++HRESULT DLLEXPORT vkd3d_open_existing_heap_from_fd(void *device,
++        int fd, uint64_t offset, uint64_t size, uint32_t heap_type,
++        uint32_t heap_flags, const void *iid, void **heap)
++{
++    static PFN_vkd3d_open_existing_heap_from_fd_fwd pfn;
++
++    if (!load_d3d12core())
++        return E_NOINTERFACE;
++
++    if (!pfn)
++        pfn = (PFN_vkd3d_open_existing_heap_from_fd_fwd)vkd3d_dlsym(
++                d3d12core_module, "vkd3d_open_existing_heap_from_fd");
++    if (!pfn)
++        return E_NOTIMPL;
++
++    return pfn(device, fd, offset, size, heap_type, heap_flags, iid, heap);
++}
++
++void * DLLEXPORT vkd3d_event_create(int manual_reset, int initial_state)
++{
++    static PFN_vkd3d_event_create_fwd pfn;
++
++    if (!load_d3d12core())
++        return NULL;
++
++    if (!pfn)
++        pfn = (PFN_vkd3d_event_create_fwd)vkd3d_dlsym(
++                d3d12core_module, "vkd3d_event_create");
++    return pfn ? pfn(manual_reset, initial_state) : NULL;
++}
++
++void DLLEXPORT vkd3d_event_close(void *handle)
++{
++    static PFN_vkd3d_event_close_fwd pfn;
++
++    if (!load_d3d12core())
++        return;
++
++    if (!pfn)
++        pfn = (PFN_vkd3d_event_close_fwd)vkd3d_dlsym(
++                d3d12core_module, "vkd3d_event_close");
++    if (pfn)
++        pfn(handle);
++}
++
++int DLLEXPORT vkd3d_event_dup_fd(void *handle)
++{
++    static PFN_vkd3d_event_dup_fd_fwd pfn;
++
++    if (!load_d3d12core())
++        return -1;
++
++    if (!pfn)
++        pfn = (PFN_vkd3d_event_dup_fd_fwd)vkd3d_dlsym(
++                d3d12core_module, "vkd3d_event_dup_fd");
++    return pfn ? pfn(handle) : -1;
++}
++#endif /* __APPLE__ */
+ #endif /* !_WIN32 */
+ 
+ HRESULT WINAPI DLLEXPORT D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T data_size,
+diff --git a/libs/d3d12core/main.c b/libs/d3d12core/main.c
+index fa299e33..f21a90e5 100644
+--- a/libs/d3d12core/main.c
++++ b/libs/d3d12core/main.c
+@@ -61,6 +61,27 @@ PFN___wineopenxr_GetVulkanExtensions p___wineopenxr_GetVulkanDeviceExtensions =
+ static void *vulkan_module = NULL;
+ #endif
+ static PFN_vkGetInstanceProcAddr vulkan_vkGetInstanceProcAddr = NULL;
++#ifdef __APPLE__
++static PFN_vkGetInstanceProcAddr vulkan_icd_vkGetInstanceProcAddr = NULL;
++
++static VkResult VKAPI_CALL vkd3d_icd_enumerate_instance_layer_properties(
++        uint32_t *pPropertyCount, VkLayerProperties *pProperties)
++{
++    (void)pProperties;
++    if (pPropertyCount)
++        *pPropertyCount = 0;
++    return VK_SUCCESS;
++}
++
++static PFN_vkVoidFunction VKAPI_CALL vkd3d_icd_get_instance_proc_addr(
++        VkInstance instance, const char *pName)
++{
++    PFN_vkVoidFunction fn = vulkan_icd_vkGetInstanceProcAddr(instance, pName);
++    if (!fn && pName && !strcmp(pName, "vkEnumerateInstanceLayerProperties"))
++        return (PFN_vkVoidFunction)vkd3d_icd_enumerate_instance_layer_properties;
++    return fn;
++}
++#endif
+ 
+ #ifdef _WIN32
+ static BOOL wait_vr_key(HKEY vr_key)
+@@ -357,9 +378,40 @@ static void load_modules_once(void)
+                 vulkan_module = NULL;
+             }
+         }
++#elif defined(__APPLE__)
++        const char *env_vk = getenv("VKD3D_VULKAN_LIB");
++        const char *candidates[] = {
++            env_vk && env_vk[0] ? env_vk : NULL,
++            SONAME_LIBVULKAN,
++            "@rpath/libMoltenVK.dylib",
++            "libvulkan.1.dylib",
++        };
++        unsigned int i;
++
++        for (i = 0; i < ARRAY_SIZE(candidates); i++)
++        {
++            if (!candidates[i])
++                continue;
++            vulkan_module = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
++            if (!vulkan_module)
++                continue;
++            vulkan_icd_vkGetInstanceProcAddr =
++                    (PFN_vkGetInstanceProcAddr)dlsym(vulkan_module, "vkGetInstanceProcAddr");
++            if (!vulkan_icd_vkGetInstanceProcAddr)
++                vulkan_icd_vkGetInstanceProcAddr =
++                        (PFN_vkGetInstanceProcAddr)dlsym(vulkan_module, "vk_icdGetInstanceProcAddr");
++            if (vulkan_icd_vkGetInstanceProcAddr)
++            {
++                vulkan_vkGetInstanceProcAddr = vkd3d_icd_get_instance_proc_addr;
++                break;
++            }
++            dlclose(vulkan_module);
++            vulkan_module = NULL;
++        }
+ #else
+         vulkan_module = dlopen(SONAME_LIBVULKAN, RTLD_LAZY);
+-        vulkan_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(vulkan_module, "vkGetInstanceProcAddr");
++        if (vulkan_module)
++            vulkan_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(vulkan_module, "vkGetInstanceProcAddr");
+ #endif
+     }
+ }
+@@ -656,13 +708,18 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+     IDXGIAdapter *dxgi_adapter;
+ #endif
+ 
++#ifndef __APPLE__
+     static const char * const device_extensions[] =
+     {
+         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+     };
++#endif
+ 
+     static const char * const optional_device_extensions[] =
+     {
++#ifdef __APPLE__
++        VK_KHR_SWAPCHAIN_EXTENSION_NAME,
++#endif
+         VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+         VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+     };
+@@ -694,8 +751,13 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+     device_create_info.minimum_feature_level = minimum_feature_level;
+     device_create_info.instance = instance;
+     device_create_info.instance_create_info = NULL;
++#ifdef __APPLE__
++    device_create_info.device_extensions = NULL;
++    device_create_info.device_extension_count = 0;
++#else
+     device_create_info.device_extensions = device_extensions;
+     device_create_info.device_extension_count = ARRAY_SIZE(device_extensions);
++#endif
+     device_create_info.optional_device_extensions = optional_device_extensions;
+     device_create_info.optional_device_extension_count = ARRAY_SIZE(optional_device_extensions);
+     device_create_info.independent = factory != NULL;
+@@ -1353,3 +1415,22 @@ HRESULT WINAPI DLLEXPORT D3D12GetInterface(REFCLSID rcslid, REFIID iid, void **d
+ /* Just expose the latest stable AgilitySDK version.
+  * This is actually exported as a UINT and not a function it seems. */
+ DLLEXPORT const UINT D3D12SDKVersion = D3D12_SDK_VERSION;
++
++#ifdef __APPLE__
++#include <directx-native/dxn_event.h>
++
++DLLEXPORT void *vkd3d_event_create(int manual_reset, int initial_state)
++{
++    return dxn_event_create(manual_reset, initial_state);
++}
++
++DLLEXPORT void vkd3d_event_close(void *handle)
++{
++    dxn_event_close(handle);
++}
++
++DLLEXPORT int vkd3d_event_dup_fd(void *handle)
++{
++    return dxn_event_dup_fd(handle);
++}
++#endif
+diff --git a/libs/vkd3d-common/file_utils.c b/libs/vkd3d-common/file_utils.c
+index 2eb31fdc..358797b5 100644
+--- a/libs/vkd3d-common/file_utils.c
++++ b/libs/vkd3d-common/file_utils.c
+@@ -64,6 +64,8 @@ bool vkd3d_file_rename_no_replace(const char *from_path, const char *to_path)
+     if (!MoveFileA(from_path, to_path))
+         code = GetLastError();
+     return code == ERROR_SUCCESS;
++#elif defined(__APPLE__)
++    return renamex_np(from_path, to_path, RENAME_EXCL) == 0;
+ #else
+     return renameat2(AT_FDCWD, from_path, AT_FDCWD, to_path, RENAME_NOREPLACE) == 0;
+ #endif
+diff --git a/libs/vkd3d-common/platform.c b/libs/vkd3d-common/platform.c
+index 088784f1..57b75ac6 100644
+--- a/libs/vkd3d-common/platform.c
++++ b/libs/vkd3d-common/platform.c
+@@ -105,6 +105,60 @@ bool vkd3d_get_linux_kernel_version(uint32_t *major, uint32_t *minor, uint32_t *
+     return vkd3d_parse_linux_release(ver.release, major, minor, patch);
+ }
+ 
++#elif defined(__APPLE__)
++
++# include <dlfcn.h>
++# include <errno.h>
++# include <mach-o/dyld.h>
++
++vkd3d_module_t vkd3d_dlopen(const char *name)
++{
++    return dlopen(name, RTLD_NOW);
++}
++
++void *vkd3d_dlsym(vkd3d_module_t handle, const char *symbol)
++{
++    return dlsym(handle, symbol);
++}
++
++int vkd3d_dlclose(vkd3d_module_t handle)
++{
++    return dlclose(handle);
++}
++
++const char *vkd3d_dlerror(void)
++{
++    return dlerror();
++}
++
++bool vkd3d_get_program_name(char program_name[VKD3D_PATH_MAX])
++{
++    char exe_path[VKD3D_PATH_MAX];
++    uint32_t size = sizeof(exe_path);
++    const char *name;
++
++    if (_NSGetExecutablePath(exe_path, &size) != 0)
++    {
++        strncpy(program_name, "vkd3d-proton", VKD3D_PATH_MAX);
++        program_name[VKD3D_PATH_MAX - 1] = '\0';
++        return true;
++    }
++
++    name = strrchr(exe_path, '/');
++    name = name ? name + 1 : exe_path;
++    strncpy(program_name, name, VKD3D_PATH_MAX);
++    program_name[VKD3D_PATH_MAX - 1] = '\0';
++    return true;
++}
++
++bool vkd3d_get_linux_kernel_version(uint32_t *major, uint32_t *minor, uint32_t *patch)
++{
++    (void)major;
++    (void)minor;
++    (void)patch;
++    return false;
++}
++
+ #elif defined(_WIN32)
+ 
+ # include <windows.h>
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 4b180e57..dfdc4b4f 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -8505,6 +8505,61 @@ HRESULT vkd3d_open_existing_heap_from_dmabuf(ID3D12Device *device_iface,
+ 
+     return return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, iid, heap);
+ }
++
++#ifdef __APPLE__
++#include <sys/mman.h>
++
++__attribute__((visibility("default")))
++HRESULT vkd3d_open_existing_heap_from_fd(ID3D12Device *device_iface,
++        int fd, UINT64 offset, UINT64 size, UINT32 heap_type,
++        UINT32 heap_flags, REFIID iid, void **heap)
++{
++    struct d3d12_device *device = unsafe_impl_from_ID3D12Device((d3d12_device_iface *)device_iface);
++    D3D12_HEAP_DESC heap_desc;
++    struct d3d12_heap *object;
++    void *mapped;
++    HRESULT hr;
++
++    (void)heap_type;
++    (void)heap_flags;
++
++    TRACE("device %p, fd %d, offset %"PRIu64", size %"PRIu64", iid %s, heap %p\n",
++            device_iface, fd, offset, size, debugstr_guid(iid), heap);
++
++    if (heap)
++        *heap = NULL;
++    if (!device || fd < 0 || !size)
++        return E_INVALIDARG;
++
++    mapped = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)offset);
++    if (mapped == MAP_FAILED)
++    {
++        ERR("Failed to mmap shm fd %d at offset %"PRIu64" size %"PRIu64".\n", fd, offset, size);
++        return E_INVALIDARG;
++    }
++
++    memset(&heap_desc, 0, sizeof(heap_desc));
++    heap_desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
++    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
++    heap_desc.Properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
++    heap_desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
++    heap_desc.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
++    heap_desc.Properties.CreationNodeMask = 1;
++    heap_desc.Properties.VisibleNodeMask = 1;
++    heap_desc.SizeInBytes = size;
++
++    if (FAILED(hr = d3d12_heap_create(device, &heap_desc, mapped, 0, &object)))
++    {
++        munmap(mapped, (size_t)size);
++        return hr;
++    }
++
++    /* Own the mmap so vkd3d_memory_allocation_free unmaps after vkFreeMemory. */
++    object->allocation.flags |= VKD3D_ALLOCATION_FLAG_DMABUF_CPU_MAP;
++
++    return return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, iid, heap);
++}
++#endif /* __APPLE__ */
+ #endif /* !_WIN32 */
+ 
+ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenExistingHeapFromAddress(d3d12_device_iface *iface,
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 1be9bbea..9ad35295 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -1153,9 +1153,24 @@ static HRESULT vkd3d_import_host_memory(struct d3d12_device *device, void *host_
+         VkDeviceSize size, VkMemoryPropertyFlags type_flags, uint32_t type_mask,
+         void *pNext, struct vkd3d_device_memory_allocation *allocation)
+ {
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     VkImportMemoryHostPointerInfoEXT import_info;
++    uint32_t host_type_mask = type_mask;
+     HRESULT hr = S_OK;
+ 
++    if (device->vk_info.EXT_external_memory_host && vk_procs->vkGetMemoryHostPointerPropertiesEXT)
++    {
++        VkMemoryHostPointerPropertiesEXT host_props;
++        memset(&host_props, 0, sizeof(host_props));
++        host_props.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
++        if (VK_CALL(vkGetMemoryHostPointerPropertiesEXT(device->vk_device,
++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++                host_address, &host_props)) == VK_SUCCESS)
++        {
++            host_type_mask &= host_props.memoryTypeBits;
++        }
++    }
++
+     import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+     import_info.pNext = pNext;
+     import_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+@@ -1163,7 +1178,7 @@ static HRESULT vkd3d_import_host_memory(struct d3d12_device *device, void *host_
+ 
+     if (VKD3D_CONFIG_FLAG_IS_SET(USE_HOST_IMPORT_FALLBACK) ||
+         FAILED(hr = vkd3d_try_allocate_device_memory(device, size,
+-            type_flags, type_mask, &import_info, true, allocation)))
++            type_flags, host_type_mask, &import_info, true, allocation)))
+     {
+         if (FAILED(hr))
+             WARN("Failed to import host memory, hr %#x.\n", (int)hr);
+@@ -1390,11 +1405,6 @@ static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *a
+     if (allocation->flags & VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH)
+         vkd3d_free_write_watch_pointer(allocation->cpu_address);
+ 
+-#ifndef _WIN32
+-    if ((allocation->flags & VKD3D_ALLOCATION_FLAG_DMABUF_CPU_MAP) && allocation->cpu_address)
+-        munmap(allocation->cpu_address, allocation->resource.size);
+-#endif
+-
+     if ((allocation->flags & VKD3D_ALLOCATION_FLAG_GPU_ADDRESS) && allocation->resource.va &&
+             !(allocation->flags & VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH))
+     {
+@@ -1411,6 +1421,13 @@ static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *a
+         VK_CALL(vkDestroyBuffer(device->vk_device, allocation->resource.vk_buffer, NULL));
+ 
+     vkd3d_free_device_memory(device, &allocation->device_allocation);
++
++#ifndef _WIN32
++    /* Unmap imported CPU mappings AFTER vkFreeMemory so host-pointer backends
++     * (e.g. Metal newBufferWithBytesNoCopy:) release the buffer first. */
++    if ((allocation->flags & VKD3D_ALLOCATION_FLAG_DMABUF_CPU_MAP) && allocation->cpu_address)
++        munmap(allocation->cpu_address, allocation->resource.size);
++#endif
+ }
+ 
+ static bool vkd3d_is_imported_allocation(const struct vkd3d_allocate_memory_info *info)
+diff --git a/libs/vkd3d/queue_timeline.c b/libs/vkd3d/queue_timeline.c
+index 90aebf30..b260fbf3 100644
+--- a/libs/vkd3d/queue_timeline.c
++++ b/libs/vkd3d/queue_timeline.c
+@@ -150,7 +150,7 @@ vkd3d_queue_timeline_trace_register_event_signal(struct vkd3d_queue_timeline_tra
+     state->type = VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_EVENT;
+     state->start_ts = vkd3d_get_current_time_ns();
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     snprintf(state->desc, sizeof(state->desc), "event: %p, fence: %p, value %"PRIu64,
+             handle.handle, (void*)fence, value);
+ #else
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 4e95f0d9..5373e9f3 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -24,6 +24,10 @@
+ #ifndef _WIN32
+ #include <unistd.h>
+ #endif
++#ifdef __APPLE__
++#include <sys/mman.h>
++#include <directx-native/dxn_shm.h>
++#endif
+ 
+ #include "vkd3d_private.h"
+ #include "vkd3d_d3dkmt.h"
+@@ -752,6 +756,13 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
+         external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+         external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+         vk_prepend_struct(image_info, external_info);
++#elif defined(__APPLE__)
++        if (device->vk_info.EXT_external_memory_host)
++        {
++            external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
++            external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++            vk_prepend_struct(image_info, external_info);
++        }
+ #else
+         if (device->vk_info.KHR_external_memory_fd && device->vk_info.EXT_external_memory_dma_buf)
+         {
+@@ -4037,6 +4048,20 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
+     if ((resource->flags & VKD3D_RESOURCE_ALLOCATION) && resource->mem.device_allocation.vk_memory)
+         vkd3d_free_memory(device, &device->memory_allocator, &resource->mem);
+ 
++#ifdef __APPLE__
++    if (resource->darwin_shm_ptr)
++    {
++        munmap(resource->darwin_shm_ptr, resource->darwin_shm_size);
++        resource->darwin_shm_ptr = NULL;
++    }
++    if (resource->darwin_shm_owned)
++    {
++        close(resource->darwin_shm_fd);
++        resource->darwin_shm_owned = false;
++        resource->darwin_shm_fd = -1;
++    }
++#endif
++
+     if (resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)
+     {
+         if (resource->private_mem.device_allocation.vk_memory)
+@@ -4469,6 +4494,47 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
+                 export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                 allocate_info.pNext = &export_info;
+             }
++#elif defined(__APPLE__)
++            /* macOS: back linear shared textures with a zero-copy anonymous
++             * POSIX shm object imported via VK_EXT_external_memory_host so
++             * CreateSharedHandle can hand out a dxn_shared_texture consumable
++             * by DXMT / Neptune / Visor scanout. */
++            dedicated_requirements.prefersDedicatedAllocation = VK_TRUE;
++
++            if ((object->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT) &&
++                device->vk_info.EXT_external_memory_host)
++            {
++                uint64_t shm_size = dxn_shm_page_align(allocate_info.memory_requirements.size);
++                int shm_fd = dxn_shm_create(shm_size);
++                if (shm_fd < 0)
++                {
++                    ERR("Failed to create anonymous POSIX shm (size %"PRIu64") for shared texture.\n", shm_size);
++                    hr = E_OUTOFMEMORY;
++                    goto fail;
++                }
++                void *shm_ptr = mmap(NULL, (size_t)shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
++                if (shm_ptr == MAP_FAILED)
++                {
++                    ERR("Failed to mmap anonymous POSIX shm fd %d (size %"PRIu64").\n", shm_fd, shm_size);
++                    close(shm_fd);
++                    hr = E_OUTOFMEMORY;
++                    goto fail;
++                }
++                object->darwin_shm_owned = true;
++                object->darwin_shm_fd = shm_fd;
++                object->darwin_shm_ptr = shm_ptr;
++                object->darwin_shm_size = (size_t)shm_size;
++                allocate_info.memory_requirements.size = shm_size;
++                allocate_info.host_ptr = shm_ptr;
++            }
++            else if (!(object->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT))
++            {
++                FIXME("macOS shared texture without DXN_MISC_LINEAR_EXPORT cannot be exported.\n");
++            }
++            else
++            {
++                FIXME("macOS D3D12_HEAP_FLAG_SHARED requires VK_EXT_external_memory_host.\n");
++            }
+ #else
+             /* Native: export the dedicated allocation as a dmabuf so that
+              * CreateSharedHandle can hand out a dxn_shared_texture. */
+@@ -4617,44 +4683,58 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     dxn_shared_texture *descriptor;
+     VkImageSubresource subresource;
+-    VkMemoryGetFdInfoKHR fd_info;
+     VkSubresourceLayout layout;
+     int fd = -1;
+-    VkResult vr;
+-
+-    if (!device->vk_info.KHR_external_memory_fd || !device->vk_info.EXT_external_memory_dma_buf)
+-    {
+-        FIXME("Cannot export dmabuf without VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf.\n");
+-        return E_NOTIMPL;
+-    }
+ 
+     if (!(resource->flags & VKD3D_RESOURCE_COMMITTED))
+     {
+-        FIXME("dmabuf export is only supported for committed resources.\n");
++        FIXME("shared texture export is only supported for committed resources.\n");
+         return E_NOTIMPL;
+     }
+ 
+     if (!(resource->flags & VKD3D_RESOURCE_LINEAR_DMABUF_EXPORT))
+     {
+-        FIXME("dmabuf export of OPTIMAL tiling shared resources is not implemented; "
++        FIXME("shared texture export of OPTIMAL tiling resources is not implemented; "
+                 "create the resource with VKD3D_HEAP_FLAG_EXPORT_LINEAR_DMABUF.\n");
+         return E_NOTIMPL;
+     }
+ 
+     if (resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+     {
+-        FIXME("dmabuf export is only supported for 2D textures.\n");
++        FIXME("shared texture export is only supported for 2D textures.\n");
+         return E_NOTIMPL;
+     }
+ 
+     /* SHARED committed textures always take the dedicated allocation path;
+-     * a suballocated image cannot be exported as its own dmabuf. */
++     * a suballocated image cannot be exported. */
+     if (resource->mem.chunk || resource->mem.offset)
+     {
+         ERR("Shared resource is unexpectedly suballocated (offset %"PRIu64").\n", resource->mem.offset);
+         return E_FAIL;
+     }
+ 
++#ifdef __APPLE__
++    if (!resource->darwin_shm_owned)
++    {
++        ERR("Shared texture has no macOS POSIX shm backing.\n");
++        return E_FAIL;
++    }
++    fd = dup(resource->darwin_shm_fd);
++    if (fd < 0)
++    {
++        ERR("Failed to dup macOS POSIX shm fd %d.\n", resource->darwin_shm_fd);
++        return E_FAIL;
++    }
++#else
++    VkMemoryGetFdInfoKHR fd_info;
++    VkResult vr;
++
++    if (!device->vk_info.KHR_external_memory_fd || !device->vk_info.EXT_external_memory_dma_buf)
++    {
++        FIXME("Cannot export dmabuf without VK_KHR_external_memory_fd and VK_EXT_external_memory_dma_buf.\n");
++        return E_NOTIMPL;
++    }
++
+     memset(&fd_info, 0, sizeof(fd_info));
+     fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+     fd_info.memory = resource->mem.device_allocation.vk_memory;
+@@ -4665,6 +4745,7 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
+         ERR("Failed to export dmabuf from image memory, vr %d.\n", vr);
+         return hresult_from_vk_result(vr);
+     }
++#endif
+ 
+     if (!(descriptor = vkd3d_calloc(1, sizeof(*descriptor))))
+     {
+@@ -4695,7 +4776,13 @@ static HRESULT d3d12_resource_build_native_shared_descriptor(struct d3d12_resour
+     descriptor->plane_count = 1;
+     descriptor->planes[0].offset = layout.offset;
+     descriptor->planes[0].pitch = layout.rowPitch;
++#ifdef __APPLE__
++    /* macOS dxn_shared_texture contract: logical surface bytes (pitch * height),
++     * NOT page-padded. */
++    descriptor->size = layout.rowPitch * (uint64_t)resource->desc.Height;
++#else
+     descriptor->size = resource->mem.device_allocation.size;
++#endif
+     descriptor->fd = fd;
+ 
+     *out_descriptor = descriptor;
+diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+index 5f2e9355..e6c02525 100644
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -738,6 +738,10 @@ static HANDLE STDMETHODCALLTYPE dxgi_vk_swap_chain_GetFrameLatencyEvent(IDXGIVkS
+         ERR("Failed to duplicate waitable handle.\n");
+         return NULL;
+     }
++#elif defined(__APPLE__)
++    (void)fd;
++    duplicated_handle = swapchain->frame_latency_event.type == VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT
++            ? dxn_event_duplicate(swapchain->frame_latency_event.handle) : NULL;
+ #else
+     /* Ensure that we don't return fd 0 which would confuse the caller. */
+     fd = dup(swapchain->frame_latency_event.fd);
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 2d6880d7..48bd0c01 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1226,8 +1226,14 @@ struct d3d12_resource
+ 
+ #ifndef _WIN32
+     /* Lazily built descriptor returned by ID3D12Device::CreateSharedHandle on
+-     * native builds.  Owned by the resource (including the dmabuf fd). */
++     * native builds.  Owned by the resource (including the dmabuf/shm fd). */
+     dxn_shared_texture *native_shared_descriptor;
++#ifdef __APPLE__
++    bool darwin_shm_owned;
++    int darwin_shm_fd;
++    void *darwin_shm_ptr;
++    size_t darwin_shm_size;
++#endif
+ #endif
+ };
+ 
+diff --git a/meson.build b/meson.build
+index 2c08644b..693af7d9 100644
+--- a/meson.build
++++ b/meson.build
+@@ -89,7 +89,7 @@ glsl_generator = generator(glsl_compiler,
+ 
+ threads_dep = dependency('threads')
+ 
+-if vkd3d_platform == 'linux'
++if vkd3d_platform == 'linux' or vkd3d_platform == 'darwin'
+   lib_dl           = vkd3d_compiler.find_library('dl')
+   vkd3d_extra_libs = [ lib_dl, threads_dep ]
+ elif vkd3d_platform == 'windows'
+@@ -198,7 +198,7 @@ else
+   lib_d3d12 = d3d12_dep
+ endif
+ 
+-if vkd3d_platform == 'linux'
++if vkd3d_platform == 'linux' or vkd3d_platform == 'darwin'
+   pkg = import('pkgconfig')
+   pkg.generate(d3d12_lib, filebase : 'libvkd3d-proton-d3d12', subdirs : 'vkd3d-proton', description : 'The vkd3d-proton D3D12 implementation')
+   install_headers('include/vkd3d_vk_includes.h', 'include/vkd3d_types.h', 'include/vkd3d_win32.h', 'include/vkd3d_windows.h', 'include/vkd3d_native_shared.h', subdir : 'vkd3d-proton')

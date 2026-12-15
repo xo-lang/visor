@@ -92,6 +92,28 @@ if [ -f "$VIRGL_LIB/libEGL.dylib" ] && [ -f "$VIRGL_LIB/libGLESv2.dylib" ]; then
   run_with_env "$TMPDIR_ISO/test_angle" "$VIRGL_LIB/libEGL.dylib" "$VIRGL_LIB/libGLESv2.dylib"
 fi
 
+# Tier 1d: Native ARM64 Direct3D 12 (vkd3d-proton -> KosmicKrisp) + DXMT cross-API zero-copy
+if [ -f "$VIRGL_LIB/libvkd3d-proton-d3d12.dylib" ] && [ -d "$root/work/virgl-deps/vkd3d-stage/include/vkd3d-proton" ] && [ -f "$root/work/virgl-deps/build-vkd3d/subprojects/directx-native/libdirectx-native.a" ]; then
+  clang $CFLAGS_EXTRA -Wall -Wextra -Wno-unused-parameter -c \
+    -I"$root/work/virgl-deps/vkd3d-stage/include/vkd3d-proton" \
+    -I"$root/work/virgl-deps/virglrenderer-venus/subprojects/directx-native/include" \
+    "$root/tests/3d/test_d3d12.c" \
+    -o "$TMPDIR_ISO/test_d3d12.o"
+  clang++ $CFLAGS_EXTRA -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-extern-c-compat -c \
+    -I"$root/work/virgl-deps/dxmt/include/native/directx" \
+    -I"$root/work/virgl-deps/dxmt/include/native/windows" \
+    -I"$root/work/virgl-deps/dxmt-stage/include" \
+    "$root/tests/3d/test_d3d12_dxmt_peer.cpp" \
+    -o "$TMPDIR_ISO/test_d3d12_dxmt_peer.o"
+  clang++ $CFLAGS_EXTRA \
+    "$TMPDIR_ISO/test_d3d12.o" "$TMPDIR_ISO/test_d3d12_dxmt_peer.o" \
+    "$root/work/virgl-deps/build-vkd3d/subprojects/directx-native/libdirectx-native.a" \
+    -o "$TMPDIR_ISO/test_d3d12"
+  run_with_env "$TMPDIR_ISO/test_d3d12" "$VIRGL_LIB"
+else
+  echo "==> Skipping Tier 1d: vkd3d-proton dylib or headers not present"
+fi
+
 # Tier 2: virglrenderer thread-server mixed-backend & leak stress
 clang $CFLAGS_EXTRA -Wall -Wextra \
   -Wl,-rpath,"$VIRGL_LIB" \

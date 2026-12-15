@@ -308,6 +308,10 @@ static struct {
   bool neptune_ready;
   bool has_dxmt;
   char dxmt_path[PATH_MAX];
+  bool has_vkd3d;
+  char vkd3d_path[PATH_MAX];
+  bool has_kosmickrisp;
+  char kk_path[PATH_MAX];
 
   pfn_eglGetPlatformDisplay eglGetPlatformDisplay;
   pfn_eglInitialize eglInitialize;
@@ -490,10 +494,14 @@ static void cb_write_context_fence(void *cookie, uint32_t ctx_id, uint32_t ring_
 // ---- Library discovery & dynamic loading ----
 
 static bool try_load_from_dir(const char *dir) {
-  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_kk[PATH_MAX], p_mvk[PATH_MAX], p_dxmt[PATH_MAX], p_virgl[PATH_MAX];
-  char resolved_dxmt[PATH_MAX];
+  char p_gles[PATH_MAX], p_egl[PATH_MAX], p_epoxy[PATH_MAX], p_kk[PATH_MAX], p_mvk[PATH_MAX], p_dxmt[PATH_MAX], p_vkd3d[PATH_MAX], p_virgl[PATH_MAX];
+  char resolved_dxmt[PATH_MAX], resolved_vkd3d[PATH_MAX], resolved_kk[PATH_MAX];
   resolved_dxmt[0] = '\0';
+  resolved_vkd3d[0] = '\0';
+  resolved_kk[0] = '\0';
   bool found_dxmt = false;
+  bool found_vkd3d = false;
+  bool loaded_kk = false;
 
   if (dir && dir[0] != '\0') {
     snprintf(p_gles, sizeof(p_gles), "%s/libGLESv2.dylib", dir);
@@ -502,12 +510,19 @@ static bool try_load_from_dir(const char *dir) {
     snprintf(p_kk, sizeof(p_kk), "%s/libvulkan_kosmickrisp.dylib", dir);
     snprintf(p_mvk, sizeof(p_mvk), "%s/libMoltenVK.dylib", dir);
     snprintf(p_dxmt, sizeof(p_dxmt), "%s/libdxmt-native.dylib", dir);
+    snprintf(p_vkd3d, sizeof(p_vkd3d), "%s/libvkd3d-proton-d3d12.dylib", dir);
     snprintf(p_virgl, sizeof(p_virgl), "%s/libvirglrenderer.1.dylib", dir);
     if (access(p_virgl, R_OK) != 0 || access(p_egl, R_OK) != 0) return false;
     if (access(p_dxmt, R_OK) == 0) {
       found_dxmt = true;
       if (realpath(p_dxmt, resolved_dxmt) == NULL) {
         snprintf(resolved_dxmt, sizeof(resolved_dxmt), "%s", p_dxmt);
+      }
+    }
+    if (access(p_vkd3d, R_OK) == 0) {
+      found_vkd3d = true;
+      if (realpath(p_vkd3d, resolved_vkd3d) == NULL) {
+        snprintf(resolved_vkd3d, sizeof(resolved_vkd3d), "%s", p_vkd3d);
       }
     }
   } else {
@@ -517,6 +532,7 @@ static bool try_load_from_dir(const char *dir) {
     snprintf(p_kk, sizeof(p_kk), "@rpath/libvulkan_kosmickrisp.dylib");
     snprintf(p_mvk, sizeof(p_mvk), "@rpath/libMoltenVK.dylib");
     snprintf(p_dxmt, sizeof(p_dxmt), "@rpath/libdxmt-native.dylib");
+    snprintf(p_vkd3d, sizeof(p_vkd3d), "@rpath/libvkd3d-proton-d3d12.dylib");
     snprintf(p_virgl, sizeof(p_virgl), "@rpath/libvirglrenderer.1.dylib");
   }
 
@@ -540,6 +556,20 @@ static bool try_load_from_dir(const char *dir) {
       // (zero cost for Vulkan apps that do not enable the feature; user env still overrides).
       setenv("MESA_KK_EXPERIMENTAL", "custom_border", 0);
       hvk = dlopen(p_kk, RTLD_LAZY | RTLD_GLOBAL);
+      if (hvk) {
+        loaded_kk = true;
+        void *kksym = dlsym(hvk, "vk_icdGetInstanceProcAddr");
+        Dl_info kkdli;
+        if (kksym && dladdr(kksym, &kkdli) != 0 && kkdli.dli_fname) {
+          if (realpath(kkdli.dli_fname, resolved_kk) == NULL) {
+            snprintf(resolved_kk, sizeof(resolved_kk), "%s", kkdli.dli_fname);
+          }
+        } else if (dir && dir[0] != '\0') {
+          if (realpath(p_kk, resolved_kk) == NULL) {
+            snprintf(resolved_kk, sizeof(resolved_kk), "%s", p_kk);
+          }
+        }
+      }
     }
   }
   if (!hvk) {
@@ -562,6 +592,20 @@ static bool try_load_from_dir(const char *dir) {
       dlclose(hdx);
     }
   }
+  if (!found_vkd3d && (!dir || dir[0] == '\0')) {
+    void *hvkd = dlopen(p_vkd3d, RTLD_LAZY | RTLD_LOCAL);
+    if (hvkd) {
+      void *sym = dlsym(hvkd, "D3D12CreateDevice");
+      Dl_info dli;
+      if (sym && dladdr(sym, &dli) != 0 && dli.dli_fname) {
+        found_vkd3d = true;
+        if (realpath(dli.dli_fname, resolved_vkd3d) == NULL) {
+          snprintf(resolved_vkd3d, sizeof(resolved_vkd3d), "%s", dli.dli_fname);
+        }
+      }
+      dlclose(hvkd);
+    }
+  }
 
   g_v.h_gles = hg;
   g_v.h_egl = he;
@@ -570,6 +614,10 @@ static bool try_load_from_dir(const char *dir) {
   g_v.h_virgl = hv;
   g_v.has_dxmt = found_dxmt;
   snprintf(g_v.dxmt_path, sizeof(g_v.dxmt_path), "%s", resolved_dxmt);
+  g_v.has_vkd3d = found_vkd3d;
+  snprintf(g_v.vkd3d_path, sizeof(g_v.vkd3d_path), "%s", resolved_vkd3d);
+  g_v.has_kosmickrisp = loaded_kk;
+  snprintf(g_v.kk_path, sizeof(g_v.kk_path), "%s", resolved_kk);
   return true;
 }
 
@@ -999,10 +1047,22 @@ static int64_t worker_do_init(void) {
     setenv("NPT_BACKEND", "dxmt", 0);
     setenv("DXMT_LOG_PATH", "none", 0);
     setenv("DXMT_LOG_LEVEL", "error", 0);
+    const char *no_d3d12_env = getenv("VISOR_NO_D3D12");
+    bool d3d12_disabled = (no_d3d12_env && no_d3d12_env[0] != '\0' && strcmp(no_d3d12_env, "0") != 0);
+    bool use_vkd3d = (!d3d12_disabled && g_v.has_vkd3d && g_v.has_kosmickrisp && g_v.vkd3d_path[0] != '\0');
     if (g_v.dxmt_path[0] != '\0') {
       setenv("NPT_D3D11_LIBRARY_PATH", g_v.dxmt_path, 0);
       setenv("NPT_DXGI_LIBRARY_PATH", g_v.dxmt_path, 0);
-      setenv("NPT_D3D12_LIBRARY_PATH", g_v.dxmt_path, 0);
+      if (use_vkd3d) {
+        setenv("NPT_D3D12_LIBRARY_PATH", g_v.vkd3d_path, 0);
+        if (g_v.kk_path[0] != '\0') {
+          setenv("VKD3D_VULKAN_LIB", g_v.kk_path, 0);
+        }
+        setenv("VKD3D_SHADER_CACHE_PATH", "0", 0);
+        setenv("VKD3D_DEBUG", "none", 0);
+      } else {
+        setenv("NPT_D3D12_LIBRARY_PATH", g_v.dxmt_path, 0);
+      }
     }
   }
 

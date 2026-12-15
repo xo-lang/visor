@@ -241,11 +241,21 @@ main(int argc, char **argv)
    setenv("NPT_BACKEND", "dxmt", 0);
    setenv("DXMT_LOG_PATH", "none", 0);
    setenv("DXMT_LOG_LEVEL", "error", 0);
-   char dxmt_path[512];
+   char dxmt_path[512], vkd3d_path[512], kk_path[512];
    snprintf(dxmt_path, sizeof(dxmt_path), "%s/libdxmt-native.dylib", lib_dir);
+   snprintf(vkd3d_path, sizeof(vkd3d_path), "%s/libvkd3d-proton-d3d12.dylib", lib_dir);
+   snprintf(kk_path, sizeof(kk_path), "%s/libvulkan_kosmickrisp.dylib", lib_dir);
    setenv("NPT_D3D11_LIBRARY_PATH", dxmt_path, 0);
    setenv("NPT_DXGI_LIBRARY_PATH", dxmt_path, 0);
-   setenv("NPT_D3D12_LIBRARY_PATH", dxmt_path, 0);
+   int have_vkd3d = (access(vkd3d_path, R_OK) == 0 && access(kk_path, R_OK) == 0);
+   if (have_vkd3d) {
+      setenv("NPT_D3D12_LIBRARY_PATH", vkd3d_path, 0);
+      setenv("VKD3D_VULKAN_LIB", kk_path, 0);
+      setenv("VKD3D_SHADER_CACHE_PATH", "0", 0);
+      setenv("VKD3D_DEBUG", "none", 0);
+   } else {
+      setenv("NPT_D3D12_LIBRARY_PATH", dxmt_path, 0);
+   }
 
    char egl_path[512], gles_path[512], virgl_path[512];
    snprintf(egl_path, sizeof(egl_path), "%s/libEGL.dylib", lib_dir);
@@ -300,6 +310,7 @@ main(int argc, char **argv)
    typedef void (*pfn_vr_cleanup)(void *);
    typedef void (*pfn_vr_reset)(void);
    typedef void (*pfn_vr_get_cap_set)(uint32_t, uint32_t *, uint32_t *);
+   typedef void (*pfn_vr_fill_caps)(uint32_t, uint32_t, void *);
    typedef int (*pfn_vr_ctx_create_flags)(uint32_t, uint32_t, uint32_t, const char *);
    typedef void (*pfn_vr_ctx_destroy)(uint32_t);
    typedef int (*pfn_vr_ctx_create_fence)(uint32_t, uint32_t, uint32_t, uint64_t);
@@ -317,6 +328,7 @@ main(int argc, char **argv)
    pfn_vr_cleanup vr_cleanup = (pfn_vr_cleanup)dlsym(hvirgl, "virgl_renderer_cleanup");
    pfn_vr_reset vr_reset = (pfn_vr_reset)dlsym(hvirgl, "virgl_renderer_reset");
    pfn_vr_get_cap_set vr_get_cap_set = (pfn_vr_get_cap_set)dlsym(hvirgl, "virgl_renderer_get_cap_set");
+   pfn_vr_fill_caps vr_fill_caps = (pfn_vr_fill_caps)dlsym(hvirgl, "virgl_renderer_fill_caps");
    pfn_vr_ctx_create_flags vr_ctx_create_flags = (pfn_vr_ctx_create_flags)dlsym(hvirgl, "virgl_renderer_context_create_with_flags");
    pfn_vr_ctx_destroy vr_ctx_destroy = (pfn_vr_ctx_destroy)dlsym(hvirgl, "virgl_renderer_context_destroy");
    pfn_vr_ctx_create_fence vr_ctx_create_fence = (pfn_vr_ctx_create_fence)dlsym(hvirgl, "virgl_renderer_context_create_fence");
@@ -345,12 +357,28 @@ main(int argc, char **argv)
 
    /* 1. Capset check */
    uint32_t ids[4] = { 1, 2, 4, 7 };
+   uint32_t npt_ver = 0, npt_sz = 0;
    for (int i = 0; i < 4; i++) {
       uint32_t ver = 0, sz = 0;
       vr_get_cap_set(ids[i], &ver, &sz);
       CHECK(sz > 0, "capset %u returned size 0", ids[i]);
+      if (ids[i] == 7) {
+         npt_ver = ver;
+         npt_sz = sz;
+      }
    }
-   printf("  [PASS] capsets_ready (1, 2, 4=Venus, 7=Neptune)\n");
+   if (have_vkd3d && vr_fill_caps && npt_sz >= 8) {
+      uint32_t npt_caps[16];
+      memset(npt_caps, 0, sizeof(npt_caps));
+      vr_fill_caps(7, npt_ver, npt_caps);
+      /* struct virgl_renderer_capset_neptune: word 0 = wire_format_version, word 1 = caps_flags (bit 0 = D3D12) */
+      CHECK((npt_caps[1] & 1u) != 0,
+            "Neptune capset missing VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D12 (caps=0x%08x)", npt_caps[1]);
+      printf("  [PASS] capsets_ready (1, 2, 4=Venus, 7=Neptune wire=%u caps=0x%08x D3D12=1)\n",
+             npt_caps[0], npt_caps[1]);
+   } else {
+      printf("  [PASS] capsets_ready (1, 2, 4=Venus, 7=Neptune)\n");
+   }
 
    /* Warm up baseline FD count after first server connection */
    int fds_baseline = count_open_fds();
