@@ -1645,6 +1645,9 @@ struct MockVirglBackend {
   resets: Mutex[Int]
   fence_done_flag: Mutex[Bool]
   scanout_nonzero_flag: Mutex[Bool]
+  stall_ctx_id: Mutex[UInt32]
+  stall_entered: Chan[Int]
+  stall_release: Chan[Int]
 }
 
 fn mock_virgl_new() -> MockVirglBackend {
@@ -1655,6 +1658,9 @@ fn mock_virgl_new() -> MockVirglBackend {
     resets: Mutex.new(0),
     fence_done_flag: Mutex.new(true),
     scanout_nonzero_flag: Mutex.new(true),
+    stall_ctx_id: Mutex.new(0),
+    stall_entered: Chan.new(1),
+    stall_release: Chan.new(1),
   }
 }
 
@@ -1674,6 +1680,11 @@ fn (m: MockVirglBackend) ctx_create(ctx_id: UInt32, name: Bytes) -> Int uses ffi
   0
 }
 fn (m: MockVirglBackend) ctx_create_with_flags(ctx_id: UInt32, ctx_flags: UInt32, name: Bytes) -> Int uses ffi {
+  let target = m.stall_ctx_id.with_read(fn(v) { v })
+  if target != 0 && ctx_id == target {
+    let _ = m.stall_entered.try_send(1)
+    let _ = m.stall_release.recv()
+  }
   m.events.with(fn(var ev) { ev.push("ctx_create_flags:${ctx_id}:${ctx_flags}:${name.to_str_lossy()}") })
   0
 }
@@ -2247,6 +2258,188 @@ test "virtio-gpu async VirtioGpuIo splits fast MMIO/ISR/fence retirement from of
       expect(io.transport.irq_level())
       let isr = io.mmio_read(0x2000, 1)
       expect(isr == 1 && !io.transport.irq_level())
+    }
+    None => expect(false)
+  }
+}
+
+test "virtio-gpu Tier 3 torture: stalled ctrlq RPC never blocks ISR reads, cursorq moves, or Venus fence retirement" {
+  let mem = fake_mem_new(0x20000)
+  let stall_mock = mock_virgl_new()
+  stall_mock.fence_done_flag.with(fn(var v) { v = false })
+  stall_mock.stall_ctx_id.with(fn(var v) { v = 99 })
+
+  let gpu_init = virtio_gpu_new_3d_venus(2, 1280, 800, true, true)
+  let gpu_mu = Mutex.new(gpu_init)
+  let io_mu = Mutex.new(virtio_gpu_io_from(gpu_init))
+
+  // Configure features, ctrlq (q0 @ 0x1000/0x2000/0x3000), and cursorq (q1 @ 0x9000/0xa000/0xb000).
+  io_mu.with(fn(var io) {
+    let _ = io.mmio_write_fast(0x08, 0, mem)
+    let _ = io.mmio_write_fast(0x0c, 0x1b, mem)
+    let _ = io.mmio_write_fast(0x16, 0, mem)
+    let _ = io.mmio_write_fast(0x18, 256, mem)
+    let _ = io.mmio_write_fast(0x20, 0x1000, mem)
+    let _ = io.mmio_write_fast(0x28, 0x2000, mem)
+    let _ = io.mmio_write_fast(0x30, 0x3000, mem)
+    let _ = io.mmio_write_fast(0x1c, 1, mem)
+    let _ = io.mmio_write_fast(0x16, 1, mem)
+    let _ = io.mmio_write_fast(0x18, 256, mem)
+    let _ = io.mmio_write_fast(0x20, 0x9000, mem)
+    let _ = io.mmio_write_fast(0x28, 0xa000, mem)
+    let _ = io.mmio_write_fast(0x30, 0xb000, mem)
+    let _ = io.mmio_write_fast(0x1c, 1, mem)
+  })
+
+  // Step 1: Queue a fenced CTX_CREATE (ctx 5) that defers onto io.pending_fences (does not stall).
+  let req1_addr: UInt64 = 0x5000
+  let resp1_addr: UInt64 = 0x6000
+  var cc1 = BytesBuilder.new()
+  cc1.write_le(0x0200, 4); cc1.write_le(3, 4); cc1.write_le(77, 8); cc1.write_le(5, 4)
+  cc1.write_byte(1); cc1.write_byte(0); cc1.write_byte(0); cc1.write_byte(0)
+  cc1.write_le(5, 4); cc1.write_le(4, 4)
+  cc1.write("venus".bytes())
+  for _ in 0..59 { cc1.write_byte(0) }
+  let raw1 = cc1.freeze()
+  let _ = mem.write_bytes(req1_addr, raw1)
+  let _ = mem.write_u32(0x1000, UInt32(req1_addr)); let _ = mem.write_u32(0x1008, UInt32(raw1.len()))
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT); let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, UInt32(resp1_addr)); let _ = mem.write_u32(0x1018, 24)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE); let _ = mem.write_u16(0x101e, 0)
+  let _ = mem.write_u16(0x2004, 0); let _ = mem.write_u16(0x2002, 1)
+
+  let (feats1, item1_opt) = io_mu.with(fn(var io) { (io.transport.driver_features, io.pop_ctrl_req(mem)) })
+  var pre_head: UInt16 = 0
+  match item1_opt {
+    Some(item1) => {
+      pre_head = item1.head
+      let out1 = gpu_mu.with(fn(var g) { g.exec_ctrl_req(item1, feats1, mem, NullScanoutSink{}, stall_mock) })
+      let (irq1, has_f) = io_mu.with(fn(var io) { io.complete_ctrl_outcome(mem, out1) })
+      expect(!irq1 && has_f)
+    }
+    None => expect(false)
+  }
+
+  // Step 2: Queue a second CTX_CREATE (ctx 99) that STALLS inside gpu_mu until stall_release fires.
+  let req2_addr: UInt64 = 0x5400
+  let resp2_addr: UInt64 = 0x6400
+  var cc2 = BytesBuilder.new()
+  cc2.write_le(0x0200, 4); cc2.write_le(0, 4); cc2.write_le(0, 8); cc2.write_le(99, 4)
+  cc2.write_le(0, 4); cc2.write_le(5, 4); cc2.write_le(4, 4)
+  cc2.write("stall".bytes())
+  for _ in 0..59 { cc2.write_byte(0) }
+  let raw2 = cc2.freeze()
+  let _ = mem.write_bytes(req2_addr, raw2)
+  let _ = mem.write_u32(0x1020, UInt32(req2_addr)); let _ = mem.write_u32(0x1028, UInt32(raw2.len()))
+  let _ = mem.write_u16(0x102c, VRING_DESC_F_NEXT); let _ = mem.write_u16(0x102e, 3)
+  let _ = mem.write_u32(0x1030, UInt32(resp2_addr)); let _ = mem.write_u32(0x1038, 24)
+  let _ = mem.write_u16(0x103c, VRING_DESC_F_WRITE); let _ = mem.write_u16(0x103e, 0)
+  let _ = mem.write_u16(0x2006, 2); let _ = mem.write_u16(0x2002, 2)
+
+  scope s {
+    let ctrl_worker = s.spawn(fn() -> Bool uses (ffi, sync) {
+      let (feats, item_opt) = io_mu.with(fn(var io) { (io.transport.driver_features, io.pop_ctrl_req(mem)) })
+      match item_opt {
+        Some(item) => {
+          let out = gpu_mu.with(fn(var g) { g.exec_ctrl_req(item, feats, mem, NullScanoutSink{}, stall_mock) })
+          let (irq, _) = io_mu.with(fn(var io) { io.complete_ctrl_outcome(mem, out) })
+          irq
+        }
+        None => false
+      }
+    })
+
+    // Wait until ctrl_worker is actively holding gpu_mu inside the stalled RPC.
+    let entered = stall_mock.stall_entered.recv()
+    expect(entered.is_some())
+
+    // WHILE gpu_mu IS BLOCKED:
+    // (a) Retire the deferred Venus fence on io_mu without ever touching gpu_mu.
+    let (f_done, f_more) = io_mu.with(fn(var io) { io.retire_fences(mem, [pre_head]) })
+    expect(f_done && !f_more)
+    expect(mem.read_u16(0x3002) == 1)
+    expect(read_u32_le(mem.read_bytes(resp1_addr, 24), 0) == 0x1100)
+
+    // (b) Perform vCPU ISR reads and 20 cursorq MOVE_CURSOR notifications while gpu_mu is stalled.
+    let isr0 = io_mu.with(fn(var io) { io.mmio_read(0x2000, 1) })
+    expect(isr0 == 1)
+    for step in 0..20 {
+      let cur_addr: UInt64 = 0xc000 + UInt64(step * 64)
+      var mv = BytesBuilder.with_capacity(56)
+      mv.write_le(Int(GPU_CMD_MOVE_CURSOR), 4)
+      for _ in 0..24 { mv.write_byte(0) }
+      mv.write_le(100 + step * 5, 4)
+      mv.write_le(200 + step * 3, 4)
+      for _ in 0..20 { mv.write_byte(0) }
+      let _ = mem.write_bytes(cur_addr, mv.freeze())
+      let dslot = UInt64(step)
+      let _ = mem.write_u32(0x9000 + dslot * 16, UInt32(cur_addr))
+      let _ = mem.write_u32(0x9000 + dslot * 16 + 8, 56)
+      let _ = mem.write_u16(0x9000 + dslot * 16 + 12, 0)
+      let _ = mem.write_u16(0xa004 + dslot * 2, UInt16(step))
+      let _ = mem.write_u16(0xa002, UInt16(step + 1))
+      let (_, pos_ch) = io_mu.with(fn(var io) { io.mmio_write_fast(0x1004, 1, mem) })
+      expect(pos_ch)
+      let isr = io_mu.with(fn(var io) { io.mmio_read(0x2000, 1) })
+      expect(isr == 1)
+    }
+    let (cx, cy, cupd) = io_mu.with_read(fn(io) { (io.cursor_x, io.cursor_y, io.cursor_updates) })
+    expect(cx == 195 && cy == 257 && cupd == 20)
+
+    // Release the stalled ctrlq RPC and verify it completes cleanly.
+    let _ = stall_mock.stall_release.try_send(1)
+    let worker_irq = ctrl_worker.await
+    expect(worker_irq)
+  }
+  expect(mem.read_u16(0x3002) == 2)
+  expect(read_u32_le(mem.read_bytes(resp2_addr, 24), 0) == 0x1100)
+}
+
+test "virtio-gpu Tier 3 torture: mid-flight device reset drops stale in-flight ctrlq completion" {
+  let mem = fake_mem_new(0x10000)
+  let mock = mock_virgl_new()
+  var gpu = virtio_gpu_new_3d_venus(2, 1280, 800, true, true)
+  var io = virtio_gpu_io_from(gpu)
+
+  let _ = io.mmio_write_fast(0x08, 0, mem)
+  let _ = io.mmio_write_fast(0x0c, 0x1b, mem)
+  let _ = io.mmio_write_fast(0x16, 0, mem)
+  let _ = io.mmio_write_fast(0x18, 256, mem)
+  let _ = io.mmio_write_fast(0x20, 0x1000, mem)
+  let _ = io.mmio_write_fast(0x28, 0x2000, mem)
+  let _ = io.mmio_write_fast(0x30, 0x3000, mem)
+  let _ = io.mmio_write_fast(0x1c, 1, mem)
+
+  // Queue GET_DISPLAY_INFO and pop it into an in-flight request.
+  let req_addr: UInt64 = 0x5000
+  let resp_addr: UInt64 = 0x6000
+  var req = BytesBuilder.with_capacity(24)
+  req.write_le(Int(GPU_CMD_GET_DISPLAY_INFO), 4)
+  for _ in 0..20 { req.write_byte(0) }
+  let _ = mem.write_bytes(req_addr, req.freeze())
+  let _ = mem.write_u32(0x1000, UInt32(req_addr)); let _ = mem.write_u32(0x1008, 24)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT); let _ = mem.write_u16(0x100e, 1)
+  let _ = mem.write_u32(0x1010, UInt32(resp_addr)); let _ = mem.write_u32(0x1018, 408)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_WRITE); let _ = mem.write_u16(0x101e, 0)
+  let _ = mem.write_u16(0x2004, 0); let _ = mem.write_u16(0x2002, 1)
+
+  let popped = io.pop_ctrl_req(mem)
+  expect(popped.is_some())
+  match popped {
+    Some(item) => {
+      // Guest resets device (STATUS = 0) while exec_ctrl_req is in flight!
+      let (kick_rst, _) = io.mmio_write_fast(0x14, 0, mem)
+      expect(kick_rst && io.reset_pending)
+
+      let out = gpu.exec_ctrl_req(item, io.transport.driver_features, mem, NullScanoutSink{}, mock)
+      let (irq, has_f) = io.complete_ctrl_outcome(mem, out)
+      // Stale completion must be dropped without raising IRQ or touching used_idx.
+      expect(!irq && !has_f && mem.read_u16(0x3002) == 0)
+
+      // Worker processes reset_pending cleanly.
+      io.reset_pending = false
+      gpu.reset_device_state(mem, mock)
+      expect(mock.resets.with(fn(r) { r == 1 }))
     }
     None => expect(false)
   }

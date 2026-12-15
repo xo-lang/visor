@@ -687,6 +687,9 @@ fi
 echo "==> Stage 1b: Visor hv/virgl_test.xo (ANGLE ES 3.0 caps, GPU CLEAR pixel verify, IOSurface rotation, Venus+Neptune leak stress)"
 VISOR_VIRGL_DIR="$VIRGL_LIB" xo test -v ./hv/...
 
+echo "==> Stage 1c: Isolated 3D Tiers 1-3 (KosmicKrisp + DXMT + ANGLE + virglrenderer + VirtIO-GPU under MTL_DEBUG_LAYER=1)"
+"$root/scripts/test-3d-isolated.sh"
+
 if [ "$MODE" = "host" ]; then
   echo "==> Host-only 3D checks passed."
   exit 0
