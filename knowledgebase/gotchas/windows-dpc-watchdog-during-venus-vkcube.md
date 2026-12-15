@@ -1,6 +1,6 @@
 # Windows bugcheck 0x133 DPC_WATCHDOG_VIOLATION during long Venus vkcube runs
 
-Observed 2026-12-13 and 2026-12-15 (owner's second Mac, Visor v0.3.66 to v0.3.68, viogpu3d v0.6, patched Venus ICD in IMMEDIATE mode).
+Observed 2026-12-13 and 2026-12-15 (owner's second Mac, Visor v0.3.66 to v0.3.68, viogpu3d v0.6, with the experimental IMMEDIATE-mode Venus ICD, since removed).
 
 ## Symptom
 Windows blue-screens with `0x133`, parameter 1 = `1`, about 2 minutes into an open-ended `vkcube` run.
