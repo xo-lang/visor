@@ -126,3 +126,15 @@ test "agent host preserves daemon session during concurrent open-url vsock conne
   let msgs3 = host.process_vsock_tx_msgs([f_beg, f_end])
   expect(msgs3.len() == 2)
 }
+
+test "host->guest agent frames follow the transport the guest last spoke on" {
+  // Windows agent half-opened vsock, then fell back to TCP: must send over TCP.
+  expect(agent_route_tcp(true, true, true))
+  // Agent speaking over vsock while a stale TCP session lingers: stay on vsock.
+  expect(!agent_route_tcp(true, true, false))
+  // Only one transport up.
+  expect(agent_route_tcp(false, true, false))
+  expect(!agent_route_tcp(true, false, true))
+  // Neither up: TCP path reports not-connected on its own.
+  expect(agent_route_tcp(false, false, false))
+}

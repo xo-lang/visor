@@ -3638,12 +3638,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       for m in agent_host.process_vsock_tx_msgs(vsock_tx) {
         inbound_msgs.push(m)
       }
+      if inbound_msgs.len() > 0 { agent_ch.prefer_tcp.set(false) }
       agent_ch.vsock_connected.set(agent_host.connected)
     }
     while true {
       match agent_bridge.rx_ch.try_recv() {
         None => break
-        Some(m) => inbound_msgs.push(m)
+        Some(m) => {
+          inbound_msgs.push(m)
+          agent_ch.prefer_tcp.set(true)
+        }
       }
     }
 

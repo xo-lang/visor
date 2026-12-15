@@ -30,3 +30,17 @@ On a CoW clone of a real Windows 11 VM:
 - Mac to Windows was not re-verified after the reboot: the test was stopped so as not to overwrite the owner's in-use Mac clipboard.
 
 Existing guests need the new agent once, through `Update-Visor-Agent.cmd` from a guest-tools ISO built by the fixed host.
+
+## Follow-on regression (Observed 2026-12-15, fixed in v0.3.68)
+
+v0.3.67 broke Mac to Windows (clipboard, DropFile, drag and drop) while Windows to Mac kept working.
+Once the helper scripts became writable, `dial_vsock` could install and start `visor-vsock-bridge.ps1` again.
+The bridge's vsock connect half-opens (the host sees the REQUEST and marks the agent connected over vsock),
+then the bridge never prints `OK`, so the agent falls back to TCP `10.0.2.2:5500`. No RST reaches the host.
+`AgentChannel.send_msg` preferred vsock whenever `vsock_connected` was true, so every host-to-guest frame
+went into the dead vsock stream (`Stats.vsock_diag` shows a stream with a growing `htx`).
+
+Fix (host only, no guest update needed): `AgentChannel.prefer_tcp` records which transport the guest last
+sent a frame on, and `agent_route_tcp` sends host-to-guest frames on that transport.
+Regression test: `vmm/agent_host_test.xo` "host->guest agent frames follow the transport the guest last spoke on".
+Verified on a Windows 11 clone with the v0.3.67 agent: a DropFile that never arrived under v0.3.67 lands on the Desktop with the fix.
