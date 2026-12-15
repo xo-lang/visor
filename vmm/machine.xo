@@ -627,15 +627,19 @@ fn pump_vsock_host(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   out_pkts: List[virtio.VsockPacket],
-) -> List[virtio.VsockPacket] uses (ffi, sync) {
+  nudge_credit: Bool,
+) -> (List[virtio.VsockPacket], Int) uses (ffi, sync) {
   bus_mu.with(fn(var st) {
     let drained = st.vsock.drain_tx()
+    if nudge_credit && st.vsock.rx_pending_count() > 0 {
+      st.vsock.reset_credit_req_flags()
+    }
     if out_pkts.len() > 0 || st.vsock.rx_head < st.vsock.rx_pending.len() {
       for pkt in out_pkts { st.vsock.enqueue_rx(pkt) }
       let _ = st.vsock.flush_rx(deps.gmem)
       set_slot_irq(deps.spi_high, st.vsock.pci_slot, st.vsock.transport.irq_level())
     }
-    drained
+    (drained, st.vsock.rx_pending_count())
   })
 }
 
@@ -2452,6 +2456,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   var agent_host = agent_host_new()
   var clip_poll_ctr = 0
   var ramfb_poll_ctr = 0
+  var vsock_rx_pending = 0
+  var vsock_stall_ctr = 0
   let host_xfer_id = Atomic.new(1000)
   let host_clip_stage_dir = "${default_library_dir(os)}/.visor-clip-staging"
   var last_host_clip_file = ""
@@ -3393,13 +3399,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
       }
     }
 
-    // Drain queued host -> guest vsock frames (backpressured so RX queue never grows unboundedly).
+    // Drain queued host -> guest vsock frames with backpressure tied to the device RX queue
+    // so large file transfers never buffer megabytes ahead of guest credit updates.
     var vsock_drain = 0
-    while vsock_drain < 16 {
+    var vsock_drain_bytes = 0
+    while vsock_rx_pending < 32 && vsock_drain < 8 && vsock_drain_bytes < 131072 {
       match agent_ch.vsock_tx_ch.try_recv() {
         None => break
         Some(frame) => {
           vsock_drain = vsock_drain + 1
+          vsock_drain_bytes = vsock_drain_bytes + frame.len()
           match agent_host.make_raw_pkt(frame) {
             Some(pkt) => vsock_out_pkts.push(pkt)
             None => {}
@@ -3410,8 +3419,19 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
 
     // Pump VirtIO-VSOCK (primary guest agent transport, CID 3 -> host CID 2:5500)
     // and optional TCP compat bridge (VISOR_AGENT_TCP_COMPAT=1), then handle all frames uniformly.
+    var nudge_credit = false
+    if vsock_rx_pending > 0 {
+      vsock_stall_ctr = vsock_stall_ctr + 1
+      if vsock_stall_ctr >= 4 {
+        vsock_stall_ctr = 0
+        nudge_credit = true
+      }
+    } else {
+      vsock_stall_ctr = 0
+    }
     var inbound_msgs: List[proto.AgentMsg] = []
-    let vsock_tx = pump_vsock_host(bus_mu, deps, vsock_out_pkts)
+    let (vsock_tx, next_vsock_pending) = pump_vsock_host(bus_mu, deps, vsock_out_pkts, nudge_credit)
+    vsock_rx_pending = next_vsock_pending
     if vsock_tx.len() > 0 {
       for m in agent_host.process_vsock_tx_msgs(vsock_tx) {
         inbound_msgs.push(m)

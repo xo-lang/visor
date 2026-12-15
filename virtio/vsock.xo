@@ -43,6 +43,10 @@ pub struct VirtioVsock {
   pub allowed_host_port: UInt32 = 5500
   conn_fwd_cnt: Map[UInt32, UInt32]
   conn_last_credit: Map[UInt32, UInt32]
+  conn_peer_buf_alloc: Map[UInt32, UInt32]
+  conn_peer_fwd_cnt: Map[UInt32, UInt32]
+  conn_host_tx_cnt: Map[UInt32, UInt32]
+  conn_credit_req_sent: Map[UInt32, Bool]
 }
 
 pub fn virtio_vsock_new(pci_slot: Int, guest_cid: UInt64) -> VirtioVsock {
@@ -61,6 +65,81 @@ pub fn virtio_vsock_new(pci_slot: Int, guest_cid: UInt64) -> VirtioVsock {
     allowed_host_port: 5500,
     conn_fwd_cnt: {},
     conn_last_credit: {},
+    conn_peer_buf_alloc: {},
+    conn_peer_fwd_cnt: {},
+    conn_host_tx_cnt: {},
+    conn_credit_req_sent: {},
+  }
+}
+
+fn u32_wrap_add(a: UInt32, b: UInt32) -> UInt32 {
+  UInt32((UInt64(a) + UInt64(b)) & 0xffffffff)
+}
+
+fn u32_wrap_sub(a: UInt32, b: UInt32) -> UInt32 {
+  UInt32(((UInt64(a) + 0x100000000) - UInt64(b)) & 0xffffffff)
+}
+
+pub fn (v: VirtioVsock) rx_pending_count() -> Int {
+  let rem = v.rx_pending.len() - v.rx_head
+  if rem > 0 { rem } else { 0 }
+}
+
+pub fn (var v: VirtioVsock) reset_credit_req_flags() {
+  v.conn_credit_req_sent = {}
+}
+
+fn (var v: VirtioVsock) clear_conn_state(guest_port: UInt32) {
+  let _ = v.conn_fwd_cnt.remove(guest_port)
+  let _ = v.conn_last_credit.remove(guest_port)
+  let _ = v.conn_peer_buf_alloc.remove(guest_port)
+  let _ = v.conn_peer_fwd_cnt.remove(guest_port)
+  let _ = v.conn_host_tx_cnt.remove(guest_port)
+  let _ = v.conn_credit_req_sent.remove(guest_port)
+  if v.rx_head < v.rx_pending.len() {
+    var kept: List[VsockPacket] = []
+    for i in v.rx_head..v.rx_pending.len() {
+      let p = v.rx_pending[i]
+      if !(p.op == VSOCK_OP_RW && p.dst_port == guest_port) {
+        kept.push(p)
+      }
+    }
+    v.rx_pending = kept
+    v.rx_head = 0
+  }
+}
+
+fn (var v: VirtioVsock) update_peer_credit(guest_port: UInt32, peer_buf_alloc: UInt32, peer_fwd_cnt: UInt32) {
+  if peer_buf_alloc > 0 {
+    v.conn_peer_buf_alloc.put(guest_port, peer_buf_alloc)
+  }
+  let prev_fwd = v.conn_peer_fwd_cnt.get(guest_port)
+  v.conn_peer_fwd_cnt.put(guest_port, peer_fwd_cnt)
+  match prev_fwd {
+    Some(pf) => {
+      if peer_fwd_cnt != pf {
+        v.conn_credit_req_sent.put(guest_port, false)
+      }
+    }
+    None => {
+      v.conn_credit_req_sent.put(guest_port, false)
+    }
+  }
+}
+
+fn (v: VirtioVsock) peer_free_space(guest_port: UInt32) -> UInt32? {
+  match v.conn_peer_buf_alloc.get(guest_port) {
+    None => None
+    Some(buf_alloc) => {
+      let tx_cnt = v.conn_host_tx_cnt.get(guest_port) ?? UInt32(0)
+      let peer_fwd = v.conn_peer_fwd_cnt.get(guest_port) ?? UInt32(0)
+      let in_flight = u32_wrap_sub(tx_cnt, peer_fwd)
+      if in_flight < buf_alloc {
+        Some(buf_alloc - in_flight)
+      } else {
+        Some(UInt32(0))
+      }
+    }
   }
 }
 
@@ -146,54 +225,118 @@ fn vsock_u64(b: Bytes, off: Int) -> UInt64 {
   UInt64(vsock_u32(b, off)) | (UInt64(vsock_u32(b, off + 4)) << 32)
 }
 
+fn (v: VirtioVsock) write_rx_pkt(var q: VirtQueue, mem: GuestMem, pkt: VsockPacket) -> Bool uses ffi {
+  match q.pop_avail(mem) {
+    None => false
+    Some(head) => {
+      var descs: List[VringDesc] = []
+      var idx = head
+      var guard = 0
+      while guard < 64 {
+        guard = guard + 1
+        let d = q.read_desc(mem, idx)
+        descs.push(d)
+        if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+        idx = d.next
+      }
+      let fwd = match v.conn_fwd_cnt.get(pkt.dst_port) {
+        Some(c) => c
+        None => v.host_fwd_cnt
+      }
+      var full = BytesBuilder.with_capacity(VSOCK_HDR_LEN + pkt.payload.len())
+      full.write(encode_vsock_hdr(pkt, fwd))
+      if pkt.payload.len() > 0 { full.write(pkt.payload) }
+      let frame = full.freeze()
+
+      var pos = 0
+      for d in descs {
+        if pos >= frame.len() { break }
+        let cap = Int(d.len)
+        let rem = frame.len() - pos
+        let take = if rem < cap { rem } else { cap }
+        let _ = mem.write_bytes(d.addr, frame[pos..(pos + take)])
+        pos = pos + take
+      }
+      q.push_used(mem, head, UInt32(pos))
+      true
+    }
+  }
+}
+
 pub fn (var v: VirtioVsock) flush_rx(mem: GuestMem) -> Bool uses ffi {
   if v.rx_head >= v.rx_pending.len() { return false }
   var q = v.transport.queues[0]
   var delivered = false
+  var stalled_ports: Map[UInt32, Bool] = {}
+  var deferred: List[VsockPacket] = []
 
   while v.rx_head < v.rx_pending.len() {
-    match q.pop_avail(mem) {
-      None => break
-      Some(head) => {
-        var descs: List[VringDesc] = []
-        var idx = head
-        var guard = 0
-        while guard < 64 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          descs.push(d)
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
-        }
-        let pkt = v.rx_pending[v.rx_head]
+    let pkt = v.rx_pending[v.rx_head]
+    if pkt.op == VSOCK_OP_RW {
+      if stalled_ports.get(pkt.dst_port) ?? false {
+        deferred.push(pkt)
         v.rx_head = v.rx_head + 1
-
-        let fwd = match v.conn_fwd_cnt.get(pkt.dst_port) {
-          Some(c) => c
-          None => v.host_fwd_cnt
-        }
-        var full = BytesBuilder.with_capacity(VSOCK_HDR_LEN + pkt.payload.len())
-        full.write(encode_vsock_hdr(pkt, fwd))
-        if pkt.payload.len() > 0 { full.write(pkt.payload) }
-        let frame = full.freeze()
-
-        var pos = 0
-        for d in descs {
-          if pos >= frame.len() { break }
-          let cap = Int(d.len)
-          let rem = frame.len() - pos
-          let take = if rem < cap { rem } else { cap }
-          let _ = mem.write_bytes(d.addr, frame[pos..(pos + take)])
-          pos = pos + take
-        }
-        q.push_used(mem, head, UInt32(pos))
-        delivered = true
+        continue
       }
+      let credit_blocked = match v.peer_free_space(pkt.dst_port) {
+        Some(free_space) => UInt32(pkt.payload.len()) > free_space
+        None => false
+      }
+      if credit_blocked {
+        stalled_ports.put(pkt.dst_port, true)
+        if !(v.conn_credit_req_sent.get(pkt.dst_port) ?? false) {
+          let cred_req = VsockPacket{
+            src_cid: VSOCK_CID_HOST,
+            dst_cid: v.guest_cid,
+            src_port: pkt.src_port,
+            dst_port: pkt.dst_port,
+            op: VSOCK_OP_CREDIT_REQUEST,
+            flags: 0,
+            payload: "".bytes(),
+          }
+          if v.write_rx_pkt(q, mem, cred_req) {
+            v.conn_credit_req_sent.put(pkt.dst_port, true)
+            delivered = true
+          }
+        }
+        deferred.push(pkt)
+        v.rx_head = v.rx_head + 1
+        continue
+      }
+    }
+
+    if v.write_rx_pkt(q, mem, pkt) {
+      if pkt.op == VSOCK_OP_RW {
+        let prev_tx = v.conn_host_tx_cnt.get(pkt.dst_port) ?? UInt32(0)
+        v.conn_host_tx_cnt.put(pkt.dst_port, u32_wrap_add(prev_tx, UInt32(pkt.payload.len())))
+      }
+      delivered = true
+      v.rx_head = v.rx_head + 1
+    } else {
+      if deferred.len() > 0 {
+        for i in v.rx_head..v.rx_pending.len() {
+          deferred.push(v.rx_pending[i])
+        }
+        v.rx_pending = deferred
+        v.rx_head = 0
+        deferred = []
+      }
+      break
     }
   }
 
-  if v.rx_head >= v.rx_pending.len() {
+  if deferred.len() > 0 {
+    v.rx_pending = deferred
+    v.rx_head = 0
+  } else if v.rx_head >= v.rx_pending.len() {
     v.rx_pending = []
+    v.rx_head = 0
+  } else if v.rx_head >= 64 {
+    var compacted: List[VsockPacket] = []
+    for i in v.rx_head..v.rx_pending.len() {
+      compacted.push(v.rx_pending[i])
+    }
+    v.rx_pending = compacted
     v.rx_head = 0
   }
   v.transport.queues[0] = q
@@ -230,16 +373,19 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
           let plen = Int(vsock_u32(raw, 24))
           let op = vsock_u16(raw, 30)
           let flags = vsock_u32(raw, 32)
+          let peer_buf_alloc = vsock_u32(raw, 36)
+          let peer_fwd_cnt = vsock_u32(raw, 40)
           let end = if VSOCK_HDR_LEN + plen <= raw.len() { VSOCK_HDR_LEN + plen } else { raw.len() }
           let payload = if end > VSOCK_HDR_LEN { raw[VSOCK_HDR_LEN..end].clone() } else { "".bytes() }
 
           if op == VSOCK_OP_RW {
-            v.host_fwd_cnt = v.host_fwd_cnt + UInt32(payload.len())
+            v.update_peer_credit(src_port, peer_buf_alloc, peer_fwd_cnt)
+            v.host_fwd_cnt = u32_wrap_add(v.host_fwd_cnt, UInt32(payload.len()))
             let prev_fwd = v.conn_fwd_cnt.get(src_port) ?? UInt32(0)
-            let new_fwd = prev_fwd + UInt32(payload.len())
+            let new_fwd = u32_wrap_add(prev_fwd, UInt32(payload.len()))
             v.conn_fwd_cnt.put(src_port, new_fwd)
             let last_cred = v.conn_last_credit.get(src_port) ?? UInt32(0)
-            if new_fwd - last_cred >= VSOCK_CREDIT_STEP {
+            if u32_wrap_sub(new_fwd, last_cred) >= VSOCK_CREDIT_STEP {
               v.conn_last_credit.put(src_port, new_fwd)
               v.enqueue_rx(VsockPacket{
                 src_cid: VSOCK_CID_HOST,
@@ -260,7 +406,10 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               flags: flags,
               payload: payload,
             })
+          } else if op == VSOCK_OP_CREDIT_UPDATE {
+            v.update_peer_credit(src_port, peer_buf_alloc, peer_fwd_cnt)
           } else if op == VSOCK_OP_CREDIT_REQUEST {
+            v.update_peer_credit(src_port, peer_buf_alloc, peer_fwd_cnt)
             let cur_fwd = v.conn_fwd_cnt.get(src_port) ?? UInt32(0)
             v.conn_last_credit.put(src_port, cur_fwd)
             v.enqueue_rx(VsockPacket{
@@ -277,6 +426,8 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               // Accept guest connections to the configured host agent port only.
               v.conn_fwd_cnt.put(src_port, 0)
               v.conn_last_credit.put(src_port, 0)
+              v.conn_host_tx_cnt.put(src_port, 0)
+              v.update_peer_credit(src_port, peer_buf_alloc, peer_fwd_cnt)
               v.enqueue_rx(VsockPacket{
                 src_cid: VSOCK_CID_HOST,
                 dst_cid: v.guest_cid,
@@ -308,8 +459,7 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
             }
           } else if op == VSOCK_OP_SHUTDOWN {
             if (flags & 3) == 3 {
-              let _ = v.conn_fwd_cnt.remove(src_port)
-              let _ = v.conn_last_credit.remove(src_port)
+              v.clear_conn_state(src_port)
               v.enqueue_rx(VsockPacket{
                 src_cid: VSOCK_CID_HOST,
                 dst_cid: v.guest_cid,
@@ -330,8 +480,7 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               payload: payload,
             })
           } else if op == VSOCK_OP_RST {
-            let _ = v.conn_fwd_cnt.remove(src_port)
-            let _ = v.conn_last_credit.remove(src_port)
+            v.clear_conn_state(src_port)
             v.tx_received.push(VsockPacket{
               src_cid: src_cid,
               dst_cid: dst_cid,
@@ -342,6 +491,10 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
               payload: payload,
             })
           } else {
+            if op == VSOCK_OP_RESPONSE {
+              v.conn_host_tx_cnt.put(src_port, 0)
+              v.update_peer_credit(src_port, peer_buf_alloc, peer_fwd_cnt)
+            }
             v.tx_received.push(VsockPacket{
               src_cid: src_cid,
               dst_cid: dst_cid,
