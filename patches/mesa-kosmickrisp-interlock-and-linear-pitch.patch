@@ -1,0 +1,152 @@
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 9143440c..d6c23a92 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -25,6 +25,7 @@ struct nir_to_msl_ctx {
+    struct _mesa_string_buffer *text;
+    uint64_t disabled_workarounds;
+    bool uses_per_draw_data;
++   bool uses_interlock;
+    unsigned short indentlevel;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+    struct io_slot_info outputs_info[NUM_TOTAL_VARYING_SLOTS];
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 07533391..c77720b7 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -103,7 +103,11 @@ emit_inputs(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+    if (!(ctx->disabled_workarounds & BITFIELD64_BIT(19))) {
+       P_IND(ctx, "threadgroup uint32_t *kk_wa19_tg [[threadgroup(0)]],\n");
+    }
+-   P_IND(ctx, "constant Buffer &buf0 [[buffer(0)]],\n");
++   if (ctx->uses_interlock) {
++      P_IND(ctx, "const device Buffer &buf0 [[buffer(0), raster_order_group(0)]],\n");
++   } else {
++      P_IND(ctx, "constant Buffer &buf0 [[buffer(0)]],\n");
++   }
+    P_IND(ctx, "constant SamplerTable &sampler_table [[buffer(1)]]");
+    if (ctx->uses_per_draw_data) {
+       P(ctx, ",\n");
+@@ -129,6 +133,9 @@ output_type(nir_shader *shader)
+ static void
+ emit_local_vars(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+ {
++   if (ctx->uses_interlock) {
++      P_IND(ctx, "uint _kk_rog_sink = 0u;\n");
++   }
+    if (shader->info.shared_size) {
+       P_IND(ctx, "threadgroup char shared_data[%d];\n",
+             shader->info.shared_size);
+@@ -1477,6 +1484,17 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P(ctx, ");\n");
+       break;
+    }
++   case nir_intrinsic_begin_invocation_interlock:
++      P_IND(ctx, "_kk_rog_sink ^= atomic_load_explicit((const device atomic_uint *)&buf0.contents[0], memory_order_relaxed);\n");
++      P_IND(ctx, "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope::thread_scope_device);\n");
++      break;
++   case nir_intrinsic_end_invocation_interlock:
++      P_IND(ctx, "atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope::thread_scope_device);\n");
++      P_IND(ctx, "_kk_rog_sink ^= atomic_load_explicit((const device atomic_uint *)&buf0.contents[0], memory_order_relaxed);\n");
++      P_IND(ctx, "if (_kk_rog_sink == 0xDEADBEEFu && buf0.contents[0] == 0xFFFFFFFFFFFFFFFFul) {\n");
++      P_IND(ctx, "    *(device uint *)(buf0.contents[0]) = _kk_rog_sink;\n");
++      P_IND(ctx, "}\n");
++      break;
+    case nir_intrinsic_demote:
+       P_IND(ctx, "discard_fragment();\n");
+       break;
+@@ -2375,12 +2393,38 @@ msl_preprocess_nir_workarounds(struct nir_shader *nir,
+    }
+ }
+ 
++static bool
++msl_shader_has_interlock(nir_shader *shader)
++{
++   if (shader->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++   if (shader->info.fs.pixel_interlock_ordered ||
++       shader->info.fs.pixel_interlock_unordered ||
++       shader->info.fs.sample_interlock_ordered ||
++       shader->info.fs.sample_interlock_unordered)
++      return true;
++   nir_foreach_function_impl(impl, shader) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++            if (op == nir_intrinsic_begin_invocation_interlock ||
++                op == nir_intrinsic_end_invocation_interlock)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
+ static void
+ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
+ {
+    nir_function_impl *impl = nir_shader_get_entrypoint(ctx->shader);
+    ctx->types = msl_infer_types(ctx->shader);
+    ctx->uses_per_draw_data = msl_gather_uses_per_draw_data(ctx->shader);
++   ctx->uses_interlock = msl_shader_has_interlock(ctx->shader);
+ 
+    /* TODO_KOSMICKRISP
+     * Reindex blocks and ssa. This allows us to optimize things we don't at the
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index 12f94d04..a91584de 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -126,8 +126,11 @@ kk_image_layout_calc_linear(const struct kk_device *dev,
+ 
+    layout->align_B = mtl_minimum_linear_texture_alignment_for_pixel_format(
+       dev->mtl_handle, layout->format.mtl);
++   /* Align linear row pitch to at least 256 bytes so Vulkan linear 2D images
++    * match D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256 B) for zero-copy ROW_MAJOR
++    * textures while remaining a multiple of Metal's minimum linear alignment. */
+    layout->linear_stride_B =
+-      align(bytes_per_texel * layout->width_px, layout->align_B);
++      align(bytes_per_texel * layout->width_px, MAX2(layout->align_B, 256u));
+    layout->layer_stride_B = layout->linear_stride_B * layout->height_px;
+    /* Metal only allows for 2D texture with no mipmapping. */
+    layout->size_B = layout->layer_stride_B;
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 6abfd0c2..8180b2e3 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -182,6 +182,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_metal = true,
+       .EXT_external_memory_host = true,
++      .EXT_fragment_shader_interlock = true,
+       .EXT_hdr_metadata = true,
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_view_min_lod = pdev->info.gpu_apple_family >= 11 ||
+@@ -468,6 +469,11 @@ kk_get_device_features(
+       .extendedDynamicState3DepthClipEnable = true,
+       .extendedDynamicState3DepthClipNegativeOneToOne = true,
+       .extendedDynamicState3LineRasterizationMode = true,
++
++      /* VK_EXT_fragment_shader_interlock */
++      .fragmentShaderSampleInterlock = true,
++      .fragmentShaderPixelInterlock = true,
++      .fragmentShaderShadingRateInterlock = false,
+       .extendedDynamicState3ProvokingVertexMode = true,
+       .extendedDynamicState3SampleLocationsEnable = true,
+       .extendedDynamicState3TessellationDomainOrigin = true,
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index f11e3d86..b4b25314 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -512,7 +512,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+ 
+    nir->info.fs.uses_sample_shading |=
+-      state->ms && state->ms->sample_shading_enable;
++      (state->ms && state->ms->sample_shading_enable) ||
++      nir->info.fs.sample_interlock_ordered ||
++      nir->info.fs.sample_interlock_unordered;
+ 
+    /* Must be lowered before blending */
+    if (state->ms) {

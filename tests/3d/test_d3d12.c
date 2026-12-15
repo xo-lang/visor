@@ -135,15 +135,41 @@ main(int argc, char **argv)
    CHECK(pAbi() == DXN_ABI_VERSION, "vkd3d ABI %u != %u", pAbi(), DXN_ABI_VERSION);
 
    ID3D12Device *dev = NULL;
-   HRESULT hr = pCreate(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev);
-   CHECK(SUCCEEDED(hr) && dev, "D3D12CreateDevice(FL_11_0) failed hr=0x%08x", (unsigned)hr);
+   HRESULT hr = pCreate(NULL, D3D_FEATURE_LEVEL_12_1, &IID_ID3D12Device, (void **)&dev);
+   CHECK(SUCCEEDED(hr) && dev, "D3D12CreateDevice(FL_12_1) failed hr=0x%08x", (unsigned)hr);
 
    D3D12_FEATURE_DATA_SHADER_MODEL sm = { D3D_SHADER_MODEL_6_7 };
    hr = ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm));
    CHECK(SUCCEEDED(hr) && sm.HighestShaderModel >= D3D_SHADER_MODEL_6_0,
          "unexpected shader model 0x%x hr=0x%08x", (unsigned)sm.HighestShaderModel, (unsigned)hr);
-   printf("  [PASS] device_caps (ABI=%u, FL_11_0+, ShaderModel=0x%x)\n",
-          pAbi(), (unsigned)sm.HighestShaderModel);
+
+   D3D12_FEATURE_DATA_D3D12_OPTIONS opts;
+   memset(&opts, 0, sizeof(opts));
+   hr = ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
+   CHECK(SUCCEEDED(hr), "CheckFeatureSupport(D3D12_OPTIONS) failed hr=0x%08x", (unsigned)hr);
+   CHECK(opts.ROVsSupported == TRUE, "expected ROVsSupported=TRUE (KosmicKrisp Metal ROG)");
+   CHECK(opts.ConservativeRasterizationTier >= D3D12_CONSERVATIVE_RASTERIZATION_TIER_1,
+         "expected ConservativeRasterizationTier >= 1, got %d", (int)opts.ConservativeRasterizationTier);
+   CHECK(opts.CrossAdapterRowMajorTextureSupported == TRUE,
+         "expected CrossAdapterRowMajorTextureSupported=TRUE");
+
+   const D3D_FEATURE_LEVEL req_fls[] = {
+      D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+      D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
+   };
+   D3D12_FEATURE_DATA_FEATURE_LEVELS fl_data = {
+      .NumFeatureLevels = 4,
+      .pFeatureLevelsRequested = req_fls,
+      .MaxSupportedFeatureLevel = 0,
+   };
+   hr = ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_FEATURE_LEVELS, &fl_data, sizeof(fl_data));
+   CHECK(SUCCEEDED(hr) && fl_data.MaxSupportedFeatureLevel == D3D_FEATURE_LEVEL_12_1,
+         "expected MaxSupportedFeatureLevel=0x%x, got 0x%x hr=0x%08x",
+         (unsigned)D3D_FEATURE_LEVEL_12_1, (unsigned)fl_data.MaxSupportedFeatureLevel, (unsigned)hr);
+
+   printf("  [PASS] device_caps (ABI=%u, FL_12_1, ROVs=%d, ConsRast=T%d, RowMajor=%d, ShaderModel=0x%x)\n",
+          pAbi(), (int)opts.ROVsSupported, (int)opts.ConservativeRasterizationTier,
+          (int)opts.CrossAdapterRowMajorTextureSupported, (unsigned)sm.HighestShaderModel);
 
    D3D12_COMMAND_QUEUE_DESC qdesc = { .Type = D3D12_COMMAND_LIST_TYPE_DIRECT };
    ID3D12CommandQueue *queue = NULL;
@@ -366,6 +392,128 @@ main(int argc, char **argv)
    ID3D12Heap_Release(imp_heap);
    munmap(shm_u32, heap_sz);
    close(shm_fd);
+
+   /* 2b. ROW_MAJOR 2D texture on CPU-visible CUSTOM heap (committed Map + placed SHM zero-copy) */
+   {
+      const uint32_t RW = 100, RH = 16; /* 100*4=400 B -> 256-aligned pitch=512 B */
+      D3D12_HEAP_PROPERTIES cpu_heap = {
+         .Type = D3D12_HEAP_TYPE_CUSTOM,
+         .CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+         .MemoryPoolPreference = D3D12_MEMORY_POOL_L0,
+      };
+      D3D12_RESOURCE_DESC rm_desc = {
+         .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+         .Width = RW, .Height = RH, .DepthOrArraySize = 1, .MipLevels = 1,
+         .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+         .SampleDesc = { 1, 0 },
+         .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+         .Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+      };
+
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = { 0 };
+      UINT nrows = 0;
+      UINT64 row_sz = 0, total_bytes = 0;
+      ID3D12Device_GetCopyableFootprints(dev, &rm_desc, 0, 1, 0, &fp, &nrows, &row_sz, &total_bytes);
+      CHECK(fp.Footprint.RowPitch == 512 && nrows == RH && row_sz == RW * 4,
+            "unexpected ROW_MAJOR footprint pitch=%u rows=%u row_sz=%llu",
+            fp.Footprint.RowPitch, nrows, (unsigned long long)row_sz);
+
+      ID3D12Resource *rm_src = NULL, *rm_dst = NULL;
+      hr = ID3D12Device_CreateCommittedResource(dev, &cpu_heap, D3D12_HEAP_FLAG_NONE,
+                                                &rm_desc, D3D12_RESOURCE_STATE_COMMON,
+                                                NULL, &IID_ID3D12Resource, (void **)&rm_src);
+      CHECK(SUCCEEDED(hr) && rm_src, "CreateCommittedResource(ROW_MAJOR, CUSTOM CPU-visible) failed hr=0x%08x", (unsigned)hr);
+
+      /* Also verify without ALLOW_CROSS_ADAPTER (Neptune UMD probe) */
+      D3D12_RESOURCE_DESC rm_dst_desc = rm_desc;
+      rm_dst_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+      hr = ID3D12Device_CreateCommittedResource(dev, &cpu_heap, D3D12_HEAP_FLAG_NONE,
+                                                &rm_dst_desc, D3D12_RESOURCE_STATE_COMMON,
+                                                NULL, &IID_ID3D12Resource, (void **)&rm_dst);
+      CHECK(SUCCEEDED(hr) && rm_dst, "CreateCommittedResource(ROW_MAJOR no cross-adapter) failed hr=0x%08x", (unsigned)hr);
+
+      uint8_t *src_map = NULL;
+      hr = ID3D12Resource_Map(rm_src, 0, NULL, (void **)&src_map);
+      CHECK(SUCCEEDED(hr) && src_map, "Map(ROW_MAJOR) failed hr=0x%08x", (unsigned)hr);
+      for (uint32_t y = 0; y < RH; y++) {
+         uint32_t *row = (uint32_t *)(src_map + (size_t)y * fp.Footprint.RowPitch);
+         for (uint32_t x = 0; x < RW; x++)
+            row[x] = 0xFF000000u | ((y & 0xFFu) << 16) | ((x & 0xFFu) << 8) | ((x ^ y) & 0xFFu);
+      }
+      ID3D12Resource_Unmap(rm_src, 0, NULL);
+
+      CHECK(SUCCEEDED(ID3D12CommandAllocator_Reset(alloc)), "Alloc Reset(rm) failed");
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(cmd, alloc, NULL)), "Cmd Reset(rm) failed");
+      D3D12_TEXTURE_COPY_LOCATION cl_dst = {
+         .pResource = rm_dst, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0,
+      };
+      D3D12_TEXTURE_COPY_LOCATION cl_src = {
+         .pResource = rm_src, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0,
+      };
+      ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &cl_dst, 0, 0, 0, &cl_src, NULL);
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(cmd)), "Close(rm) failed");
+      ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 12)), "Signal(rm) failed");
+      wait_fence_via_event(fence, 12, pEvtCreate, pEvtClose, pEvtDup);
+
+      uint8_t *dst_map = NULL;
+      hr = ID3D12Resource_Map(rm_dst, 0, NULL, (void **)&dst_map);
+      CHECK(SUCCEEDED(hr) && dst_map, "Map(ROW_MAJOR dst) failed hr=0x%08x", (unsigned)hr);
+      for (uint32_t y = 0; y < RH; y++) {
+         const uint32_t *row = (const uint32_t *)(dst_map + (size_t)y * fp.Footprint.RowPitch);
+         for (uint32_t x = 0; x < RW; x++) {
+            uint32_t exp = 0xFF000000u | ((y & 0xFFu) << 16) | ((x & 0xFFu) << 8) | ((x ^ y) & 0xFFu);
+            CHECK(row[x] == exp, "ROW_MAJOR committed pixel[%u,%u]=0x%08x != 0x%08x", x, y, row[x], exp);
+         }
+      }
+      ID3D12Resource_Unmap(rm_dst, 0, NULL);
+
+      /* Placed ROW_MAJOR 2D texture on imported SHM heap (zero-copy Neptune path) */
+      const uint64_t t_heap_sz = 131072;
+      int t_shm_fd = dxn_shm_create(t_heap_sz);
+      CHECK(t_shm_fd >= 0, "dxn_shm_create(tex) failed");
+      uint8_t *t_shm = (uint8_t *)mmap(NULL, t_heap_sz, PROT_READ | PROT_WRITE, MAP_SHARED, t_shm_fd, 0);
+      CHECK(t_shm != MAP_FAILED, "mmap(tex shm) failed");
+      memset(t_shm, 0, t_heap_sz);
+
+      ID3D12Heap *tex_heap = NULL;
+      hr = pOpenHeap(dev, t_shm_fd, 0, t_heap_sz, D3D12_HEAP_TYPE_CUSTOM,
+                     D3D12_HEAP_FLAG_NONE, &IID_ID3D12Heap, (void **)&tex_heap);
+      CHECK(SUCCEEDED(hr) && tex_heap, "open_existing_heap_from_fd(CUSTOM) failed hr=0x%08x", (unsigned)hr);
+
+      ID3D12Resource *placed_rm = NULL;
+      hr = ID3D12Device_CreatePlacedResource(dev, tex_heap, 0, &rm_dst_desc,
+                                             D3D12_RESOURCE_STATE_COMMON, NULL,
+                                             &IID_ID3D12Resource, (void **)&placed_rm);
+      CHECK(SUCCEEDED(hr) && placed_rm, "CreatePlacedResource(ROW_MAJOR on SHM heap) failed hr=0x%08x", (unsigned)hr);
+
+      CHECK(SUCCEEDED(ID3D12CommandAllocator_Reset(alloc)), "Alloc Reset(rm2) failed");
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Reset(cmd, alloc, NULL)), "Cmd Reset(rm2) failed");
+      D3D12_TEXTURE_COPY_LOCATION cl_placed = {
+         .pResource = placed_rm, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0,
+      };
+      ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &cl_placed, 0, 0, 0, &cl_src, NULL);
+      CHECK(SUCCEEDED(ID3D12GraphicsCommandList_Close(cmd)), "Close(rm2) failed");
+      ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+      CHECK(SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, 13)), "Signal(rm2) failed");
+      wait_fence_via_event(fence, 13, pEvtCreate, pEvtClose, pEvtDup);
+
+      for (uint32_t y = 0; y < RH; y++) {
+         const uint32_t *row = (const uint32_t *)(t_shm + (size_t)y * fp.Footprint.RowPitch);
+         for (uint32_t x = 0; x < RW; x++) {
+            uint32_t exp = 0xFF000000u | ((y & 0xFFu) << 16) | ((x & 0xFFu) << 8) | ((x ^ y) & 0xFFu);
+            CHECK(row[x] == exp, "ROW_MAJOR placed SHM pixel[%u,%u]=0x%08x != 0x%08x", x, y, row[x], exp);
+         }
+      }
+
+      ID3D12Resource_Release(placed_rm);
+      ID3D12Heap_Release(tex_heap);
+      munmap(t_shm, t_heap_sz);
+      close(t_shm_fd);
+      ID3D12Resource_Release(rm_dst);
+      ID3D12Resource_Release(rm_src);
+      printf("  [PASS] row_major_cpu_visible_texture (100x16 pitch=512 committed Map + placed SHM zero-copy verified)\n");
+   }
 
    /* 3. Event FD leak stress (100x create/dup/close) */
    int fds_before = count_open_fds();

@@ -1323,6 +1323,414 @@ test_primitives_generated_query(void)
    printf("  [PASS] primitives_generated_query (10 cases: direct/strip/restart/indirect/tess/GS/stream1/empty/rasterized)\n");
 }
 
+/*
+ * Verify VK_EXT_fragment_shader_interlock (ROVs via Metal Raster Order Groups):
+ * draws 100 overlapping full-screen triangles doing a non-commutative RMW
+ *   dst[pixel] = dst[pixel] * 31u + (tri_id + 1u)
+ * inside beginInvocationInterlockARB() / endInvocationInterlockARB() and asserts
+ * all 32x32 pixels match the exact primitive-order hash.
+ */
+static uint32_t
+find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags req)
+{
+   VkPhysicalDeviceMemoryProperties mp;
+   g_vk.GetPhysicalDeviceMemoryProperties(g_pd, &mp);
+   for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+      if ((type_bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & req) == req)
+         return i;
+   }
+   CHECK(0, "no memory type matching bits=0x%x req=0x%x", type_bits, (unsigned)req);
+   return 0;
+}
+
+static void
+test_fragment_shader_interlock(void)
+{
+   static const uint32_t vs_rov_spv[] = {
+      0x07230203,0x00010000,0x0008000b,0x0000003b,0x00000000,0x00020011,0x00000001,0x0006000b,
+      0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+      0x0008000f,0x00000000,0x00000004,0x6e69616d,0x00000000,0x0000000b,0x0000002c,0x00000037,
+      0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,0x00000000,0x00030005,
+      0x00000008,0x00000076,0x00060005,0x0000000b,0x565f6c67,0x65747265,0x646e4978,0x00007865,
+      0x00030005,0x00000013,0x00000070,0x00060005,0x0000002a,0x505f6c67,0x65567265,0x78657472,
+      0x00000000,0x00060006,0x0000002a,0x00000000,0x505f6c67,0x7469736f,0x006e6f69,0x00070006,
+      0x0000002a,0x00000001,0x505f6c67,0x746e696f,0x657a6953,0x00000000,0x00070006,0x0000002a,
+      0x00000002,0x435f6c67,0x4470696c,0x61747369,0x0065636e,0x00070006,0x0000002a,0x00000003,
+      0x435f6c67,0x446c6c75,0x61747369,0x0065636e,0x00030005,0x0000002c,0x00000000,0x00040005,
+      0x00000037,0x72745f76,0x00000069,0x00040047,0x0000000b,0x0000000b,0x0000002a,0x00030047,
+      0x0000002a,0x00000002,0x00050048,0x0000002a,0x00000000,0x0000000b,0x00000000,0x00050048,
+      0x0000002a,0x00000001,0x0000000b,0x00000001,0x00050048,0x0000002a,0x00000002,0x0000000b,
+      0x00000003,0x00050048,0x0000002a,0x00000003,0x0000000b,0x00000004,0x00030047,0x00000037,
+      0x0000000e,0x00040047,0x00000037,0x0000001e,0x00000000,0x00020013,0x00000002,0x00030021,
+      0x00000003,0x00000002,0x00040015,0x00000006,0x00000020,0x00000000,0x00040020,0x00000007,
+      0x00000007,0x00000006,0x00040015,0x00000009,0x00000020,0x00000001,0x00040020,0x0000000a,
+      0x00000001,0x00000009,0x0004003b,0x0000000a,0x0000000b,0x00000001,0x0004002b,0x00000006,
+      0x0000000e,0x00000003,0x00030016,0x00000010,0x00000020,0x00040017,0x00000011,0x00000010,
+      0x00000002,0x00040020,0x00000012,0x00000007,0x00000011,0x0004002b,0x00000006,0x00000015,
+      0x00000000,0x00020014,0x00000016,0x0004002b,0x00000010,0x0000001b,0xbf800000,0x0005002c,
+      0x00000011,0x0000001c,0x0000001b,0x0000001b,0x0004002b,0x00000006,0x0000001f,0x00000001,
+      0x0004002b,0x00000010,0x00000021,0x40400000,0x0005002c,0x00000011,0x00000022,0x00000021,
+      0x0000001b,0x0005002c,0x00000011,0x00000023,0x0000001b,0x00000021,0x00040017,0x00000024,
+      0x00000016,0x00000002,0x00040017,0x00000028,0x00000010,0x00000004,0x0004001c,0x00000029,
+      0x00000010,0x0000001f,0x0006001e,0x0000002a,0x00000028,0x00000010,0x00000029,0x00000029,
+      0x00040020,0x0000002b,0x00000003,0x0000002a,0x0004003b,0x0000002b,0x0000002c,0x00000003,
+      0x0004002b,0x00000009,0x0000002d,0x00000000,0x0004002b,0x00000010,0x0000002f,0x00000000,
+      0x0004002b,0x00000010,0x00000030,0x3f800000,0x00040020,0x00000034,0x00000003,0x00000028,
+      0x00040020,0x00000036,0x00000003,0x00000006,0x0004003b,0x00000036,0x00000037,0x00000003,
+      0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,
+      0x00000007,0x00000008,0x00000007,0x0004003b,0x00000012,0x00000013,0x00000007,0x0004003b,
+      0x00000012,0x00000018,0x00000007,0x0004003d,0x00000009,0x0000000c,0x0000000b,0x0004007c,
+      0x00000006,0x0000000d,0x0000000c,0x00050089,0x00000006,0x0000000f,0x0000000d,0x0000000e,
+      0x0003003e,0x00000008,0x0000000f,0x0004003d,0x00000006,0x00000014,0x00000008,0x000500aa,
+      0x00000016,0x00000017,0x00000014,0x00000015,0x000300f7,0x0000001a,0x00000000,0x000400fa,
+      0x00000017,0x00000019,0x0000001d,0x000200f8,0x00000019,0x0003003e,0x00000018,0x0000001c,
+      0x000200f9,0x0000001a,0x000200f8,0x0000001d,0x0004003d,0x00000006,0x0000001e,0x00000008,
+      0x000500aa,0x00000016,0x00000020,0x0000001e,0x0000001f,0x00050050,0x00000024,0x00000025,
+      0x00000020,0x00000020,0x000600a9,0x00000011,0x00000026,0x00000025,0x00000022,0x00000023,
+      0x0003003e,0x00000018,0x00000026,0x000200f9,0x0000001a,0x000200f8,0x0000001a,0x0004003d,
+      0x00000011,0x00000027,0x00000018,0x0003003e,0x00000013,0x00000027,0x0004003d,0x00000011,
+      0x0000002e,0x00000013,0x00050051,0x00000010,0x00000031,0x0000002e,0x00000000,0x00050051,
+      0x00000010,0x00000032,0x0000002e,0x00000001,0x00070050,0x00000028,0x00000033,0x00000031,
+      0x00000032,0x0000002f,0x00000030,0x00050041,0x00000034,0x00000035,0x0000002c,0x0000002d,
+      0x0003003e,0x00000035,0x00000033,0x0004003d,0x00000009,0x00000038,0x0000000b,0x0004007c,
+      0x00000006,0x00000039,0x00000038,0x00050086,0x00000006,0x0000003a,0x00000039,0x0000000e,
+      0x0003003e,0x00000037,0x0000003a,0x000100fd,0x00010038
+   };
+   static const uint32_t fs_rov_spv[] = {
+      0x07230203,0x00010000,0x0008000b,0x00000034,0x00000000,0x00020011,0x00000001,0x00020011,
+      0x00001502,0x000a000a,0x5f565053,0x5f545845,0x67617266,0x746e656d,0x6168735f,0x5f726564,
+      0x65746e69,0x636f6c72,0x0000006b,0x0006000b,0x00000001,0x4c534c47,0x6474732e,0x3035342e,
+      0x00000000,0x0003000e,0x00000000,0x00000001,0x0008000f,0x00000004,0x00000004,0x6e69616d,
+      0x00000000,0x0000000c,0x00000028,0x00000030,0x00030010,0x00000004,0x00000007,0x00030010,
+      0x00000004,0x000014f6,0x00030003,0x00000002,0x000001c2,0x000a0004,0x415f4c47,0x665f4252,
+      0x6d676172,0x5f746e65,0x64616873,0x695f7265,0x7265746e,0x6b636f6c,0x00000000,0x00040005,
+      0x00000004,0x6e69616d,0x00000000,0x00030005,0x00000008,0x00786469,0x00060005,0x0000000c,
+      0x465f6c67,0x43676172,0x64726f6f,0x00000000,0x00030005,0x00000019,0x00000076,0x00040005,
+      0x0000001b,0x4274754f,0x00006675,0x00050006,0x0000001b,0x00000000,0x61746164,0x00000000,
+      0x00040005,0x0000001d,0x5f74756f,0x00667562,0x00040005,0x00000028,0x72745f76,0x00000069,
+      0x00040005,0x00000030,0x6f635f6f,0x00726f6c,0x00040047,0x0000000c,0x0000000b,0x0000000f,
+      0x00040047,0x0000001a,0x00000006,0x00000004,0x00030047,0x0000001b,0x00000003,0x00050048,
+      0x0000001b,0x00000000,0x00000023,0x00000000,0x00040047,0x0000001d,0x00000021,0x00000000,
+      0x00040047,0x0000001d,0x00000022,0x00000000,0x00030047,0x00000028,0x0000000e,0x00040047,
+      0x00000028,0x0000001e,0x00000000,0x00040047,0x00000030,0x0000001e,0x00000000,0x00020013,
+      0x00000002,0x00030021,0x00000003,0x00000002,0x00040015,0x00000006,0x00000020,0x00000000,
+      0x00040020,0x00000007,0x00000007,0x00000006,0x00030016,0x00000009,0x00000020,0x00040017,
+      0x0000000a,0x00000009,0x00000004,0x00040020,0x0000000b,0x00000001,0x0000000a,0x0004003b,
+      0x0000000b,0x0000000c,0x00000001,0x0004002b,0x00000006,0x0000000d,0x00000001,0x00040020,
+      0x0000000e,0x00000001,0x00000009,0x0004002b,0x00000006,0x00000012,0x00000020,0x0004002b,
+      0x00000006,0x00000014,0x00000000,0x0003001d,0x0000001a,0x00000006,0x0003001e,0x0000001b,
+      0x0000001a,0x00040020,0x0000001c,0x00000002,0x0000001b,0x0004003b,0x0000001c,0x0000001d,
+      0x00000002,0x00040015,0x0000001e,0x00000020,0x00000001,0x0004002b,0x0000001e,0x0000001f,
+      0x00000000,0x00040020,0x00000021,0x00000002,0x00000006,0x0004002b,0x00000006,0x00000025,
+      0x0000001f,0x00040020,0x00000027,0x00000001,0x00000006,0x0004003b,0x00000027,0x00000028,
+      0x00000001,0x00040020,0x0000002f,0x00000003,0x0000000a,0x0004003b,0x0000002f,0x00000030,
+      0x00000003,0x0004002b,0x00000009,0x00000031,0x00000000,0x0004002b,0x00000009,0x00000032,
+      0x3f800000,0x0007002c,0x0000000a,0x00000033,0x00000031,0x00000032,0x00000031,0x00000032,
+      0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,
+      0x00000007,0x00000008,0x00000007,0x0004003b,0x00000007,0x00000019,0x00000007,0x00050041,
+      0x0000000e,0x0000000f,0x0000000c,0x0000000d,0x0004003d,0x00000009,0x00000010,0x0000000f,
+      0x0004006d,0x00000006,0x00000011,0x00000010,0x00050084,0x00000006,0x00000013,0x00000011,
+      0x00000012,0x00050041,0x0000000e,0x00000015,0x0000000c,0x00000014,0x0004003d,0x00000009,
+      0x00000016,0x00000015,0x0004006d,0x00000006,0x00000017,0x00000016,0x00050080,0x00000006,
+      0x00000018,0x00000013,0x00000017,0x0003003e,0x00000008,0x00000018,0x000114f4,0x0004003d,
+      0x00000006,0x00000020,0x00000008,0x00060041,0x00000021,0x00000022,0x0000001d,0x0000001f,
+      0x00000020,0x0004003d,0x00000006,0x00000023,0x00000022,0x0003003e,0x00000019,0x00000023,
+      0x0004003d,0x00000006,0x00000024,0x00000019,0x00050084,0x00000006,0x00000026,0x00000024,
+      0x00000025,0x0004003d,0x00000006,0x00000029,0x00000028,0x00050080,0x00000006,0x0000002a,
+      0x00000029,0x0000000d,0x00050080,0x00000006,0x0000002b,0x00000026,0x0000002a,0x0003003e,
+      0x00000019,0x0000002b,0x0004003d,0x00000006,0x0000002c,0x00000008,0x0004003d,0x00000006,
+      0x0000002d,0x00000019,0x00060041,0x00000021,0x0000002e,0x0000001d,0x0000001f,0x0000002c,
+      0x0003003e,0x0000002e,0x0000002d,0x000114f5,0x0003003e,0x00000030,0x00000033,0x000100fd,
+      0x00010038
+   };
+
+   VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fsi = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT,
+   };
+   VkPhysicalDeviceFeatures2 f2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = &fsi,
+   };
+   g_vk.GetPhysicalDeviceFeatures2(g_pd, &f2);
+   CHECK(fsi.fragmentShaderPixelInterlock == VK_TRUE &&
+         fsi.fragmentShaderSampleInterlock == VK_TRUE,
+         "VK_EXT_fragment_shader_interlock features missing (pixel=%u sample=%u)",
+         fsi.fragmentShaderPixelInterlock, fsi.fragmentShaderSampleInterlock);
+
+   const char *exts[] = { VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME };
+   VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &fsi,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkPhysicalDeviceFeatures enabled_feats = { .fragmentStoresAndAtomics = VK_TRUE };
+   float prio = 1.0f;
+   VkDeviceQueueCreateInfo qci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = 0,
+      .queueCount = 1,
+      .pQueuePriorities = &prio,
+   };
+   VkDeviceCreateInfo dci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &vk13,
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &qci,
+      .enabledExtensionCount = 1,
+      .ppEnabledExtensionNames = exts,
+      .pEnabledFeatures = &enabled_feats,
+   };
+   VkDevice dev = VK_NULL_HANDLE;
+   VK_CHECK(g_vk.CreateDevice(g_pd, &dci, NULL, &dev));
+   VkQueue q = VK_NULL_HANDLE;
+   g_vk.GetDeviceQueue(dev, 0, 0, &q);
+
+   const uint32_t W = 32, H = 32, N_TRIS = 100;
+   const VkDeviceSize buf_sz = (VkDeviceSize)W * H * sizeof(uint32_t);
+   VkBuffer ssbo = VK_NULL_HANDLE;
+   VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = buf_sz,
+      .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VK_CHECK(g_vk.CreateBuffer(dev, &bci, NULL, &ssbo));
+   VkMemoryRequirements bmreq;
+   g_vk.GetBufferMemoryRequirements(dev, ssbo, &bmreq);
+   uint32_t host_mt = find_mem_type(bmreq.memoryTypeBits,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+   VkDeviceMemory smem = VK_NULL_HANDLE;
+   VkMemoryAllocateInfo smai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bmreq.size,
+      .memoryTypeIndex = host_mt,
+   };
+   VK_CHECK(g_vk.AllocateMemory(dev, &smai, NULL, &smem));
+   VK_CHECK(g_vk.BindBufferMemory(dev, ssbo, smem, 0));
+   void *smap = NULL;
+   VK_CHECK(g_vk.MapMemory(dev, smem, 0, buf_sz, 0, &smap));
+   memset(smap, 0, buf_sz);
+
+   VkImage color_img = VK_NULL_HANDLE;
+   VkImageCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { W, H, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+   VK_CHECK(g_vk.CreateImage(dev, &ici, NULL, &color_img));
+   VkMemoryRequirements imreq;
+   g_vk.GetImageMemoryRequirements(dev, color_img, &imreq);
+   VkDeviceMemory cmem = VK_NULL_HANDLE;
+   VkMemoryAllocateInfo cmai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = imreq.size,
+      .memoryTypeIndex = find_mem_type(imreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+   };
+   VK_CHECK(g_vk.AllocateMemory(dev, &cmai, NULL, &cmem));
+   VK_CHECK(g_vk.BindImageMemory(dev, color_img, cmem, 0));
+   VkImageView cview = VK_NULL_HANDLE;
+   VkImageViewCreateInfo ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = color_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+   };
+   VK_CHECK(g_vk.CreateImageView(dev, &ivci, NULL, &cview));
+
+   VkDescriptorSetLayoutBinding dslb = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   VkDescriptorSetLayoutCreateInfo dslci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &dslb,
+   };
+   VK_CHECK(g_vk.CreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
+   VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+   VkDescriptorPool dpool = VK_NULL_HANDLE;
+   VkDescriptorPoolCreateInfo dpci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1,
+      .poolSizeCount = 1,
+      .pPoolSizes = &dps,
+   };
+   VK_CHECK(g_vk.CreateDescriptorPool(dev, &dpci, NULL, &dpool));
+   VkDescriptorSet dset = VK_NULL_HANDLE;
+   VkDescriptorSetAllocateInfo dsai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VK_CHECK(g_vk.AllocateDescriptorSets(dev, &dsai, &dset));
+   VkDescriptorBufferInfo dbi = { ssbo, 0, buf_sz };
+   VkWriteDescriptorSet wds = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = dset,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = &dbi,
+   };
+   g_vk.UpdateDescriptorSets(dev, 1, &wds, 0, NULL);
+
+   VkPipelineLayout playout = VK_NULL_HANDLE;
+   VkPipelineLayoutCreateInfo plci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VK_CHECK(g_vk.CreatePipelineLayout(dev, &plci, NULL, &playout));
+
+   VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+   VkShaderModuleCreateInfo vsci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(vs_rov_spv),
+      .pCode = vs_rov_spv,
+   };
+   VkShaderModuleCreateInfo fsci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(fs_rov_spv),
+      .pCode = fs_rov_spv,
+   };
+   VK_CHECK(g_vk.CreateShaderModule(dev, &vsci, NULL, &vs));
+   VK_CHECK(g_vk.CreateShaderModule(dev, &fsci, NULL, &fs));
+
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" },
+   };
+   VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+   VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   VkViewport vp = { 0, 0, (float)W, (float)H, 0.0f, 1.0f };
+   VkRect2D sc = { { 0, 0 }, { W, H } };
+   VkPipelineViewportStateCreateInfo vps = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1, .pViewports = &vp,
+      .scissorCount = 1, .pScissors = &sc,
+   };
+   VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .lineWidth = 1.0f,
+   };
+   VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xF };
+   VkPipelineColorBlendStateCreateInfo cb_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1, .pAttachments = &cba,
+   };
+   VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+   VkPipelineRenderingCreateInfo prci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &cfmt,
+   };
+   VkGraphicsPipelineCreateInfo gpci = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &prci,
+      .stageCount = 2, .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vps,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pColorBlendState = &cb_state,
+      .layout = playout,
+   };
+   VkPipeline pipe = VK_NULL_HANDLE;
+   VK_CHECK(g_vk.CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe));
+
+   VkCommandPool cpool = VK_NULL_HANDLE;
+   VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0 };
+   VK_CHECK(g_vk.CreateCommandPool(dev, &cpci, NULL, &cpool));
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   VkCommandBufferAllocateInfo cbai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
+   };
+   VK_CHECK(g_vk.AllocateCommandBuffers(dev, &cbai, &cb));
+   VkCommandBufferBeginInfo cbbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+   VK_CHECK(g_vk.BeginCommandBuffer(cb, &cbbi));
+
+   VkRenderingAttachmentInfo catt = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = cview,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { W, H } },
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &catt,
+   };
+   g_vk.CmdBeginRendering(cb, &ri);
+   g_vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   g_vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &dset, 0, NULL);
+   g_vk.CmdDraw(cb, N_TRIS * 3, 1, 0, 0);
+   g_vk.CmdEndRendering(cb);
+   VK_CHECK(g_vk.EndCommandBuffer(cb));
+
+   VkSubmitInfo si = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cb,
+   };
+   VK_CHECK(g_vk.QueueSubmit(q, 1, &si, VK_NULL_HANDLE));
+   VK_CHECK(g_vk.DeviceWaitIdle(dev));
+
+   uint32_t expected = 0;
+   for (uint32_t i = 0; i < N_TRIS; i++)
+      expected = expected * 31u + (i + 1u);
+   const uint32_t *got = (const uint32_t *)smap;
+   uint32_t exact = 0;
+   for (uint32_t i = 0; i < W * H; i++) {
+      CHECK(got[i] == expected, "ROV interlock pixel %u mismatch: got=0x%08x expected=0x%08x",
+            i, got[i], expected);
+      exact++;
+   }
+
+   g_vk.UnmapMemory(dev, smem);
+   g_vk.DestroyCommandPool(dev, cpool, NULL);
+   g_vk.DestroyPipeline(dev, pipe, NULL);
+   g_vk.DestroyShaderModule(dev, fs, NULL);
+   g_vk.DestroyShaderModule(dev, vs, NULL);
+   g_vk.DestroyPipelineLayout(dev, playout, NULL);
+   g_vk.DestroyDescriptorPool(dev, dpool, NULL);
+   g_vk.DestroyDescriptorSetLayout(dev, dsl, NULL);
+   g_vk.DestroyImageView(dev, cview, NULL);
+   g_vk.DestroyImage(dev, color_img, NULL);
+   g_vk.FreeMemory(dev, cmem, NULL);
+   g_vk.DestroyBuffer(dev, ssbo, NULL);
+   g_vk.FreeMemory(dev, smem, NULL);
+   g_vk.DestroyDevice(dev, NULL);
+
+   printf("  [PASS] fragment_shader_interlock (ROVs via Metal ROG: %u/%u exact ordered pixels over %u overlapping tris)\n",
+          exact, W * H, N_TRIS);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1334,6 +1742,7 @@ main(int argc, char **argv)
    test_optimal_host_import_and_copy();
    test_rgb32_tbo_views();
    test_primitives_generated_query();
+   test_fragment_shader_interlock();
    test_vkcube_rerecord_and_waitidle_stress();
    test_multi_device_concurrency();
    g_vk.DestroyInstance(g_inst, NULL);

@@ -247,6 +247,10 @@ if [ ! -f "$deps/build-kosmickrisp/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.
   # on Metal's 16-byte texture buffer alignment via view offset rounding + NIR coord shift (required by vkd3d-proton D3D12).
   git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-single-texel-align.patch"
   echo "applied patches/mesa-kosmickrisp-single-texel-align.patch"
+  # Implement VK_EXT_fragment_shader_interlock (ROVs via Metal Raster Order Groups)
+  # and 256-byte linear 2D texture row pitch alignment (for D3D12 ROW_MAJOR textures).
+  git -C "$deps/mesa" apply "$root/patches/mesa-kosmickrisp-interlock-and-linear-pitch.patch"
+  echo "applied patches/mesa-kosmickrisp-interlock-and-linear-pitch.patch"
   echo "==> Building libvulkan_kosmickrisp.dylib (Mesa ${MESA_COMMIT} Vulkan 1.4 on Metal 4)..."
   rm -rf "$deps/build-kosmickrisp"
   PATH="/opt/homebrew/opt/llvm/bin:$deps/.venv/bin:$PATH" \
