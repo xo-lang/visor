@@ -16,7 +16,7 @@ See [WHY_VISOR.md](WHY_VISOR.md) for how Visor compares to Docker and other micr
 - **GUI or headless operation:**
   - **GUI mode:** Native AppKit + Metal `CAMetalLayer` display with zero-copy unified-memory scanout, hardware cursor compositing, aspect-ratio-locked resizing, and native **Edit / VM / Devices / View** menus.
   - **Headless mode:** Zero-window serial console (`--headless`, optional `--no-gpu`) for Linux servers, scripting, and autonomous testing.
-- **Full VirtIO & USB device stack:** Async VirtIO-BLK, VirtIO-SCSI CD-ROM, VirtIO-GPU 2D (with EDID 1.4 widescreen support), pure-Xo userspace NAT VirtIO-Net (`CSUM`/`HOST_TSO4` + host allow/deny policy), VirtIO-FS host folder sharing, VirtIO-Balloon, VirtIO-SND + inbox USB Audio Class 1.0 → macOS CoreAudio, and xHCI USB HID keyboard/tablet + hot-pluggable ISO CD-ROMs.
+- **Full VirtIO & USB device stack:** Async VirtIO-BLK, VirtIO-SCSI CD-ROM, VirtIO-GPU 2D & 3D (EDID 1.4 widescreen, Linux VirGL OpenGL ES 3.0 + Venus Vulkan 1.4 / Zink OpenGL 4.6 via KosmicKrisp, and experimental Windows DX11 via Neptune/DXMT), pure-Xo userspace NAT VirtIO-Net (`CSUM`/`HOST_TSO4` + host allow/deny policy), VirtIO-FS host folder sharing, VirtIO-Balloon, VirtIO-SND + inbox USB Audio Class 1.0 → macOS CoreAudio, and xHCI USB HID keyboard/tablet + hot-pluggable ISO CD-ROMs.
 - **Host ↔ Guest desktop integration:** Single shared Xo codebase compiled for both `darwin/arm64` and `windows/arm64` (`visor-agent.exe`) providing bidirectional clipboard sync, host OpenURL, and a WebDAV/HTTP shared folder bridge.
 - **Efficiency & storage:** Sparse APFS disk images, instant APFS `clonefile` Copy-on-Write VM cloning, sparse VM memory snapshots/restore, automatic balloon memory reclamation, and zero-CPU idle auto-freeze.
 
@@ -27,7 +27,7 @@ See [WHY_VISOR.md](WHY_VISOR.md) for how Visor compares to Docker and other micr
 
 ## Quick Start
 
-Building from source requires an Apple Silicon Mac running **macOS 15+**, Xcode Command Line Tools (`clang`), and [**Xo**](https://github.com/xo-lang/xo) (`>= 0.60.0`).
+Building from source requires an Apple Silicon Mac running **macOS 15+**, Xcode Command Line Tools (`clang`), and [**Xo**](https://github.com/xo-lang/xo) (`>= 0.61.0`).
 
 ```sh
 # Build bin/visor, bin/visor-ui, bin/visor-agent.exe, and bin/visor-sandboxd
@@ -46,7 +46,6 @@ Building from source requires an Apple Silicon Mac running **macOS 15+**, Xcode 
 
 ## Explicit Non-Goals
 
-- **3D DirectX gaming / CAD acceleration:** Writing a Microsoft-signed WDDM DirectX 11/12 → Metal kernel driver is out of scope. For 3D gaming, use VMware Fusion or Parallels.
 - **Software CPU emulation for x86_64 guests:** Visor targets ARM64 guests on Apple Silicon (Windows 11 ARM64's built-in Prism handles x86/x64 Windows apps inside the guest).
 
 ## Repository Layout
@@ -65,7 +64,7 @@ visor/
 ├── vmm/                # Xo VMM core: vCPU loop, direct Linux loader, .visorvm bundles, manager
 ├── board/              # ARM64 board: EDK2 UEFI flash, FDT (UEFI + Linux), ACPI, PCIe ECAM, PL011/PL031
 ├── tpm/                # Pure-Xo vTPM 2.0 CRB state machine + SHA-256 / NV state
-├── virtio/             # Modern VirtIO-PCI transport + blk, scsi, gpu-2d, net, fs, snd, vsock, balloon, input
+├── virtio/             # Modern VirtIO-PCI transport + blk, scsi, gpu (2D/3D), net, fs, snd, vsock, balloon, input
 ├── net/                # Pure-Xo userspace NAT router (ARP, DHCP, DNS, UDP, TCP) + egress policy
 ├── usb/                # xHCI USB controller + HID keyboard/tablet, BOT CD-ROM, USB Audio 1.0
 ├── storage/            # Sparse / APFS CoW disk helpers and VM memory snapshot engine
