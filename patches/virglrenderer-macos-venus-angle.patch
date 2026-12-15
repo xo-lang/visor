@@ -488,7 +488,7 @@ index dc1f42c4..78b9770d 100644
        goto fail;
     }
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 7ea111b6..2a458074 100644
+index 7ea111b6..b1fc47fb 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -326,7 +326,7 @@ static const  struct {
@@ -533,7 +533,59 @@ index 7ea111b6..2a458074 100644
        
        if (ext_check) {
           /* Found GL_EXT_shader_texture_lod - replace with GL_ARB_shader_texture_lod */
-@@ -2858,6 +2871,17 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+@@ -2017,17 +2030,24 @@ static bool vrend_link_separable_shader(struct vrend_sub_context *sub_ctx,
+          } else {
+             vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
+          }
+-      } else if (!vrend_state.use_gles && has_feature(feat_dual_src_blend)) {
++      } else if (has_feature(feat_dual_src_blend)) {
+          /* On GLES without dual source blending we emit the layout directly in the shader
+-          * so there is no need to define the binding here */
++          * so there is no need to define the binding here; with dual source blending
++          * layout(location = N) is omitted so bind via glBindFragDataLocationIndexed* */
+          for (int i = 0; i < shader->sel->sinfo.num_outputs; ++i) {
+             if (shader->sel->sinfo.fs_output_layout[i] >= 0) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "fsout_c%d",
+                         shader->sel->sinfo.fs_output_layout[i]);
+-               glBindFragDataLocationIndexed(shader->program_id,
+-                                             shader->sel->sinfo.fs_output_layout[i],
+-                                             0, buf);
++               if (!vrend_state.use_gles) {
++                  glBindFragDataLocationIndexed(shader->program_id,
++                                                shader->sel->sinfo.fs_output_layout[i],
++                                                0, buf);
++               } else {
++                  glBindFragDataLocationIndexedEXT(shader->program_id,
++                                                   shader->sel->sinfo.fs_output_layout[i],
++                                                   0, buf);
++               }
+             }
+          }
+       }
+@@ -2160,14 +2180,18 @@ static struct vrend_linked_shader_program *add_shader_program(struct vrend_sub_c
+          } else {
+             vrend_report_context_error(sub_ctx->parent, VIRGL_ERROR_CTX_ILLEGAL_DUAL_SRC_BLEND, 0);
+          }
+-      } else if (!vrend_state.use_gles && has_feature(feat_dual_src_blend)) {
++      } else if (has_feature(feat_dual_src_blend)) {
+          /* On GLES without dual source blending we emit the layout directly in the shader
+-          * so there is no need to define the binding here */
++          * so there is no need to define the binding here; with dual source blending
++          * layout(location = N) is omitted so bind via glBindFragDataLocationIndexed* */
+          for (int i = 0; i < fs->sel->sinfo.num_outputs; ++i) {
+             if (fs->sel->sinfo.fs_output_layout[i] >= 0) {
+                char buf[64];
+                snprintf(buf, sizeof(buf), "fsout_c%d", fs->sel->sinfo.fs_output_layout[i]);
+-               glBindFragDataLocationIndexed(fs_id, fs->sel->sinfo.fs_output_layout[i], 0, buf);
++               if (!vrend_state.use_gles)
++                  glBindFragDataLocationIndexed(fs_id, fs->sel->sinfo.fs_output_layout[i], 0, buf);
++               else
++                  glBindFragDataLocationIndexedEXT(fs_id, fs->sel->sinfo.fs_output_layout[i], 0, buf);
+             }
+          }
+       }
+@@ -2858,6 +2882,17 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
     for (enum pipe_swizzle i = 0; i < 4; ++i)
        view->gl_swizzle[i] = to_gl_swizzle(swizzle[i]);
  
@@ -551,7 +603,7 @@ index 7ea111b6..2a458074 100644
     if (res->is_imported && !vrend_resource_is_metal_native(res) &&
         vrend_format_is_bgra(view->texture->base.format)) {
        /* Swap R/B channel for vulkan imported texture. */
-@@ -2925,7 +2949,8 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+@@ -2925,7 +2960,8 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
           * back, and still benefit from automatic srgb decoding.
           * If the red/blue swap is intended, we just let it happen and don't
           * need to explicit change to the sampler's swizzle parameters. */
@@ -561,7 +613,7 @@ index 7ea111b6..2a458074 100644
                VREND_DEBUG(dbg_tex, ctx, "texture view with red/blue swizzle created for EGL-backed texture sampler"
                            " (format: %s; view: %s)\n",
                            util_format_name(view->texture->base.format),
-@@ -8771,6 +8796,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+@@ -8771,6 +8807,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
     if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
        return;
  
@@ -574,7 +626,7 @@ index 7ea111b6..2a458074 100644
     if (!virgl_egl_metal_create_texture(egl, &gr->base, format, &tex))
        goto fail;
  
-@@ -11930,7 +11961,12 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
+@@ -11930,7 +11972,12 @@ static bool vrend_get_one_query_result(GLuint query_id, bool use_64, uint64_t *r
     GLuint passed;
     GLuint64 pass64;
  
@@ -587,7 +639,7 @@ index 7ea111b6..2a458074 100644
  
     if (!ready)
        return false;
-@@ -12704,10 +12740,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+@@ -12704,10 +12751,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
         * Special handling for ANGLE/Metal: ANGLE clamps reported values to ES spec minimums
         * (12 for UBOs) even though Metal backend supports 14. Detect ANGLE and report a
         * higher value to ensure Mesa gets enough after its adjustments. */
@@ -600,7 +652,7 @@ index 7ea111b6..2a458074 100644
        } else {
           caps->v1.max_uniform_blocks = max + 1;
           virgl_debug("[VREND CAPS] feat_ubo=YES, GL_MAX_VERTEX_UNIFORM_BLOCKS=%d, reporting max_uniform_blocks=%d\n", 
-@@ -12848,7 +12882,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+@@ -12848,7 +12893,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
        caps->v1.max_viewports = 1;
     }
  
@@ -609,7 +661,7 @@ index 7ea111b6..2a458074 100644
        caps->v1.bset.timer_query = 1;
     }
  
-@@ -12893,8 +12927,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
+@@ -12893,8 +12938,7 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
      * run on an old virgl host. Use it also to indicate non-cap fixes on the
      * host that help enable features in the guest. */
     caps->v2.host_feature_check_version = 23;
@@ -619,7 +671,7 @@ index 7ea111b6..2a458074 100644
  
     /* Forward host GL_RENDERER to the guest.
      *
-@@ -14134,7 +14167,25 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+@@ -14134,7 +14178,25 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
            * exporter's own format wins where it is known.  metal_native
            * below suppresses the compensating red/blue swizzle because a
            * Metal-backed resource is expected to be channel-correct
@@ -646,7 +698,7 @@ index 7ea111b6..2a458074 100644
           const struct vrend_metal_texture_description desc = {
              .width = args->width,
              .height = args->height,
-@@ -14142,7 +14193,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+@@ -14142,7 +14204,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
              .offset = args->plane_offsets[0],
              .bind = args->bind,
              .usage = args->usage,
@@ -655,7 +707,7 @@ index 7ea111b6..2a458074 100644
           };
           MTLTexture_id texture;
  
-@@ -14161,6 +14212,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+@@ -14161,6 +14223,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
           }
  
           gr->metal_native = true;
@@ -679,3 +731,67 @@ index 814eb7e3..8180f736 100644
  #endif
  
     uint64_t size;
+diff --git a/src/vrend/vrend_shader.c b/src/vrend/vrend_shader.c
+index fe870b6b..586aa851 100644
+--- a/src/vrend/vrend_shader.c
++++ b/src/vrend/vrend_shader.c
+@@ -312,6 +312,7 @@ struct dump_ctx {
+    bool has_file_memory;
+    bool force_color_two_side;
+    bool gles_use_tex_query_level;
++   bool uses_bit_select;
+    bool has_pointsize_input;
+    bool has_pointsize_output;
+ 
+@@ -2705,8 +2706,8 @@ static void emit_cbuf_colorspace_convert(const struct dump_ctx *ctx,
+                    "   vec3 temp = fsout_c%d.xyz;\n"
+                    "   bvec3 thresh = lessThanEqual(temp, vec3(0.0031308));\n"
+                    "   vec3 a = temp * vec3(12.92);\n"
+-                   "   vec3 b = ( vec3(1.055) * pow(temp, vec3(1.0/2.4)) ) - vec3(0.055);\n"
+-                   "   fsout_c%d.xyz = mix(b, a, thresh);\n"
++                   "   vec3 b = ( vec3(1.055) * pow(max(temp, vec3(0.0)), vec3(1.0/2.4)) ) - vec3(0.055);\n"
++                   "   fsout_c%d.xyz = vec3(thresh.x ? a.x : b.x, thresh.y ? a.y : b.y, thresh.z ? a.z : b.z);\n"
+                    "}\n"
+                    , i, i);
+       }
+@@ -5962,10 +5963,20 @@ iter_instruction(struct tgsi_iterate_context *iter,
+       emit_buff(&ctx->glsl_strbufs, "%s = %s(pow(%s, %s));\n", dsts[0], get_string(dinfo.dstconv), srcs[0], srcs[1]);
+       break;
+    case TGSI_OPCODE_CMP:
+-      emit_buff(&ctx->glsl_strbufs, "%s = mix(%s, %s, greaterThanEqual(%s, vec4(0.0)))%s;\n", dsts[0], srcs[1], srcs[2], srcs[0], writemask);
++      if (ctx->cfg->use_gles && ctx->cfg->glsl_version >= 300) {
++         ctx->uses_bit_select = true;
++         emit_buff(&ctx->glsl_strbufs, "%s = vrend_select(%s, %s, greaterThanEqual(%s, vec4(0.0)))%s;\n", dsts[0], srcs[1], srcs[2], srcs[0], writemask);
++      } else {
++         emit_buff(&ctx->glsl_strbufs, "%s = mix(%s, %s, greaterThanEqual(%s, vec4(0.0)))%s;\n", dsts[0], srcs[1], srcs[2], srcs[0], writemask);
++      }
+       break;
+    case TGSI_OPCODE_UCMP:
+-      emit_buff(&ctx->glsl_strbufs, "%s = mix(%s, %s, notEqual(floatBitsToUint(%s), uvec4(0.0)))%s;\n", dsts[0], srcs[2], srcs[1], srcs[0], writemask);
++      if (ctx->cfg->use_gles && ctx->cfg->glsl_version >= 300) {
++         ctx->uses_bit_select = true;
++         emit_buff(&ctx->glsl_strbufs, "%s = vrend_select(%s, %s, notEqual(floatBitsToUint(%s), uvec4(0.0)))%s;\n", dsts[0], srcs[2], srcs[1], srcs[0], writemask);
++      } else {
++         emit_buff(&ctx->glsl_strbufs, "%s = mix(%s, %s, notEqual(floatBitsToUint(%s), uvec4(0.0)))%s;\n", dsts[0], srcs[2], srcs[1], srcs[0], writemask);
++      }
+       break;
+    case TGSI_OPCODE_END:
+       if (iter->processor.Processor == TGSI_PROCESSOR_VERTEX) {
+@@ -6324,6 +6335,17 @@ static void emit_header(const struct dump_ctx *ctx, struct vrend_glsl_strbufs *g
+ 
+       emit_hdr(glsl_strbufs, "precision highp float;\n");
+       emit_hdr(glsl_strbufs, "precision highp int;\n");
++      if (ctx->cfg->glsl_version >= 300 && ctx->uses_bit_select) {
++         /* ANGLE Metal lowers mix(vec4, vec4, bvec4) to floating-point metal::mix()
++          * instead of metal::select(), which flushes subnormal integer bit patterns
++          * carried in TGSI vec4 registers (e.g. uintBitsToFloat(1u)) to 0.0 and
++          * propagates NaNs from unselected lanes. Select bitwise in uint32 space. */
++         emit_hdr(glsl_strbufs,
++                  "vec4 vrend_select(vec4 a, vec4 b, bvec4 c) {\n"
++                  "   uvec4 m = uvec4(0u) - uvec4(c);\n"
++                  "   return uintBitsToFloat((floatBitsToUint(a) & ~m) | (floatBitsToUint(b) & m));\n"
++                  "}\n");
++      }
+    } else {
+       if (ctx->prog_type == TGSI_PROCESSOR_COMPUTE) {
+          emit_ver_ext(glsl_strbufs, "#version 330\n");

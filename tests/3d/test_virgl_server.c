@@ -320,6 +320,8 @@ main(int argc, char **argv)
    typedef int (*pfn_vr_submit_cmd)(void *, int, int);
    typedef int (*pfn_vr_transfer_read_iov)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                            struct virgl_box *, uint64_t, struct iovec *, int);
+   typedef int (*pfn_vr_transfer_write_iov)(uint32_t, uint32_t, int, uint32_t, uint32_t,
+                                            struct virgl_box *, uint64_t, struct iovec *, unsigned int);
    typedef void (*pfn_vr_res_unref)(uint32_t);
    typedef void (*pfn_vr_ctx_attach)(uint32_t, int);
    typedef void (*pfn_vr_ctx_detach)(uint32_t, int);
@@ -337,6 +339,7 @@ main(int argc, char **argv)
    pfn_vr_res_create vr_res_create = (pfn_vr_res_create)dlsym(hvirgl, "virgl_renderer_resource_create");
    pfn_vr_submit_cmd vr_submit_cmd = (pfn_vr_submit_cmd)dlsym(hvirgl, "virgl_renderer_submit_cmd");
    pfn_vr_transfer_read_iov vr_transfer_read_iov = (pfn_vr_transfer_read_iov)dlsym(hvirgl, "virgl_renderer_transfer_read_iov");
+   pfn_vr_transfer_write_iov vr_transfer_write_iov = (pfn_vr_transfer_write_iov)dlsym(hvirgl, "virgl_renderer_transfer_write_iov");
    pfn_vr_res_unref vr_res_unref = (pfn_vr_res_unref)dlsym(hvirgl, "virgl_renderer_resource_unref");
    pfn_vr_ctx_attach vr_ctx_attach = (pfn_vr_ctx_attach)dlsym(hvirgl, "virgl_renderer_ctx_attach_resource");
    pfn_vr_ctx_detach vr_ctx_detach = (pfn_vr_ctx_detach)dlsym(hvirgl, "virgl_renderer_ctx_detach_resource");
@@ -616,6 +619,170 @@ main(int argc, char **argv)
       vr_ctx_destroy(vctx);
       free(dst_mem);
       printf("  [PASS] shm_import_wayland_formats_linear_filter (XR24, XB30, XR30 exact RGB)\n");
+   }
+
+   /* 7. TGSI UCMP bitwise select of subnormal integer bits + NaN unselected lane
+    *    on ANGLE Metal (regression for Firefox WebRender red/black masked text:
+    *    ANGLE Metal lowers GLSL mix(vec4, vec4, bvec4) to floating-point
+    *    metal::mix(), flushing uintBitsToFloat(1u) to 0.0 and leaking NaNs). */
+   {
+      const uint32_t vctx = 520;
+      const uint32_t cb_id = 750;
+      const uint32_t vb_id = 751;
+      const uint32_t W = 32, H = 32;
+      CHECK(vr_ctx_create_flags(vctx, 1, 12, "ucmp-select") == 0,
+            "ucmp-select ctx create failed");
+
+      uint8_t *cb_mem = (uint8_t *)calloc(W * H * 4, 1);
+      CHECK(cb_mem != NULL, "calloc cb_mem failed");
+      struct iovec cb_iov = { .iov_base = cb_mem, .iov_len = W * H * 4 };
+      struct virgl_renderer_resource_create_args cb_args = {
+         .handle = cb_id,
+         .target = 2, /* PIPE_TEXTURE_2D */
+         .format = 67, /* VIRGL_FORMAT_R8G8B8A8_UNORM */
+         .bind = (1u << 1) | (1u << 3),
+         .width = W, .height = H, .depth = 1, .array_size = 1,
+      };
+      CHECK(vr_res_create(&cb_args, &cb_iov, 1) == 0, "ucmp cb create failed");
+      vr_ctx_attach(vctx, (int)cb_id);
+
+      float tri[12] = {
+         -1.0f, -1.0f, 0.0f, 1.0f,
+          3.0f, -1.0f, 0.0f, 1.0f,
+         -1.0f,  3.0f, 0.0f, 1.0f,
+      };
+      struct iovec vb_iov = { .iov_base = tri, .iov_len = sizeof(tri) };
+      struct virgl_renderer_resource_create_args vb_args = {
+         .handle = vb_id,
+         .target = 0, /* PIPE_BUFFER */
+         .format = 64, /* VIRGL_FORMAT_R8_UNORM */
+         .bind = (1u << 4), /* PIPE_BIND_VERTEX_BUFFER */
+         .width = sizeof(tri), .height = 1, .depth = 1, .array_size = 1,
+      };
+      CHECK(vr_res_create(&vb_args, &vb_iov, 1) == 0, "ucmp vb create failed");
+      vr_ctx_attach(vctx, (int)vb_id);
+      {
+         struct virgl_box vbox = { .x = 0, .y = 0, .z = 0, .w = sizeof(tri), .h = 1, .d = 1 };
+         CHECK(vr_transfer_write_iov(vb_id, vctx, 0, sizeof(tri), 0, &vbox, 0, &vb_iov, 1) == 0,
+               "ucmp vb transfer_write failed");
+      }
+
+      /* Surface (handle=1) */
+      uint32_t surf_cmd[6] = {
+         1u | (8u << 8) | (5u << 16), /* CREATE_OBJECT | SURFACE | len=5 */
+         1, cb_id, 67, 0, 0,
+      };
+      CHECK(vr_submit_cmd(surf_cmd, (int)vctx, 6) == 0, "ucmp create surface failed");
+
+      /* Set framebuffer (1 cbuf = handle 1) */
+      uint32_t fb_cmd[4] = {
+         5u | (3u << 16), /* SET_FRAMEBUFFER_STATE | len=3 */
+         1, 0, 1,
+      };
+      CHECK(vr_submit_cmd(fb_cmd, (int)vctx, 4) == 0, "ucmp set fb failed");
+
+      /* Viewport */
+      union { float f; uint32_t u; } sx = { .f = W * 0.5f }, sy = { .f = H * 0.5f },
+                                     sz = { .f = 0.5f }, tx = { .f = W * 0.5f },
+                                     ty = { .f = H * 0.5f }, tz = { .f = 0.5f };
+      uint32_t vp_cmd[8] = {
+         4u | (7u << 16), /* SET_VIEWPORT_STATE | len=7 */
+         0, sx.u, sy.u, sz.u, tx.u, ty.u, tz.u,
+      };
+      CHECK(vr_submit_cmd(vp_cmd, (int)vctx, 8) == 0, "ucmp set vp failed");
+
+      /* Vertex elements (handle=2, 1 elem: R32G32B32A32_FLOAT = format 31) */
+      uint32_t ve_cmd[6] = {
+         1u | (5u << 8) | (5u << 16), /* CREATE_OBJECT | VERTEX_ELEMENTS | len=5 */
+         2, 0, 0, 0, 31,
+      };
+      CHECK(vr_submit_cmd(ve_cmd, (int)vctx, 6) == 0, "ucmp create ve failed");
+      uint32_t bind_ve[2] = { 2u | (5u << 8) | (1u << 16), 2 };
+      CHECK(vr_submit_cmd(bind_ve, (int)vctx, 2) == 0, "ucmp bind ve failed");
+
+      /* Vertex buffer 0: stride=16, offset=0, handle=vb_id */
+      uint32_t svb_cmd[4] = { 6u | (3u << 16), 16, 0, vb_id };
+      CHECK(vr_submit_cmd(svb_cmd, (int)vctx, 4) == 0, "ucmp set vbo failed");
+
+      /* Blend state (handle=3, colormask=0xf on RT0, blend disabled) */
+      uint32_t bl_cmd[12] = { 0 };
+      bl_cmd[0] = 1u | (1u << 8) | (11u << 16); /* CREATE_OBJECT | BLEND | len=11 */
+      bl_cmd[1] = 3;
+      bl_cmd[4] = (0xfu << 27);
+      CHECK(vr_submit_cmd(bl_cmd, (int)vctx, 12) == 0, "ucmp create blend failed");
+      uint32_t bind_bl[2] = { 2u | (1u << 8) | (1u << 16), 3 };
+      CHECK(vr_submit_cmd(bind_bl, (int)vctx, 2) == 0, "ucmp bind blend failed");
+
+      /* VS (handle=4) and FS (handle=5) */
+      const char *vs_tgsi =
+         "VERT\n"
+         "DCL IN[0]\n"
+         "DCL OUT[0], POSITION\n"
+         "DCL OUT[1], GENERIC[0]\n"
+         "DCL TEMP[0]\n"
+         "IMM[0] UINT32 { 1, 0, 4294967295, 2 }\n"
+         "MOV OUT[0], IN[0]\n"
+         "UCMP TEMP[0], IMM[0].zzzz, IMM[0].xxxx, IMM[0].zzzz\n"
+         "MOV OUT[1], TEMP[0]\n"
+         "END\n";
+      const char *fs_tgsi =
+         "FRAG\n"
+         "DCL IN[0], GENERIC[0], CONSTANT\n"
+         "DCL OUT[0], COLOR\n"
+         "DCL TEMP[0..1]\n"
+         "IMM[0] FLT32 { 0.8000, 0.0000, 0.0000, 1.0000 }\n"
+         "IMM[1] UINT32 { 0, 0, 0, 0 }\n"
+         "USNE TEMP[0], IN[0], IMM[1]\n"
+         "UCMP TEMP[1], TEMP[0].xxxx, IMM[0].xxxx, IMM[0]\n"
+         "MOV OUT[0], TEMP[1]\n"
+         "END\n";
+      const char *sh_srcs[2] = { vs_tgsi, fs_tgsi };
+      const uint32_t sh_types[2] = { 0, 1 }; /* PIPE_SHADER_VERTEX, PIPE_SHADER_FRAGMENT */
+      const uint32_t sh_handles[2] = { 4, 5 };
+      for (int s = 0; s < 2; s++) {
+         size_t slen = strlen(sh_srcs[s]) + 1;
+         uint32_t text_dwords = (uint32_t)((slen + 3u) / 4u);
+         uint32_t total_len = 5u + text_dwords;
+         uint32_t *scmd = (uint32_t *)calloc(1u + total_len, sizeof(uint32_t));
+         CHECK(scmd != NULL, "calloc scmd failed");
+         scmd[0] = 1u | (4u << 8) | (total_len << 16); /* CREATE_OBJECT | SHADER */
+         scmd[1] = sh_handles[s];
+         scmd[2] = sh_types[s];
+         scmd[3] = (uint32_t)slen;
+         scmd[4] = 64; /* num_tokens upper bound */
+         scmd[5] = 0;  /* num_so_outputs */
+         memcpy(&scmd[6], sh_srcs[s], slen);
+         CHECK(vr_submit_cmd(scmd, (int)vctx, 1 + (int)total_len) == 0,
+               "ucmp create shader %d failed", s);
+         free(scmd);
+         uint32_t bind_sh[3] = { 31u | (2u << 16), sh_handles[s], sh_types[s] }; /* VIRGL_CCMD_BIND_SHADER */
+         CHECK(vr_submit_cmd(bind_sh, (int)vctx, 3) == 0, "ucmp bind shader %d failed", s);
+      }
+
+      /* Draw 1 fullscreen triangle (PIPE_PRIM_TRIANGLES = 4) */
+      uint32_t draw_cmd[13] = {
+         8u | (12u << 16), /* DRAW_VBO | len=12 */
+         0, 3, 4, 0, 1, 0, 0, 0, 0, 0, 2, 0,
+      };
+      CHECK(vr_submit_cmd(draw_cmd, (int)vctx, 13) == 0, "ucmp draw_vbo failed");
+
+      struct virgl_box rbox = { .x = 0, .y = 0, .z = 0, .w = W, .h = H, .d = 1 };
+      CHECK(vr_transfer_read_iov(cb_id, vctx, 0, W * 4, W * H * 4, &rbox, 0, &cb_iov, 1) == 0,
+            "ucmp transfer_read_iov failed");
+      const uint8_t *px = cb_mem + ((H / 2) * W + (W / 2)) * 4;
+      CHECK(abs((int)px[0] - 204) <= 2 && abs((int)px[1] - 204) <= 2 &&
+               abs((int)px[2] - 204) <= 2 && abs((int)px[3] - 204) <= 2,
+            "TGSI UCMP subnormal select failed: got RGBA=(%u,%u,%u,%u) want ~(204,204,204,204)",
+            px[0], px[1], px[2], px[3]);
+
+      vr_ctx_detach(vctx, (int)vb_id);
+      vr_res_unref(vb_id);
+      vr_ctx_detach(vctx, (int)cb_id);
+      vr_res_unref(cb_id);
+      vr_ctx_destroy(vctx);
+      free(cb_mem);
+      printf("  [PASS] tgsi_ucmp_subnormal_select_metal (got RGBA=(%u,%u,%u,%u))\n",
+             px[0], px[1], px[2], px[3]);
    }
 
    vr_cleanup(&g_egl);
