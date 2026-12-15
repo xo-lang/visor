@@ -65,3 +65,21 @@ test "clone method labels" {
   expect(CloneMethod.ApfsClonefile.label() == "APFS clonefile CoW")
   expect(CloneMethod.CopyFallback.label() == "byte copy fallback")
 }
+
+test "vcpu snapshot v2 round-trips kernel-range registers, SIMD and the guest counter" {
+  let elr: UInt64 = 0xffff_8000_dead_beef
+  let q_lo: UInt64 = 0x0123_4567_89ab_cdef
+  let q_hi: UInt64 = 0xfedc_ba98_7654_3210
+  let st = VcpuRegState{
+    gprs: [0xffff_8000_1234_5678, 0, 0xffff_ffff_ffff_ffff],
+    sysregs: [(UInt32(0xc201), elr)],
+    simd: [(q_lo, q_hi)],
+    guest_cnt: 0x8000_0000_0000_0001,
+  }
+  let back = decode_vcpus(encode_vcpus([st])).ok() ?? []
+  expect(back.len() == 1)
+  expect(back[0].gprs == st.gprs)
+  expect(back[0].sysregs == st.sysregs)
+  expect(back[0].simd == st.simd)
+  expect(back[0].guest_cnt == st.guest_cnt)
+}

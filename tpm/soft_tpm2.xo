@@ -22,11 +22,11 @@ const TPM_CAP_PCRS: UInt32 = 0x00000005
 const TPM_CAP_TPM_PROPERTIES: UInt32 = 0x00000006
 const TPM_ALG_SHA256: Int = 0x000b
 
-struct SoftTpmState {
+pub struct SoftTpmState {
   started: Bool
   pcrs: List[Bytes] // 24 SHA-256 PCRs (32 bytes each)
   prng_ctr: UInt64
-}
+} derive Json
 
 pub struct SoftTpm2 {
   state: Mutex[SoftTpmState]
@@ -340,4 +340,13 @@ pub fn (t: SoftTpm2) execute(cmd: Bytes) -> Bytes {
   }
 
   simple_rsp(TPM_RC_COMMAND_CODE)
+}
+
+// ---- Device-state snapshot (ADR 0014) ----
+pub fn (t: SoftTpm2) save_state() -> SoftTpmState uses sync {
+  t.state.with_read(fn(st) { st })
+}
+
+pub fn (t: SoftTpm2) load_state(snap: SoftTpmState) uses sync {
+  t.state.with(fn(var st) { st = snap })
 }

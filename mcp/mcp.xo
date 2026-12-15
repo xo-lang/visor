@@ -52,6 +52,14 @@ pub fn mcp_mouse_click_json(button: Int, x: Int, y: Int) -> Str {
   j_obj([("cmd", j_str("MouseClick")), ("button", j_int(button)), ("x", j_int(x)), ("y", j_int(y))]).encode()
 }
 
+pub fn mcp_snapshot_save_json(dir: Str) -> Str {
+  j_obj([("cmd", j_str("SaveSnapshot")), ("dir", j_str(dir))]).encode()
+}
+
+pub fn mcp_snapshot_restore_json(dir: Str) -> Str {
+  j_obj([("cmd", j_str("RestoreSnapshot")), ("dir", j_str(dir))]).encode()
+}
+
 pub fn mcp_screenshot_json(path: Str) -> Str {
   j_obj([("cmd", j_str("Screenshot")), ("path", j_str(path))]).encode()
 }
@@ -718,14 +726,16 @@ fn dispatch_mcp_tool(
       if snap_raw == "" {
         return mcp_text_result("${tool_name} requires 'snapshot'", true)
       }
-      // The control server has no live snapshot command: storage.save_vm_snapshot
-      // covers RAM + vCPU registers only, not VirtIO/xHCI/GPU device state, so a
-      // running GUI VM cannot be captured or restored consistently yet.
-      return mcp_text_result(
-        "${tool_name} is not supported for running GUI VMs yet (no device-state snapshot in the VMM); " +
-          "use vm_pause/vm_resume, or an APFS clone of the stopped .visorvm bundle (cp -c)",
-        true,
-      )
+      let safe_snap = vmm.sanitize_bundle_name(snap_raw)
+      let snap_dir = "${bdir}/snapshots/${safe_snap}"
+      if tool_name == "vm_snapshot_save" {
+        os.fs.create_dir_all(snap_dir).ignore_err("mkdir snapshot dir")
+      }
+      let req_json = if tool_name == "vm_snapshot_save" { mcp_snapshot_save_json(snap_dir) } else { mcp_snapshot_restore_json(snap_dir) }
+      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+        Ok(resp) => return mcp_text_result(resp, resp.contains("\"ok\":false"))
+        Err(e) => return mcp_text_result("${tool_name} failed: ${e.display()}", true)
+      }
     }
   }
 

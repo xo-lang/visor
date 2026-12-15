@@ -53,7 +53,7 @@ pub struct VringDesc {
   pub len: UInt32
   pub flags: UInt16
   pub next: UInt16
-}
+} derive Json
 
 pub struct VirtQueue {
   pub max_size: UInt16
@@ -65,7 +65,7 @@ pub struct VirtQueue {
   pub used_addr: UInt64
   pub last_avail_idx: UInt16
   pub used_idx: UInt16
-}
+} derive Json
 
 pub fn virtqueue_new(max_size: UInt16) -> VirtQueue {
   VirtQueue{
@@ -192,7 +192,7 @@ pub struct VirtioTransport {
   pub pending_msix_queues: UInt32
   pub pending_msix_config: Bool
   pub queues: List[VirtQueue]
-}
+} derive Json
 
 pub fn transport_new(features: UInt64, num_queues: Int, queue_size: UInt16) -> VirtioTransport {
   var qs: List[VirtQueue] = []

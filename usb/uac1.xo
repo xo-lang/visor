@@ -9,7 +9,7 @@ pub struct Uac1State {
   pub vol_r: Int
   pub tx_frames: Int
   pub tx_bytes: Int
-}
+} derive Json
 
 pub fn uac1_state_new() -> Uac1State {
   Uac1State{

@@ -1,6 +1,7 @@
 #include "visor_hv.h"
 
 #include <Hypervisor/Hypervisor.h>
+#include <mach/mach_time.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -76,6 +77,10 @@ typedef enum {
   VCPU_OP_GET_SYS_REG,
   VCPU_OP_SET_SYS_REG,
   VCPU_OP_SET_VTIMER_MASK,
+  VCPU_OP_GET_VTIMER_OFFSET,
+  VCPU_OP_SET_VTIMER_OFFSET,
+  VCPU_OP_GET_ICC_REG,
+  VCPU_OP_SET_ICC_REG,
   VCPU_OP_GET_REDIST_BASE,
   VCPU_OP_STEP,
   VCPU_OP_DESTROY
@@ -1105,6 +1110,26 @@ static void *pinned_vcpu_thread(void *arg) {
       case VCPU_OP_SET_VTIMER_MASK:
         op_rc = hv_vcpu_set_vtimer_mask(s->vcpu, val != 0);
         break;
+      case VCPU_OP_GET_VTIMER_OFFSET:
+        op_rc = hv_vcpu_get_vtimer_offset(s->vcpu, &out_val);
+        break;
+      case VCPU_OP_SET_VTIMER_OFFSET:
+        op_rc = hv_vcpu_set_vtimer_offset(s->vcpu, val);
+        break;
+      case VCPU_OP_GET_ICC_REG:
+        if (__builtin_available(macOS 15.0, *)) {
+          op_rc = hv_gic_get_icc_reg(s->vcpu, (hv_gic_icc_reg_t)reg, &out_val);
+        } else {
+          op_rc = HV_UNSUPPORTED;
+        }
+        break;
+      case VCPU_OP_SET_ICC_REG:
+        if (__builtin_available(macOS 15.0, *)) {
+          op_rc = hv_gic_set_icc_reg(s->vcpu, (hv_gic_icc_reg_t)reg, val);
+        } else {
+          op_rc = HV_UNSUPPORTED;
+        }
+        break;
       case VCPU_OP_GET_REDIST_BASE: {
         hv_ipa_t addr = 0;
         op_rc = hv_gic_get_redistributor_base(s->vcpu, &addr);
@@ -1495,6 +1520,64 @@ int64_t vhv_vcpu_set_vtimer_mask(int64_t handle, int64_t masked) {
     return -1;
   }
   return 0;
+}
+
+// Guest CNTVCT_EL0 = mach_absolute_time() - vtimer offset (both in 24 MHz ticks on Apple
+// Silicon). Snapshots save the guest count and restore the offset so guest time resumes
+// where it stopped instead of jumping backwards in a new process.
+// Returns UINT64_MAX on error (see vhv_last_error).
+uint64_t vhv_vcpu_get_vtimer_offset(int64_t handle) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return UINT64_MAX;
+  uint64_t val = 0;
+  hv_return_t rc = s->pinned ? pinned_call(s, VCPU_OP_GET_VTIMER_OFFSET, 0, 0, &val, NULL)
+                             : hv_vcpu_get_vtimer_offset(s->vcpu, &val);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_get_vtimer_offset", rc);
+    return UINT64_MAX;
+  }
+  return val;
+}
+
+int64_t vhv_vcpu_set_vtimer_offset(int64_t handle, uint64_t offset) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s) return -1;
+  hv_return_t rc = s->pinned ? pinned_call(s, VCPU_OP_SET_VTIMER_OFFSET, 0, offset, NULL, NULL)
+                             : hv_vcpu_set_vtimer_offset(s->vcpu, offset);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_vcpu_set_vtimer_offset", rc);
+    return -1;
+  }
+  return 0;
+}
+
+// GIC CPU-interface (ICC_*_EL1) registers are per-vCPU and are NOT part of hv_gic_state:
+// hv_gic_set_state() requires the VMM to restore them. Returns UINT64_MAX on error.
+uint64_t vhv_vcpu_get_icc_reg(int64_t handle, uint32_t reg) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s || !s->pinned) return UINT64_MAX;
+  uint64_t val = 0;
+  hv_return_t rc = pinned_call(s, VCPU_OP_GET_ICC_REG, reg, 0, &val, NULL);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_get_icc_reg", rc);
+    return UINT64_MAX;
+  }
+  return val;
+}
+
+int64_t vhv_vcpu_set_icc_reg(int64_t handle, uint32_t reg, uint64_t val) {
+  vcpu_slot *s = get_vcpu(handle);
+  if (!s || !s->pinned) return -1;
+  hv_return_t rc = pinned_call(s, VCPU_OP_SET_ICC_REG, reg, val, NULL, NULL);
+  if (rc != HV_SUCCESS) {
+    set_err("hv_gic_set_icc_reg", rc);
+    return -1;
+  }
+  return 0;
+}
+
+uint64_t vhv_host_abs_time(void) {
+  return mach_absolute_time();
 }
 
 uint64_t vhv_vcpu_get_redist_base(int64_t handle) {

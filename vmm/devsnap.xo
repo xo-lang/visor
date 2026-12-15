@@ -1,0 +1,252 @@
+// Device-state snapshots (ADR 0014).
+//
+// A snapshot directory holds ram.vsnap + vcpus.bin + gic.bin (storage/snapshot.xo) and
+// devices.json (this file): every guest-visible register, virtqueue index, MSI-X vector,
+// PCI config byte and device-private state needed to resume the guest where it stopped.
+// Host-only state (Metal surfaces, NAT flows, vsock peers, CoreAudio) is rebuilt or reset.
+
+use std/json
+use github.com/xo-lang/visor/board
+use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/storage
+use github.com/xo-lang/visor/tpm
+use github.com/xo-lang/visor/virtio
+use github.com/xo-lang/visor/usb
+
+pub const DEVSNAP_VERSION: Int = 1
+pub const DEVSNAP_FILE: Str = "devices.json"
+
+struct DeviceSnapshot {
+  version: Int
+  pcie: board.PcieBus
+  msix: List[board.MsixState]
+  spi_high: List[Bool]
+  uart: board.Pl011
+  uart_irq_high: Bool
+  uart1: board.Pl011
+  uart1_irq_high: Bool
+  rtc: board.Pl031
+  ged: Int
+  tpm_crb: tpm.TpmCrb
+  tpm: tpm.SoftTpmState
+  fwcfg: board.FwCfgState
+  flash1: board.PFlashState
+  online_mask: UInt64
+  ramfb_active: Bool
+  os_display_active: Bool
+  blk: virtio.VirtioBlk
+  net: virtio.VirtioNet
+  gpu: virtio.GpuState
+  gpu_io: virtio.VirtioGpuIo
+  xhci: usb.XhciController
+  scsi: virtio.VirtioScsi
+  balloon: virtio.BalloonState
+  kbd: virtio.VirtioInput
+  tablet: virtio.VirtioInput
+  vsock: virtio.VsockState
+  rng: virtio.VirtioRng
+  snd: virtio.VirtioSnd
+} derive Json
+
+// Reasons this VM's device state cannot be captured, empty when it can.
+fn devsnap_unsupported(deps: MachineDeps) -> List[Str] uses sync {
+  var out: List[Str] = []
+  if deps.has_fs {
+    out.push("virtio-fs keeps open host file handles that cannot be re-opened yet (ADR 0014 phase 2)")
+  }
+  if deps.has_snd {
+    out.push("virtio-snd host audio streams are not captured yet")
+  }
+  let g3d = deps.gpu_mu.with_read(fn(g) { g.virgl_enabled || g.venus_enabled || g.neptune_enabled })
+  if g3d {
+    out.push("virtio-gpu 3D (VirGL/Venus/Neptune) state lives in host GPU objects (ADR 0014 phase 3); start the VM with --no-gpu-3d")
+  }
+  out
+}
+
+// Waits until no device is mid-request: vCPUs must already be frozen and snap_hold set,
+// so nothing new can arrive. Err after `timeout_ms`.
+fn devsnap_quiesce(deps: MachineDeps, os: Os, timeout_ms: Int) -> () ! Str uses (sync, clock) {
+  let start = os.clock.now().unix_millis()
+  while true {
+    let blk_busy = deps.blk_mu.with_read(fn(b) { b.inflight })
+    let fences = deps.gpu_io_mu.with_read(fn(io) { io.pending_fences.len() + io.vblank_fences.len() })
+    let ctrl = deps.gpu_io_mu.with_read(fn(io) { io.ctrl_kicked })
+    if blk_busy == 0 && fences == 0 && !ctrl { return Ok(()) }
+    if os.clock.now().unix_millis() - start > timeout_ms {
+      return Err("devices did not go idle within ${timeout_ms} ms (blk inflight=${blk_busy}, gpu fences=${fences}, ctrl kicked=${ctrl})")
+    }
+    os.clock.sleep(1ms)
+  }
+  Ok(())
+}
+
+fn capture_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus]) -> DeviceSnapshot ! Str uses (sync, ffi) {
+  let reasons = devsnap_unsupported(deps)
+  if reasons.len() > 0 { return Err(reasons.join("; ")) }
+  let gpu_st = deps.gpu_mu.with_read(fn(g) { g.save_state() })?
+  var msix: List[board.MsixState] = []
+  for m in deps.msix { msix.push(m.with_read(fn(s) { s })) }
+  var spi: List[Bool] = []
+  for a in deps.spi_high { spi.push(a.get()) }
+  let tpm_st = deps.tpm_backend.save_state()
+  Ok(bus_mu.with_read(fn(st) {
+    DeviceSnapshot{
+      version: DEVSNAP_VERSION,
+      pcie: deps.pcie_mu.with_read(fn(p) { p }),
+      msix: msix,
+      spi_high: spi,
+      uart: st.uart,
+      uart_irq_high: st.uart_irq_high,
+      uart1: deps.uart1_mu.with_read(fn(u) { u }),
+      uart1_irq_high: deps.uart1_irq_high.get(),
+      rtc: st.rtc,
+      ged: deps.ged_mu.with_read(fn(g) { g }),
+      tpm_crb: st.tpm_dev,
+      tpm: tpm_st,
+      fwcfg: st.fwcfg.save_state(),
+      flash1: st.flash1.save_state(),
+      online_mask: st.online_mask,
+      ramfb_active: deps.ramfb_active.get(),
+      os_display_active: deps.os_display_active.get(),
+      blk: deps.blk_mu.with_read(fn(b) { b }),
+      net: deps.net_mu.with_read(fn(n) { n }),
+      gpu: gpu_st,
+      gpu_io: deps.gpu_io_mu.with_read(fn(io) { io }),
+      xhci: deps.xhci_mu.with_read(fn(x) { x }),
+      scsi: st.scsi,
+      balloon: st.balloon.save_state(),
+      kbd: st.kbd,
+      tablet: st.tablet,
+      vsock: st.vsock.save_state(),
+      rng: st.rng_dev,
+      snd: st.snd_dev,
+    }
+  }))
+}
+
+// Applies `snap` to the live device models. RAM must already hold the snapshot's pages
+// (GPU 2D surfaces are refilled from guest backing). Interrupt lines are re-driven to the
+// saved levels; the GIC's own state comes from gic.bin.
+fn apply_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus], snap: DeviceSnapshot) -> () ! Str uses (sync, ffi) {
+  if snap.version != DEVSNAP_VERSION {
+    return Err("devices.json version ${snap.version} is not supported (want ${DEVSNAP_VERSION})")
+  }
+  if snap.msix.len() != deps.msix.len() || snap.spi_high.len() != deps.spi_high.len() {
+    return Err("devices.json was taken from a VM with a different PCIe layout")
+  }
+  let reasons = devsnap_unsupported(deps)
+  if reasons.len() > 0 { return Err(reasons.join("; ")) }
+
+  deps.pcie_mu.with(fn(var p) { p = snap.pcie })
+  for i in 0..deps.slot_bar0.len() { deps.slot_bar0[i].set(0) }
+  for d in snap.pcie.devs {
+    if d.present && d.slot >= 1 && d.slot < deps.slot_bar0.len() && d.bars.len() > 0 {
+      deps.slot_bar0[d.slot].set(Int(d.bars[0].base))
+    }
+  }
+  for i in 0..deps.msix.len() {
+    let m = snap.msix[i]
+    deps.msix[i].with(fn(var s) { s = m })
+  }
+  for i in 0..deps.spi_high.len() {
+    let want = snap.spi_high[i]
+    deps.spi_high[i].set(want)
+    if i >= 1 { hv.gic_set_spi(board.pcie_slot_irq(i), want).ignore_err("devsnap pcie spi") }
+  }
+  deps.uart1_mu.with(fn(var u) { u = snap.uart1 })
+  deps.uart1_irq_high.set(snap.uart1_irq_high)
+  deps.ged_mu.with(fn(var g) { g = snap.ged })
+  deps.tpm_backend.load_state(snap.tpm)
+  deps.ramfb_active.set(snap.ramfb_active)
+  deps.os_display_active.set(snap.os_display_active)
+  deps.blk_mu.with(fn(var b) {
+    let keep_slot = b.pci_slot
+    b = snap.blk
+    b.pci_slot = keep_slot
+    b.inflight = 0
+  })
+  deps.net_mu.with(fn(var n) { n = snap.net })
+  deps.gpu_mu.with(fn(var g) { g.load_state(snap.gpu, deps.gmem) })
+  deps.gpu_io_mu.with(fn(var io) { io = snap.gpu_io })
+  deps.xhci_mu.with(fn(var x) {
+    x = snap.xhci
+    x.reset_host_clock_state()
+  })
+  bus_mu.with(fn(var st) {
+    st.uart = snap.uart
+    st.uart_irq_high = snap.uart_irq_high
+    st.rtc = snap.rtc
+    st.tpm_dev = snap.tpm_crb
+    st.fwcfg.load_state(snap.fwcfg)
+    st.flash1.load_state(snap.flash1)
+    st.online_mask = snap.online_mask
+    st.scsi = snap.scsi
+    st.balloon.load_state(snap.balloon)
+    st.kbd = snap.kbd
+    st.tablet = snap.tablet
+    st.vsock.load_state(snap.vsock)
+    st.rng_dev = snap.rng
+    st.snd_dev = snap.snd
+  })
+  Ok(())
+}
+
+fn write_device_snapshot(os: Os, dir: Str, snap: DeviceSnapshot) -> () ! Str uses fs {
+  os.fs.write("${dir}/${DEVSNAP_FILE}", json.encode(snap)).map_err(fn(e) { "write ${dir}/${DEVSNAP_FILE}: ${e.display()}" })
+}
+
+fn read_device_snapshot(os: Os, dir: Str) -> DeviceSnapshot? ! Str uses fs.read {
+  let path = "${dir}/${DEVSNAP_FILE}"
+  if !(os.fs.exists(path) ?? _ => false) { return Ok(None) }
+  let raw = os.fs.read(path).map_err(fn(e) { "read ${path}: ${e.display()}" })?
+  match json.decode[DeviceSnapshot](raw) {
+    Ok(s) => Ok(Some(s))
+    Err(e) => Err("decode ${path}: ${e.display()}")
+  }
+}
+
+// Saves RAM + vCPUs + GIC + devices (+ a CoW disk clone) into `dir` while the guest is
+// frozen. The caller freezes vCPUs before and wakes them after. Returns a summary line.
+fn take_live_snapshot(os: Os, deps: MachineDeps, bus_mu: Mutex[MachineBus], cpus: List[hv.Vcpu], dir: Str) -> Str ! Str uses (sync, ffi, fs, clock) {
+  let reasons = devsnap_unsupported(deps)
+  if reasons.len() > 0 { return Err(reasons.join("; ")) }
+  deps.snap_hold.set(true)
+  defer { deps.snap_hold.set(false) }
+  devsnap_quiesce(deps, os, 3000)?
+  let dsnap = capture_devices(deps, bus_mu)?
+  let sv = storage.save_vm_snapshot(os.fs, dir, deps.ram, cpus, hv.page_size()).map_err(fn(e) { "save snapshot: ${e.display()}" })?
+  write_device_snapshot(os, dir, dsnap)?
+  var disk_note = ""
+  if deps.ucfg.disk_path != "" {
+    let snap_disk = "${dir}/disk.img"
+    let _ = os.fs.remove(snap_disk).ignore_err("overwrite snapshot disk")
+    match storage.clone_disk_cow(os.fs, deps.ucfg.disk_path, snap_disk) {
+      Ok(method) => disk_note = ", disk ${method.label()}"
+      Err(e) => return Err("clone disk into snapshot: ${e.display()}")
+    }
+  }
+  Ok("saved snapshot to ${dir} (${sv.saved_pages}/${sv.total_pages} pages, gic=${sv.gic_bytes} B, devices${disk_note})")
+}
+
+// Verifies `dir` is a complete snapshot this build can restore, before the running
+// machine is torn down for it.
+fn snapshot_restore_check(os: Os, dir: Str) -> () ! Str uses fs.read {
+  for f in ["ram.vsnap", "vcpus.bin", "gic.bin", DEVSNAP_FILE] {
+    if !(os.fs.exists("${dir}/${f}") ?? _ => false) {
+      return Err("${dir} is not a complete snapshot (missing ${f})")
+    }
+  }
+  match read_device_snapshot(os, dir)? {
+    Some(s) => {
+      if s.version != DEVSNAP_VERSION { return Err("${dir}/${DEVSNAP_FILE} version ${s.version} is not supported") }
+      Ok(())
+    }
+    None => Err("${dir} has no ${DEVSNAP_FILE}")
+  }
+}
+
+// A JSON string literal for `s` (control-socket replies are hand-built JSON).
+fn json_quote(s: Str) -> Str {
+  json.encode(s).to_str_lossy()
+}

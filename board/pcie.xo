@@ -30,7 +30,7 @@ pub struct MsixEntry {
   pub addr: UInt64
   pub data: UInt32
   pub masked: Bool
-}
+} derive Json
 
 pub struct MsixState {
   pub has_msix: Bool
@@ -38,7 +38,7 @@ pub struct MsixState {
   pub func_masked: Bool
   pub entries: List[MsixEntry]
   pub pba: UInt64
-}
+} derive Json
 
 pub fn msix_state_new(has_msix: Bool) -> MsixState {
   var entries: List[MsixEntry] = []
@@ -173,7 +173,7 @@ pub struct PciBar {
   pub base: UInt64   // guest-programmed base address
   pub is_64: Bool
   pub prefetch: Bool
-}
+} derive Json
 
 pub struct PciDevice {
   pub slot: Int       // 0..31 on bus 0
@@ -181,11 +181,11 @@ pub struct PciDevice {
   pub has_msix: Bool
   pub cfg: Bytes      // 256-byte standard PCI config space
   pub bars: List[PciBar]
-}
+} derive Json
 
 pub struct PcieBus {
   pub devs: List[PciDevice]
-}
+} derive Json
 
 pub struct BarHit {
   pub slot: Int

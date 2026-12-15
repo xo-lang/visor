@@ -35,7 +35,7 @@ pub struct VirtioNet {
   rx_head: Int
   pub tx_packets: Int
   pub rx_packets: Int
-}
+} derive Json
 
 pub fn virtio_net_new(pci_slot: Int, mac: Bytes, link_up: Bool) -> VirtioNet {
   let features = VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_STATUS | VIRTIO_F_VERSION_1

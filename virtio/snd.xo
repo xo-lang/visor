@@ -44,7 +44,7 @@ pub struct VirtioSnd {
   pub running: Bool
   pub tx_packets: Int
   pub tx_bytes_played: Int
-}
+} derive Json
 
 pub fn virtio_snd_new(pci_slot: Int) -> VirtioSnd {
   // virtio_snd_config (12 bytes): jacks=0, streams=1, chmaps=1.

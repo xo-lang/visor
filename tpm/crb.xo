@@ -45,7 +45,7 @@ pub struct TpmCrb {
   pub data_buf: Bytes
   pub cmd_count: Int = 0
   pub last_cc: UInt32 = 0
-}
+} derive Json
 
 fn crb_zero_buf(n: Int) -> Bytes {
   var b = BytesBuilder.with_capacity(n)

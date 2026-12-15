@@ -76,7 +76,7 @@ const PORT_KIND_AUDIO: Int = 5
 struct EpRingState {
   dequeue_ptr: UInt64
   cycle: UInt32
-}
+} derive Json
 
 struct XhciSlotState {
   enabled: Bool
@@ -91,7 +91,7 @@ struct XhciSlotState {
   ep1_in: EpRingState  // DCI 3 (Interrupt IN for HID / Bulk IN for MSC)
   bot: BotState
   uac1: Uac1State
-}
+} derive Json
 
 struct NullScsiBackend {}
 
@@ -178,7 +178,7 @@ pub struct XhciController {
   pub audio_vol_l: Int = 0
   pub audio_set_cur_count: Int = 0
   pub audio_idt_count: Int = 0
-}
+} derive Json
 
 fn (x: XhciController) port_has_device(pidx: Int) -> Bool {
   if pidx == 0 || pidx == 1 { return true }
@@ -2121,4 +2121,15 @@ fn (var x: XhciController) process_slot_doorbell(slot_id: Int, dci: Int, mem: vi
 
   sl.ep0 = EpRingState{dequeue_ptr: ptr, cycle: cyc}
   x.slots[si] = sl
+}
+
+// ---- Device-state snapshot (ADR 0014) ----
+// MFINDEX and the USB audio queue are tied to the host clock and CoreAudio of the process
+// that saved them; re-anchor them after loading a snapshot.
+pub fn (var x: XhciController) reset_host_clock_state() {
+  x.mfindex_inited = false
+  x.mfindex_abs = 0
+  x.mfindex_wrap_epoch = 0
+  x.audio_pcm_queue = []
+  x.trace_lines = []
 }

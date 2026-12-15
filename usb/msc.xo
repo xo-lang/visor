@@ -34,7 +34,7 @@ pub struct BotState {
   pub next_media_event: UInt8 = 0
   pub unit_attention: Bool
   pub eject_requested: Bool = false
-}
+} derive Json
 
 pub fn bot_state_new() -> BotState {
   BotState{

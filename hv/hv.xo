@@ -45,6 +45,25 @@ pub const SYS_TPIDRRO_EL0: UInt32 = 0xde83
 pub const SYS_CNTV_CTL_EL0: UInt32 = 0xdf19
 pub const SYS_CNTV_CVAL_EL0: UInt32 = 0xdf1a
 pub const SYS_SP_EL1: UInt32 = 0xe208
+pub const SYS_CONTEXTIDR_EL1: UInt32 = 0xc681
+pub const SYS_AMAIR_EL1: UInt32 = 0xc518
+pub const SYS_AFSR0_EL1: UInt32 = 0xc288
+pub const SYS_AFSR1_EL1: UInt32 = 0xc289
+pub const SYS_PAR_EL1: UInt32 = 0xc3a0
+pub const SYS_CNTKCTL_EL1: UInt32 = 0xc708
+pub const SYS_MDSCR_EL1: UInt32 = 0x8012
+pub const SYS_CSSELR_EL1: UInt32 = 0xd000
+// Pointer authentication keys (op0=3 op1=0 CRn=2).
+pub const SYS_APIAKEYLO_EL1: UInt32 = 0xc108
+pub const SYS_APIAKEYHI_EL1: UInt32 = 0xc109
+pub const SYS_APIBKEYLO_EL1: UInt32 = 0xc10a
+pub const SYS_APIBKEYHI_EL1: UInt32 = 0xc10b
+pub const SYS_APDAKEYLO_EL1: UInt32 = 0xc110
+pub const SYS_APDAKEYHI_EL1: UInt32 = 0xc111
+pub const SYS_APDBKEYLO_EL1: UInt32 = 0xc112
+pub const SYS_APDBKEYHI_EL1: UInt32 = 0xc113
+pub const SYS_APGAKEYLO_EL1: UInt32 = 0xc118
+pub const SYS_APGAKEYHI_EL1: UInt32 = 0xc119
 
 // hv_exit_reason_t values.
 pub const EXIT_CANCELED: UInt32 = 0
@@ -622,6 +641,52 @@ pub fn (c: Vcpu) set_vtimer_mask(masked: Bool) -> () ! HvErr uses ffi {
     return Err(last_err("hv_vcpu_set_vtimer_mask failed"))
   }
   Ok(())
+}
+
+pub fn (c: Vcpu) get_vtimer_offset() -> UInt64 ! HvErr uses ffi {
+  let v = raw.vhv_vcpu_get_vtimer_offset(c.handle)
+  if v == 0xffff_ffff_ffff_ffff {
+    return Err(last_err("hv_vcpu_get_vtimer_offset failed"))
+  }
+  Ok(v)
+}
+
+pub fn (c: Vcpu) set_vtimer_offset(offset: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_vcpu_set_vtimer_offset(c.handle, offset) != 0 {
+    return Err(last_err("hv_vcpu_set_vtimer_offset failed"))
+  }
+  Ok(())
+}
+
+// GIC CPU-interface registers (Apple hv_gic_icc_reg_t); not part of hv_gic_state.
+pub const ICC_PMR_EL1: UInt32 = 0xc230
+pub const ICC_BPR0_EL1: UInt32 = 0xc643
+pub const ICC_AP0R0_EL1: UInt32 = 0xc644
+pub const ICC_AP1R0_EL1: UInt32 = 0xc648
+pub const ICC_BPR1_EL1: UInt32 = 0xc663
+pub const ICC_CTLR_EL1: UInt32 = 0xc664
+pub const ICC_SRE_EL1: UInt32 = 0xc665
+pub const ICC_IGRPEN0_EL1: UInt32 = 0xc666
+pub const ICC_IGRPEN1_EL1: UInt32 = 0xc667
+
+pub fn (c: Vcpu) get_icc_reg(reg: UInt32) -> UInt64 ! HvErr uses ffi {
+  let v = raw.vhv_vcpu_get_icc_reg(c.handle, reg)
+  if v == 0xffff_ffff_ffff_ffff {
+    return Err(last_err("hv_gic_get_icc_reg failed"))
+  }
+  Ok(v)
+}
+
+pub fn (c: Vcpu) set_icc_reg(reg: UInt32, val: UInt64) -> () ! HvErr uses ffi {
+  if raw.vhv_vcpu_set_icc_reg(c.handle, reg, val) != 0 {
+    return Err(last_err("hv_gic_set_icc_reg failed"))
+  }
+  Ok(())
+}
+
+// Host counter (mach_absolute_time, the same 24 MHz timebase as the guest's CNTVCT_EL0).
+pub fn host_abs_time() -> UInt64 uses ffi {
+  raw.vhv_host_abs_time()
 }
 
 pub fn (c: Vcpu) redist_base() -> UInt64 uses ffi {

@@ -213,7 +213,7 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 | `--net-deny HOSTS` | Comma-separated egress denylist. |
 | `--idle-freeze-ms N` | Auto-pause hidden/idle VM after `N` ms. |
 | `--no-balloon-auto` / `--balloon-target-mb N` | Tune VirtIO-Balloon memory reclamation. |
-| `--save-snapshot DIR` / `--restore-snapshot DIR` | Save or restore a sparse VM memory + device snapshot. |
+| `--save-snapshot DIR` / `--restore-snapshot DIR` | Save a snapshot at exit, or start from one (RAM, vCPUs, GIC, devices and disk). |
 | `--control-addr HOST:PORT` | Enable JSON TCP control server. |
 | `--prompt TEXT` / `--send TEXT` | Wait for serial text, then inject input. |
 | `--timeout-ms N` | Automatic exit timeout in milliseconds. |
@@ -438,11 +438,13 @@ Passing `--control-addr 127.0.0.1:PORT` (enabled automatically on an ephemeral p
 {"cmd":"DropFile","path":"/Users/me/file.png"}
 {"cmd":"Pause"}
 {"cmd":"Resume"}
+{"cmd":"SaveSnapshot","dir":"/path/to/snap1"}
+{"cmd":"RestoreSnapshot","dir":"/path/to/snap1"}
 {"cmd":"PowerButton"}
 {"cmd":"Shutdown"}
 ```
 
-The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anything else returns an `invalid json command` error. `Key.code` is a macOS virtual keycode (36 = Return, 53 = Escape, 55 = Command/Windows). Mouse coordinates use normalized absolute tablet units `0..32767`. `TypeText` queues keystrokes and can drop characters when long strings are sent back to back in a busy Windows guest; send one character per request with a short delay when exact input matters (passwords). There is no live snapshot command: snapshot a stopped bundle with an APFS clone (`cp -c -R`).
+The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anything else returns an `invalid json command` error. `Key.code` is a macOS virtual keycode (36 = Return, 53 = Escape, 55 = Command/Windows). Mouse coordinates use normalized absolute tablet units `0..32767`. `TypeText` queues keystrokes and can drop characters when long strings are sent back to back in a busy Windows guest; send one character per request with a short delay when exact input matters (passwords). `SaveSnapshot` freezes the guest, captures RAM, vCPUs, GIC, every device and a CoW clone of the disk into `dir`, and resumes it; it fails with a reason (and the VM keeps running) for VMs using 3D GPU acceleration, virtio-fs or virtio-snd. `RestoreSnapshot` restarts the VM in the same window from `dir`, including its disk; the reply arrives before the restart. See [ADR 0014](knowledgebase/decisions/0014-device-state-snapshots.md).
 
 ---
 

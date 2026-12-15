@@ -133,3 +133,28 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
   }
   completed
 }
+
+// ---- Device-state snapshot (ADR 0014) ----
+pub struct BalloonState {
+  pub num_pages: UInt32
+  pub actual: UInt32
+  pub transport: VirtioTransport
+  pub inflated_4k: List[UInt64]
+  pub reclaimed_16k_count: Int
+} derive Json
+
+pub fn (b: VirtioBalloon) save_state() -> BalloonState {
+  var pages: List[UInt64] = []
+  for p in b.inflated_4k { pages.push(p) }
+  BalloonState{num_pages: b.num_pages, actual: b.actual, transport: b.transport, inflated_4k: pages, reclaimed_16k_count: b.reclaimed_16k_count}
+}
+
+pub fn (var b: VirtioBalloon) load_state(st: BalloonState) {
+  b.num_pages = st.num_pages
+  b.actual = st.actual
+  b.transport = st.transport
+  var s: Set[UInt64] = #{}
+  for p in st.inflated_4k { s.add(p) }
+  b.inflated_4k = s
+  b.reclaimed_16k_count = st.reclaimed_16k_count
+}

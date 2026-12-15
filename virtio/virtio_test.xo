@@ -1,3 +1,5 @@
+use std/json
+
 // Pure-Xo unit tests for Modern VirtIO-PCI transport and virtio-blk DMA.
 
 struct FakeMem {
@@ -2847,4 +2849,37 @@ test "virtio-blk multi-queue VIRTIO_BLK_F_MQ and per-queue MSI-X vector routing"
   let vecs = blk.transport.take_pending_msix_vectors()
   expect(vecs.len() == 1 && vecs[0] == 4)
   expect(blk.transport.take_pending_msix_vectors().len() == 0)
+}
+
+test "device-state snapshot: vsock resets live connections, balloon and transport round-trip" {
+  var v = virtio_vsock_new(5, 3)
+  v.transport.queues[0].last_avail_idx = 7
+  v.update_peer_credit(1024, 65536, 0)
+  let st = v.save_state()
+  expect(st.guest_ports == [UInt32(1024)])
+  let enc = json.encode(st)
+  let back = match json.decode[VsockState](enc) {
+    Ok(s) => s
+    Err(_) => { expect(false); return }
+  }
+  var fresh = virtio_vsock_new(5, 3)
+  fresh.load_state(back)
+  expect(fresh.transport.queues[0].last_avail_idx == 7)
+  expect(fresh.rx_pending_count() == 1)
+  let rst = fresh.rx_pending[fresh.rx_head]
+  expect(rst.op == VSOCK_OP_RST)
+  expect(rst.dst_port == 1024)
+
+  var b = virtio_balloon_new(6)
+  b.num_pages = 4096
+  b.actual = 128
+  b.inflated_4k.add(0x4000_1000)
+  let bst = match json.decode[BalloonState](json.encode(b.save_state())) {
+    Ok(s) => s
+    Err(_) => { expect(false); return }
+  }
+  var b2 = virtio_balloon_new(6)
+  b2.load_state(bst)
+  expect(b2.num_pages == 4096 && b2.actual == 128)
+  expect(b2.inflated_4k.contains(0x4000_1000))
 }

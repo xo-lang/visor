@@ -105,7 +105,7 @@ See [ADR 0007](knowledgebase/decisions/0007-virtio-snd-and-coreaudio-audio-path.
 1. **Sparse RAM Allocation:** Guest RAM is allocated via anonymous `mmap` (`MAP_PRIVATE | MAP_ANON`), committing physical host pages only as touched.
 2. **Active Ballooning + Page Reclamation:** `vmm/balloon_policy.xo` watches macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` and instructs `virtio-balloon` to reclaim idle guest pages back to macOS via `madvise(..., MADV_DONTNEED)`.
 3. **Zero-CPU Idle Auto-Freeze:** `--idle-freeze-ms` paired with AppKit occlusion/miniaturization events pauses vCPUs when hidden/idle (0% host CPU) and resumes instantaneously on focus/input.
-4. **Fast Sparse Snapshots:** Serializes vCPU registers, hardware GICv3 state (`hv_gic_state_*`), device state, and non-zero guest RAM pages (`storage/snapshot.xo`), with live menu/control save & restore.
+4. **Fast Sparse Snapshots:** Serializes vCPU registers (incl. SIMD, PAC keys, vtimer and GIC CPU-interface registers), hardware GICv3 state (`hv_gic_state_*`), every device's state (`vmm/devsnap.xo`, ADR 0014), and non-zero guest RAM pages (`storage/snapshot.xo`), with live menu/control/MCP save and in-process restore. 3D GPU, virtio-fs and virtio-snd VMs are refused until later phases.
 5. **APFS Sparse Disks & Instant CoW Clones:** Raw disks use APFS sparse allocation and `clonefile` Copy-on-Write (`visor clone-disk`, `visor vm clone`, sandbox rootfs/workspace cloning).
 
 ---

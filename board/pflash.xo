@@ -252,3 +252,33 @@ pub fn (var p: PFlash) write(offset: UInt64, width: Int, val: UInt64) {
     _ => { p.mode = MODE_READ_ARRAY }
   }
 }
+
+// ---- Device-state snapshot (ADR 0014) ----
+pub struct PFlashPage {
+  pub idx: Int
+  pub data: Bytes
+} derive Json
+
+pub struct PFlashState {
+  pub dirty: Bool
+  pub pages: List[PFlashPage]
+  pub mode: Int
+  pub status: UInt8
+  pub buf_remaining: Int
+} derive Json
+
+pub fn (p: PFlash) save_state() -> PFlashState {
+  var pages: List[PFlashPage] = []
+  for (idx, data) in p.pages { pages.push(PFlashPage{idx: idx, data: data}) }
+  PFlashState{dirty: p.dirty, pages: pages, mode: p.mode, status: p.status, buf_remaining: p.buf_remaining}
+}
+
+pub fn (var p: PFlash) load_state(st: PFlashState) {
+  var m: Map[Int, Bytes] = {}
+  for pg in st.pages { m[pg.idx] = pg.data }
+  p.pages = m
+  p.dirty = st.dirty
+  p.mode = st.mode
+  p.status = st.status
+  p.buf_remaining = st.buf_remaining
+}

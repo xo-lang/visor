@@ -549,6 +549,9 @@ struct MachineDeps {
   uart1_irq_high: Atomic[Bool]
   ged_mu: Mutex[Int]
   sandbox_bridge: SandboxHostBridge
+  // Set while a device-state snapshot is captured: background device tasks that write
+  // guest memory on their own (net RX, USB audio) hold off so RAM and devices stay consistent.
+  snap_hold: Atomic[Bool]
 }
 
 struct StepOutcome {
@@ -1765,7 +1768,15 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   var cur_cfg = ucfg
   let overall_start_ms = os.clock.now().unix_millis()
   while true {
-    let want_reboot = boot_uefi_once(os, cur_cfg)?
+    let (want_reboot, restore_dir) = boot_uefi_once(os, cur_cfg)?
+    if restore_dir != "" {
+      // Live snapshot restore: rebuild the whole machine in this process from the snapshot.
+      os.stdio.eprintln("visor: restoring snapshot ${restore_dir}; restarting VM from it...")
+      cur_cfg.restore_snapshot_dir = restore_dir
+      cur_cfg.save_snapshot_dir = ""
+      cur_cfg.send_on_prompt = ""
+      continue
+    }
     if !want_reboot {
       break
     }
@@ -1791,7 +1802,7 @@ pub fn boot_uefi(os: Os, ucfg: UefiConfig) -> () ! VmErr uses (ffi, fs, clock, s
   Ok(())
 }
 
-fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
+fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   let ncpus = if ucfg.num_vcpus > 0 { ucfg.num_vcpus } else { 1 }
   let is_direct_linux = ucfg.kernel_path != ""
   let win_title = if ucfg.vm_name != "" { "Visor — ${ucfg.vm_name}" } else { "Visor — ARM64" }
@@ -1930,6 +1941,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   var blk = virtio.virtio_blk_new_mq(1, 0, true, 1)
   var blk_disk_opt: hv.FileDisk? = None
   var blk_direct_opt: File? = None
+  if ucfg.disk_path != "" && ucfg.restore_snapshot_dir != "" {
+    let snap_disk = "${ucfg.restore_snapshot_dir}/disk.img"
+    if os.fs.exists(snap_disk) ?? _ => false {
+      let _ = os.fs.remove(ucfg.disk_path).ignore_err("replace disk with snapshot disk")
+      match storage.clone_disk_cow(os.fs, snap_disk, ucfg.disk_path) {
+        Ok(method) => os.stdio.eprintln("visor: restored disk from ${snap_disk} (${method.label()})")
+        Err(e) => return Err(VmErr.Io(msg: "restore snapshot disk: ${e.display()}"))
+      }
+    }
+  }
   if ucfg.disk_path != "" {
     let fd = hv.disk_open(ucfg.disk_path, ucfg.disk_ro)
       .map_err(fn(e) { VmErr.Hv(err: e) })?
@@ -2389,9 +2410,23 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     uart1_irq_high: uart1_irq_high,
     ged_mu: ged_mu,
     sandbox_bridge: sandbox_bridge,
+    snap_hold: Atomic.new(false),
+  }
+  if ucfg.restore_snapshot_dir != "" {
+    match read_device_snapshot(os, ucfg.restore_snapshot_dir) {
+      Ok(Some(dsnap)) => {
+        apply_devices(deps, bus_mu, dsnap).map_err(fn(e) { VmErr.Io(msg: "restore device state: ${e}") })?
+        os.stdio.eprintln("visor: restored device state from ${ucfg.restore_snapshot_dir}/${DEVSNAP_FILE}")
+      }
+      Ok(None) => os.stdio.eprintln("visor: warning: ${ucfg.restore_snapshot_dir} has no ${DEVSNAP_FILE}; devices start from reset and the guest may not resume")
+      Err(e) => return Err(VmErr.Io(msg: "restore device state: ${e}"))
+    }
   }
   let stopped = Atomic.new(false)
   let shutdown_requested = Atomic.new(false)
+  // Set by a snapshot restore request: the machine stops and boot_uefi's loop re-creates
+  // it from this snapshot directory.
+  var restore_request = ""
   let gpu_kick_ch: Chan[Int] = Chan.new(1)
   let frozen = Atomic.new(false)
   let last_active_ms = Atomic.new(os.clock.now().unix_millis())
@@ -2609,6 +2644,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     if !has_net { return }
     hv.set_thread_qos_interactive()
     while !stopped.get() {
+      if deps.snap_hold.get() {
+        os.clock.sleep(1ms)
+        continue
+      }
       let room = 384 - deps.net_mu.with_read(fn(n) { n.rx_pending_len() })
       if room <= 0 {
         os.clock.sleep(1ms)
@@ -2639,6 +2678,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
     if !has_audio { return }
     var opened = usb_audio_opened
     while !stopped.get() {
+      if deps.snap_hold.get() {
+        os.clock.sleep(1ms)
+        continue
+      }
       let now_ns_aud = os.clock.now().unix_nanos()
       let (audio_chunks, active_alt) = deps.xhci_mu.with(fn(var x) {
         let wrapped = x.tick_mfindex_wrap(now_ns_aud, deps.gmem)
@@ -3185,6 +3228,38 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
                 }
                 req.reply_ch.send("{\"ok\":true,\"paused\":true}")
               }
+              ControlCmd.SaveSnapshot(dir) => {
+                let was_frozen = frozen.get()
+                if !was_frozen {
+                  let _ = freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "ctl save snapshot", os)
+                }
+                let reply = match take_live_snapshot(os, deps, bus_mu, cpus, dir) {
+                  Ok(msg) => {
+                    os.stdio.eprintln("visor: ${msg}")
+                    "{\"ok\":true,\"dir\":${json_quote(dir)}}"
+                  }
+                  Err(e) => {
+                    os.stdio.eprintln("visor: save snapshot failed: ${e}")
+                    "{\"ok\":false,\"error\":${json_quote(e)}}"
+                  }
+                }
+                if !was_frozen && !manual_paused.get() {
+                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "after ctl save snapshot", os)
+                }
+                req.reply_ch.send(reply)
+              }
+              ControlCmd.RestoreSnapshot(dir) => {
+                match snapshot_restore_check(os, dir) {
+                  Ok(()) => {
+                    restore_request = dir
+                    bus_mu.with(fn(var st) { st.stop_reason = "snapshot restore" })
+                    stopped.set(true)
+                    req.reply_ch.send("{\"ok\":true,\"restoring\":${json_quote(dir)}}")
+                    ctl_done = true
+                  }
+                  Err(e) => req.reply_ch.send("{\"ok\":false,\"error\":${json_quote(e)}}")
+                }
+              }
               ControlCmd.Resume => {
                 if manual_paused.get() {
                   manual_paused.set(false)
@@ -3389,29 +3464,22 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
             if !was_frozen {
               let _ = freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "save snapshot", os)
             }
-            match storage.save_vm_snapshot(os.fs, ev.path, ram, cpus, hv.page_size()) {
-              Ok(sr) => {
-                os.stdio.eprintln("visor: saved snapshot to ${ev.path} (${sr.saved_pages}/${sr.total_pages} pages, gic=${sr.gic_bytes} B)")
-                if ucfg.disk_path != "" {
-                  storage.clone_disk_cow(os.fs, ucfg.disk_path, "${ev.path}/disk.img").ignore_err("clone snapshot disk")
-                }
-              }
-              Err(e) => os.stdio.eprintln("visor: save snapshot failed: ${e.display()}")
+            match take_live_snapshot(os, deps, bus_mu, cpus, ev.path) {
+              Ok(msg) => os.stdio.eprintln("visor: ${msg}")
+              Err(e) => os.stdio.eprintln("visor: save snapshot failed: ${e}")
             }
             if !was_frozen && !manual_paused.get() {
               wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "after save snapshot", os)
             }
           } else if ev.code == ui.MENU_RESTORE_SNAP && ev.path != "" {
-            let was_frozen = frozen.get()
-            if !was_frozen {
-              let _ = freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "restore snapshot", os)
-            }
-            match storage.restore_vm_snapshot(os.fs, ev.path, ram, cpus) {
-              Ok(rst) => os.stdio.eprintln("visor: restored snapshot from ${ev.path} (${rst.saved_pages}/${rst.total_pages} pages, gic=${rst.gic_bytes} B)")
-              Err(e) => os.stdio.eprintln("visor: restore snapshot failed: ${e.display()}")
-            }
-            if !manual_paused.get() {
-              wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "after restore snapshot", os)
+            match snapshot_restore_check(os, ev.path) {
+              Ok(()) => {
+                restore_request = ev.path
+                bus_mu.with(fn(var st) { st.stop_reason = "snapshot restore" })
+                stopped.set(true)
+                break
+              }
+              Err(e) => os.stdio.eprintln("visor: restore snapshot failed: ${e}")
             }
           } else if ev.code == ui.MENU_SCREENSHOT && ev.path != "" {
             let res = save_gpu_png_json(bus_mu, deps, os, ev.path)
@@ -3824,6 +3892,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   if ucfg.save_snapshot_dir != "" {
     let sv = storage.save_vm_snapshot(os.fs, ucfg.save_snapshot_dir, ram, cpus, hv.page_size()).map_err(fn(e) { VmErr.Io(msg: "save snapshot: ${e.display()}") })?
     os.stdio.eprintln("visor: saved VM snapshot to ${ucfg.save_snapshot_dir} (pages=${sv.saved_pages}/${sv.total_pages}, gic=${sv.gic_bytes} B)")
+    match capture_devices(deps, bus_mu) {
+      Ok(dsnap) => write_device_snapshot(os, ucfg.save_snapshot_dir, dsnap).ignore_err("write device snapshot")
+      Err(e) => os.stdio.eprintln("visor: warning: device state not saved: ${e}")
+    }
     if ucfg.disk_path != "" {
       let snap_disk = "${ucfg.save_snapshot_dir}/disk.img"
       let _ = os.fs.remove(snap_disk).ignore_err("overwrite snapshot disk")
@@ -3876,5 +3948,5 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> Bool ! VmErr uses (ffi, fs, clock
   }
 
   let want_reboot = stop_reason == "PSCI SYSTEM_RESET" && !shutdown_requested.get() && ucfg.sandbox_rpc_addr == ""
-  Ok(want_reboot)
+  Ok((want_reboot, restore_request))
 }

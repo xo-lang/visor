@@ -25,7 +25,7 @@ pub struct RamfbConfig {
   pub width: Int
   pub height: Int
   pub stride: Int
-}
+} derive Json
 
 pub struct FwCfgFile {
   pub name: Str
@@ -307,4 +307,25 @@ pub fn (var fc: FwCfg) apply_dma_write(sel: UInt16, off: Int, incoming: Bytes) -
     }
   }
   false
+}
+
+// ---- Device-state snapshot (ADR 0014) ----
+// The fw_cfg file table is rebuilt from the VM config at boot; only the guest-programmed
+// cursor and the ramfb registration are guest state.
+pub struct FwCfgState {
+  pub selector: UInt16
+  pub offset: Int
+  pub dma_addr_hi: UInt32
+  pub ramfb: RamfbConfig
+} derive Json
+
+pub fn (f: FwCfg) save_state() -> FwCfgState {
+  FwCfgState{selector: f.selector, offset: f.offset, dma_addr_hi: f.dma_addr_hi, ramfb: f.ramfb}
+}
+
+pub fn (var f: FwCfg) load_state(st: FwCfgState) {
+  f.selector = st.selector
+  f.offset = st.offset
+  f.dma_addr_hi = st.dma_addr_hi
+  f.ramfb = st.ramfb
 }

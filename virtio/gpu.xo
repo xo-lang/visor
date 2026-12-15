@@ -177,7 +177,7 @@ fn (b: NullVirglBackend) read_cursor_rgba(res_id: UInt32) -> (Int, Int, Bytes) u
 pub struct GpuMemEntry {
   pub addr: UInt64
   pub len: UInt32
-}
+} derive Json
 
 pub struct GpuResource {
   pub id: UInt32
@@ -198,7 +198,7 @@ pub struct GpuResource {
   pub full_frame: Bytes // contiguous W*full_frame_h*4 frame (O(1) Wayland page flip)
   pub full_frame_h: Int
   pub rows: List[Bytes] // height scanlines of width * 4 bytes (avoids 4-8 MiB CoW copies under Mutex)
-}
+} derive Json
 
 pub struct PendingGpuFence {
   pub head: UInt16
@@ -207,7 +207,7 @@ pub struct PendingGpuFence {
   pub ctx_id: UInt32
   pub ring_idx: UInt32
   pub fence_id: UInt64
-}
+} derive Json
 
 pub struct GpuCtrlReq {
   pub head: UInt16
@@ -220,7 +220,7 @@ pub struct PendingVblankFence {
   pub resp_descs: List[VringDesc]
   pub resp: Bytes
   pub queued_ms: Int
-}
+} derive Json
 
 pub struct GpuCtrlOutcome {
   pub flushed: Bool
@@ -247,7 +247,7 @@ pub struct VirtioGpuIo {
   pub cursor_updates: Int = 0
   pub pending_fences: List[PendingGpuFence] = []
   pub vblank_fences: List[PendingVblankFence] = []
-}
+} derive Json
 
 pub fn virtio_gpu_io_from(g: VirtioGpu) -> VirtioGpuIo {
   VirtioGpuIo{
@@ -2789,4 +2789,94 @@ pub fn (g: VirtioGpu) scanout_rgba_3d(mem: GuestMem, virgl: VirglBackend) -> (In
 
 pub fn (g: VirtioGpu) scanout_rgba_mem(mem: GuestMem) -> (Int, Int, Bytes)? uses ffi {
   g.scanout_rgba_3d(mem, NullVirglBackend{})
+}
+
+// ---- Device-state snapshot (ADR 0014) ----
+// Host-only fields are rebuilt on load: 2D resources get a fresh host surface that is
+// refilled from their guest-RAM backing, so RAM must be restored before load_state.
+pub struct GpuState {
+  pub display_width: Int
+  pub display_height: Int
+  pub resources: List[GpuResource]
+  pub scanout_res_id: UInt32
+  pub scanout_x: Int
+  pub scanout_y: Int
+  pub scanout_w: Int
+  pub scanout_h: Int
+  pub os_content_seen: Bool
+  pub cursor_res_id: UInt32
+  pub cursor_x: Int
+  pub cursor_y: Int
+  pub cursor_hot_x: Int
+  pub cursor_hot_y: Int
+} derive Json
+
+// Err names why the state cannot be captured (3D state lives in host Metal objects).
+pub fn (g: VirtioGpu) save_state() -> GpuState ! Str {
+  if g.virgl_enabled || g.venus_enabled || g.neptune_enabled {
+    return Err("virtio-gpu 3D (VirGL/Venus/Neptune) state lives in host GPU objects and cannot be captured yet; run with --no-gpu-3d")
+  }
+  var res: List[GpuResource] = []
+  if g.active_res_id != 0 { res.push(g.active_res) }
+  for (_, r) in g.resources { res.push(r) }
+  var out: List[GpuResource] = []
+  for r in res {
+    if r.is_3d || r.is_blob {
+      return Err("virtio-gpu resource ${r.id} is a 3D/blob resource")
+    }
+    var c = r
+    c.surf_id = -1
+    out.push(c)
+  }
+  Ok(GpuState{
+    display_width: g.display_width,
+    display_height: g.display_height,
+    resources: out,
+    scanout_res_id: g.scanout_res_id,
+    scanout_x: g.scanout_x,
+    scanout_y: g.scanout_y,
+    scanout_w: g.scanout_w,
+    scanout_h: g.scanout_h,
+    os_content_seen: g.os_content_seen,
+    cursor_res_id: g.cursor_res_id,
+    cursor_x: g.cursor_x,
+    cursor_y: g.cursor_y,
+    cursor_hot_x: g.cursor_hot_x,
+    cursor_hot_y: g.cursor_hot_y,
+  })
+}
+
+pub fn (var g: VirtioGpu) load_state(st: GpuState, mem: GuestMem) uses ffi {
+  g.destroy_surfaces(mem)
+  for r0 in st.resources {
+    var r = r0
+    r.surf_id = -1
+    if r.width > 0 && r.height > 0 {
+      let sid = mem.surf_create(r.width, r.height)
+      if sid >= 0 {
+        r.surf_id = sid
+        if r.backing_raw.len() >= 16 {
+          let _ = mem.surf_transfer_2d(sid, r.backing_raw, 0, r.width * 4, 0, 0, r.width, r.height, false)
+        }
+      }
+    }
+    g.resources.put(r.id, r)
+  }
+  g.display_width = st.display_width
+  g.display_height = st.display_height
+  g.scanout_res_id = st.scanout_res_id
+  g.scanout_x = st.scanout_x
+  g.scanout_y = st.scanout_y
+  g.scanout_w = st.scanout_w
+  g.scanout_h = st.scanout_h
+  // Force the next flush to resync the host scanout from the restored resource.
+  g.scanout_synced_res = 0
+  g.os_content_seen = st.os_content_seen
+  g.cursor_res_id = st.cursor_res_id
+  g.cursor_x = st.cursor_x
+  g.cursor_y = st.cursor_y
+  g.cursor_hot_x = st.cursor_hot_x
+  g.cursor_hot_y = st.cursor_hot_y
+  g.cursor_img_seq = g.cursor_img_seq + 1
+  g.cursor_pos_seq = g.cursor_pos_seq + 1
 }

@@ -16,6 +16,6 @@
 
 - `mcp/mcp.xo` builds every control request through `mcp_*_json` helpers and `MCP_CTL_*` constants, and `mcp/mcp_test.xo` decodes each one with `vmm.decode_control_cmd` (regression test).
 - Added `ControlCmd.Pause` / `ControlCmd.Resume` in `vmm/control.xo`, handled in `vmm/machine.xo` with the same `freeze_vcpus` / `wake_vcpus` path as the GUI pause menu (verified 0.4% host CPU while paused on Windows 11).
-- `vm_snapshot_save` / `vm_snapshot_restore` now return an explicit error: `storage.save_vm_snapshot` covers RAM and vCPU registers only, not VirtIO/xHCI/GPU device state, so a running GUI VM cannot be captured consistently.
+- `vm_snapshot_save` / `vm_snapshot_restore` briefly returned an explicit error because the VMM had no device-state snapshot; [ADR 0014](../decisions/0014-device-state-snapshots.md) then added `SaveSnapshot` / `RestoreSnapshot` control commands with full device state, and the tools now use them (3D GPU, virtio-fs and virtio-snd VMs get a clear refusal).
 - `visor run` accepts `--no-audio` / `--audio` as a per-run override (config.json untouched) and warns on unknown flags.
 - `MANUAL.md` control API list now matches `ControlCmd` exactly.

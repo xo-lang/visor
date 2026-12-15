@@ -43,7 +43,7 @@ pub struct ScsiTargetInfo {
   pub unit_attention: Bool = false
   pub media_event: UInt8 = 0
   pub next_media_event: UInt8 = 0
-}
+} derive Json
 
 pub struct VirtioScsi {
   pub pci_slot: Int
@@ -51,7 +51,7 @@ pub struct VirtioScsi {
   pub config: Bytes
   pub targets: List[ScsiTargetInfo]
   ejected_targets: List[Int] = []
-}
+} derive Json
 
 fn scsi_zero(n: Int) -> Bytes {
   var b = BytesBuilder.with_capacity(n)

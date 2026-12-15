@@ -8,6 +8,8 @@ use github.com/xo-lang/visor/hv
 const VSNP_MAGIC: Str = "VSNP"
 const VCPU_MAGIC: Str = "VCPU"
 const SNAP_VERSION: Int = 1
+// vcpus.bin v2 adds SIMD/FP Q0-Q31 and the guest virtual counter (CNTVCT_EL0) per vCPU.
+const VCPU_VERSION: Int = 2
 
 pub enum SnapshotErr {
   Invalid(msg: Str)
@@ -26,6 +28,18 @@ pub fn (e: SnapshotErr) display() -> Str {
 pub struct VcpuRegState {
   pub gprs: List[UInt64]
   pub sysregs: List[(UInt32, UInt64)]
+  // Q0-Q31 as (low 64 bits, high 64 bits); empty in v1 files.
+  pub simd: List[(UInt64, UInt64)] = []
+  // Guest CNTVCT_EL0 at capture time (0 = unknown, v1 files).
+  pub guest_cnt: UInt64 = 0
+  // GIC CPU-interface registers (reg, value); restored after hv_gic_set_state.
+  pub icc: List[(UInt32, UInt64)] = []
+}
+
+fn write_u64(var b: BytesBuilder, v: UInt64) {
+  // write_le takes Int; split so kernel addresses (>= 2^63) do not overflow it.
+  b.write_le(Int(v & 0xffff_ffff), 4)
+  b.write_le(Int(v >> 32), 4)
 }
 
 pub struct SparseRamImage {
@@ -113,20 +127,32 @@ pub fn decode_sparse_ram(blob: Bytes) -> SparseRamImage ! SnapshotErr {
 }
 
 pub fn encode_vcpus(states: List[VcpuRegState]) -> Bytes {
-  var b = BytesBuilder.with_capacity(12 + states.len() * 512)
+  var b = BytesBuilder.with_capacity(12 + states.len() * 1200)
   b.write_str(VCPU_MAGIC)
-  b.write_le(SNAP_VERSION, 4)
+  b.write_le(VCPU_VERSION, 4)
   b.write_le(states.len(), 4)
   for st in states {
     b.write_le(st.gprs.len(), 4)
     b.write_le(st.sysregs.len(), 4)
+    b.write_le(st.simd.len(), 4)
+    b.write_le(st.icc.len(), 4)
+    write_u64(b, st.guest_cnt)
     for g in st.gprs {
-      b.write_le(Int(g), 8)
+      write_u64(b, g)
     }
     for (enc, val) in st.sysregs {
       b.write_le(Int(enc), 4)
       b.write_le(0, 4)
-      b.write_le(Int(val), 8)
+      write_u64(b, val)
+    }
+    for (lo, hi) in st.simd {
+      write_u64(b, lo)
+      write_u64(b, hi)
+    }
+    for (reg, val) in st.icc {
+      b.write_le(Int(reg), 4)
+      b.write_le(0, 4)
+      write_u64(b, val)
     }
   }
   b.freeze()
@@ -140,18 +166,22 @@ pub fn decode_vcpus(blob: Bytes) -> List[VcpuRegState] ! SnapshotErr {
     return Err(SnapshotErr.Invalid(msg: "bad vcpu magic"))
   }
   let ver = Int(read_le_u32(blob, 4))
-  if ver != SNAP_VERSION {
+  if ver != 1 && ver != VCPU_VERSION {
     return Err(SnapshotErr.Invalid(msg: "unsupported vcpu version ${ver}"))
   }
   let count = Int(read_le_u32(blob, 8))
   var pos = 12
   var states: List[VcpuRegState] = []
   for _ in 0..count {
-    if pos + 8 > blob.len() { return Err(SnapshotErr.Invalid(msg: "truncated vcpu entry")) }
+    let hdr = if ver >= 2 { 24 } else { 8 }
+    if pos + hdr > blob.len() { return Err(SnapshotErr.Invalid(msg: "truncated vcpu entry")) }
     let ngpr = Int(read_le_u32(blob, pos))
     let nsys = Int(read_le_u32(blob, pos + 4))
-    pos = pos + 8
-    let need = ngpr * 8 + nsys * 16
+    let nsimd = if ver >= 2 { Int(read_le_u32(blob, pos + 8)) } else { 0 }
+    let nicc = if ver >= 2 { Int(read_le_u32(blob, pos + 12)) } else { 0 }
+    let guest_cnt = if ver >= 2 { read_le_u64(blob, pos + 16) } else { UInt64(0) }
+    pos = pos + hdr
+    let need = ngpr * 8 + nsys * 16 + nsimd * 16 + nicc * 16
     if pos + need > blob.len() { return Err(SnapshotErr.Invalid(msg: "truncated vcpu reg payload")) }
     var gprs: List[UInt64] = []
     for _ in 0..ngpr {
@@ -165,7 +195,17 @@ pub fn decode_vcpus(blob: Bytes) -> List[VcpuRegState] ! SnapshotErr {
       sysregs.push((enc, val))
       pos = pos + 16
     }
-    states.push(VcpuRegState{gprs: gprs, sysregs: sysregs})
+    var simd: List[(UInt64, UInt64)] = []
+    for _ in 0..nsimd {
+      simd.push((read_le_u64(blob, pos), read_le_u64(blob, pos + 8)))
+      pos = pos + 16
+    }
+    var icc: List[(UInt32, UInt64)] = []
+    for _ in 0..nicc {
+      icc.push((read_le_u32(blob, pos), read_le_u64(blob, pos + 8)))
+      pos = pos + 16
+    }
+    states.push(VcpuRegState{gprs: gprs, sysregs: sysregs, simd: simd, guest_cnt: guest_cnt, icc: icc})
   }
   Ok(states)
 }
@@ -189,6 +229,26 @@ fn snapshot_sysreg_list() -> List[UInt32] {
     hv.SYS_TPIDRRO_EL0,
     hv.SYS_CNTV_CTL_EL0,
     hv.SYS_CNTV_CVAL_EL0,
+    hv.SYS_ESR_EL1,
+    hv.SYS_FAR_EL1,
+    hv.SYS_CONTEXTIDR_EL1,
+    hv.SYS_AMAIR_EL1,
+    hv.SYS_AFSR0_EL1,
+    hv.SYS_AFSR1_EL1,
+    hv.SYS_PAR_EL1,
+    hv.SYS_CNTKCTL_EL1,
+    hv.SYS_MDSCR_EL1,
+    hv.SYS_CSSELR_EL1,
+  ]
+}
+
+// Pointer-authentication keys: saved when Hypervisor.framework exposes them; a guest that
+// enabled PAC would fault on every signed return if they were lost.
+fn snapshot_pac_sysreg_list() -> List[UInt32] {
+  [
+    hv.SYS_APIAKEYLO_EL1, hv.SYS_APIAKEYHI_EL1, hv.SYS_APIBKEYLO_EL1, hv.SYS_APIBKEYHI_EL1,
+    hv.SYS_APDAKEYLO_EL1, hv.SYS_APDAKEYHI_EL1, hv.SYS_APDBKEYLO_EL1, hv.SYS_APDBKEYHI_EL1,
+    hv.SYS_APGAKEYLO_EL1, hv.SYS_APGAKEYHI_EL1,
   ]
 }
 
@@ -201,7 +261,45 @@ pub fn capture_vcpu_state(cpu: hv.Vcpu) -> VcpuRegState uses ffi {
   for enc in snapshot_sysreg_list() {
     sysregs.push((enc, cpu.get_sys_reg(enc)))
   }
-  VcpuRegState{gprs: gprs, sysregs: sysregs}
+  for enc in snapshot_pac_sysreg_list() {
+    // Round-trip probe: keep a PAC key only if the framework lets us write it back.
+    let v = cpu.get_sys_reg(enc)
+    if cpu.set_sys_reg(enc, v).is_ok() {
+      sysregs.push((enc, v))
+    }
+  }
+  var simd: List[(UInt64, UInt64)] = []
+  for q in 0..32 {
+    simd.push(cpu.get_simd_reg(UInt32(q)))
+  }
+  let guest_cnt = match cpu.get_vtimer_offset() {
+    Ok(off) => hv.host_abs_time() - off
+    Err(_) => UInt64(0)
+  }
+  var icc: List[(UInt32, UInt64)] = []
+  for reg in snapshot_icc_list() {
+    match cpu.get_icc_reg(reg) {
+      Ok(v) => icc.push((reg, v))
+      Err(_) => {}
+    }
+  }
+  VcpuRegState{gprs: gprs, sysregs: sysregs, simd: simd, guest_cnt: guest_cnt, icc: icc}
+}
+
+// SRE and CTLR first: they gate how the others are interpreted.
+fn snapshot_icc_list() -> List[UInt32] {
+  [
+    hv.ICC_SRE_EL1, hv.ICC_CTLR_EL1, hv.ICC_PMR_EL1, hv.ICC_BPR0_EL1, hv.ICC_BPR1_EL1,
+    hv.ICC_AP0R0_EL1, hv.ICC_AP1R0_EL1, hv.ICC_IGRPEN0_EL1, hv.ICC_IGRPEN1_EL1,
+  ]
+}
+
+// Restores the per-vCPU GIC CPU interface; call after hv_gic_set_state.
+pub fn restore_vcpu_icc(cpu: hv.Vcpu, st: VcpuRegState) -> () ! SnapshotErr uses ffi {
+  for (reg, val) in st.icc {
+    cpu.set_icc_reg(reg, val).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  }
+  Ok(())
 }
 
 pub fn restore_vcpu_state(cpu: hv.Vcpu, st: VcpuRegState) -> () ! SnapshotErr uses ffi {
@@ -210,6 +308,14 @@ pub fn restore_vcpu_state(cpu: hv.Vcpu, st: VcpuRegState) -> () ! SnapshotErr us
   }
   for (enc, val) in st.sysregs {
     cpu.set_sys_reg(enc, val).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  }
+  for q in 0..st.simd.len() {
+    let (lo, hi) = st.simd[q]
+    cpu.set_simd_reg(UInt32(q), lo, hi).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  }
+  if st.guest_cnt != 0 {
+    // Resume the guest's virtual counter where it was saved (no backwards time jump).
+    cpu.set_vtimer_offset(hv.host_abs_time() - st.guest_cnt).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
   }
   Ok(())
 }
@@ -275,6 +381,7 @@ pub fn restore_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vc
   }
   for i in 0..cpus.len() {
     restore_vcpu_state(cpus[i], cpu_states[i])?
+    restore_vcpu_icc(cpus[i], cpu_states[i])?
   }
 
   let total_pages = Int(img.ram_size / UInt64(img.page_size))

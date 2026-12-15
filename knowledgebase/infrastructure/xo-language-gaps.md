@@ -73,3 +73,15 @@ For each item, record:
      - `dst.copy_from(src: Bytes) -> Int` (`memcpy` from offset 0)
      - `dst.fill(byte: UInt8)` (`memset`, low 8 bits)
    - Combined with `#2102` (`Mutex.with` CoW fix) and ADR `0817` (`load_acquire_`/`store_release_` + `fence`), Visor can adopt 100% pure-Xo zero-copy GPU/network/virtqueue/snapshot paths as soon as the `0.61.0` seed lands.
+
+9. **`derive Json` for `Map` with non-`Str` keys, and `UInt64` writes on `BytesBuilder` (Observed 2026-12-15, ADR 0014 device snapshots):**
+   - *Area:* Stdlib (`std/json`, `BytesBuilder`) / Compiler (literal typing)
+   - *Symptom:*
+     - `derive Json` rejects any struct field typed `Map[UInt32, T]` or `Map[UInt64, T]` (XO0404), although Go's `encoding/json` encodes integer map keys as strings. Device models keyed by resource ID or guest port (`VirtioGpu.resources`, the `VirtioVsock` credit maps, `PFlash.pages`, `VirtioFs` inode tables) therefore cannot derive `Json`.
+     - `BytesBuilder.write_le(v: Int, n)` has no `UInt64` overload, so writing a register value `>= 2^63` faults at run time (`Int(UInt64)` conversion). This crashed the first live snapshot of a real kernel.
+     - `UInt64(0xffff_8000_dead_beef)` is rejected (XO0421, "does not fit Int") because the literal is typed as `Int` before the conversion. Only a typed binding (`let v: UInt64 = 0x...`) works.
+   - *Current Workaround:* Explicit state structs that flatten maps into `List` of pairs (`GpuState`, `VsockState`, `PFlashState`, `BalloonState`); `write_u64` in `storage/snapshot.xo` writes two 32-bit halves; typed `let` bindings in tests.
+   - *Proposed Xo Addition:*
+     - `derive Json` support for integer-keyed `Map` and for `Set[T]` (as a JSON array), matching Go.
+     - `BytesBuilder.write_le_u64` / `write_be_u64`, or a `write_le` that accepts any integer type.
+     - Typing an integer literal from the argument of a conversion call (`UInt64(lit)`).

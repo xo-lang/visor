@@ -25,7 +25,7 @@ pub struct InputEvent {
   pub ev_type: UInt16
   pub code: UInt16
   pub value: UInt32
-}
+} derive Json
 
 pub struct VirtioInput {
   pub pci_slot: Int
@@ -36,7 +36,7 @@ pub struct VirtioInput {
   pub subsel: UInt8
   pub pending: List[InputEvent]
   pub pending_head: Int
-}
+} derive Json
 
 pub fn virtio_input_new(pci_slot: Int, name: Str, is_tablet: Bool) -> VirtioInput {
   VirtioInput{

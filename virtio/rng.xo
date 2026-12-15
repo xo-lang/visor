@@ -7,7 +7,7 @@ pub struct VirtioRng {
   pub pci_slot: Int
   pub transport: VirtioTransport
   pub bytes_served: Int = 0
-}
+} derive Json
 
 pub fn virtio_rng_new(pci_slot: Int) -> VirtioRng {
   VirtioRng{

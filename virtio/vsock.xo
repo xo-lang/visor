@@ -32,7 +32,7 @@ pub struct VsockPacket {
   pub op: UInt16
   pub flags: UInt32
   pub payload: Bytes
-}
+} derive Json
 
 pub struct VirtioVsock {
   pub pci_slot: Int
@@ -592,5 +592,49 @@ pub fn (var v: VirtioVsock) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestM
       false
     }
     None => false
+  }
+}
+
+// ---- Device-state snapshot (ADR 0014) ----
+// Connections are not carried across a snapshot: the host end (agent, file transfer) does
+// not exist in the restored timeline, so load_state queues an RST for every guest port that
+// had a live connection and the guest agent reconnects.
+pub struct VsockState {
+  pub transport: VirtioTransport
+  pub config: Bytes
+  pub guest_ports: List[UInt32]
+} derive Json
+
+pub fn (v: VirtioVsock) save_state() -> VsockState {
+  var ports: List[UInt32] = []
+  for (p, _) in v.conn_peer_buf_alloc { ports.push(p) }
+  for (p, _) in v.conn_fwd_cnt {
+    if !ports.contains(p) { ports.push(p) }
+  }
+  VsockState{transport: v.transport, config: v.config, guest_ports: ports}
+}
+
+pub fn (var v: VirtioVsock) load_state(st: VsockState) {
+  v.transport = st.transport
+  v.config = st.config
+  v.rx_pending = []
+  v.rx_head = 0
+  v.tx_received = []
+  v.conn_fwd_cnt = {}
+  v.conn_last_credit = {}
+  v.conn_peer_buf_alloc = {}
+  v.conn_peer_fwd_cnt = {}
+  v.conn_host_tx_cnt = {}
+  v.conn_credit_req_sent = {}
+  for p in st.guest_ports {
+    v.enqueue_rx(VsockPacket{
+      src_cid: VSOCK_CID_HOST,
+      dst_cid: v.guest_cid,
+      src_port: v.allowed_host_port,
+      dst_port: p,
+      op: VSOCK_OP_RST,
+      flags: 0,
+      payload: "".bytes(),
+    })
   }
 }

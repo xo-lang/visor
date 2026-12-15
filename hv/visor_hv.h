@@ -135,6 +135,11 @@ uint64_t vhv_vcpu_get_sys_reg(int64_t handle, uint32_t sys_reg);
 int64_t vhv_vcpu_set_sys_reg(int64_t handle, uint32_t sys_reg, uint64_t val);
 
 int64_t vhv_vcpu_set_vtimer_mask(int64_t handle, int64_t masked);
+uint64_t vhv_vcpu_get_vtimer_offset(int64_t handle);
+int64_t vhv_vcpu_set_vtimer_offset(int64_t handle, uint64_t offset);
+uint64_t vhv_host_abs_time(void);
+uint64_t vhv_vcpu_get_icc_reg(int64_t handle, uint32_t reg);
+int64_t vhv_vcpu_set_icc_reg(int64_t handle, uint32_t reg, uint64_t val);
 uint64_t vhv_vcpu_get_redist_base(int64_t handle);
 
 // macOS host memory-pressure listener (0 = normal, 1 = warn, 2 = critical).

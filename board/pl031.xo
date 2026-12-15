@@ -10,7 +10,7 @@ pub struct Pl031 {
   cr: UInt32
   imsc: UInt32
   ris: UInt32
-}
+} derive Json
 
 pub fn pl031_new() -> Pl031 {
   Pl031{

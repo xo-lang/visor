@@ -68,7 +68,10 @@ pub struct VirtioBlk {
   pub transport: VirtioTransport
   pub config: Bytes
   pub zero_copy_reads: Int
-}
+  // Requests popped from a queue and not yet completed (executed outside blk_mu).
+  // A device-state snapshot waits for this to reach 0.
+  pub inflight: Int = 0
+} derive Json
 
 pub fn virtio_blk_new(pci_slot: Int, size_bytes: UInt64, read_only: Bool) -> VirtioBlk {
   virtio_blk_new_mq(pci_slot, size_bytes, read_only, 1)
@@ -213,6 +216,7 @@ pub fn (var b: VirtioBlk) pop_pending_reqs_q(qidx: Int, mem: GuestMem) -> List[B
     out.push(BlkPendingReq{head: head, req_type: req_type, sector: sector, descs: descs})
   }
   b.transport.queues[qidx] = q
+  b.inflight = b.inflight + out.len()
   out
 }
 
@@ -317,6 +321,7 @@ pub fn execute_blk_req_backend(
 // and raises VirtIO-BLK queue `qidx` IRQ (MSI-X vector or legacy INTx).
 pub fn (var b: VirtioBlk) complete_reqs_q(qidx: Int, mem: GuestMem, results: List[(UInt16, UInt64, UInt8, UInt32, Bool)]) -> Bool uses ffi {
   if results.len() == 0 || qidx < 0 || qidx >= b.transport.queues.len() { return false }
+  b.inflight = if b.inflight > results.len() { b.inflight - results.len() } else { 0 }
   var q = b.transport.queues[qidx]
   for (head, status_addr, status, written, used_zc) in results {
     if used_zc { b.zero_copy_reads = b.zero_copy_reads + 1 }

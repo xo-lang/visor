@@ -92,4 +92,12 @@ test "mcp VM tool requests decode as vmm.ControlCmd on the control server" {
   expect(vmm.decode_control_cmd(MCP_CTL_STATUS_JSON) == Ok(vmm.ControlCmd.Stats))
   expect(vmm.decode_control_cmd(MCP_CTL_PAUSE_JSON) == Ok(vmm.ControlCmd.Pause))
   expect(vmm.decode_control_cmd(MCP_CTL_RESUME_JSON) == Ok(vmm.ControlCmd.Resume))
+  match vmm.decode_control_cmd(mcp_snapshot_save_json("/b/snapshots/s1")) {
+    Ok(vmm.ControlCmd.SaveSnapshot(d)) => expect(d == "/b/snapshots/s1")
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_snapshot_restore_json("/b/snapshots/s1")) {
+    Ok(vmm.ControlCmd.RestoreSnapshot(d)) => expect(d == "/b/snapshots/s1")
+    _ => expect(false)
+  }
 }
