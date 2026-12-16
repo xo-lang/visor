@@ -350,6 +350,7 @@ Tested with 4 vCPUs, 8 GiB RAM, a 64 GiB disk and 3D on, after running the guest
 | Pop!_OS 24.04 | COSMIC (Wayland) | Zink 4.6 | Venus 1.4 | The COSMIC shell stays on VirGL. The installer has no time zone step (clock starts on UTC). |
 | Kali Rolling | Xfce (X11) | Zink 4.6 | Venus 1.4 | Xorg stays on VirGL. |
 | NixOS 26.05 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | See below. |
+| Arch Linux ARM | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Installed from the community archboot aarch64 ISO; install `vulkan-virtio` (the guest tools add it). |
 
 **NixOS:** the installer can't edit the store-managed `/etc/fstab`, and NixOS has no `python3` by default (the agent then uses the network instead of vsock). Add this to `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`, then run the guest tools:
 
@@ -359,7 +360,7 @@ environment.systemPackages = with pkgs; [ python3 wl-clipboard xclip ];
 fileSystems."/mnt/visor" = { device = "visor"; fsType = "virtiofs"; options = [ "nofail" ]; };
 ```
 
-**Arch Linux ARM** has no generic UEFI installer ISO (it ships per-board root tarballs) and is not covered by the table.
+**Arch Linux ARM** has no official UEFI installer ISO; the community [archboot](https://release.archboot.com/aarch64/latest/iso/) aarch64 ISO works (see `knowledgebase/infrastructure/linux-guest-distro-matrix.md` for the scripted install).
 
 ---
 
