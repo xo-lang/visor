@@ -64,3 +64,7 @@ Two more traps, both fixed in the installer:
 - **The X server binary is `Xorg.bin`.** openSUSE's `/usr/bin/Xorg` is a wrapper that execs `Xorg.bin`, and driconf matches the executable name, so the catch-all sent SDDM's X11 greeter server to Zink. glamor then aborted inside `libvulkan_virtio` while importing the root pixmap (`glamor_back_pixmap_from_fd` -> `dri2_query_image` -> abort), SDDM logged `Failed to read display number from pipe` and the VM booted to a text console. `Xorg\.bin`, `Xorg\.wrap`, `ksplashqml` and `kscreenlocker_greet` are now in the VirGL list. Debian escaped because GDM and GNOME there run on Wayland.
 
 Verified after the fix: SDDM and Plasma Wayland start, `glxinfo` reports `zink Vulkan 1.4(Virtio-GPU Venus (Apple M5 Ultra))` OpenGL 4.6, vulkaninfo lists Venus, and glxgears and vkcube render.
+
+### Rocky Linux 10 / RHEL 10 (Observed 2026-12-15)
+
+RHEL 10's Mesa (26.1.1-2.el10) is built without the Venus driver: `mesa-vulkan-drivers` ships broadcom, freedreno, lvp, nouveau, panfrost, powervr and radeon, and no `virtio_icd`. No repo (BaseOS, AppStream, Extras) has one. The installer's ICD gate therefore leaves OpenGL on VirGL 3.0 (no drirc) and Vulkan is llvmpipe only. glxgears (VirGL) and vkcube (llvmpipe) both render under GNOME Wayland; agent, virtiofs and DropFile work. Getting Zink and hardware Vulkan on EL10 needs a Mesa built with `-Dvulkan-drivers=virtio` (rebuild the el10 SRPM, or a COPR).
