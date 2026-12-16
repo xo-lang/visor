@@ -68,3 +68,7 @@ Verified after the fix: SDDM and Plasma Wayland start, `glxinfo` reports `zink V
 ### Rocky Linux 10 / RHEL 10 (Observed 2026-12-15)
 
 RHEL 10's Mesa (26.1.1-2.el10) is built without the Venus driver: `mesa-vulkan-drivers` ships broadcom, freedreno, lvp, nouveau, panfrost, powervr and radeon, and no `virtio_icd`. No repo (BaseOS, AppStream, Extras) has one. The installer's ICD gate therefore leaves OpenGL on VirGL 3.0 (no drirc) and Vulkan is llvmpipe only. glxgears (VirGL) and vkcube (llvmpipe) both render under GNOME Wayland; agent, virtiofs and DropFile work. Getting Zink and hardware Vulkan on EL10 needs a Mesa built with `-Dvulkan-drivers=virtio` (rebuild the el10 SRPM, or a COPR).
+
+### Pop!_OS 24.04 COSMIC (Observed 2026-12-15)
+
+Pop ships Venus (Mesa 25.1.5 pop build), so the installer enables Zink. COSMIC's shell is many GL clients (panel, applets, launcher, `cosmic-initial-setup`, `xdg-desktop-portal-cosmic`) launched by `cosmic-session`; with only `cosmic-comp` excluded they all ran on Zink (11 `fillModeNonSolid` warnings per login). They rendered correctly, but the shell is kept on VirGL for the same stability reason as gnome-shell, so the list now has `cosmic-.*` and `xdg-desktop-portal.*`. After that: 0 warnings at login, `glxinfo` default is Zink 4.6, vkcube (Venus) and glxgears (Zink) render, agent, virtiofs and DropFile work.

@@ -56,6 +56,8 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("install libvulkan_virtio"))
   // openSUSE names the X server Xorg.bin; SDDM's Xorg on Zink aborts in Venus.
   expect(lin_sh.contains("|Xorg\\.bin|"))
+  // COSMIC shell clients (panel, applets, portal) stay on VirGL like gnome-shell.
+  expect(lin_sh.contains("|cosmic-.*|"))
   let drirc = linux_zink_drirc()
   expect(drirc.contains("<option name=\"dri_driver\" value=\"zink\" />"))
   expect(drirc.contains("<option name=\"dri_driver\" value=\"virtio_gpu\" />"))
