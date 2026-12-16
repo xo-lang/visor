@@ -310,6 +310,27 @@ pub fn (var c: VirtioConsole) take_tx() -> Bytes {
   out
 }
 
+// Takes only the complete agent frames (le32 length, then payload) collected so far and
+// leaves a partial frame in tx_in. tx_in is device state, so a snapshot taken while the
+// guest is mid-write keeps the partial frame instead of losing it in the host's decoder.
+// A length of 0 or above max_frame is not a frame: everything is handed over so the
+// host's decoder can drop it, and a bad length can never make the device hold bytes.
+pub fn (var c: VirtioConsole) take_tx_frames(max_frame: Int) -> Bytes {
+  let b = c.tx_in
+  var off = 0
+  while b.len() - off >= 4 {
+    let n = Int(b[off]) | (Int(b[off + 1]) << 8) | (Int(b[off + 2]) << 16) | (Int(b[off + 3]) << 24)
+    if n <= 0 || n > max_frame { return c.take_tx() }
+    if off + 4 + n > b.len() { break }
+    off = off + 4 + n
+  }
+  if off == 0 { return "".bytes() }
+  if off == b.len() { return c.take_tx() }
+  let out = b[0..off].clone()
+  c.tx_in = b[off..b.len()].clone()
+  out
+}
+
 pub fn (c: VirtioConsole) rx_backlog() -> Int {
   c.rx_pending.len()
 }

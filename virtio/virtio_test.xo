@@ -2965,6 +2965,7 @@ test "virtio-console multiport handshake names the agent port and carries data b
   expect(c.take_tx().to_str_lossy() == "hello world")
   expect(c.take_tx().len() == 0)
 
+
   // Guest close drops buffered data; a reopen starts a new session; reset clears it all.
   expect(c.host_send("stale".bytes()))
   console_post(c, mem, 3, 3, 0x21300, 8, false, console_ctrl_msg(0, CONSOLE_PORT_OPEN, 0, "".bytes()))
@@ -2983,4 +2984,43 @@ test "virtio-console multiport handshake names the agent port and carries data b
   }
   let _ = c.mmio_write(0x14, 0, mem)
   expect(!c.guest_open && !c.driver_ready && !c.spoke && c.session == s1 + 2)
+}
+
+fn console_frame_bytes(n: Int, payload: Str) -> Bytes {
+  var b = BytesBuilder.new()
+  b.write_le(n, 4)
+  b.write(payload.bytes())
+  b.freeze()
+}
+
+test "virtio-console keeps a partial agent frame in device state until it is complete" {
+  // Regression: the host decoder held partial frames outside device state, so a snapshot
+  // taken while the guest was mid-write lost the first frame after restore.
+  let mem = fake_mem_new(0x40000)
+  var c = virtio_console_new(13, CONSOLE_AGENT_PORT_NAME)
+  for q in 0..4 { console_setup_queue(c, mem, q) }
+  // Frame one complete (5 bytes), frame two's header and 2 of its 3 payload bytes.
+  let first = console_frame_bytes(5, "abcde")
+  var w = BytesBuilder.new()
+  w.write(first)
+  w.write(console_frame_bytes(3, "xy"))
+  let chunk = w.freeze()
+  console_post(c, mem, 1, 0, 0x23000, chunk.len(), false, chunk)
+  let got = c.take_tx_frames(1024)
+  expect(got.len() == first.len())
+  expect(c.tx_in.len() == 6)
+  // The partial frame survives a snapshot round trip.
+  match json.decode[VirtioConsole](json.encode(c)) {
+    Ok(back) => expect(back.tx_in.len() == 6)
+    Err(_) => expect(false)
+  }
+  expect(c.take_tx_frames(1024).len() == 0)
+  console_post(c, mem, 1, 1, 0x23100, 1, false, "z".bytes())
+  expect(c.take_tx_frames(1024).len() == 7)
+  expect(c.tx_in.len() == 0)
+  // A bogus length is handed over whole, so the device never holds bytes for it.
+  let bad = console_frame_bytes(2000, "q")
+  console_post(c, mem, 1, 2, 0x23200, bad.len(), false, bad)
+  expect(c.take_tx_frames(1024).len() == bad.len())
+  expect(c.tx_in.len() == 0)
 }

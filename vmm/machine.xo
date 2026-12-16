@@ -684,7 +684,8 @@ fn pump_vsock_host(
 }
 
 // Moves agent frames between the host channel and the virtio-console agent port.
-// Returns the guest -> host bytes, the port's session counter, whether the guest has
+// Returns the guest -> host bytes (complete frames only; a partial frame stays in the
+// device so snapshots keep it), the port's session counter, whether the guest has
 // the port open, and whether the guest has written to it in this session.
 fn pump_console_host(
   bus_mu: Mutex[MachineBus],
@@ -696,7 +697,7 @@ fn pump_console_host(
     if st.console.flush(deps.gmem) || out_frames.len() > 0 {
       deliver_virtio_irq(deps, st.console.pci_slot, st.console.transport)
     }
-    (st.console.take_tx(), st.console.session, st.console.guest_open, st.console.spoke)
+    (st.console.take_tx_frames(proto.MAX_AGENT_FRAME_BYTES), st.console.session, st.console.guest_open, st.console.spoke)
   })
 }
 
