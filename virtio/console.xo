@@ -1,8 +1,8 @@
 // Modern VirtIO Console (Device ID 3, PCI 0x1043) in pure Xo, multiport mode with one
 // named port. Spec: OASIS VirtIO 1.2, Section 5.3 (Console Device).
 //
-// This is the Linux guest agent's transport for guests that have neither python3 (the
-// vsock bridge) nor a network (the TCP compat bridge): Linux's virtio_console driver
+// This is the Linux guest agent's first transport: it needs no network and no AF_VSOCK
+// support in the guest's userland. Linux's virtio_console driver
 // exposes the port as /dev/vport0p0 and udev links it to /dev/virtio-ports/<name>.
 // The device never acts as a console (no VIRTIO_CONSOLE_CONSOLE_PORT), so it never
 // becomes hvc0 and never touches the boot console.
@@ -43,6 +43,10 @@ pub struct VirtioConsole {
   // Bumped on every guest open and on device reset, so the host can restart its frame
   // decoder when a new agent process takes the port.
   pub session: Int = 0
+  // The guest wrote to the port in this session (since its last open). Saved in
+  // snapshots: after a restore the agent keeps the port and has no reason to speak
+  // first, so the host must already know the agent is on this port.
+  pub spoke: Bool = false
   pub ctrl_pending: List[Bytes] = []
   pub rx_pending: Bytes = "".bytes()
   pub tx_in: Bytes = "".bytes()
@@ -120,6 +124,7 @@ fn (var c: VirtioConsole) reset_session() {
   c.ctrl_pending = []
   c.rx_pending = "".bytes()
   c.tx_in = "".bytes()
+  c.spoke = false
   c.session = c.session + 1
 }
 
@@ -174,6 +179,7 @@ fn (var c: VirtioConsole) process_tx(mem: GuestMem) -> Bool uses ffi {
   while let Some((head, data)) = console_pop_readable(q, mem) {
     got.write(data)
     c.bytes_from_guest = c.bytes_from_guest + data.len()
+    if data.len() > 0 && c.guest_open { c.spoke = true }
     q.push_used(mem, head, 0)
     completed = true
   }
@@ -220,8 +226,12 @@ pub fn (var c: VirtioConsole) handle_ctrl(m: Bytes) {
     }
   } else if event == CONSOLE_PORT_OPEN && id == 0 {
     let open = value == 1
-    if open && !c.guest_open { c.session = c.session + 1 }
+    if open && !c.guest_open {
+      c.session = c.session + 1
+      c.spoke = false
+    }
     if !open {
+      c.spoke = false
       c.rx_pending = "".bytes()
       c.tx_in = "".bytes()
     }

@@ -7,3 +7,4 @@
 - **Host connected:** until the device sends `VIRTIO_CONSOLE_PORT_OPEN value=1`, guest reads return end-of-file and writes wait. The device sends it right after `PORT_NAME`.
 - **Port name without NUL:** the driver appends the terminator itself; the device sends the name bytes only.
 - **Node number moves:** the port showed up as `vport9p0`, not `vport0p0`; always use the `/dev/virtio-ports/<name>` link.
+- **NixOS `extraRules` sorts late but still works at login:** `services.udev.extraRules` lands in `/etc/udev/rules.d/99-local.rules`, after `73-seat-late.rules`. Observed 2026-12-16 on NixOS 26.05: after a reboot the port still had `user:<you>:rw-`, because logind applies ACLs to every `uaccess`-tagged device when the session starts. A port that appears after login (driver reload) would need a re-login on NixOS.

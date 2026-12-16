@@ -363,14 +363,14 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "fi\n" +
   "mkdir -p /usr/local/bin\n" +
   "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n\n" +
-  "echo '[2/5] Ensuring python3 and Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
-  "# visor-agent reaches vsock through python3; without it the agent uses the network (10.0.2.2:5500).\n" +
-  "if ! command -v python3 >/dev/null 2>&1 || ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
+  "echo '[2/5] Ensuring Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
+  "# visor-agent dials the console port, vsock, then the network (10.0.2.2:5500), all in Xo.\n" +
+  "if ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
   "  if command -v apt-get >/dev/null 2>&1; then\n" +
-  "    apt-get update -qq && apt-get install -y -qq python3 wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    apt-get update -qq && apt-get install -y -qq wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v dnf >/dev/null 2>&1; then\n" +
   "    # One package at a time: a single unavailable package fails the whole dnf install.\n" +
-  "    for p in python3 wl-clipboard xclip; do dnf install -y -q \"$p\" >/dev/null 2>&1 || true; done\n" +
+  "    for p in wl-clipboard xclip; do dnf install -y -q \"$p\" >/dev/null 2>&1 || true; done\n" +
   "    if ! command -v wl-paste >/dev/null 2>&1 && ! command -v xclip >/dev/null 2>&1 && [ \"\${VISOR_NO_EPEL:-0}\" != 1 ] && grep -qiE '^ID_LIKE=.*(rhel|centos)' /etc/os-release 2>/dev/null; then\n" +
   "      # RHEL, Rocky and AlmaLinux ship wl-clipboard and xclip only in EPEL.\n" +
   "      echo '  Enabling EPEL for wl-clipboard and xclip (set VISOR_NO_EPEL=1 to skip)...'\n" +
@@ -379,18 +379,15 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "      for p in wl-clipboard xclip; do dnf install -y -q \"$p\" >/dev/null 2>&1 || true; done\n" +
   "    fi\n" +
   "  elif command -v pacman >/dev/null 2>&1; then\n" +
-  "    pacman -Sy --noconfirm python wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    pacman -Sy --noconfirm wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v zypper >/dev/null 2>&1; then\n" +
-  "    zypper --non-interactive --quiet install python3 wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    zypper --non-interactive --quiet install wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v apk >/dev/null 2>&1; then\n" +
-  "    apk add --no-cache wl-clipboard xclip python3 >/dev/null 2>&1 || true\n" +
+  "    apk add --no-cache wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  fi\n" +
   "fi\n" +
-  "if ! command -v python3 >/dev/null 2>&1; then\n" +
-  "  echo '  NOTE: python3 not found; visor-agent will reach the Mac over the VM network (10.0.2.2:5500) instead of vsock.'\n" +
-  "  if [ \"$NIXOS\" = 1 ]; then\n" +
-  "    echo '  On NixOS add python3 (plus wl-clipboard and xclip) to environment.systemPackages for vsock.'\n" +
-  "  fi\n" +
+  "if [ \"$NIXOS\" = 1 ] && ! command -v wl-paste >/dev/null 2>&1 && ! command -v xclip >/dev/null 2>&1; then\n" +
+  "  echo '  On NixOS add wl-clipboard and xclip to environment.systemPackages for clipboard sync.'\n" +
   "fi\n\n" +
   "echo '[3/5] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +
   "AUTOSTART_DIR=\"$TARGET_HOME/.config/autostart\"\n" +

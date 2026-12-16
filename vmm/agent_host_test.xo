@@ -184,3 +184,19 @@ test "agent traffic follows the console port only while it is open and was used 
   expect(!agent_route_console(true, false))
   expect(!agent_route_console(false, true))
 }
+
+test "a snapshot restore keeps agent traffic on the console port the agent was using" {
+  // Regression: after a restore the host routed agent traffic to vsock (DropFile was
+  // accepted but never arrived), because only the guest's next write set the preference,
+  // and the restored agent keeps the port and waits for the host.
+  expect(console_prefer_next(false, true, true, true, false))
+  // A fresh boot or a new open: nothing written yet, so vsock or TCP keeps the traffic.
+  expect(!console_prefer_next(false, true, true, false, false))
+  expect(!console_prefer_next(true, true, true, false, false))
+  // The guest writing on the port moves traffic to it; a closed port never carries it.
+  expect(console_prefer_next(false, true, false, true, true))
+  expect(!console_prefer_next(true, false, false, true, true))
+  // Within a session the preference holds (a vsock or TCP message clears it beforehand).
+  expect(console_prefer_next(true, true, false, true, false))
+  expect(!console_prefer_next(false, true, false, true, false))
+}

@@ -684,19 +684,19 @@ fn pump_vsock_host(
 }
 
 // Moves agent frames between the host channel and the virtio-console agent port.
-// Returns the guest -> host bytes, the port's session counter and whether the guest has
-// the port open.
+// Returns the guest -> host bytes, the port's session counter, whether the guest has
+// the port open, and whether the guest has written to it in this session.
 fn pump_console_host(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
   out_frames: List[Bytes],
-) -> (Bytes, Int, Bool) uses (ffi, sync) {
+) -> (Bytes, Int, Bool, Bool) uses (ffi, sync) {
   bus_mu.with(fn(var st) {
     for f in out_frames { let _ = st.console.host_send(f) }
     if st.console.flush(deps.gmem) || out_frames.len() > 0 {
       deliver_virtio_irq(deps, st.console.pci_slot, st.console.transport)
     }
-    (st.console.take_tx(), st.console.session, st.console.guest_open)
+    (st.console.take_tx(), st.console.session, st.console.guest_open, st.console.spoke)
   })
 }
 
@@ -2087,8 +2087,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
   vsock.allowed_host_port = if ucfg.disable_host_agent { UInt32(0) } else { UInt32(proto.AGENT_VSOCK_PORT) }
   let rng_dev = virtio.virtio_rng_new(12)
-  // virtio-console port for the Linux agent (ADR 0016): the transport that needs neither
-  // python3 nor a network. Linux guests only, so Windows VMs see no new PCI device.
+  // virtio-console port for the Linux agent (ADR 0016): its first transport, which needs
+  // no network. Linux guests only, so Windows VMs see no new PCI device.
   let has_console = !ucfg.disable_host_agent && (ucfg.guest_os == "linux" || ucfg.kernel_path != "")
   if has_console {
     pcie.add_virtio_pci(13, virtio.VIRTIO_ID_CONSOLE, 0x078000)
@@ -2178,8 +2178,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   // The guest-local NAT compat bridge (10.0.2.2:5500 -> 127.0.0.1:<ephemeral>) is on by
   // default for every guest (VISOR_AGENT_TCP_COMPAT=0 turns it off). Windows: pnputil
   // installs of viosock.inf do not register the viosocklib Winsock provider, and older
-  // agents dial 10.0.2.2:5500. Linux: Xo's std/net has no AF_VSOCK, so the agent reaches
-  // vsock through python3 and falls back to this bridge where python3 is missing.
+  // agents dial 10.0.2.2:5500. Linux: the agent's last fallback after the console port and
+  // vsock, and the path for agents older than Visor 0.3.70 on guests without python3.
   let agent_tcp_compat = agent_tcp_compat_enabled(os.env.get("VISOR_AGENT_TCP_COMPAT"))
   let agent_bridge = if has_net && !ucfg.disable_host_agent && agent_tcp_compat {
     let ab = agent_tcp_bridge_start(os)?
@@ -3707,18 +3707,20 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
           }
         }
       }
-      let (con_tx, con_session, con_open) = pump_console_host(bus_mu, deps, con_frames)
-      if con_session != console_session {
+      let (con_tx, con_session, con_open, con_spoke) = pump_console_host(bus_mu, deps, con_frames)
+      let con_new_session = con_session != console_session
+      if con_new_session {
         console_session = con_session
         console_stream = proto.frame_stream_new()
       }
+      var con_got = false
       if con_tx.len() > 0 {
         let con_msgs = console_stream.push(con_tx)
         for m in con_msgs { inbound_msgs.push(m) }
-        if con_msgs.len() > 0 { agent_ch.prefer_console.set(true) }
+        con_got = con_msgs.len() > 0
       }
       agent_ch.console_connected.set(con_open)
-      if !con_open { agent_ch.prefer_console.set(false) }
+      agent_ch.prefer_console.set(console_prefer_next(agent_ch.prefer_console.get(), con_open, con_new_session, con_spoke, con_got))
     }
 
     for m in inbound_msgs {

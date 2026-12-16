@@ -15,7 +15,7 @@ Download signed builds from [Releases](https://github.com/xo-lang/visor/releases
 ## Requirements
 
 - Apple Silicon Mac, macOS 15 or newer.
-- Building from source: Xcode Command Line Tools and Xo 0.61 or newer.
+- Building from source: Xcode Command Line Tools and Xo 0.63 or newer.
 
 ```sh
 ./scripts/build.sh                     # builds bin/visor and the guest agents

@@ -66,3 +66,5 @@ Working through a real Linux kernel also showed that the vCPU part was incomplet
 - **In-place device swap on a live machine.** Rejected: the open disk fd, NAT flows, vsock peers, GPU surfaces and worker-task locals would all need individual surgery. Rebuilding the machine reuses the boot path, which already works.
 - **Serializing virglrenderer/DXMT/KosmicKrisp state.** Not feasible: that state lives in Metal objects owned by third-party libraries.
 - **Guest hibernation (S4) instead of VMM snapshots.** It needs guest cooperation and ACPI S4 support, and it cannot pause and resume an arbitrary running state for automation.
+
+**Update 2026-12-16:** the Linux agent's virtio-console port (ADR 0016) is snapshotted as device state, including whether the agent has spoken on it, so the host keeps routing agent traffic to the port after a restore. Verified on Alpine `linux-virt` across two live restores and a fresh-process restore.

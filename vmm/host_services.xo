@@ -194,6 +194,18 @@ pub fn agent_route_console(console_connected: Bool, prefer_console: Bool) -> Boo
   console_connected && prefer_console
 }
 
+// Whether host -> guest agent traffic should use the console port after one pump of the
+// device. A new session (a fresh open, or the first pump after boot or a snapshot
+// restore) starts from the device's own record of whether the guest has written in it:
+// after a restore the agent keeps the port open and waits for the host, so only the
+// restored device state can say it is there.
+pub fn console_prefer_next(prefer: Bool, open: Bool, new_session: Bool, spoke: Bool, got_msgs: Bool) -> Bool {
+  if !open { return false }
+  if got_msgs { return true }
+  if new_session { return spoke }
+  prefer
+}
+
 fn (c: AgentChannel) use_console() -> Bool uses sync {
   agent_route_console(c.console_connected.get(), c.prefer_console.get())
 }

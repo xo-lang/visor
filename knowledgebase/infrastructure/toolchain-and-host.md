@@ -4,6 +4,7 @@
 
 - **Host OS:** macOS 27.2 (`arm64`, Apple Silicon) — supports macOS 15+ `Hypervisor.framework` hardware GICv3 (`hv_gic_create`).
 - **Xo Toolchain:** `xo 0.60.0 darwin/arm64` (native arm64 backend + `--backend=llvm` + `windows/arm64` cross-compilation).
+- **Minimum Xo for building (2026-12-16):** `xo 0.63.0`. The Linux agent dials `vsock:2:5500` through std/net, which older releases lack; `scripts/build.sh` checks `xo version` and exits with an error on anything older or when `xo` is not on `PATH`.
 - **Apple Frameworks:** `Hypervisor.framework`, `AppKit`, `Metal`, `QuartzCore` (`CAMetalLayer`), `CoreAudio`, and optionally `vmnet.framework` (Stage 3).
 - **C / Objective-C Compiler:** Apple `clang` (via Xcode / Command Line Tools) for building thin shims in `hv/`, `tpm/`, and `ui/`.
 

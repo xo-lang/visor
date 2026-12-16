@@ -5,6 +5,15 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 export MACOSX_DEPLOYMENT_TARGET=15.0
 
+# Xo 0.63.0 added vsock:CID:PORT to std/net's dial. An older toolchain still compiles the
+# Linux agent, but its vsock step then fails at run time, so refuse it here.
+min_xo=0.63.0
+have_xo=$(xo version 2>/dev/null | awk '{print $2}')
+if [ -z "$have_xo" ] || [ "$(printf '%s\n%s\n' "$min_xo" "$have_xo" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" != "$min_xo" ]; then
+  echo "build.sh: need xo $min_xo or newer on PATH (found: ${have_xo:-none})" >&2
+  exit 1
+fi
+
 clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fPIC -shared \
   -framework Hypervisor -framework IOSurface -framework CoreFoundation \
   -install_name "$root/hv/libvisorhv.dylib" \

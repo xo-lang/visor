@@ -51,25 +51,24 @@ test "clipboard file URIs round trip" {
   expect(percent_decode("a%2") == "a%2")
 }
 
-test "agent dials the console port first, then vsock through python3, then the TCP compat bridge" {
-  let with_py = agent_dial_plan("", true, false)
-  expect(with_py.len() == 2)
-  expect(with_py[0] == "vsock")
-  expect(with_py[1] == "tcp:10.0.2.2:5500")
-  // Regression: without python3 (NixOS) the agent never connected.
-  let no_py = agent_dial_plan("", false, false)
-  expect(no_py.len() == 1)
-  expect(no_py[0] == "tcp:10.0.2.2:5500")
-  // The virtio-console port needs neither python3 nor a network (ADR 0016).
-  let con = agent_dial_plan("", false, true)
-  expect(con.len() == 2)
+test "agent dials the console port first, then native vsock, then the TCP compat bridge" {
+  // Regression: vsock went through a python3 bridge, so guests without python3 (NixOS,
+  // minimal Arch) skipped vsock. std/net dials vsock itself since Xo 0.63.
+  let plain = agent_dial_plan("", false)
+  expect(plain.len() == 2)
+  expect(plain[0] == "tcp:vsock:2:5500")
+  expect(plain[1] == "tcp:10.0.2.2:5500")
+  // The virtio-console port needs no network (ADR 0016).
+  let con = agent_dial_plan("", true)
+  expect(con.len() == 3)
   expect(con[0] == "console")
-  expect(con[1] == "tcp:10.0.2.2:5500")
-  let all = agent_dial_plan("", true, true)
-  expect(all.len() == 3 && all[0] == "console" && all[1] == "vsock")
-  let explicit = agent_dial_plan("127.0.0.1:9000", true, true)
+  expect(con[1] == "tcp:vsock:2:5500")
+  expect(con[2] == "tcp:10.0.2.2:5500")
+  let explicit = agent_dial_plan("127.0.0.1:9000", true)
   expect(explicit.len() == 1)
   expect(explicit[0] == "tcp:127.0.0.1:9000")
+  // The vsock address names the host (CID 2) and the protocol's agent port.
+  expect(AGENT_VSOCK_ADDR == "vsock:2:${proto.AGENT_VSOCK_PORT}")
 }
 
 test "visor-agent-linux disables ExecReq by default" {

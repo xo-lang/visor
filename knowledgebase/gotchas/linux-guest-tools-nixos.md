@@ -29,3 +29,5 @@ Verified: after `environment.systemPackages` gained `python3` and `fileSystems."
 The underlying reason the agent needs Python is tracked in `knowledgebase/infrastructure/xo-language-gaps.md` (no `AF_VSOCK` in `std/net`).
 
 **Update 2026-12-15:** `python3` is no longer required. Without it the agent dials the host's TCP compat bridge at `10.0.2.2:5500` (ADR 0015); with it the agent uses vsock. The clipboard helper is Xo now.
+
+**Update 2026-12-16:** with Xo 0.63.0 the agent dials vsock itself and uses the virtio-console port first (ADR 0016), so neither `python3` nor the network is needed. Re-verified on NixOS 26.05 with `python3` removed from the configuration: agent on `/dev/vport9p0`, clipboard both ways and DropFile with the network off.

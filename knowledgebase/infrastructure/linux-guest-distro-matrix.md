@@ -16,6 +16,8 @@ Reference VMs installed 2026-12-15 (Ubuntu 2026-12-16) on an M5 Ultra host (4 vC
 
 glxgears and vkcube rendered on every distro. Clipboard was tested 2026-12-15 in both directions after a reboot and login, with the Xo clipboard bridge (ADR 0015). With the old Python helper, guest -> Mac failed on Debian and NixOS (GNOME) and both directions failed on Rocky (no clipboard tools).
 
+NixOS was re-run 2026-12-16 with the current installer and agent, `python3` removed from its configuration and the `services.udev.extraRules` line added: the agent used the virtio-console port, and clipboard (both ways) and DropFile passed with the network off. Debian 13 also passed with the agent forced onto native vsock (console port held, network off).
+
 Distro-specific traps are recorded in `knowledgebase/gotchas/virgl-desktop-opengl-30-angle-metal.md` (Zink default per distro) and `knowledgebase/gotchas/linux-guest-tools-nixos.md`.
 
 Arch Linux ARM was installed from the community archboot aarch64 ISO (ALARM repos): drop to its bash prompt, partition with `sfdisk` (archboot has no `sgdisk`), `pacstrap` an explicit GNOME package list (the `gnome` group did not resolve on 2026-12-15: `gnome-books` and `gnome-boxes` still depend on the dropped `libsoup` 2), and `grub-install --target=arm64-efi --removable`. Archboot's kernel has no virtiofs module, so the install script is fetched from `http://10.0.2.2:5501/`. The installed `linux-aarch64` kernel mounts virtiofs normally. The base system has no `hostname` command (install `inetutils`).

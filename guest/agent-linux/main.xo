@@ -1,7 +1,7 @@
 // Visor Guest Agent binary for Linux ARM64 guests (targets linux/arm64).
-// Speaks the shared AgentMsg protocol from guest/proto over VirtIO-VSOCK (CID 2, port 5500,
-// through a python3 bridge), else the host's TCP compat bridge at 10.0.2.2:5500 (or an
-// explicit --addr host:port / unix:PATH) for bidirectional
+// Speaks the shared AgentMsg protocol from guest/proto over the virtio-console agent port
+// (ADR 0016), else VirtIO-VSOCK (CID 2, port 5500, std/net's vsock dial), else the host's
+// TCP compat bridge at 10.0.2.2:5500 (or an explicit --addr host:port / unix:PATH) for bidirectional
 // Mac <-> Linux text & file clipboard sync (Wayland wl-clipboard + X11 xclip/xsel),
 // Mac -> Linux drag-and-drop onto ~/Desktop, OpenURL on Mac, and graceful power actions.
 use std/base64
@@ -110,8 +110,8 @@ fn unique_dest_path(os: Os, dir: Str, safe_name: Str) -> Str uses fs.read {
 }
 
 enum AgentConn {
+  // A std/net stream: vsock (vsock:2:5500), the TCP compat bridge, or an explicit --addr.
   Tcp(conn: Stream)
-  Vsock(child: Child)
   // virtio-console agent port (ADR 0016): one read/write handle, since the driver allows
   // a single open at a time.
   Console(file: File)
@@ -121,12 +121,6 @@ fn (c: AgentConn) read_chunk(n: Int) -> Bytes? uses (fs.read, net, proc) {
   match c {
     AgentConn.Tcp(conn) => {
       match conn.read(n) {
-        Ok(opt) => opt
-        Err(_) => None
-      }
-    }
-    AgentConn.Vsock(ch) => {
-      match ch.read(n) {
         Ok(opt) => opt
         Err(_) => None
       }
@@ -148,12 +142,6 @@ fn (c: AgentConn) write_all(b: Bytes) -> Bool uses (fs.write, net, proc) {
         Err(_) => false
       }
     }
-    AgentConn.Vsock(ch) => {
-      match ch.write(b) {
-        Ok(_) => true
-        Err(_) => false
-      }
-    }
     AgentConn.Console(f) => {
       match f.write(b) {
         Ok(_) => true
@@ -166,11 +154,6 @@ fn (c: AgentConn) write_all(b: Bytes) -> Bool uses (fs.write, net, proc) {
 fn (c: AgentConn) close() uses (net, proc) {
   match c {
     AgentConn.Tcp(conn) => conn.close()
-    AgentConn.Vsock(ch) => {
-      ch.close_stdin()
-      ch.kill()
-      ch.wait().ignore_err("reap vsock bridge")
-    }
     AgentConn.Console(f) => f.close().ignore_err("close agent console port")
   }
 }
@@ -178,77 +161,7 @@ fn (c: AgentConn) close() uses (net, proc) {
 fn (c: AgentConn) close_graceful() uses (net, proc) {
   match c {
     AgentConn.Tcp(conn) => conn.close()
-    AgentConn.Vsock(ch) => {
-      ch.close_stdin()
-      ch.wait().ignore_err("wait vsock bridge")
-    }
     AgentConn.Console(f) => f.close().ignore_err("close agent console port")
-  }
-}
-
-pub fn vsock_bridge_py_script() -> Str {
-  "import os, socket, sys, threading\n" +
-    "port = int(sys.argv[1])\n" +
-    "s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)\n" +
-    "s.settimeout(5.0)\n" +
-    "s.connect((2, port))\n" +
-    "s.settimeout(None)\n" +
-    "def w_all(fd, data):\n" +
-    "    mv = memoryview(data)\n" +
-    "    while mv:\n" +
-    "        n = os.write(fd, mv)\n" +
-    "        if n <= 0:\n" +
-    "            raise OSError('short write')\n" +
-    "        mv = mv[n:]\n" +
-    "w_all(1, b'OK')\n" +
-    "def rx():\n" +
-    "    try:\n" +
-    "        while True:\n" +
-    "            d = s.recv(65536)\n" +
-    "            if not d:\n" +
-    "                break\n" +
-    "            w_all(1, d)\n" +
-    "    except Exception:\n" +
-    "        pass\n" +
-    "    os._exit(0)\n" +
-    "threading.Thread(target=rx, daemon=True).start()\n" +
-    "try:\n" +
-    "    while True:\n" +
-    "        d = os.read(0, 65536)\n" +
-    "        if not d:\n" +
-    "            break\n" +
-    "        s.sendall(d)\n" +
-    "    try:\n" +
-    "        s.shutdown(socket.SHUT_WR)\n" +
-    "    except Exception:\n" +
-    "        pass\n" +
-    "    s.close()\n" +
-    "except Exception:\n" +
-    "    pass\n"
-}
-
-fn dial_vsock_python(os: Os, port: Int) -> AgentConn? uses proc {
-  match os.proc.cmd("python3", ["-u", "-c", vsock_bridge_py_script(), "${port}"]).spawn() {
-    Ok(ch) => {
-      var hdr = BytesBuilder.with_capacity(2)
-      while hdr.len() < 2 {
-        match ch.read(2 - hdr.len()) {
-          Ok(Some(chunk)) => {
-            if chunk.len() == 0 { break }
-            hdr.write(chunk)
-          }
-          _ => break
-        }
-      }
-      let hb = hdr.freeze()
-      if hb.len() == 2 && hb[0] == 0x4f && hb[1] == 0x4b {
-        return Some(AgentConn.Vsock(child: ch))
-      }
-      ch.kill()
-      ch.wait().ignore_err("reap failed vsock bridge")
-      None
-    }
-    Err(_) => None
   }
 }
 
@@ -260,31 +173,29 @@ pub const AGENT_TCP_FALLBACK_ADDR: Str = "10.0.2.2:5500"
 // from the port name the device announces.
 pub const AGENT_CONSOLE_PATH: Str = "/dev/virtio-ports/org.visor.agent.0"
 
-// Order: the virtio-console port (pure Xo, no python3, no network) when the device is
-// there, then vsock through python3 (Xo's std/net has no AF_VSOCK), then the TCP compat
-// bridge, which needs the VM's network.
-pub fn agent_dial_plan(explicit_addr: Str, has_python3: Bool, has_console: Bool) -> List[Str] {
+// The host's vsock agent port: CID 2 is the host, as std/net's vsock dial (Xo 0.63) spells it.
+pub const AGENT_VSOCK_ADDR: Str = "vsock:2:5500"
+
+// Order: the virtio-console port (no network) when the device is there, then vsock (no
+// network; std/net dials AF_VSOCK itself since Xo 0.63, so no python3 bridge), then the TCP
+// compat bridge, which needs the VM's network.
+pub fn agent_dial_plan(explicit_addr: Str, has_console: Bool) -> List[Str] {
   if explicit_addr != "" { return ["tcp:${explicit_addr}"] }
   var plan: List[Str] = []
   if has_console { plan.push("console") }
-  if has_python3 { plan.push("vsock") }
+  plan.push("tcp:${AGENT_VSOCK_ADDR}")
   plan.push("tcp:${AGENT_TCP_FALLBACK_ADDR}")
   plan
 }
 
-fn dial_agent(os: Os, explicit_addr: Str, has_python3: Bool) -> AgentConn? uses (fs, net, proc) {
+fn dial_agent(os: Os, explicit_addr: Str) -> AgentConn? uses (fs, net) {
   let has_console = os.fs.exists(AGENT_CONSOLE_PATH) ?? _ => false
-  for step in agent_dial_plan(explicit_addr, has_python3, has_console) {
+  for step in agent_dial_plan(explicit_addr, has_console) {
     if step == "console" {
       // EBUSY when another agent process already holds the port: fall through.
       match os.fs.open_rw(AGENT_CONSOLE_PATH) {
         Ok(f) => return Some(AgentConn.Console(file: f))
         Err(_) => {}
-      }
-    } else if step == "vsock" {
-      match dial_vsock_python(os, proto.AGENT_VSOCK_PORT) {
-        Some(c) => return Some(c)
-        None => {}
       }
     } else {
       match os.net.dial_timeout(step[4..step.len()], 5s) {
@@ -378,10 +289,9 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
   let clip_file_ch: Chan[Str] = Chan.new(16)
   let drag_reply_ch: Chan[DragQueryReply] = Chan.new(16)
   let clip = clip_bridge_new(os)
-  let has_python3 = find_in_path(os, "python3")
   let next_xfer_id = Atomic.new(1)
 
-  // Exit cleanly on SIGTERM/SIGINT/SIGHUP and reap the vsock bridge immediately.
+  // Exit cleanly on SIGTERM/SIGINT/SIGHUP and close the agent connection immediately.
   let sig_ch = os.proc.notify([Signal.Terminate, Signal.Interrupt, Signal.Hangup])
   let _ = os.tasks.spawn_background(fn() uses net, proc, sync {
     let _ = sig_ch.recv()
@@ -406,7 +316,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
   })
 
   while !shutting_down.get() {
-    match dial_agent(os, addr, has_python3) {
+    match dial_agent(os, addr) {
       None => {
         os.clock.sleep(2s)
       }
@@ -628,14 +538,14 @@ fn main(os: Os) ! {
     }
   }
   if open_url != "" {
-    match dial_agent(os, addr, find_in_path(os, "python3")) {
+    match dial_agent(os, addr) {
       Some(conn) => {
         let _ = conn.write_all(proto.encode_frame(proto.AgentMsg.OpenUrl(url: open_url)))
         conn.close_graceful()
         return Ok(())
       }
       None => {
-        os.stdio.eprintln("visor-agent open failed: could not connect to Visor host agent (vsock CID 2:${proto.AGENT_VSOCK_PORT})")
+        os.stdio.eprintln("visor-agent open failed: could not connect to Visor host agent (console port, ${AGENT_VSOCK_ADDR}, ${AGENT_TCP_FALLBACK_ADDR})")
         os.proc.exit(1)
       }
     }

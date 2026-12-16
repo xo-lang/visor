@@ -53,19 +53,19 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("zypper --non-interactive"))
   // NixOS: no /usr/local, store-linked /etc/fstab, ICDs under /run/opengl-driver, Mesa drirc.d in the store.
   expect(lin_sh.contains("mkdir -p /usr/local/bin"))
-  // The agent's vsock bridge uses python3 (NixOS and minimal Arch lack it); without it the agent falls back to TCP.
+  // The agent dials vsock itself (Xo 0.63 std/net), so the installer no longer pulls in python3.
   expect(lin_sh.contains("10.0.2.2:5500"))
+  expect(!lin_sh.contains("python"))
   // Regression: Rocky/RHEL 10 had no clipboard tools (EPEL only) and the combined dnf install failed.
   expect(lin_sh.contains("dnf install -y -q epel-release"))
   expect(lin_sh.contains("VISOR_NO_EPEL"))
-  expect(lin_sh.contains("for p in python3 wl-clipboard xclip; do dnf install"))
+  expect(lin_sh.contains("for p in wl-clipboard xclip; do dnf install"))
   expect(!lin_sh.contains("cannot reach the Mac"))
   // The agent's virtio-console port is root-only; the desktop user gets it through uaccess.
   expect(lin_sh.contains("ATTR{name}==\"org.visor.agent.0\", TAG+=\"uaccess\"' > /etc/udev/rules.d/70-visor-agent.rules"))
   expect(lin_un.contains("rm -f /etc/udev/rules.d/70-visor-agent.rules"))
-  expect(lin_sh.contains("command -v python3"))
-  expect(lin_sh.contains("apt-get install -y -qq python3"))
-  expect(lin_sh.contains("pacman -Sy --noconfirm python "))
+  expect(lin_sh.contains("apt-get install -y -qq wl-clipboard xclip"))
+  expect(lin_sh.contains("pacman -Sy --noconfirm wl-clipboard xclip"))
   expect(lin_sh.contains("TARGET_GROUP=\"$(id -gn"))
   expect(!lin_sh.contains("$TARGET_USER:$TARGET_USER"))
   expect(lin_sh.contains("/run/opengl-driver/share/vulkan/icd.d/virtio_icd*.json"))

@@ -31,3 +31,5 @@ Native vsock from Xo was investigated and is not reachable today:
 - A virtio-console (virtio-serial) port for the agent: pure Xo on both sides and no network needed. Larger device work; the next step if no-network VMs without python3 matter.
 - `AF_VSOCK` in Xo's `std/net` (`vsock:CID:PORT`): the clean long-term fix (xo-language-gaps item 10).
 - A static Go or C helper binary: adds a build toolchain and a language boundary for one socket call.
+
+**Update 2026-12-16:** both alternatives landed. ADR 0016 added the virtio-console port, and Xo 0.63.0's `vsock:CID:PORT` dial replaced the python3 bridge, so the agent needs no python3 at all.

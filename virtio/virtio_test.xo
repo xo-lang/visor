@@ -2957,8 +2957,10 @@ test "virtio-console multiport handshake names the agent port and carries data b
   expect(l1 == 6)
   expect(c.rx_backlog() == 0)
 
-  // Guest -> host.
+  // Guest -> host. The first write marks the session as one the agent spoke in.
+  expect(!c.spoke)
   console_post(c, mem, 1, 0, 0x23000, 5, false, "hello".bytes())
+  expect(c.spoke)
   console_post(c, mem, 1, 1, 0x23100, 6, false, " world".bytes())
   expect(c.take_tx().to_str_lossy() == "hello world")
   expect(c.take_tx().len() == 0)
@@ -2968,8 +2970,17 @@ test "virtio-console multiport handshake names the agent port and carries data b
   console_post(c, mem, 3, 3, 0x21300, 8, false, console_ctrl_msg(0, CONSOLE_PORT_OPEN, 0, "".bytes()))
   expect(!c.guest_open)
   expect(c.rx_backlog() == 0)
+  expect(!c.spoke)
   console_post(c, mem, 3, 4, 0x21400, 8, false, console_ctrl_msg(0, CONSOLE_PORT_OPEN, 1, "".bytes()))
   expect(c.session == s1 + 1)
+  expect(!c.spoke)
+  console_post(c, mem, 1, 2, 0x23200, 2, false, "hi".bytes())
+  expect(c.spoke)
+  // Regression: the flag is device state, so a snapshot keeps it (see vmm console_prefer_next).
+  match json.decode[VirtioConsole](json.encode(c)) {
+    Ok(back) => expect(back.spoke && back.guest_open && back.session == c.session)
+    Err(_) => expect(false)
+  }
   let _ = c.mmio_write(0x14, 0, mem)
-  expect(!c.guest_open && !c.driver_ready && c.session == s1 + 2)
+  expect(!c.guest_open && !c.driver_ready && !c.spoke && c.session == s1 + 2)
 }

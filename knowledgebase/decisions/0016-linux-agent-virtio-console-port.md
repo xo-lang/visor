@@ -27,3 +27,11 @@ ADR 0015 left one gap: the Linux agent reaches vsock only through a python3 brid
 - Native `AF_VSOCK` in Xo: implemented on the Xo branch `vsock-dial` (Xo ADR 0824, `os.net.dial("vsock:CID:PORT")`) and verified from a Visor guest against host CID 2, but Visor builds with the released Xo, so the agent can switch only after an Xo release. The console port stays useful regardless, since it needs no vsock module.
 - A static helper binary in C: rejected under ADR 0003 (a C program for logic Xo can do).
 - Opening the port mode 0666: rejected; any local user could drive the host agent.
+
+## Revision 2026-12-16: native vsock, no python3 bridge, routing kept across restores
+
+- Xo 0.63.0 shipped `os.net.dial("vsock:CID:PORT")` (Xo ADR 0824). The agent's dial order is now: console port, `vsock:2:5500` through std/net, TCP compat bridge `10.0.2.2:5500`. The python3 bridge (`vsock_bridge_py_script`, `AgentConn.Vsock`) is deleted and the installer no longer installs python3. `scripts/build.sh` refuses an Xo older than 0.63.0, because an older toolchain compiles the agent but its vsock dial fails at run time.
+- Verified 2026-12-16 on Debian 13 with the console port held by another process and `nmcli networking off`: the agent's only socket is `v_str ESTAB ... 2:5500`, no python3 process, clipboard passed both ways and DropFile delivered.
+- The device now records `spoke` (the guest wrote in the current port session) as device state. The host's choice to send agent traffic over the port (`console_prefer_next` in `vmm/host_services.xo`) starts each new session, including the first pump after a snapshot restore, from that flag. Before this, a restore reset the preference and DropFile went to vsock, where nothing was connected (`knowledgebase/gotchas/agent-console-route-lost-on-snapshot-restore.md`).
+- Verified 2026-12-16 on Alpine `linux-virt` (agent carried in on a raw disk): DropFile arrived before the snapshot, after it, after two live restores and after a fresh-process restore, with the agent keeping the same `/dev/vport8p0` handle throughout.
+- Verified 2026-12-16 on NixOS 26.05 with `python3` removed from `environment.systemPackages` and the `services.udev.extraRules` line: after a reboot the agent holds `/dev/vport9p0` (`user:<you>:rw-`), and with the network off the clipboard passed both ways and DropFile delivered.

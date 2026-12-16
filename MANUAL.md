@@ -334,7 +334,7 @@ With **3D acceleration** on, Linux has two OpenGL drivers: **VirGL** (OpenGL 3.0
 - It installs the distro's Venus Vulkan driver if it is missing, and only switches to Zink when that driver is present. Without Venus, OpenGL stays on VirGL.
 - The setting is a per-program Mesa driconf file: `/usr/share/drirc.d/90-visor-zink.conf`, or `/etc/drirc` on NixOS. Delete it (or re-run the installer with `sudo VISOR_NO_ZINK=1 bash install-visor-tools.sh`) to keep every program on VirGL.
 - Check what an app gets with `glxinfo -B` (`zink Vulkan 1.x(Virtio-GPU Venus ...)` vs `virgl (...)`) and `vulkaninfo --summary`. Zink prints a harmless `fillModeNonSolid` warning (wireframe polygon mode is missing on Metal).
-- The agent reaches the Mac over a dedicated virtio-console port (`/dev/virtio-ports/org.visor.agent.0`), which needs neither `python3` nor a network; the installer adds a udev rule so your desktop user can open it. Older Visor builds without the port fall back to vsock through `python3`, then the VM network at `10.0.2.2:5500`. Clipboard sync uses `wl-clipboard` on compositors with data control (KDE, COSMIC, wlroots) and `xclip` on GNOME and X11; the agent logs which (`visor-agent: clipboard via ...`).
+- The agent reaches the Mac over a dedicated virtio-console port (`/dev/virtio-ports/org.visor.agent.0`), which needs no network; the installer adds a udev rule so your desktop user can open it. If the port is missing or busy it uses vsock, then the VM network at `10.0.2.2:5500`. It needs no `python3`. Clipboard sync uses `wl-clipboard` on compositors with data control (KDE, COSMIC, wlroots) and `xclip` on GNOME and X11; the agent logs which (`visor-agent: clipboard via ...`).
 
 ### Tested Linux Desktops
 
@@ -356,7 +356,7 @@ Tested with 4 vCPUs, 8 GiB RAM, a 64 GiB disk and 3D on, after running the guest
 
 ```nix
 hardware.graphics.enable = true;
-environment.systemPackages = with pkgs; [ python3 wl-clipboard xclip ];
+environment.systemPackages = with pkgs; [ wl-clipboard xclip ];
 fileSystems."/mnt/visor" = { device = "visor"; fsType = "virtiofs"; options = [ "nofail" ]; };
 services.udev.extraRules = ''
   SUBSYSTEM=="virtio-ports", ATTR{name}=="org.visor.agent.0", TAG+="uaccess"

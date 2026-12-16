@@ -86,9 +86,10 @@ For each item, record:
      - `BytesBuilder.write_le_u64` / `write_be_u64`, or a `write_le` that accepts any integer type.
      - Typing an integer literal from the argument of a conversion call (`UInt64(lit)`).
 
-10. **No `AF_VSOCK` sockets in `std/net` (Observed 2026-12-15, Linux guest agent on NixOS):**
+10. **No `AF_VSOCK` sockets in `std/net` (Observed 2026-12-15, Linux guest agent on NixOS; resolved in Xo 0.63.0):**
    - *Area:* Stdlib (`std/net`) / FFI
    - *Symptom:* `guest/agent-linux` cannot open a vsock stream from Xo, so it spawns `python3 -c` with a small socket bridge (`vsock_bridge_py_script`) and a Python clipboard helper. On a guest without `python3` (NixOS by default, minimal Arch) the agent process runs but never connects: no clipboard, no drag and drop, `agent_connected: false`, and no error is printed.
    - *Current Workaround:* The clipboard helper is now Xo (`guest/agent-linux/clip.xo`). Vsock still goes through the python3 bridge; without python3 the agent dials the host's TCP compat bridge `10.0.2.2:5500` (ADR 0015), which needs the VM network. Tried and ruled out (2026-12-15): `use c` (no cross-link from macOS, and a glibc-linked agent breaks NixOS), `systemd-ssh-proxy` (fd-passing, not a stdio relay), `systemd-socket-proxyd` (no vsock target), `use go` (removed), importing `std/native/llrt/sock` (std-internal).
    - *Proposed Xo Addition:* `net.vsock_connect(cid, port)` / `net.vsock_listen(port)` returning the same stream type as TCP (Linux `AF_VSOCK`, `sockaddr_vm`), or a documented `use c` recipe for raw `socket`/`connect` with a custom `sockaddr` that yields an Xo stream. Either removes the Python dependency from the Linux agent.
    - *Update 2026-12-15:* Visor no longer depends on this: the agent's first transport is a virtio-console port (ADR 0016). In Xo, `os.net.dial("vsock:CID:PORT")` exists on the unreleased branch `vsock-dial` (Xo ADR 0824); its static linux/arm64 probe connected to Visor's host CID 2 port 5500 from a Debian 13 guest and got `connection refused` on an unused port. Once released, the agent can drop the python3 bridge.
+   - *Resolved 2026-12-16 (Xo 0.63.0):* `os.net.dial("vsock:2:5500")` is in the release. The agent dials vsock directly and the python3 bridge is gone (ADR 0016 revision).
