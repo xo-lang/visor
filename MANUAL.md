@@ -346,7 +346,7 @@ Tested with 4 vCPUs, 8 GiB RAM, a 64 GiB disk and 3D on, after running the guest
 | Ubuntu 25.10+ | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Zink 4.6 confirmed with a manual Mesa override; not yet re-run with the current installer. |
 | Fedora 45 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Zink 4.6 confirmed earlier; not yet re-run with the current installer. Disc mounts at `/run/media/$USER/VISOR_TOOLS`. |
 | openSUSE Tumbleweed | KDE Plasma (Wayland) | Zink 4.6 | Venus 1.4 | Venus ships separately as `libvulkan_virtio`; the installer adds it. An AutoYaST install from the DVD has only the DVD repo, which lacks it: add the online OSS repo first. |
-| Rocky / AlmaLinux / RHEL 10 | GNOME (Wayland) | VirGL 3.0 | llvmpipe (software) | EL10's Mesa is built without Venus, so no Zink and no hardware Vulkan. The clipboard tools come from EPEL, which the installer enables (`VISOR_NO_EPEL=1` skips it). |
+| Rocky / AlmaLinux / RHEL 10 | GNOME (Wayland) | VirGL 3.0 | llvmpipe (software) | EL10's Mesa is built without Venus, so no Zink and no hardware Vulkan. Rebuilding the el10 Mesa SRPM with `rpmbuild -bb --define 'with_virtio 1'` adds Venus and gives Zink 4.6 (recipe in `knowledgebase/gotchas/virgl-desktop-opengl-30-angle-metal.md`). The clipboard tools come from EPEL, which the installer enables (`VISOR_NO_EPEL=1` skips it). |
 | Pop!_OS 24.04 | COSMIC (Wayland) | Zink 4.6 | Venus 1.4 | The COSMIC shell stays on VirGL. The installer has no time zone step (clock starts on UTC). |
 | Kali Rolling | Xfce (X11) | Zink 4.6 | Venus 1.4 | Xorg stays on VirGL. |
 | NixOS 26.05 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | See below. |

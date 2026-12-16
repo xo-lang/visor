@@ -6,7 +6,7 @@ Reference VMs installed 2026-12-15 on an M5 Ultra host (4 vCPU, 8 GiB RAM, 64 Gi
 |---|---|---|---|---|---|---|---|
 | Debian 13.8 | GNOME, Wayland | preseed, about 10 min | 25.0.7 | Zink 4.6 | Venus 1.3 | pass | pass (x11-poll) |
 | openSUSE Tumbleweed 20261212 | KDE Plasma, Wayland (SDDM on X11) | AutoYaST, about 4 min | 26.2.8 | Zink 4.6 (installer adds `libvulkan_virtio`) | Venus 1.4 | pass | pass (wayland-watch) |
-| Rocky Linux 10.3 | GNOME, Wayland | kickstart (boot ISO + network), about 6 min | 26.1.1 | VirGL 3.0 (EL10 Mesa has no Venus) | llvmpipe only | pass | pass (x11-poll, needs EPEL tools) |
+| Rocky Linux 10.3 | GNOME, Wayland | kickstart (boot ISO + network), about 6 min | 26.1.1 | VirGL 3.0 (EL10 Mesa has no Venus); Zink 4.6 with a rebuilt Mesa | llvmpipe only; Venus 1.4 with a rebuilt Mesa | pass | pass (x11-poll, needs EPEL tools) |
 | Pop!_OS 24.04 | COSMIC, Wayland | GUI installer, under 1 min | 25.1.5 (pop) | Zink 4.6 | Venus 1.4 | pass | pass (wayland-watch) |
 | Kali 2026.3 | Xfce, X11 (LightDM) | preseed plus one serial answer, about 7 min | 26.2.8 | Zink 4.6 (Xorg glamor on VirGL) | Venus 1.4 | pass | pass (x11-poll) |
 | NixOS 26.05 | GNOME, Wayland | scripted `nixos-install`, about 2 min | 26.1.8 | Zink 4.6 via `/etc/drirc` | Venus 1.4 | pass | pass (x11-poll) |
