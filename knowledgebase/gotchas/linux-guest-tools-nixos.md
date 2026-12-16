@@ -27,3 +27,5 @@ In `vmm/guest_tools.xo` (covered by `vmm/guest_tools_test.xo`):
 Verified: after `environment.systemPackages` gained `python3` and `fileSystems."/mnt/visor"` was declared, a reboot gives agent connected, DropFile on the Desktop, virtiofs mounted, `glxinfo` default `zink Vulkan 1.4(Virtio-GPU Venus (Apple M5 Ultra))` OpenGL 4.6 with gnome-shell on VirGL, vkcube on Venus and glxgears on Zink.
 
 The underlying reason the agent needs Python is tracked in `knowledgebase/infrastructure/xo-language-gaps.md` (no `AF_VSOCK` in `std/net`).
+
+**Update 2026-12-15:** `python3` is no longer required. Without it the agent dials the host's TCP compat bridge at `10.0.2.2:5500` (ADR 0015); with it the agent uses vsock. The clipboard helper is Xo now.

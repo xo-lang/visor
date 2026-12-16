@@ -334,7 +334,7 @@ With **3D acceleration** on, Linux has two OpenGL drivers: **VirGL** (OpenGL 3.0
 - It installs the distro's Venus Vulkan driver if it is missing, and only switches to Zink when that driver is present. Without Venus, OpenGL stays on VirGL.
 - The setting is a per-program Mesa driconf file: `/usr/share/drirc.d/90-visor-zink.conf`, or `/etc/drirc` on NixOS. Delete it (or re-run the installer with `sudo VISOR_NO_ZINK=1 bash install-visor-tools.sh`) to keep every program on VirGL.
 - Check what an app gets with `glxinfo -B` (`zink Vulkan 1.x(Virtio-GPU Venus ...)` vs `virgl (...)`) and `vulkaninfo --summary`. Zink prints a harmless `fillModeNonSolid` warning (wireframe polygon mode is missing on Metal).
-- The agent needs `python3` (for its vsock bridge and clipboard helper); the installer installs it on apt, dnf, zypper and pacman systems.
+- The agent reaches the Mac over vsock through `python3` when it is installed (the installer adds it on apt, dnf, zypper and pacman systems), and otherwise over the VM network at `10.0.2.2:5500`. Clipboard sync uses `wl-clipboard` on compositors with data control (KDE, COSMIC, wlroots) and `xclip` on GNOME and X11; the agent logs which (`visor-agent: clipboard via ...`).
 
 ### Tested Linux Desktops
 
@@ -346,12 +346,12 @@ Tested with 4 vCPUs, 8 GiB RAM, a 64 GiB disk and 3D on, after running the guest
 | Ubuntu 25.10+ | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Zink 4.6 confirmed with a manual Mesa override; not yet re-run with the current installer. |
 | Fedora 45 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Zink 4.6 confirmed earlier; not yet re-run with the current installer. Disc mounts at `/run/media/$USER/VISOR_TOOLS`. |
 | openSUSE Tumbleweed | KDE Plasma (Wayland) | Zink 4.6 | Venus 1.4 | Venus ships separately as `libvulkan_virtio`; the installer adds it. An AutoYaST install from the DVD has only the DVD repo, which lacks it: add the online OSS repo first. |
-| Rocky / AlmaLinux / RHEL 10 | GNOME (Wayland) | VirGL 3.0 | llvmpipe (software) | EL10's Mesa is built without Venus, so no Zink and no hardware Vulkan. |
+| Rocky / AlmaLinux / RHEL 10 | GNOME (Wayland) | VirGL 3.0 | llvmpipe (software) | EL10's Mesa is built without Venus, so no Zink and no hardware Vulkan. The clipboard tools come from EPEL, which the installer enables (`VISOR_NO_EPEL=1` skips it). |
 | Pop!_OS 24.04 | COSMIC (Wayland) | Zink 4.6 | Venus 1.4 | The COSMIC shell stays on VirGL. The installer has no time zone step (clock starts on UTC). |
 | Kali Rolling | Xfce (X11) | Zink 4.6 | Venus 1.4 | Xorg stays on VirGL. |
 | NixOS 26.05 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | See below. |
 
-**NixOS:** the installer can't edit the store-managed `/etc/fstab`, and NixOS has no `python3` by default. Add this to `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`, then run the guest tools:
+**NixOS:** the installer can't edit the store-managed `/etc/fstab`, and NixOS has no `python3` by default (the agent then uses the network instead of vsock). Add this to `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`, then run the guest tools:
 
 ```nix
 hardware.graphics.enable = true;

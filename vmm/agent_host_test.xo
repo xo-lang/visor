@@ -138,3 +138,12 @@ test "host->guest agent frames follow the transport the guest last spoke on" {
   // Neither up: TCP path reports not-connected on its own.
   expect(agent_route_tcp(false, false, false))
 }
+
+test "TCP compat agent bridge is on by default for every guest" {
+  // Regression: Linux guests without python3 (NixOS) had no vsock path and no TCP bridge.
+  expect(agent_tcp_compat_enabled(None))
+  expect(agent_tcp_compat_enabled(Some("1")))
+  expect(agent_tcp_compat_enabled(Some("true")))
+  expect(!agent_tcp_compat_enabled(Some("0")))
+  expect(!agent_tcp_compat_enabled(Some("false")))
+}

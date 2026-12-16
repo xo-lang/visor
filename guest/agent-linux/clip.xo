@@ -1,0 +1,484 @@
+// Clipboard bridge of the Linux guest agent, in Xo (it replaced an embedded Python helper).
+// Wayland through wl-clipboard when the compositor implements a data-control protocol
+// (wlroots, KDE, COSMIC with data control on): `wl-paste --watch` reports changes. Otherwise
+// the X11 clipboard through xclip/xsel, polled: on GNOME, mutter bridges the Xwayland and
+// Wayland selections, so polling X11 sees copies made in Wayland apps and an X11 write is
+// pasted in them. Without X11, writes still go through wl-copy.
+pub const CLIP_MAX_AUTO_FILE_BYTES: Int = 104857600
+
+pub enum ClipMode {
+  WlWatch
+  XPoll
+  WriteOnly
+  NoClip
+}
+
+pub enum ClipEvent {
+  Text(text: Str)
+  File(path: Str)
+}
+
+pub struct ClipSession {
+  pub runtime_dir: Str
+  pub wayland_display: Str
+  pub display: Str
+  pub xauthority: Str
+}
+
+pub struct ClipTools {
+  pub wl_paste: Bool
+  pub wl_copy: Bool
+  pub xclip: Bool
+  pub xsel: Bool
+  pub timeout: Bool
+}
+
+struct ClipState {
+  session: ClipSession
+  tools: ClipTools
+  mode: ClipMode
+  last_text: Str
+  last_file: Str
+}
+
+pub struct ClipBridge {
+  state: Mutex[ClipState]
+}
+
+// The first Wayland socket of the runtime directory, as the session's WAYLAND_DISPLAY.
+pub fn pick_wayland_socket(names: List[Str]) -> Str {
+  for n in names.sort() {
+    if n.starts_with("wayland-") && !n.ends_with(".lock") { return n }
+  }
+  ""
+}
+
+// The first X server socket of /tmp/.X11-unix ("X0" is display ":0").
+pub fn pick_x_display(names: List[Str]) -> Str {
+  for n in names.sort() {
+    if n.starts_with("X") && n.len() > 1 { return ":${n[1..n.len()]}" }
+  }
+  ""
+}
+
+// Where the session's Xauthority may be, most likely first: mutter's Xwayland cookie, a
+// display manager's xauth_ file, GDM's, then ~/.Xauthority.
+pub fn xauthority_candidates(runtime_names: List[Str], runtime_dir: Str, home: Str) -> List[Str] {
+  var out: List[Str] = []
+  let sorted = runtime_names.sort()
+  for n in sorted {
+    if n.starts_with(".mutter-Xwaylandauth.") { out.push("${runtime_dir}/${n}") }
+  }
+  for n in sorted {
+    if n.starts_with("xauth_") { out.push("${runtime_dir}/${n}") }
+  }
+  out.push("${runtime_dir}/gdm/Xauthority")
+  out.push("${home}/.Xauthority")
+  out
+}
+
+pub fn choose_clip_mode(s: ClipSession, t: ClipTools, data_control: Bool) -> ClipMode {
+  if s.wayland_display != "" && t.wl_paste && t.wl_copy && data_control { return ClipMode.WlWatch }
+  if s.display != "" && (t.xclip || t.xsel) { return ClipMode.XPoll }
+  if s.wayland_display != "" && t.wl_copy { return ClipMode.WriteOnly }
+  ClipMode.NoClip
+}
+
+// `timeout 2 wl-paste --watch true` exits 124 when wl-paste was still watching after two
+// seconds (the compositor has data control); GNOME's mutter makes it exit 1 at once. A short
+// probe raced the login: under load wl-paste had not failed yet and the watch was chosen.
+pub fn data_control_from_probe(code: Int) -> Bool {
+  code == 124
+}
+
+// A watch that ends within 3 s of starting twice in a row means no data control after all.
+pub fn should_demote_watch(quick_exits: Int) -> Bool {
+  quick_exits >= 2
+}
+
+fn is_uri_unreserved(b: UInt8) -> Bool {
+  (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39) ||
+    b == 0x2d || b == 0x2e || b == 0x5f || b == 0x7e || b == 0x2f
+}
+
+fn hex_digit(v: Int) -> Str {
+  "0123456789ABCDEF"[v..(v + 1)]
+}
+
+// A file:// URI list line (with CRLF, as text/uri-list wants) for an absolute path.
+pub fn file_uri_from_path(path: Str) -> Str {
+  var out = "file://"
+  let bs = path.bytes()
+  for i in 0..bs.len() {
+    let b = bs[i]
+    if is_uri_unreserved(b) {
+      out = "${out}${bs[i..(i + 1)].to_str_lossy()}"
+    } else {
+      let v = Int(b)
+      out = "${out}%${hex_digit(v / 16)}${hex_digit(v % 16)}"
+    }
+  }
+  "${out}\r\n"
+}
+
+pub fn percent_decode(s: Str) -> Str {
+  let bs = s.bytes()
+  var out: List[UInt8] = []
+  var i = 0
+  while i < bs.len() {
+    if bs[i] == 0x25 && i + 2 < bs.len() {
+      match Bytes.from_hex(bs[(i + 1)..(i + 3)].to_str_lossy()) {
+        Some(h) => {
+          out.push(h[0])
+          i = i + 3
+          continue
+        }
+        None => {}
+      }
+    }
+    out.push(bs[i])
+    i = i + 1
+  }
+  Bytes.from_list(out).to_str_lossy()
+}
+
+// The path of the first file:// URI of a text/uri-list, "" when there is none.
+pub fn first_file_uri_path(raw: Str) -> Str {
+  for line in raw.lines() {
+    let s = line.trim()
+    if s == "" || s.starts_with("#") || !s.starts_with("file://") { continue }
+    let rest = s[7..s.len()]
+    let path = if rest.starts_with("/") {
+      rest
+    } else {
+      match rest.find("/") {
+        Some(i) => rest[i..rest.len()]
+        None => ""
+      }
+    }
+    if path != "" { return percent_decode(path) }
+  }
+  ""
+}
+
+fn env_val(os: Os, name: Str) -> Str uses env {
+  match os.env.get(name) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+fn dir_names(os: Os, dir: Str) -> List[Str] uses fs.read {
+  var out: List[Str] = []
+  match os.fs.read_dir(dir) {
+    Ok(infos) => {
+      for fi in infos { out.push(fi.name) }
+    }
+    Err(_) => {}
+  }
+  out
+}
+
+fn path_exists(os: Os, p: Str) -> Bool uses fs.read {
+  os.fs.exists(p) ?? _ => false
+}
+
+pub fn find_in_path(os: Os, name: Str) -> Bool uses (env, fs.read) {
+  var path = env_val(os, "PATH")
+  if path == "" { path = "/usr/local/bin:/usr/bin:/bin" }
+  for d in (path + ":/run/current-system/sw/bin:/usr/bin:/bin").split(":") {
+    if d != "" && path_exists(os, "${d}/${name}") { return true }
+  }
+  false
+}
+
+pub fn discover_clip_session(os: Os) -> ClipSession uses (env, fs.read, proc) {
+  var run_dir = env_val(os, "XDG_RUNTIME_DIR")
+  if run_dir == "" { run_dir = "/run/user/${uid_of(os)}" }
+  if !path_exists(os, run_dir) { run_dir = "" }
+  let run_names = if run_dir != "" { dir_names(os, run_dir) } else { [] }
+  var wl = env_val(os, "WAYLAND_DISPLAY")
+  if wl == "" && run_dir != "" { wl = pick_wayland_socket(run_names) }
+  var disp = env_val(os, "DISPLAY")
+  if disp == "" { disp = pick_x_display(dir_names(os, "/tmp/.X11-unix")) }
+  var xauth = env_val(os, "XAUTHORITY")
+  if xauth == "" {
+    for c in xauthority_candidates(run_names, run_dir, env_val(os, "HOME")) {
+      if path_exists(os, c) {
+        xauth = c
+        break
+      }
+    }
+  }
+  ClipSession{runtime_dir: run_dir, wayland_display: wl, display: disp, xauthority: xauth}
+}
+
+fn uid_of(os: Os) -> Str uses proc {
+  match os.proc.run("id", ["-u"]) {
+    Ok(out) => out.stdout.to_str_lossy().trim()
+    Err(_) => "1000"
+  }
+}
+
+pub fn discover_clip_tools(os: Os) -> ClipTools uses (env, fs.read) {
+  ClipTools{
+    wl_paste: find_in_path(os, "wl-paste"),
+    wl_copy: find_in_path(os, "wl-copy"),
+    xclip: find_in_path(os, "xclip"),
+    xsel: find_in_path(os, "xsel"),
+    timeout: find_in_path(os, "timeout"),
+  }
+}
+
+fn session_cmd(os: Os, s: ClipSession, name: Str, args: List[Str]) -> Cmd {
+  var c = os.proc.cmd(name, args)
+  if s.runtime_dir != "" { c = c.set_env("XDG_RUNTIME_DIR", s.runtime_dir) }
+  if s.wayland_display != "" { c = c.set_env("WAYLAND_DISPLAY", s.wayland_display) }
+  if s.display != "" { c = c.set_env("DISPLAY", s.display) }
+  if s.xauthority != "" { c = c.set_env("XAUTHORITY", s.xauthority) }
+  c
+}
+
+// Runs argv (bounded by timeout(1) when present) and returns its output when it succeeds.
+fn clip_read(os: Os, s: ClipSession, t: ClipTools, argv: List[Str]) -> Str? uses proc {
+  let c = if t.timeout {
+    session_cmd(os, s, "timeout", ["2"] + argv)
+  } else {
+    session_cmd(os, s, argv[0], argv[1..argv.len()])
+  }
+  match c.output() {
+    Ok(out) => if out.code == 0 { Some(out.stdout.to_str_lossy()) } else { None }
+    Err(_) => None
+  }
+}
+
+// Feeds data to a clipboard writer. wl-copy and xclip fork a server that keeps the
+// selection, so the writer's output goes to /dev/null or output() would wait for it.
+fn clip_write(os: Os, s: ClipSession, t: ClipTools, argv: List[Str], data: Bytes) -> Bool uses proc {
+  let script = if t.timeout {
+    "exec timeout 3 \"$@\" >/dev/null 2>&1"
+  } else {
+    "exec \"$@\" >/dev/null 2>&1"
+  }
+  match session_cmd(os, s, "sh", ["-c", script, "sh"] + argv).stdin(data).output() {
+    Ok(out) => out.code == 0
+    Err(_) => false
+  }
+}
+
+fn probe_data_control(os: Os, s: ClipSession, t: ClipTools) -> Bool uses proc {
+  if s.wayland_display == "" || !t.wl_paste || !t.timeout { return false }
+  match session_cmd(os, s, "timeout", ["2", "wl-paste", "--watch", "true"]).output() {
+    Ok(out) => data_control_from_probe(out.code)
+    Err(_) => false
+  }
+}
+
+fn detect_clip_state(os: Os, last_text: Str, last_file: Str) -> ClipState uses (env, fs.read, proc) {
+  let s = discover_clip_session(os)
+  let t = discover_clip_tools(os)
+  let mode = choose_clip_mode(s, t, probe_data_control(os, s, t))
+  ClipState{session: s, tools: t, mode: mode, last_text: last_text, last_file: last_file}
+}
+
+pub fn clip_bridge_new(os: Os) -> ClipBridge uses (env, fs.read, proc) {
+  ClipBridge{state: Mutex.new(detect_clip_state(os, "", ""))}
+}
+
+pub fn clip_mode_name(m: ClipMode) -> Str {
+  match m {
+    ClipMode.WlWatch => "wayland-watch"
+    ClipMode.XPoll => "x11-poll"
+    ClipMode.WriteOnly => "wayland-write-only"
+    ClipMode.NoClip => "none"
+  }
+}
+
+fn (b: ClipBridge) snapshot_state() -> ClipState uses sync {
+  b.state.with_read(fn(st) { st })
+}
+
+fn (b: ClipBridge) redetect(os: Os, force_no_watch: Bool) uses (env, fs.read, proc, sync) {
+  let cur = b.snapshot_state()
+  var next = detect_clip_state(os, cur.last_text, cur.last_file)
+  if force_no_watch {
+    next = ClipState{
+      session: next.session,
+      tools: next.tools,
+      mode: choose_clip_mode(next.session, next.tools, false),
+      last_text: next.last_text,
+      last_file: next.last_file,
+    }
+  }
+  b.state.with(fn(var st) {
+    st = ClipState{
+      session: next.session,
+      tools: next.tools,
+      mode: next.mode,
+      last_text: st.last_text,
+      last_file: st.last_file,
+    }
+  })
+}
+
+// Mac -> guest text. Remembered first, so the watch does not send it back.
+pub fn (b: ClipBridge) set_text(os: Os, text: Str) uses (proc, sync) {
+  let changed = b.state.with(fn(var st) {
+    if st.last_text == text { return false }
+    st = ClipState{session: st.session, tools: st.tools, mode: st.mode, last_text: text, last_file: ""}
+    true
+  })
+  if !changed { return }
+  let st = b.snapshot_state()
+  let data = text.bytes()
+  match st.mode {
+    ClipMode.WlWatch => {
+      if clip_write(os, st.session, st.tools, ["wl-copy"], data) { return }
+    }
+    ClipMode.XPoll | ClipMode.WriteOnly | ClipMode.NoClip => {}
+  }
+  if st.session.display != "" && st.tools.xclip && clip_write(os, st.session, st.tools, ["xclip", "-selection", "clipboard", "-i"], data) { return }
+  if st.session.display != "" && st.tools.xsel && clip_write(os, st.session, st.tools, ["xsel", "--clipboard", "--input"], data) { return }
+  if st.session.wayland_display != "" && st.tools.wl_copy {
+    let _ = clip_write(os, st.session, st.tools, ["wl-copy"], data)
+  }
+}
+
+// Mac -> guest file: the staged file as a text/uri-list selection (file managers paste it).
+pub fn (b: ClipBridge) set_file(os: Os, path: Str) uses (fs.read, proc, sync) {
+  if !path_exists(os, path) { return }
+  b.state.with(fn(var st) {
+    st = ClipState{session: st.session, tools: st.tools, mode: st.mode, last_text: "", last_file: path}
+  })
+  let st = b.snapshot_state()
+  let data = file_uri_from_path(path).bytes()
+  match st.mode {
+    ClipMode.WlWatch => {
+      if clip_write(os, st.session, st.tools, ["wl-copy", "--type", "text/uri-list"], data) { return }
+    }
+    ClipMode.XPoll | ClipMode.WriteOnly | ClipMode.NoClip => {}
+  }
+  if st.session.display != "" && st.tools.xclip && clip_write(os, st.session, st.tools, ["xclip", "-selection", "clipboard", "-t", "text/uri-list", "-i"], data) { return }
+  if st.session.wayland_display != "" && st.tools.wl_copy {
+    let _ = clip_write(os, st.session, st.tools, ["wl-copy", "--type", "text/uri-list"], data)
+  }
+}
+
+fn small_file(os: Os, p: Str) -> Bool uses fs.read {
+  match os.fs.stat(p) {
+    Ok(Some(fi)) => !fi.is_dir && fi.size <= CLIP_MAX_AUTO_FILE_BYTES
+    _ => false
+  }
+}
+
+// The guest clipboard now, when it differs from what was last seen or set.
+fn (b: ClipBridge) take_change(os: Os) -> ClipEvent? uses (fs.read, proc, sync) {
+  let st = b.snapshot_state()
+  var uri_raw = ""
+  var text = ""
+  match st.mode {
+    ClipMode.WlWatch => {
+      let types = clip_read(os, st.session, st.tools, ["wl-paste", "--list-types"]) ?? ""
+      if types.contains("text/uri-list") {
+        uri_raw = clip_read(os, st.session, st.tools, ["wl-paste", "--type", "text/uri-list"]) ?? ""
+      } else {
+        text = clip_read(os, st.session, st.tools, ["wl-paste", "--no-newline"]) ?? ""
+      }
+    }
+    ClipMode.XPoll => {
+      if st.tools.xclip {
+        let targets = clip_read(os, st.session, st.tools, ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"]) ?? ""
+        if targets.contains("text/uri-list") {
+          uri_raw = clip_read(os, st.session, st.tools, ["xclip", "-selection", "clipboard", "-o", "-t", "text/uri-list"]) ?? ""
+        } else {
+          text = match clip_read(os, st.session, st.tools, ["xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING"]) {
+            Some(v) => v
+            None => clip_read(os, st.session, st.tools, ["xclip", "-selection", "clipboard", "-o"]) ?? ""
+          }
+        }
+      } else {
+        text = clip_read(os, st.session, st.tools, ["xsel", "--clipboard", "--output"]) ?? ""
+      }
+    }
+    ClipMode.WriteOnly | ClipMode.NoClip => return None
+  }
+  var fp = ""
+  if uri_raw != "" {
+    fp = first_file_uri_path(uri_raw)
+    if fp == "" || !small_file(os, fp) { return None }
+  } else if text == "" {
+    return None
+  }
+  // The check against the last value and its update happen in one critical section.
+  b.state.with(fn(var st2) {
+    if fp != "" {
+      if st2.last_file == fp { return None }
+      st2 = ClipState{session: st2.session, tools: st2.tools, mode: st2.mode, last_text: "", last_file: fp}
+      return Some(ClipEvent.File(path: fp))
+    }
+    if st2.last_text == text { return None }
+    st2 = ClipState{session: st2.session, tools: st2.tools, mode: st2.mode, last_text: text, last_file: ""}
+    Some(ClipEvent.Text(text: text))
+  })
+}
+
+fn emit_change(ev: ClipEvent, text_ch: Chan[Str], file_ch: Chan[Str]) uses sync {
+  match ev {
+    ClipEvent.Text(text) => { let _ = text_ch.try_send(text) }
+    ClipEvent.File(path) => { let _ = file_ch.try_send(path) }
+  }
+}
+
+// Watches the guest clipboard until stop is set, sending each change to text_ch / file_ch.
+pub fn (b: ClipBridge) watch(os: Os, stop: Atomic[Bool], text_ch: Chan[Str], file_ch: Chan[Str]) uses (clock, env, fs.read, proc, stdio, sync) {
+  var quick_exits = 0
+  while !stop.get() {
+    let st = b.snapshot_state()
+    match st.mode {
+      ClipMode.WlWatch => {
+        let started = os.clock.now().unix_millis()
+        match session_cmd(os, st.session, "wl-paste", ["--watch", "echo", "CHG"]).spawn() {
+          Ok(ch) => {
+            while !stop.get() {
+              match ch.read_line() {
+                Ok(Some(_)) => {
+                  match b.take_change(os) {
+                    Some(ev) => emit_change(ev, text_ch, file_ch)
+                    None => {}
+                  }
+                }
+                _ => break
+              }
+            }
+            ch.kill()
+            ch.wait().ignore_err("reap wl-paste watch")
+          }
+          Err(_) => {}
+        }
+        if os.clock.now().unix_millis() - started < 3000 {
+          quick_exits = quick_exits + 1
+        } else {
+          quick_exits = 0
+        }
+        if should_demote_watch(quick_exits) {
+          os.stdio.eprintln("visor-agent: wl-paste --watch keeps exiting; polling the X11 clipboard instead")
+          b.redetect(os, true)
+          quick_exits = 0
+        }
+        os.clock.sleep(1s)
+      }
+      ClipMode.XPoll => {
+        match b.take_change(os) {
+          Some(ev) => emit_change(ev, text_ch, file_ch)
+          None => {}
+        }
+        os.clock.sleep(250ms)
+      }
+      ClipMode.WriteOnly | ClipMode.NoClip => {
+        // No usable session yet (the agent can start before the compositor): look again.
+        os.clock.sleep(2s)
+        b.redetect(os, false)
+      }
+    }
+  }
+}

@@ -2135,15 +2135,12 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       None => return Err(VmErr.Io(msg: "invalid --host-forward spec '${spec}' (expected GUEST_PORT:HOST_PORT or GUEST_PORT:HOST_ADDR:HOST_PORT)"))
     }
   }
-  // Linux VMs have mainline AF_VSOCK built into the kernel, so they use VirtIO-VSOCK
-  // exclusively unless VISOR_AGENT_TCP_COMPAT=1. Windows VMs also keep the guest-local
-  // NAT loopback compat bridge (10.0.2.2:5500 -> 127.0.0.1:<ephemeral>) enabled by default
-  // because pnputil driver installs of viosock.inf do not register the viosocklib Winsock
-  // provider and existing Windows VMs run visor-agent.exe against 10.0.2.2:5500.
-  let agent_tcp_compat = match os.env.get("VISOR_AGENT_TCP_COMPAT") {
-    Some(v) => v == "1" || v == "true"
-    None => ucfg.guest_os == "windows"
-  }
+  // The guest-local NAT compat bridge (10.0.2.2:5500 -> 127.0.0.1:<ephemeral>) is on by
+  // default for every guest (VISOR_AGENT_TCP_COMPAT=0 turns it off). Windows: pnputil
+  // installs of viosock.inf do not register the viosocklib Winsock provider, and older
+  // agents dial 10.0.2.2:5500. Linux: Xo's std/net has no AF_VSOCK, so the agent reaches
+  // vsock through python3 and falls back to this bridge where python3 is missing.
+  let agent_tcp_compat = agent_tcp_compat_enabled(os.env.get("VISOR_AGENT_TCP_COMPAT"))
   let agent_bridge = if has_net && !ucfg.disable_host_agent && agent_tcp_compat {
     let ab = agent_tcp_bridge_start(os)?
     host_fwds.put(AGENT_TCP_GUEST_PORT, ab.host_port)

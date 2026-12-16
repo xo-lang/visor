@@ -364,12 +364,20 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "mkdir -p /usr/local/bin\n" +
   "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n\n" +
   "echo '[2/5] Ensuring python3 and Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
-  "# visor-agent runs its vsock bridge and clipboard helper under python3.\n" +
+  "# visor-agent reaches vsock through python3; without it the agent uses the network (10.0.2.2:5500).\n" +
   "if ! command -v python3 >/dev/null 2>&1 || ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
   "  if command -v apt-get >/dev/null 2>&1; then\n" +
   "    apt-get update -qq && apt-get install -y -qq python3 wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v dnf >/dev/null 2>&1; then\n" +
-  "    dnf install -y -q python3 wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    # One package at a time: a single unavailable package fails the whole dnf install.\n" +
+  "    for p in python3 wl-clipboard xclip; do dnf install -y -q \"$p\" >/dev/null 2>&1 || true; done\n" +
+  "    if ! command -v wl-paste >/dev/null 2>&1 && ! command -v xclip >/dev/null 2>&1 && [ \"\${VISOR_NO_EPEL:-0}\" != 1 ] && grep -qiE '^ID_LIKE=.*(rhel|centos)' /etc/os-release 2>/dev/null; then\n" +
+  "      # RHEL, Rocky and AlmaLinux ship wl-clipboard and xclip only in EPEL.\n" +
+  "      echo '  Enabling EPEL for wl-clipboard and xclip (set VISOR_NO_EPEL=1 to skip)...'\n" +
+  "      EL_MAJOR=\"$(. /etc/os-release && echo \"\${VERSION_ID%%.*}\")\"\n" +
+  "      dnf install -y -q epel-release >/dev/null 2>&1 || dnf install -y -q \"https://dl.fedoraproject.org/pub/epel/epel-release-latest-$EL_MAJOR.noarch.rpm\" >/dev/null 2>&1 || true\n" +
+  "      for p in wl-clipboard xclip; do dnf install -y -q \"$p\" >/dev/null 2>&1 || true; done\n" +
+  "    fi\n" +
   "  elif command -v pacman >/dev/null 2>&1; then\n" +
   "    pacman -Sy --noconfirm python wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v zypper >/dev/null 2>&1; then\n" +
@@ -379,9 +387,9 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  fi\n" +
   "fi\n" +
   "if ! command -v python3 >/dev/null 2>&1; then\n" +
-  "  echo '  WARNING: python3 not found; visor-agent cannot reach the Mac (clipboard, drag and drop) without it.'\n" +
+  "  echo '  NOTE: python3 not found; visor-agent will reach the Mac over the VM network (10.0.2.2:5500) instead of vsock.'\n" +
   "  if [ \"$NIXOS\" = 1 ]; then\n" +
-  "    echo '  On NixOS add python3 (plus wl-clipboard and xclip) to environment.systemPackages and run nixos-rebuild switch.'\n" +
+  "    echo '  On NixOS add python3 (plus wl-clipboard and xclip) to environment.systemPackages for vsock.'\n" +
   "  fi\n" +
   "fi\n\n" +
   "echo '[3/5] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +

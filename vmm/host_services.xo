@@ -180,6 +180,14 @@ pub fn (c: AgentChannel) is_connected() -> Bool uses sync {
   c.vsock_connected.get() || c.tcp_bridge.connected.get()
 }
 
+// Whether the TCP compat agent bridge runs: on unless VISOR_AGENT_TCP_COMPAT is 0/false.
+pub fn agent_tcp_compat_enabled(env_val: Str?) -> Bool {
+  match env_val {
+    Some(v) => !(v == "0" || v == "false")
+    None => true
+  }
+}
+
 // Picks the host->guest transport: the one the guest last spoke on, else vsock if up, else TCP.
 pub fn agent_route_tcp(vsock_connected: Bool, tcp_connected: Bool, prefer_tcp: Bool) -> Bool {
   if tcp_connected && (prefer_tcp || !vsock_connected) { return true }

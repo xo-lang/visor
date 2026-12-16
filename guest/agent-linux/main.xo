@@ -1,6 +1,7 @@
 // Visor Guest Agent binary for Linux ARM64 guests (targets linux/arm64).
-// Speaks the shared AgentMsg protocol from guest/proto over VirtIO-VSOCK
-// (CID 2, port 5500; with optional --addr host:port TCP override) for bidirectional
+// Speaks the shared AgentMsg protocol from guest/proto over VirtIO-VSOCK (CID 2, port 5500,
+// through a python3 bridge), else the host's TCP compat bridge at 10.0.2.2:5500 (or an
+// explicit --addr host:port / unix:PATH) for bidirectional
 // Mac <-> Linux text & file clipboard sync (Wayland wl-clipboard + X11 xclip/xsel),
 // Mac -> Linux drag-and-drop onto ~/Desktop, OpenURL on Mac, and graceful power actions.
 use std/base64
@@ -49,227 +50,6 @@ pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg, allow_exec: Bool = false) -
     }
     _ => None
   }
-}
-
-// Embedded Python 3 clipboard helper supporting:
-// - XWayland / X11 (`xclip` / `xsel`) — works natively on GNOME Wayland (Ubuntu/Fedora) via
-//   Mutter's built-in XWayland <-> Wayland clipboard bridge without needing wlr-data-control!
-// - Native Wayland (`wl-paste --watch` / `wl-copy`) on wlroots/KDE compositors that implement
-//   wlr-data-control / ext-data-control.
-pub fn clip_helper_py_script() -> Str {
-  "#!/usr/bin/env python3\n" +
-  "import base64, glob, os, shutil, subprocess, sys, threading, time\n" +
-  "from urllib.parse import quote, unquote, urlparse\n\n" +
-  "MAX_AUTO_CLIP_BYTES = 104857600\n" +
-  "lock = threading.Lock()\n" +
-  "last_text = ''\n" +
-  "last_file = ''\n" +
-  "quitting = False\n\n" +
-  "def init_session_env():\n" +
-  "    run_dir = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'\n" +
-  "    if os.path.isdir(run_dir):\n" +
-  "        os.environ['XDG_RUNTIME_DIR'] = run_dir\n" +
-  "    if not os.environ.get('WAYLAND_DISPLAY') and os.path.isdir(run_dir):\n" +
-  "        for p in sorted(glob.glob(os.path.join(run_dir, 'wayland-*'))):\n" +
-  "            if not p.endswith('.lock'):\n" +
-  "                os.environ['WAYLAND_DISPLAY'] = os.path.basename(p)\n" +
-  "                break\n" +
-  "    if not os.environ.get('DISPLAY'):\n" +
-  "        xs = sorted(glob.glob('/tmp/.X11-unix/X*'))\n" +
-  "        if xs:\n" +
-  "            os.environ['DISPLAY'] = ':' + os.path.basename(xs[0])[1:]\n" +
-  "    if not os.environ.get('XAUTHORITY'):\n" +
-  "        cands = []\n" +
-  "        if os.path.isdir(run_dir):\n" +
-  "            cands += sorted(glob.glob(os.path.join(run_dir, '.mutter-Xwaylandauth.*')))\n" +
-  "            cands += sorted(glob.glob(os.path.join(run_dir, 'xauth_*')))\n" +
-  "            cands += [os.path.join(run_dir, 'gdm', 'Xauthority')]\n" +
-  "        cands.append(os.path.expanduser('~/.Xauthority'))\n" +
-  "        for c in cands:\n" +
-  "            if os.path.isfile(c):\n" +
-  "                os.environ['XAUTHORITY'] = c\n" +
-  "                break\n\n" +
-  "init_session_env()\n" +
-  "has_wayland = bool(os.environ.get('WAYLAND_DISPLAY')) and bool(shutil.which('wl-paste')) and bool(shutil.which('wl-copy'))\n" +
-  "has_xclip = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xclip'))\n" +
-  "has_xsel = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xsel'))\n\n" +
-  "def probe_wl_watch():\n" +
-  "    if not has_wayland:\n" +
-  "        return False\n" +
-  "    try:\n" +
-  "        p = subprocess.Popen(['wl-paste', '--watch', 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
-  "        time.sleep(0.15)\n" +
-  "        rc = p.poll()\n" +
-  "        if rc is None:\n" +
-  "            p.terminate()\n" +
-  "            try:\n" +
-  "                p.wait(timeout=1)\n" +
-  "            except Exception:\n" +
-  "                p.kill()\n" +
-  "            return True\n" +
-  "        return False\n" +
-  "    except Exception:\n" +
-  "        return False\n\n" +
-  "use_wl_watch = probe_wl_watch()\n\n" +
-  "def emit(line):\n" +
-  "    try:\n" +
-  "        sys.stdout.write(line + '\\n')\n" +
-  "        sys.stdout.flush()\n" +
-  "    except Exception:\n" +
-  "        pass\n\n" +
-  "def file_uri_from_path(fp):\n" +
-  "    return 'file://' + quote(fp, safe='/') + '\\r\\n'\n\n" +
-  "def parse_first_file_uri(raw):\n" +
-  "    for line in raw.splitlines():\n" +
-  "        s = line.strip()\n" +
-  "        if not s or s.startswith('#'):\n" +
-  "            continue\n" +
-  "        if s.startswith('file://'):\n" +
-  "            p = unquote(urlparse(s).path)\n" +
-  "            if p and os.path.isfile(p):\n" +
-  "                return p\n" +
-  "    return ''\n\n" +
-  "def run_pipe_in(argv, data):\n" +
-  "    try:\n" +
-  "        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n" +
-  "        p.stdin.write(data)\n" +
-  "        p.stdin.close()\n" +
-  "        return p.wait(timeout=2) == 0\n" +
-  "    except Exception:\n" +
-  "        return False\n\n" +
-  "def set_clipboard_text(txt):\n" +
-  "    global last_text, last_file\n" +
-  "    with lock:\n" +
-  "        if txt == last_text:\n" +
-  "            return\n" +
-  "        last_text = txt\n" +
-  "        last_file = ''\n" +
-  "    data = txt.encode('utf-8', errors='replace')\n" +
-  "    if use_wl_watch and run_pipe_in(['wl-copy'], data):\n" +
-  "        return\n" +
-  "    if has_xclip and run_pipe_in(['xclip', '-selection', 'clipboard', '-i'], data):\n" +
-  "        return\n" +
-  "    if has_xsel and run_pipe_in(['xsel', '--clipboard', '--input'], data):\n" +
-  "        return\n" +
-  "    if has_wayland:\n" +
-  "        run_pipe_in(['wl-copy'], data)\n\n" +
-  "def set_clipboard_file(fp):\n" +
-  "    global last_text, last_file\n" +
-  "    if not fp or not os.path.isfile(fp):\n" +
-  "        return\n" +
-  "    with lock:\n" +
-  "        last_file = fp\n" +
-  "        last_text = ''\n" +
-  "    uri_bytes = file_uri_from_path(fp).encode('utf-8')\n" +
-  "    if use_wl_watch and run_pipe_in(['wl-copy', '--type', 'text/uri-list'], uri_bytes):\n" +
-  "        return\n" +
-  "    if has_xclip and run_pipe_in(['xclip', '-selection', 'clipboard', '-t', 'text/uri-list', '-i'], uri_bytes):\n" +
-  "        return\n" +
-  "    if has_wayland:\n" +
-  "        run_pipe_in(['wl-copy', '--type', 'text/uri-list'], uri_bytes)\n\n" +
-  "def read_xclip_text():\n" +
-  "    for args in (['xclip', '-selection', 'clipboard', '-o', '-t', 'UTF8_STRING'], ['xclip', '-selection', 'clipboard', '-o']):\n" +
-  "        try:\n" +
-  "            return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
-  "        except Exception:\n" +
-  "            pass\n" +
-  "    return ''\n\n" +
-  "def handle_clipboard_snapshot():\n" +
-  "    global last_text, last_file\n" +
-  "    try:\n" +
-  "        if use_wl_watch:\n" +
-  "            types = subprocess.check_output(['wl-paste', '--list-types'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
-  "            if 'text/uri-list' in types:\n" +
-  "                raw = subprocess.check_output(['wl-paste', '--type', 'text/uri-list'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
-  "                fp = parse_first_file_uri(raw)\n" +
-  "                if fp:\n" +
-  "                    sz = os.path.getsize(fp)\n" +
-  "                    if sz <= MAX_AUTO_CLIP_BYTES:\n" +
-  "                        with lock:\n" +
-  "                            if fp == last_file:\n" +
-  "                                return\n" +
-  "                            last_file = fp\n" +
-  "                            last_text = ''\n" +
-  "                        emit('CLIPFILE ' + base64.b64encode(fp.encode('utf-8')).decode('ascii'))\n" +
-  "                return\n" +
-  "            txt = subprocess.check_output(['wl-paste', '--no-newline'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
-  "        elif has_xclip:\n" +
-  "            targets = ''\n" +
-  "            try:\n" +
-  "                targets = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o', '-t', 'TARGETS'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
-  "            except Exception:\n" +
-  "                pass\n" +
-  "            if 'text/uri-list' in targets:\n" +
-  "                raw = subprocess.check_output(['xclip', '-selection', 'clipboard', '-o', '-t', 'text/uri-list'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
-  "                fp = parse_first_file_uri(raw)\n" +
-  "                if fp:\n" +
-  "                    sz = os.path.getsize(fp)\n" +
-  "                    if sz <= MAX_AUTO_CLIP_BYTES:\n" +
-  "                        with lock:\n" +
-  "                            if fp == last_file:\n" +
-  "                                return\n" +
-  "                            last_file = fp\n" +
-  "                            last_text = ''\n" +
-  "                        emit('CLIPFILE ' + base64.b64encode(fp.encode('utf-8')).decode('ascii'))\n" +
-  "                return\n" +
-  "            txt = read_xclip_text()\n" +
-  "        elif has_xsel:\n" +
-  "            txt = subprocess.check_output(['xsel', '--clipboard', '--output'], stderr=subprocess.DEVNULL, timeout=2).decode('utf-8', errors='replace')\n" +
-  "        else:\n" +
-  "            return\n" +
-  "        if txt:\n" +
-  "            with lock:\n" +
-  "                if txt == last_text:\n" +
-  "                    return\n" +
-  "                last_text = txt\n" +
-  "                last_file = ''\n" +
-  "            emit('CLIP ' + base64.b64encode(txt.encode('utf-8')).decode('ascii'))\n" +
-  "    except Exception:\n" +
-  "        pass\n\n" +
-  "def watch_loop():\n" +
-  "    global has_xclip, has_xsel\n" +
-  "    while not quitting:\n" +
-  "        if use_wl_watch:\n" +
-  "            try:\n" +
-  "                p = subprocess.Popen(['wl-paste', '--watch', 'echo', 'CHG'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n" +
-  "                for _ in p.stdout:\n" +
-  "                    if quitting:\n" +
-  "                        break\n" +
-  "                    handle_clipboard_snapshot()\n" +
-  "                p.wait()\n" +
-  "            except Exception:\n" +
-  "                pass\n" +
-  "            time.sleep(1.0)\n" +
-  "        elif has_xclip or has_xsel:\n" +
-  "            handle_clipboard_snapshot()\n" +
-  "            time.sleep(0.25)\n" +
-  "        else:\n" +
-  "            init_session_env()\n" +
-  "            has_xclip = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xclip'))\n" +
-  "            has_xsel = bool(os.environ.get('DISPLAY')) and bool(shutil.which('xsel'))\n" +
-  "            time.sleep(1.0)\n\n" +
-  "t = threading.Thread(target=watch_loop, daemon=True)\n" +
-  "t.start()\n\n" +
-  "for raw_line in sys.stdin:\n" +
-  "    line = raw_line.rstrip('\\r\\n')\n" +
-  "    if line == 'QUIT':\n" +
-  "        quitting = True\n" +
-  "        break\n" +
-  "    elif line.startswith('SET '):\n" +
-  "        try:\n" +
-  "            txt = base64.b64decode(line[4:]).decode('utf-8', errors='replace')\n" +
-  "            set_clipboard_text(txt)\n" +
-  "        except Exception:\n" +
-  "            pass\n" +
-  "    elif line.startswith('SETFILE '):\n" +
-  "        try:\n" +
-  "            fp = base64.b64decode(line[8:]).decode('utf-8', errors='replace')\n" +
-  "            set_clipboard_file(fp)\n" +
-  "        except Exception:\n" +
-  "            pass\n" +
-  "    elif line.startswith('QUERYDRAG '):\n" +
-  "        seq = line[10:].strip()\n" +
-  "        emit('DRAGNONE ' + seq)\n"
 }
 
 struct IncomingGuestFile {
@@ -327,20 +107,6 @@ fn unique_dest_path(os: Os, dir: Str, safe_name: Str) -> Str uses fs.read {
     }
   }
   first
-}
-
-fn spawn_clip_helper(os: Os) -> Child? uses (env, fs, proc) {
-  let helper_dir = "${home_dir(os)}/.cache/visor"
-  os.fs.create_dir_all(helper_dir).ignore_err("mkdir visor cache dir")
-  let helper_path = "${helper_dir}/visor-clip-helper.py"
-  match os.fs.write(helper_path, clip_helper_py_script().bytes()) {
-    Ok(_) => {}
-    Err(_) => return None
-  }
-  match os.proc.cmd("python3", ["-u", helper_path]).spawn() {
-    Ok(ch) => Some(ch)
-    Err(_) => None
-  }
 }
 
 enum AgentConn {
@@ -444,7 +210,7 @@ pub fn vsock_bridge_py_script() -> Str {
   "    pass\n"
 }
 
-fn dial_vsock(os: Os, port: Int) -> AgentConn? uses proc {
+fn dial_vsock_python(os: Os, port: Int) -> AgentConn? uses proc {
   match os.proc.cmd("python3", ["-u", "-c", vsock_bridge_py_script(), "${port}"]).spawn() {
     Ok(ch) => {
       var hdr = BytesBuilder.with_capacity(2)
@@ -469,14 +235,33 @@ fn dial_vsock(os: Os, port: Int) -> AgentConn? uses proc {
   }
 }
 
-fn dial_agent(os: Os, explicit_addr: Str) -> AgentConn? uses (net, proc) {
-  if explicit_addr != "" {
-    return match os.net.dial_timeout(explicit_addr, 5s) {
-      Ok(conn) => Some(AgentConn.Tcp(conn: conn))
-      Err(_) => None
+// The host's compat bridge: the guest-local NAT address 10.0.2.2:5500 is forwarded to the
+// agent server inside the VMM. Pure Xo, so it needs no python3, but it needs the VM's network.
+pub const AGENT_TCP_FALLBACK_ADDR: Str = "10.0.2.2:5500"
+
+// Xo's std/net has no AF_VSOCK, so vsock goes through a python3 bridge when python3 exists;
+// otherwise (NixOS, minimal installs) the agent uses the TCP compat bridge.
+pub fn agent_dial_plan(explicit_addr: Str, has_python3: Bool) -> List[Str] {
+  if explicit_addr != "" { return ["tcp:${explicit_addr}"] }
+  if has_python3 { return ["vsock", "tcp:${AGENT_TCP_FALLBACK_ADDR}"] }
+  ["tcp:${AGENT_TCP_FALLBACK_ADDR}"]
+}
+
+fn dial_agent(os: Os, explicit_addr: Str, has_python3: Bool) -> AgentConn? uses (net, proc) {
+  for step in agent_dial_plan(explicit_addr, has_python3) {
+    if step == "vsock" {
+      match dial_vsock_python(os, proto.AGENT_VSOCK_PORT) {
+        Some(c) => return Some(c)
+        None => {}
+      }
+    } else {
+      match os.net.dial_timeout(step[4..step.len()], 5s) {
+        Ok(conn) => return Some(AgentConn.Tcp(conn: conn))
+        Err(_) => {}
+      }
     }
   }
-  dial_vsock(os, proto.AGENT_VSOCK_PORT)
+  None
 }
 
 fn send_frame_locked(conn: AgentConn, write_mu: Mutex[Int], msg: proto.AgentMsg) -> Bool uses (net, proc, sync) {
@@ -560,23 +345,15 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
   let clip_out_ch: Chan[Str] = Chan.new(16)
   let clip_file_ch: Chan[Str] = Chan.new(16)
   let drag_reply_ch: Chan[DragQueryReply] = Chan.new(16)
-  let helper_opt = spawn_clip_helper(os)
-  let helper_mu = Mutex.new(0)
+  let clip = clip_bridge_new(os)
+  let has_python3 = find_in_path(os, "python3")
   let next_xfer_id = Atomic.new(1)
 
-  // Exit cleanly on SIGTERM/SIGINT/SIGHUP and reap child helper + vsock bridge immediately.
+  // Exit cleanly on SIGTERM/SIGINT/SIGHUP and reap the vsock bridge immediately.
   let sig_ch = os.proc.notify([Signal.Terminate, Signal.Interrupt, Signal.Hangup])
   let _ = os.tasks.spawn_background(fn() uses (net, proc, sync) {
     let _ = sig_ch.recv()
     shutting_down.set(true)
-    match helper_opt {
-      Some(h) => {
-        h.close_stdin()
-        h.kill()
-        h.wait().ignore_err("reap clip helper on signal")
-      }
-      None => {}
-    }
     let cur = active_conn_mu.with(fn(var slot) {
       let prev = slot
       slot = None
@@ -589,93 +366,15 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
     os.proc.exit(0)
   })
 
-  match helper_opt {
-    Some(helper) => {
-      let _ = os.tasks.spawn_background(fn() uses (proc, sync) {
-        var line_buf = ""
-        while !shutting_down.get() {
-          match helper.read(4096) {
-            Ok(Some(chunk)) => {
-              line_buf = "${line_buf}${chunk.to_str_lossy()}"
-              while true {
-                var nl = -1
-                let bs = line_buf.bytes()
-                for i in 0..bs.len() {
-                  if bs[i] == 0x0a { nl = i; break }
-                }
-                if nl < 0 { break }
-                var line = line_buf[0..nl]
-                if line.ends_with("\r") { line = line[0..(line.len() - 1)] }
-                line_buf = line_buf[(nl + 1)..line_buf.len()]
-                if line == "QUIT" {
-                  shutting_down.set(true)
-                  os.proc.exit(0)
-                } else if line.starts_with("CLIP ") {
-                  let b64 = line[5..line.len()]
-                  match base64.decode(b64) {
-                    Ok(raw) => {
-                      let _ = clip_out_ch.try_send(raw.to_str_lossy())
-                    }
-                    Err(_) => {}
-                  }
-                } else if line.starts_with("CLIPFILE ") {
-                  let b64 = line[9..line.len()]
-                  match base64.decode(b64) {
-                    Ok(raw) => {
-                      let _ = clip_file_ch.try_send(raw.to_str_lossy())
-                    }
-                    Err(_) => {}
-                  }
-                } else if line.starts_with("DRAGFILE ") {
-                  let rest = line[9..line.len()]
-                  let parts = rest.split(" ")
-                  if parts.len() >= 3 {
-                    let seq = Int.parse(parts[0]) ?? 0
-                    let sz = Int.parse(parts[1]) ?? 0
-                    match base64.decode(parts[2]) {
-                      Ok(raw) => {
-                        let p = raw.to_str_lossy()
-                        last_drag_mu.with(fn(var cur) { cur = p })
-                        let _ = drag_reply_ch.try_send(DragQueryReply{seq: seq, size: sz, path: p})
-                      }
-                      Err(_) => {}
-                    }
-                  }
-                } else if line.starts_with("DRAGNONE ") {
-                  let seq = Int.parse(line[9..line.len()].trim()) ?? 0
-                  last_drag_mu.with(fn(var cur) { cur = "" })
-                  let _ = drag_reply_ch.try_send(DragQueryReply{seq: seq, size: 0, path: ""})
-                }
-              }
-            }
-            Ok(None) | Err(_) => {
-              break
-            }
-          }
-        }
-      })
-    }
-    None => {}
+  {
+    os.stdio.eprintln("visor-agent: clipboard via ${clip_mode_name(clip.snapshot_state().mode)}")
   }
-
-  let send_helper_raw = fn(raw_line: Str) uses (proc, sync) {
-    match helper_opt {
-      Some(helper) => {
-        helper_mu.with(fn(var _) {
-          let _ = helper.write("${raw_line}\n".bytes()).ignore_err("helper raw")
-        })
-      }
-      None => ()
-    }
-  }
-
-  let send_helper_cmd = fn(cmd_prefix: Str, payload: Str) uses (proc, sync) {
-    let b64 = base64.encode(payload.bytes())
-    send_helper_raw("${cmd_prefix}${b64}")
-  }
+  let _ = os.tasks.spawn_background(fn() uses (clock, env, fs.read, proc, stdio, sync) {
+    clip.watch(os, shutting_down, clip_out_ch, clip_file_ch)
+  })
 
   while !shutting_down.get() {
-    match dial_agent(os, addr) {
+    match dial_agent(os, addr, has_python3) {
       None => {
         os.clock.sleep(2s)
       }
@@ -704,7 +403,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                 for m in msgs {
                   match m {
                     proto.AgentMsg.SetClipboard(text) => {
-                      send_helper_cmd("SET ", text)
+                      clip.set_text(os, text)
                     }
                     proto.AgentMsg.FileBegin(id, name, _size, purpose) => {
                       let safe_name = proto.sanitize_transfer_filename(name)
@@ -753,7 +452,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                           }
                           match os.fs.rename(inf.tmp_path, inf.final_path) {
                             Ok(_) => {
-                              send_helper_cmd("SETFILE ", inf.final_path)
+                              clip.set_file(os, inf.final_path)
                             }
                             Err(_) => {
                               os.fs.remove(inf.tmp_path).ignore_err("cleanup failed rename")
@@ -764,7 +463,9 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                       }
                     }
                     proto.AgentMsg.QueryDragFile(seq) => {
-                      send_helper_raw("QUERYDRAG ${seq}")
+                      // Linux has no guest -> Mac drag source yet: report none.
+                      last_drag_mu.with(fn(var cur) { cur = "" })
+                      let _ = drag_reply_ch.try_send(DragQueryReply{seq: seq, size: 0, path: ""})
                     }
                     proto.AgentMsg.PullDragFile(id, path) => {
                       let pull_id = id
@@ -895,7 +596,7 @@ fn main(os: Os) ! {
     }
   }
   if open_url != "" {
-    match dial_agent(os, addr) {
+    match dial_agent(os, addr, find_in_path(os, "python3")) {
       Some(conn) => {
         let _ = conn.write_all(proto.encode_frame(proto.AgentMsg.OpenUrl(url: open_url)))
         conn.close_graceful()

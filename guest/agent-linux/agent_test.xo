@@ -1,21 +1,68 @@
 use github.com/xo-lang/visor/guest/proto
 
-test "visor-agent-linux handles Ping and embeds valid Wayland/X11 clipboard helper" {
-  let py = clip_helper_py_script()
-  expect(py.contains("wl-paste"))
-  expect(py.contains("wl-copy"))
-  expect(py.contains("probe_wl_watch"))
-  expect(py.contains(".mutter-Xwaylandauth.*"))
-  expect(py.contains("UTF8_STRING"))
-  expect(py.contains("text/uri-list"))
-  expect(py.contains("xclip"))
-  expect(py.contains("CLIPFILE "))
-
+test "visor-agent-linux handles Ping" {
   let frame = proto.encode_frame(proto.AgentMsg.Ping(seq: 7))
   match proto.decode_frame(frame) {
     Some(proto.AgentMsg.Ping(seq)) => expect(seq == 7)
     _ => expect(false)
   }
+}
+
+test "clipboard session discovery picks sockets and Xauthority in order" {
+  expect(pick_wayland_socket(["wayland-1.lock", "wayland-1", "wayland-0.lock", "wayland-0", "bus"]) == "wayland-0")
+  expect(pick_wayland_socket(["bus", "pipewire-0"]) == "")
+  expect(pick_x_display(["X1", "X0"]) == ":0")
+  expect(pick_x_display([]) == "")
+  let c = xauthority_candidates(["xauth_ab", ".mutter-Xwaylandauth.Z9", "bus"], "/run/user/1000", "/home/joe")
+  expect(c.len() == 4)
+  expect(c[0] == "/run/user/1000/.mutter-Xwaylandauth.Z9")
+  expect(c[1] == "/run/user/1000/xauth_ab")
+  expect(c[2] == "/run/user/1000/gdm/Xauthority")
+  expect(c[3] == "/home/joe/.Xauthority")
+}
+
+test "clipboard mode: GNOME without data control polls X11, wlroots watches" {
+  let gnome = ClipSession{runtime_dir: "/run/user/1000", wayland_display: "wayland-0", display: ":0", xauthority: ""}
+  let all = ClipTools{wl_paste: true, wl_copy: true, xclip: true, xsel: false, timeout: true}
+  // Regression: a probe that raced the login chose the watch on GNOME and nothing reached the Mac.
+  expect(clip_mode_name(choose_clip_mode(gnome, all, false)) == "x11-poll")
+  expect(clip_mode_name(choose_clip_mode(gnome, all, true)) == "wayland-watch")
+  let wl_only = ClipSession{runtime_dir: "/run/user/1000", wayland_display: "wayland-1", display: "", xauthority: ""}
+  expect(clip_mode_name(choose_clip_mode(wl_only, all, false)) == "wayland-write-only")
+  let x11 = ClipSession{runtime_dir: "", wayland_display: "", display: ":0", xauthority: ""}
+  let xsel_only = ClipTools{wl_paste: false, wl_copy: false, xclip: false, xsel: true, timeout: true}
+  expect(clip_mode_name(choose_clip_mode(x11, xsel_only, false)) == "x11-poll")
+  let none = ClipTools{wl_paste: false, wl_copy: false, xclip: false, xsel: false, timeout: true}
+  expect(clip_mode_name(choose_clip_mode(x11, none, false)) == "none")
+  expect(data_control_from_probe(124))
+  expect(!data_control_from_probe(1))
+  expect(!data_control_from_probe(0))
+  expect(!should_demote_watch(1))
+  expect(should_demote_watch(2))
+}
+
+test "clipboard file URIs round trip" {
+  expect(file_uri_from_path("/home/joe/a b.txt") == "file:///home/joe/a%20b.txt\r\n")
+  expect(first_file_uri_path("# comment\r\nfile:///home/joe/a%20b.txt\r\n") == "/home/joe/a b.txt")
+  expect(first_file_uri_path("file://localhost/tmp/x%C3%A9.txt") == "/tmp/x\u{e9}.txt")
+  expect(first_file_uri_path("https://example.com/a") == "")
+  let p = "/home/joe/Desktop/caf\u{e9} (1)%.png"
+  expect(first_file_uri_path(file_uri_from_path(p)) == p)
+  expect(percent_decode("a%2") == "a%2")
+}
+
+test "agent dials vsock through python3, else the TCP compat bridge" {
+  let with_py = agent_dial_plan("", true)
+  expect(with_py.len() == 2)
+  expect(with_py[0] == "vsock")
+  expect(with_py[1] == "tcp:10.0.2.2:5500")
+  // Regression: without python3 (NixOS) the agent never connected.
+  let no_py = agent_dial_plan("", false)
+  expect(no_py.len() == 1)
+  expect(no_py[0] == "tcp:10.0.2.2:5500")
+  let explicit = agent_dial_plan("127.0.0.1:9000", true)
+  expect(explicit.len() == 1)
+  expect(explicit[0] == "tcp:127.0.0.1:9000")
 }
 
 test "visor-agent-linux disables ExecReq by default" {
