@@ -72,3 +72,7 @@ RHEL 10's Mesa (26.1.1-2.el10) is built without the Venus driver: `mesa-vulkan-d
 ### Pop!_OS 24.04 COSMIC (Observed 2026-12-15)
 
 Pop ships Venus (Mesa 25.1.5 pop build), so the installer enables Zink. COSMIC's shell is many GL clients (panel, applets, launcher, `cosmic-initial-setup`, `xdg-desktop-portal-cosmic`) launched by `cosmic-session`; with only `cosmic-comp` excluded they all ran on Zink (11 `fillModeNonSolid` warnings per login). They rendered correctly, but the shell is kept on VirGL for the same stability reason as gnome-shell, so the list now has `cosmic-.*` and `xdg-desktop-portal.*`. After that: 0 warnings at login, `glxinfo` default is Zink 4.6, vkcube (Venus) and glxgears (Zink) render, agent, virtiofs and DropFile work.
+
+### Kali Rolling Xfce (Observed 2026-12-15)
+
+Xfce on Xorg (LightDM). Mesa 26.2.8 includes Venus. With the drirc, Xorg's glamor reports `virgl (Apple M5 Ultra)` (the `Xorg` entry matches) and the session starts after a reboot; `glxinfo` default is Zink 4.6, vkcube runs on Venus, glxgears on Zink, agent and DropFile work. Kali's CD preseed (`simple-cdd`) asks the language question before the network preseed loads even with `auto=true priority=critical locale=en_US.UTF-8`; answer it once (Enter) on the serial console, after which the install is unattended (~7 minutes).
