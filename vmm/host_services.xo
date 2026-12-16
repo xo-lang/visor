@@ -153,8 +153,9 @@ pub fn (b: AgentTcpBridge) close() uses sync {
   }
 }
 
-// Unified host-side agent transport: prefers VirtIO-VSOCK (CID 3 -> host CID 2 port 5500)
-// and falls back to the optional TCP bridge only when VISOR_AGENT_TCP_COMPAT=1 is enabled.
+// Unified host-side agent transport over VirtIO-VSOCK (CID 3 -> host CID 2 port 5500),
+// the TCP compat bridge (10.0.2.2:5500) and the virtio-console agent port (Linux guests,
+// ADR 0016). Host -> guest traffic follows the transport the guest last spoke on.
 pub struct AgentChannel {
   pub vsock_connected: Atomic[Bool]
   // True when the most recent guest frame arrived over the TCP compat bridge. A Windows
@@ -163,6 +164,10 @@ pub struct AgentChannel {
   pub prefer_tcp: Atomic[Bool]
   pub vsock_tx_ch: Chan[Bytes]
   pub tcp_bridge: AgentTcpBridge
+  // virtio-console agent port: open in the guest, and whether the guest last spoke on it.
+  pub console_connected: Atomic[Bool]
+  pub prefer_console: Atomic[Bool]
+  pub console_tx_ch: Chan[Bytes]
   closed: Atomic[Bool]
 }
 
@@ -172,12 +177,25 @@ pub fn agent_channel_new(tcp_bridge: AgentTcpBridge) -> AgentChannel {
     prefer_tcp: Atomic.new(false),
     vsock_tx_ch: Chan.new(64),
     tcp_bridge: tcp_bridge,
+    console_connected: Atomic.new(false),
+    prefer_console: Atomic.new(false),
+    console_tx_ch: Chan.new(64),
     closed: Atomic.new(false),
   }
 }
 
 pub fn (c: AgentChannel) is_connected() -> Bool uses sync {
-  c.vsock_connected.get() || c.tcp_bridge.connected.get()
+  c.vsock_connected.get() || c.tcp_bridge.connected.get() || c.console_connected.get()
+}
+
+// The console port carries host -> guest traffic only while the guest has it open and
+// the agent's latest frame arrived on it.
+pub fn agent_route_console(console_connected: Bool, prefer_console: Bool) -> Bool {
+  console_connected && prefer_console
+}
+
+fn (c: AgentChannel) use_console() -> Bool uses sync {
+  agent_route_console(c.console_connected.get(), c.prefer_console.get())
 }
 
 // Whether the TCP compat agent bridge runs: on unless VISOR_AGENT_TCP_COMPAT is 0/false.
@@ -200,6 +218,9 @@ fn (c: AgentChannel) use_tcp() -> Bool uses sync {
 
 pub fn (c: AgentChannel) send_msg(msg: proto.AgentMsg) -> Bool uses sync {
   if c.closed.get() { return false }
+  if c.use_console() {
+    return c.console_tx_ch.try_send(proto.encode_frame(msg))
+  }
   if !c.use_tcp() {
     return c.vsock_tx_ch.try_send(proto.encode_frame(msg))
   }
@@ -208,6 +229,14 @@ pub fn (c: AgentChannel) send_msg(msg: proto.AgentMsg) -> Bool uses sync {
 
 pub fn (c: AgentChannel) send_msg_blocking(os: Os, msg: proto.AgentMsg) -> Bool uses (clock, sync) {
   if c.closed.get() { return false }
+  if c.use_console() {
+    let frame = proto.encode_frame(msg)
+    while !c.closed.get() && c.use_console() {
+      if c.console_tx_ch.try_send(frame) { return true }
+      os.clock.sleep(2ms)
+    }
+    return false
+  }
   if !c.use_tcp() {
     let frame = proto.encode_frame(msg)
     while !c.closed.get() && c.vsock_connected.get() && !c.use_tcp() {
@@ -222,7 +251,9 @@ pub fn (c: AgentChannel) send_msg_blocking(os: Os, msg: proto.AgentMsg) -> Bool 
 pub fn (c: AgentChannel) close() uses sync {
   if !c.closed.swap(true) {
     c.vsock_connected.set(false)
+    c.console_connected.set(false)
     c.vsock_tx_ch.close()
+    c.console_tx_ch.close()
     c.tcp_bridge.close()
   }
 }

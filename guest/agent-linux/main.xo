@@ -112,9 +112,12 @@ fn unique_dest_path(os: Os, dir: Str, safe_name: Str) -> Str uses fs.read {
 enum AgentConn {
   Tcp(conn: Stream)
   Vsock(child: Child)
+  // virtio-console agent port (ADR 0016): one read/write handle, since the driver allows
+  // a single open at a time.
+  Console(file: File)
 }
 
-fn (c: AgentConn) read_chunk(n: Int) -> Bytes? uses (net, proc) {
+fn (c: AgentConn) read_chunk(n: Int) -> Bytes? uses (fs.read, net, proc) {
   match c {
     AgentConn.Tcp(conn) => {
       match conn.read(n) {
@@ -128,10 +131,16 @@ fn (c: AgentConn) read_chunk(n: Int) -> Bytes? uses (net, proc) {
         Err(_) => None
       }
     }
+    AgentConn.Console(f) => {
+      match f.read(n) {
+        Ok(opt) => opt
+        Err(_) => None
+      }
+    }
   }
 }
 
-fn (c: AgentConn) write_all(b: Bytes) -> Bool uses (net, proc) {
+fn (c: AgentConn) write_all(b: Bytes) -> Bool uses (fs.write, net, proc) {
   match c {
     AgentConn.Tcp(conn) => {
       match conn.write(b) {
@@ -141,6 +150,12 @@ fn (c: AgentConn) write_all(b: Bytes) -> Bool uses (net, proc) {
     }
     AgentConn.Vsock(ch) => {
       match ch.write(b) {
+        Ok(_) => true
+        Err(_) => false
+      }
+    }
+    AgentConn.Console(f) => {
+      match f.write(b) {
         Ok(_) => true
         Err(_) => false
       }
@@ -156,6 +171,7 @@ fn (c: AgentConn) close() uses (net, proc) {
       ch.kill()
       ch.wait().ignore_err("reap vsock bridge")
     }
+    AgentConn.Console(f) => f.close().ignore_err("close agent console port")
   }
 }
 
@@ -166,48 +182,49 @@ fn (c: AgentConn) close_graceful() uses (net, proc) {
       ch.close_stdin()
       ch.wait().ignore_err("wait vsock bridge")
     }
+    AgentConn.Console(f) => f.close().ignore_err("close agent console port")
   }
 }
 
 pub fn vsock_bridge_py_script() -> Str {
   "import os, socket, sys, threading\n" +
-  "port = int(sys.argv[1])\n" +
-  "s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)\n" +
-  "s.settimeout(5.0)\n" +
-  "s.connect((2, port))\n" +
-  "s.settimeout(None)\n" +
-  "def w_all(fd, data):\n" +
-  "    mv = memoryview(data)\n" +
-  "    while mv:\n" +
-  "        n = os.write(fd, mv)\n" +
-  "        if n <= 0:\n" +
-  "            raise OSError('short write')\n" +
-  "        mv = mv[n:]\n" +
-  "w_all(1, b'OK')\n" +
-  "def rx():\n" +
-  "    try:\n" +
-  "        while True:\n" +
-  "            d = s.recv(65536)\n" +
-  "            if not d:\n" +
-  "                break\n" +
-  "            w_all(1, d)\n" +
-  "    except Exception:\n" +
-  "        pass\n" +
-  "    os._exit(0)\n" +
-  "threading.Thread(target=rx, daemon=True).start()\n" +
-  "try:\n" +
-  "    while True:\n" +
-  "        d = os.read(0, 65536)\n" +
-  "        if not d:\n" +
-  "            break\n" +
-  "        s.sendall(d)\n" +
-  "    try:\n" +
-  "        s.shutdown(socket.SHUT_WR)\n" +
-  "    except Exception:\n" +
-  "        pass\n" +
-  "    s.close()\n" +
-  "except Exception:\n" +
-  "    pass\n"
+    "port = int(sys.argv[1])\n" +
+    "s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)\n" +
+    "s.settimeout(5.0)\n" +
+    "s.connect((2, port))\n" +
+    "s.settimeout(None)\n" +
+    "def w_all(fd, data):\n" +
+    "    mv = memoryview(data)\n" +
+    "    while mv:\n" +
+    "        n = os.write(fd, mv)\n" +
+    "        if n <= 0:\n" +
+    "            raise OSError('short write')\n" +
+    "        mv = mv[n:]\n" +
+    "w_all(1, b'OK')\n" +
+    "def rx():\n" +
+    "    try:\n" +
+    "        while True:\n" +
+    "            d = s.recv(65536)\n" +
+    "            if not d:\n" +
+    "                break\n" +
+    "            w_all(1, d)\n" +
+    "    except Exception:\n" +
+    "        pass\n" +
+    "    os._exit(0)\n" +
+    "threading.Thread(target=rx, daemon=True).start()\n" +
+    "try:\n" +
+    "    while True:\n" +
+    "        d = os.read(0, 65536)\n" +
+    "        if not d:\n" +
+    "            break\n" +
+    "        s.sendall(d)\n" +
+    "    try:\n" +
+    "        s.shutdown(socket.SHUT_WR)\n" +
+    "    except Exception:\n" +
+    "        pass\n" +
+    "    s.close()\n" +
+    "except Exception:\n" +
+    "    pass\n"
 }
 
 fn dial_vsock_python(os: Os, port: Int) -> AgentConn? uses proc {
@@ -239,17 +256,32 @@ fn dial_vsock_python(os: Os, port: Int) -> AgentConn? uses proc {
 // agent server inside the VMM. Pure Xo, so it needs no python3, but it needs the VM's network.
 pub const AGENT_TCP_FALLBACK_ADDR: Str = "10.0.2.2:5500"
 
-// Xo's std/net has no AF_VSOCK, so vsock goes through a python3 bridge when python3 exists;
-// otherwise (NixOS, minimal installs) the agent uses the TCP compat bridge.
-pub fn agent_dial_plan(explicit_addr: Str, has_python3: Bool) -> List[Str] {
+// The virtio-console agent port Visor attaches to Linux guests (ADR 0016); udev names it
+// from the port name the device announces.
+pub const AGENT_CONSOLE_PATH: Str = "/dev/virtio-ports/org.visor.agent.0"
+
+// Order: the virtio-console port (pure Xo, no python3, no network) when the device is
+// there, then vsock through python3 (Xo's std/net has no AF_VSOCK), then the TCP compat
+// bridge, which needs the VM's network.
+pub fn agent_dial_plan(explicit_addr: Str, has_python3: Bool, has_console: Bool) -> List[Str] {
   if explicit_addr != "" { return ["tcp:${explicit_addr}"] }
-  if has_python3 { return ["vsock", "tcp:${AGENT_TCP_FALLBACK_ADDR}"] }
-  ["tcp:${AGENT_TCP_FALLBACK_ADDR}"]
+  var plan: List[Str] = []
+  if has_console { plan.push("console") }
+  if has_python3 { plan.push("vsock") }
+  plan.push("tcp:${AGENT_TCP_FALLBACK_ADDR}")
+  plan
 }
 
-fn dial_agent(os: Os, explicit_addr: Str, has_python3: Bool) -> AgentConn? uses (net, proc) {
-  for step in agent_dial_plan(explicit_addr, has_python3) {
-    if step == "vsock" {
+fn dial_agent(os: Os, explicit_addr: Str, has_python3: Bool) -> AgentConn? uses (fs, net, proc) {
+  let has_console = os.fs.exists(AGENT_CONSOLE_PATH) ?? _ => false
+  for step in agent_dial_plan(explicit_addr, has_python3, has_console) {
+    if step == "console" {
+      // EBUSY when another agent process already holds the port: fall through.
+      match os.fs.open_rw(AGENT_CONSOLE_PATH) {
+        Ok(f) => return Some(AgentConn.Console(file: f))
+        Err(_) => {}
+      }
+    } else if step == "vsock" {
       match dial_vsock_python(os, proto.AGENT_VSOCK_PORT) {
         Some(c) => return Some(c)
         None => {}
@@ -264,14 +296,14 @@ fn dial_agent(os: Os, explicit_addr: Str, has_python3: Bool) -> AgentConn? uses 
   None
 }
 
-fn send_frame_locked(conn: AgentConn, write_mu: Mutex[Int], msg: proto.AgentMsg) -> Bool uses (net, proc, sync) {
+fn send_frame_locked(conn: AgentConn, write_mu: Mutex[Int], msg: proto.AgentMsg) -> Bool uses (net, proc, sync, fs.write) {
   let frame = proto.encode_frame(msg)
   write_mu.with(fn(var _x) {
     conn.write_all(frame)
   })
 }
 
-fn stream_guest_file_to_host(os: Os, conn: AgentConn, write_mu: Mutex[Int], id: Int, path: Str, purpose: Str) -> Bool uses (fs.read, net, proc, sync) {
+fn stream_guest_file_to_host(os: Os, conn: AgentConn, write_mu: Mutex[Int], id: Int, path: Str, purpose: Str) -> Bool uses (fs.read, net, proc, sync, fs.write) {
   let size = match os.fs.stat(path) {
     Ok(Some(fi)) => {
       if fi.is_dir {
@@ -351,7 +383,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
 
   // Exit cleanly on SIGTERM/SIGINT/SIGHUP and reap the vsock bridge immediately.
   let sig_ch = os.proc.notify([Signal.Terminate, Signal.Interrupt, Signal.Hangup])
-  let _ = os.tasks.spawn_background(fn() uses (net, proc, sync) {
+  let _ = os.tasks.spawn_background(fn() uses net, proc, sync {
     let _ = sig_ch.recv()
     shutting_down.set(true)
     let cur = active_conn_mu.with(fn(var slot) {
@@ -369,7 +401,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
   {
     os.stdio.eprintln("visor-agent: clipboard via ${clip_mode_name(clip.snapshot_state().mode)}")
   }
-  let _ = os.tasks.spawn_background(fn() uses (clock, env, fs.read, proc, stdio, sync) {
+  let _ = os.tasks.spawn_background(fn() uses clock, env, fs.read, proc, stdio, sync {
     clip.watch(os, shutting_down, clip_out_ch, clip_file_ch)
   })
 
@@ -384,7 +416,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
         let write_mu = Mutex.new(0)
         let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.Ping(seq: 1))
 
-        let _ = os.tasks.spawn_background(fn() uses (env, fs, net, proc, sync) {
+        let _ = os.tasks.spawn_background(fn() uses env, fs, net, proc, sync {
           var incoming: Map[Int, IncomingGuestFile] = {}
           defer {
             for (_, inf) in incoming {
@@ -472,7 +504,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                       let pull_path = path
                       let allowed = last_drag_mu.with_read(fn(cur) { cur != "" && cur == pull_path })
                       if allowed {
-                        let _ = os.tasks.spawn_background(fn() uses (fs.read, net, proc, sync) {
+                        let _ = os.tasks.spawn_background(fn() uses fs.read, net, proc, sync, fs.write {
                           let _ = stream_guest_file_to_host(os, conn, write_mu, pull_id, pull_path, "dragout")
                         })
                       } else {

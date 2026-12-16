@@ -1,3 +1,4 @@
+use std/json
 use github.com/xo-lang/visor/guest/proto
 use github.com/xo-lang/visor/virtio
 
@@ -146,4 +147,40 @@ test "TCP compat agent bridge is on by default for every guest" {
   expect(agent_tcp_compat_enabled(Some("true")))
   expect(!agent_tcp_compat_enabled(Some("0")))
   expect(!agent_tcp_compat_enabled(Some("false")))
+}
+
+struct ConsoleSnapTail {
+  rng_bytes: Int
+  console: virtio.VirtioConsole? = None
+} derive Json
+
+test "device snapshots without the console port still decode, and the console state round-trips" {
+  // Snapshots taken before ADR 0016 have no "console" key.
+  match json.decode[ConsoleSnapTail]("{\"rng_bytes\":7}".bytes()) {
+    Ok(t) => {
+      expect(t.rng_bytes == 7)
+      expect(t.console == None)
+    }
+    Err(_) => expect(false)
+  }
+  var c = virtio.virtio_console_new(13, virtio.CONSOLE_AGENT_PORT_NAME)
+  c.guest_open = true
+  c.session = 4
+  let _ = c.host_send("abc".bytes())
+  match json.decode[ConsoleSnapTail](json.encode(ConsoleSnapTail{rng_bytes: 1, console: Some(c)})) {
+    Ok(t) => match t.console {
+      Some(back) => {
+        expect(back.guest_open && back.session == 4 && back.rx_backlog() == 3)
+        expect(back.port_name == virtio.CONSOLE_AGENT_PORT_NAME)
+      }
+      None => expect(false)
+    }
+    Err(_) => expect(false)
+  }
+}
+
+test "agent traffic follows the console port only while it is open and was used last" {
+  expect(agent_route_console(true, true))
+  expect(!agent_route_console(true, false))
+  expect(!agent_route_console(false, true))
 }

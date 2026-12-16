@@ -60,6 +60,9 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("VISOR_NO_EPEL"))
   expect(lin_sh.contains("for p in python3 wl-clipboard xclip; do dnf install"))
   expect(!lin_sh.contains("cannot reach the Mac"))
+  // The agent's virtio-console port is root-only; the desktop user gets it through uaccess.
+  expect(lin_sh.contains("ATTR{name}==\"org.visor.agent.0\", TAG+=\"uaccess\"' > /etc/udev/rules.d/70-visor-agent.rules"))
+  expect(lin_un.contains("rm -f /etc/udev/rules.d/70-visor-agent.rules"))
   expect(lin_sh.contains("command -v python3"))
   expect(lin_sh.contains("apt-get install -y -qq python3"))
   expect(lin_sh.contains("pacman -Sy --noconfirm python "))

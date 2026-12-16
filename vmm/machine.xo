@@ -497,6 +497,7 @@ struct MachineBus {
   fs: virtio.VirtioFs
   snd_dev: virtio.VirtioSnd
   rng_dev: virtio.VirtioRng
+  console: virtio.VirtioConsole
   uart_irq_high: Bool
   online_mask: UInt64
   stop_reason: Str
@@ -519,6 +520,7 @@ struct MachineDeps {
   has_scsi: Bool
   has_gpu: Bool
   has_fs: Bool
+  has_console: Bool
   fs_backend: virtio.FsBackend
   has_net: Bool
   nat: vnet.HostNat
@@ -679,6 +681,27 @@ fn pump_vsock_host(
     }
     (drained, st.vsock.rx_pending_count())
   })
+}
+
+// Moves agent frames between the host channel and the virtio-console agent port.
+// Returns the guest -> host bytes, the port's session counter and whether the guest has
+// the port open.
+fn pump_console_host(
+  bus_mu: Mutex[MachineBus],
+  deps: MachineDeps,
+  out_frames: List[Bytes],
+) -> (Bytes, Int, Bool) uses (ffi, sync) {
+  bus_mu.with(fn(var st) {
+    for f in out_frames { let _ = st.console.host_send(f) }
+    if st.console.flush(deps.gmem) || out_frames.len() > 0 {
+      deliver_virtio_irq(deps, st.console.pci_slot, st.console.transport)
+    }
+    (st.console.take_tx(), st.console.session, st.console.guest_open)
+  })
+}
+
+fn console_rx_backlog(bus_mu: Mutex[MachineBus]) -> Int uses sync {
+  bus_mu.with_read(fn(st) { st.console.rx_backlog() })
 }
 
 fn apply_balloon_target(bus_mu: Mutex[MachineBus], deps: MachineDeps, target_pages: UInt32) uses (ffi, sync) {
@@ -1148,6 +1171,9 @@ fn dispatch_mmio_write(
           } else if hit.slot == st.rng_dev.pci_slot {
             let _ = st.rng_dev.mmio_write(hit.offset, wval, deps.gmem, os.rand)
             deliver_virtio_irq(deps, st.rng_dev.pci_slot, st.rng_dev.transport)
+          } else if deps.has_console && hit.slot == st.console.pci_slot {
+            let _ = st.console.mmio_write(hit.offset, wval, deps.gmem)
+            deliver_virtio_irq(deps, st.console.pci_slot, st.console.transport)
           }
           ej
         })
@@ -1385,6 +1411,10 @@ fn dispatch_mmio_read(
           } else if hit.slot == st.rng_dev.pci_slot {
             let r = st.rng_dev.mmio_read(hit.offset)
             deliver_virtio_irq(deps, st.rng_dev.pci_slot, st.rng_dev.transport)
+            r
+          } else if deps.has_console && hit.slot == st.console.pci_slot {
+            let r = st.console.mmio_read(hit.offset, size)
+            deliver_virtio_irq(deps, st.console.pci_slot, st.console.transport)
             r
           } else {
             UInt64(0)
@@ -2057,6 +2087,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
   vsock.allowed_host_port = if ucfg.disable_host_agent { UInt32(0) } else { UInt32(proto.AGENT_VSOCK_PORT) }
   let rng_dev = virtio.virtio_rng_new(12)
+  // virtio-console port for the Linux agent (ADR 0016): the transport that needs neither
+  // python3 nor a network. Linux guests only, so Windows VMs see no new PCI device.
+  let has_console = !ucfg.disable_host_agent && (ucfg.guest_os == "linux" || ucfg.kernel_path != "")
+  if has_console {
+    pcie.add_virtio_pci(13, virtio.VIRTIO_ID_CONSOLE, 0x078000)
+    if !ucfg.quiet_serial {
+      os.stdio.eprintln("visor: attached virtio-console agent port at PCI 00:0d.0 (/dev/virtio-ports/${virtio.CONSOLE_AGENT_PORT_NAME})")
+    }
+  }
+  let console_dev = virtio.virtio_console_new(13, virtio.CONSOLE_AGENT_PORT_NAME)
   var xhci = usb.xhci_new(9)
   if !has_scsi {
     match cdrom_opt {
@@ -2330,6 +2370,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     fs: fs_dev,
     snd_dev: snd_dev,
     rng_dev: rng_dev,
+    console: console_dev,
     uart_irq_high: false,
     online_mask: 1,
     stop_reason: "",
@@ -2377,6 +2418,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     has_scsi: has_scsi,
     has_gpu: has_gpu,
     has_fs: has_fs,
+    has_console: has_console,
     fs_backend: fs_backend,
     has_net: has_net,
     nat: nat_router,
@@ -2487,6 +2529,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var clip_poll_ctr = 0
   var ramfb_poll_ctr = 0
   var vsock_rx_pending = 0
+  var console_session = -1
+  var console_stream = proto.frame_stream_new()
   var vsock_stall_ctr = 0
   let host_xfer_id = Atomic.new(1000)
   let host_clip_stage_dir = "${default_library_dir(os)}/.visor-clip-staging"
@@ -3635,7 +3679,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       for m in agent_host.process_vsock_tx_msgs(vsock_tx) {
         inbound_msgs.push(m)
       }
-      if inbound_msgs.len() > 0 { agent_ch.prefer_tcp.set(false) }
+      if inbound_msgs.len() > 0 {
+        agent_ch.prefer_tcp.set(false)
+        agent_ch.prefer_console.set(false)
+      }
       agent_ch.vsock_connected.set(agent_host.connected)
     }
     while true {
@@ -3644,8 +3691,34 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         Some(m) => {
           inbound_msgs.push(m)
           agent_ch.prefer_tcp.set(true)
+          agent_ch.prefer_console.set(false)
         }
       }
+    }
+    // virtio-console agent port (ADR 0016): drain host frames into the device while its
+    // backlog is small, then decode what the guest wrote.
+    if has_console {
+      var con_frames: List[Bytes] = []
+      if console_rx_backlog(bus_mu) < virtio.CONSOLE_RX_HIGH_WATER {
+        while con_frames.len() < 16 {
+          match agent_ch.console_tx_ch.try_recv() {
+            None => break
+            Some(f) => con_frames.push(f)
+          }
+        }
+      }
+      let (con_tx, con_session, con_open) = pump_console_host(bus_mu, deps, con_frames)
+      if con_session != console_session {
+        console_session = con_session
+        console_stream = proto.frame_stream_new()
+      }
+      if con_tx.len() > 0 {
+        let con_msgs = console_stream.push(con_tx)
+        for m in con_msgs { inbound_msgs.push(m) }
+        if con_msgs.len() > 0 { agent_ch.prefer_console.set(true) }
+      }
+      agent_ch.console_connected.set(con_open)
+      if !con_open { agent_ch.prefer_console.set(false) }
     }
 
     for m in inbound_msgs {

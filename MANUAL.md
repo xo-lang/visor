@@ -334,7 +334,7 @@ With **3D acceleration** on, Linux has two OpenGL drivers: **VirGL** (OpenGL 3.0
 - It installs the distro's Venus Vulkan driver if it is missing, and only switches to Zink when that driver is present. Without Venus, OpenGL stays on VirGL.
 - The setting is a per-program Mesa driconf file: `/usr/share/drirc.d/90-visor-zink.conf`, or `/etc/drirc` on NixOS. Delete it (or re-run the installer with `sudo VISOR_NO_ZINK=1 bash install-visor-tools.sh`) to keep every program on VirGL.
 - Check what an app gets with `glxinfo -B` (`zink Vulkan 1.x(Virtio-GPU Venus ...)` vs `virgl (...)`) and `vulkaninfo --summary`. Zink prints a harmless `fillModeNonSolid` warning (wireframe polygon mode is missing on Metal).
-- The agent reaches the Mac over vsock through `python3` when it is installed (the installer adds it on apt, dnf, zypper and pacman systems), and otherwise over the VM network at `10.0.2.2:5500`. Clipboard sync uses `wl-clipboard` on compositors with data control (KDE, COSMIC, wlroots) and `xclip` on GNOME and X11; the agent logs which (`visor-agent: clipboard via ...`).
+- The agent reaches the Mac over a dedicated virtio-console port (`/dev/virtio-ports/org.visor.agent.0`), which needs neither `python3` nor a network; the installer adds a udev rule so your desktop user can open it. Older Visor builds without the port fall back to vsock through `python3`, then the VM network at `10.0.2.2:5500`. Clipboard sync uses `wl-clipboard` on compositors with data control (KDE, COSMIC, wlroots) and `xclip` on GNOME and X11; the agent logs which (`visor-agent: clipboard via ...`).
 
 ### Tested Linux Desktops
 
@@ -352,12 +352,15 @@ Tested with 4 vCPUs, 8 GiB RAM, a 64 GiB disk and 3D on, after running the guest
 | NixOS 26.05 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | See below. |
 | Arch Linux ARM | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Installed from the community archboot aarch64 ISO; install `vulkan-virtio` (the guest tools add it). |
 
-**NixOS:** the installer can't edit the store-managed `/etc/fstab`, and NixOS has no `python3` by default (the agent then uses the network instead of vsock). Add this to `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`, then run the guest tools:
+**NixOS:** the installer can't edit the store-managed `/etc/fstab` or `/etc/udev/rules.d` (the udev line lets the agent open its console port; without it the agent uses the network). Add this to `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`, then run the guest tools:
 
 ```nix
 hardware.graphics.enable = true;
 environment.systemPackages = with pkgs; [ python3 wl-clipboard xclip ];
 fileSystems."/mnt/visor" = { device = "visor"; fsType = "virtiofs"; options = [ "nofail" ]; };
+services.udev.extraRules = ''
+  SUBSYSTEM=="virtio-ports", ATTR{name}=="org.visor.agent.0", TAG+="uaccess"
+'';
 ```
 
 **Arch Linux ARM** has no official UEFI installer ISO; the community [archboot](https://release.archboot.com/aarch64/latest/iso/) aarch64 ISO works (see `knowledgebase/infrastructure/linux-guest-distro-matrix.md` for the scripted install).

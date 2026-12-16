@@ -46,6 +46,8 @@ struct DeviceSnapshot {
   vsock: virtio.VsockState
   rng: virtio.VirtioRng
   snd: virtio.VirtioSnd
+  // Absent in snapshots taken before the agent console port existed (ADR 0016).
+  console: virtio.VirtioConsole? = None
 } derive Json
 
 // Reasons this VM's device state cannot be captured, empty when it can.
@@ -121,6 +123,7 @@ fn capture_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus]) -> DeviceSnapsh
       vsock: st.vsock.save_state(),
       rng: st.rng_dev,
       snd: st.snd_dev,
+      console: Some(st.console),
     }
   }))
 }
@@ -188,6 +191,10 @@ fn apply_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus], snap: DeviceSnaps
     st.vsock.load_state(snap.vsock)
     st.rng_dev = snap.rng
     st.snd_dev = snap.snd
+    match snap.console {
+      Some(c) => { st.console = c }
+      None => { st.console = virtio.virtio_console_new(st.console.pci_slot, st.console.port_name) }
+    }
   })
   Ok(())
 }

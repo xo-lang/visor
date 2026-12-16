@@ -2883,3 +2883,93 @@ test "device-state snapshot: vsock resets live connections, balloon and transpor
   expect(b2.num_pages == 4096 && b2.actual == 128)
   expect(b2.inflated_4k.contains(0x4000_1000))
 }
+
+fn console_setup_queue(var c: VirtioConsole, mem: FakeMem, q: Int) uses ffi {
+  let base = UInt64(0x1000 + q * 0x3000)
+  let _ = c.mmio_write(0x16, UInt64(q), mem)
+  let _ = c.mmio_write(0x18, 8, mem)
+  let _ = c.mmio_write(0x20, base, mem)
+  let _ = c.mmio_write(0x28, base + 0x1000, mem)
+  let _ = c.mmio_write(0x30, base + 0x2000, mem)
+  let _ = c.mmio_write(0x1c, 1, mem)
+}
+
+// Posts one single-descriptor buffer on queue q (desc slot = avail index) and kicks it.
+fn console_post(var c: VirtioConsole, mem: FakeMem, q: Int, idx: UInt16, addr: UInt64, len: Int, writable: Bool, data: Bytes) uses ffi {
+  let base = UInt64(0x1000 + q * 0x3000)
+  let slot = idx % 8
+  if data.len() > 0 { let _ = mem.write_bytes(addr, data) }
+  let d = base + UInt64(slot) * 16
+  let _ = mem.write_u32(d, UInt32(addr))
+  let _ = mem.write_u32(d + 8, UInt32(len))
+  let _ = mem.write_u16(d + 12, if writable { VRING_DESC_F_WRITE } else { UInt16(0) })
+  let _ = mem.write_u16(base + 0x1000 + 4 + UInt64(slot) * 2, slot)
+  let _ = mem.write_u16(base + 0x1000 + 2, idx + 1)
+  let _ = c.mmio_write(0x1000 + UInt64(q) * 4, UInt64(q), mem)
+}
+
+// Used-ring entry i of queue q: (head, len).
+fn console_used(mem: FakeMem, q: Int, i: Int) -> (UInt32, UInt32) uses ffi {
+  let used = UInt64(0x1000 + q * 0x3000 + 0x2000)
+  (mem.read_u32(used + 4 + UInt64(i) * 8), mem.read_u32(used + 8 + UInt64(i) * 8))
+}
+
+test "virtio-console multiport handshake names the agent port and carries data both ways" {
+  let mem = fake_mem_new(0x40000)
+  var c = virtio_console_new(13, CONSOLE_AGENT_PORT_NAME)
+  expect(c.mmio_read(0x3004, 4) == 1) // max_nr_ports
+  expect((c.mmio_read(0x04, 4) & CONSOLE_F_MULTIPORT) != 0)
+  for q in 0..4 { console_setup_queue(c, mem, q) }
+
+  // Guest posts three control receive buffers, then DEVICE_READY on the control transmitq.
+  console_post(c, mem, 2, 0, 0x20000, 64, true, "".bytes())
+  console_post(c, mem, 2, 1, 0x20100, 64, true, "".bytes())
+  console_post(c, mem, 2, 2, 0x20200, 64, true, "".bytes())
+  console_post(c, mem, 3, 0, 0x21000, 8, false, console_ctrl_msg(0xffffffff, CONSOLE_DEVICE_READY, 1, "".bytes()))
+  expect(c.driver_ready)
+  expect(mem.read_u16(UInt64(0x9002)) == 1)
+  expect(mem.read_u16(0x20000 + 4) == UInt16(CONSOLE_DEVICE_ADD))
+  expect(mem.read_u32(0x20000) == 0)
+
+  // PORT_READY for port 0 -> PORT_NAME (name without NUL) then PORT_OPEN (host connected).
+  console_post(c, mem, 3, 1, 0x21100, 8, false, console_ctrl_msg(0, CONSOLE_PORT_READY, 1, "".bytes()))
+  expect(mem.read_u16(0x20100 + 4) == UInt16(CONSOLE_PORT_NAME))
+  let (_, name_len) = console_used(mem, 2, 1)
+  expect(Int(name_len) == 8 + CONSOLE_AGENT_PORT_NAME.len())
+  expect(mem.read_bytes(0x20100 + 8, CONSOLE_AGENT_PORT_NAME.len()).to_str_lossy() == CONSOLE_AGENT_PORT_NAME)
+  expect(mem.read_u16(0x20200 + 4) == UInt16(CONSOLE_PORT_OPEN))
+  expect(mem.read_u16(0x20200 + 6) == 1)
+
+  // Host data is refused until the guest opens the port.
+  expect(!c.host_send("early".bytes()))
+  console_post(c, mem, 3, 2, 0x21200, 8, false, console_ctrl_msg(0, CONSOLE_PORT_OPEN, 1, "".bytes()))
+  expect(c.guest_open)
+  let s1 = c.session
+
+  // Host -> guest: 10 bytes split across a 4-byte and an 8-byte receive buffer.
+  expect(c.host_send("0123456789".bytes()))
+  console_post(c, mem, 0, 0, 0x22000, 4, true, "".bytes())
+  expect(mem.read_bytes(0x22000, 4).to_str_lossy() == "0123")
+  expect(c.rx_backlog() == 6)
+  console_post(c, mem, 0, 1, 0x22100, 8, true, "".bytes())
+  expect(mem.read_bytes(0x22100, 6).to_str_lossy() == "456789")
+  let (_, l1) = console_used(mem, 0, 1)
+  expect(l1 == 6)
+  expect(c.rx_backlog() == 0)
+
+  // Guest -> host.
+  console_post(c, mem, 1, 0, 0x23000, 5, false, "hello".bytes())
+  console_post(c, mem, 1, 1, 0x23100, 6, false, " world".bytes())
+  expect(c.take_tx().to_str_lossy() == "hello world")
+  expect(c.take_tx().len() == 0)
+
+  // Guest close drops buffered data; a reopen starts a new session; reset clears it all.
+  expect(c.host_send("stale".bytes()))
+  console_post(c, mem, 3, 3, 0x21300, 8, false, console_ctrl_msg(0, CONSOLE_PORT_OPEN, 0, "".bytes()))
+  expect(!c.guest_open)
+  expect(c.rx_backlog() == 0)
+  console_post(c, mem, 3, 4, 0x21400, 8, false, console_ctrl_msg(0, CONSOLE_PORT_OPEN, 1, "".bytes()))
+  expect(c.session == s1 + 1)
+  let _ = c.mmio_write(0x14, 0, mem)
+  expect(!c.guest_open && !c.driver_ready && c.session == s1 + 2)
+}

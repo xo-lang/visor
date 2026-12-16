@@ -1,0 +1,305 @@
+// Modern VirtIO Console (Device ID 3, PCI 0x1043) in pure Xo, multiport mode with one
+// named port. Spec: OASIS VirtIO 1.2, Section 5.3 (Console Device).
+//
+// This is the Linux guest agent's transport for guests that have neither python3 (the
+// vsock bridge) nor a network (the TCP compat bridge): Linux's virtio_console driver
+// exposes the port as /dev/vport0p0 and udev links it to /dev/virtio-ports/<name>.
+// The device never acts as a console (no VIRTIO_CONSOLE_CONSOLE_PORT), so it never
+// becomes hvc0 and never touches the boot console.
+//
+// Queues (multiport layout): 0 = port 0 receiveq (host -> guest data), 1 = port 0
+// transmitq (guest -> host data), 2 = control receiveq, 3 = control transmitq.
+
+pub const VIRTIO_ID_CONSOLE: Int = 3
+pub const CONSOLE_F_MULTIPORT: UInt64 = 1 << 1
+pub const CONSOLE_AGENT_PORT_NAME: Str = "org.visor.agent.0"
+
+// struct virtio_console_control events (VirtIO 1.2 section 5.3.6.2).
+pub const CONSOLE_DEVICE_READY: Int = 0
+pub const CONSOLE_DEVICE_ADD: Int = 1
+pub const CONSOLE_DEVICE_REMOVE: Int = 2
+pub const CONSOLE_PORT_READY: Int = 3
+pub const CONSOLE_CONSOLE_PORT: Int = 4
+pub const CONSOLE_RESIZE: Int = 5
+pub const CONSOLE_PORT_OPEN: Int = 6
+pub const CONSOLE_PORT_NAME: Int = 7
+
+const CONSOLE_Q_RX: Int = 0
+const CONSOLE_Q_TX: Int = 1
+const CONSOLE_Q_CTRL_RX: Int = 2
+const CONSOLE_Q_CTRL_TX: Int = 3
+// Host -> guest bytes buffered ahead of the guest's receive buffers; the machine loop
+// stops draining agent frames into the device above this (backpressure).
+pub const CONSOLE_RX_HIGH_WATER: Int = 262144
+
+pub struct VirtioConsole {
+  pub pci_slot: Int
+  pub transport: VirtioTransport
+  pub port_name: Str
+  pub driver_ready: Bool = false
+  pub port_ready: Bool = false
+  // The guest has the port open (VIRTIO_CONSOLE_PORT_OPEN value 1 from the driver).
+  pub guest_open: Bool = false
+  // Bumped on every guest open and on device reset, so the host can restart its frame
+  // decoder when a new agent process takes the port.
+  pub session: Int = 0
+  pub ctrl_pending: List[Bytes] = []
+  pub rx_pending: Bytes = "".bytes()
+  pub tx_in: Bytes = "".bytes()
+  pub bytes_to_guest: Int = 0
+  pub bytes_from_guest: Int = 0
+} derive Json
+
+pub fn virtio_console_new(pci_slot: Int, port_name: Str) -> VirtioConsole {
+  VirtioConsole{
+    pci_slot: pci_slot,
+    transport: transport_new(CONSOLE_F_MULTIPORT, 4, 128),
+    port_name: port_name,
+  }
+}
+
+// Encodes struct virtio_console_control (le32 id, le16 event, le16 value) plus an
+// optional trailing payload (the port name for PORT_NAME; the driver adds the NUL).
+pub fn console_ctrl_msg(id: Int, event: Int, value: Int, extra: Bytes) -> Bytes {
+  var b = BytesBuilder.with_capacity(8 + extra.len())
+  b.write_le(id, 4)
+  b.write_le(event, 2)
+  b.write_le(value, 2)
+  if extra.len() > 0 { b.write(extra) }
+  b.freeze()
+}
+
+// Device config (VirtIO 1.2 section 5.3.4): cols u16, rows u16, max_nr_ports u32,
+// emerg_wr u32. Only max_nr_ports matters (MULTIPORT); SIZE and EMERG_WRITE are off.
+fn console_config_bytes() -> Bytes {
+  var b = BytesBuilder.with_capacity(12)
+  b.write_le(0, 2)
+  b.write_le(0, 2)
+  b.write_le(1, 4)
+  b.write_le(0, 4)
+  b.freeze()
+}
+
+pub fn (var c: VirtioConsole) mmio_read(bar_off: UInt64, width: Int) -> UInt64 {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    let cfg = console_config_bytes()
+    let off = Int(bar_off - 0x3000)
+    if off < 0 || off + width > cfg.len() { return 0 }
+    var res: UInt64 = 0
+    for i in 0..width {
+      res = res | (UInt64(cfg[off + i]) << UInt64(i * 8))
+    }
+    return res
+  }
+  c.transport.read_common_or_isr(bar_off)
+}
+
+// Returns true when a queue completed and the guest should get an interrupt.
+pub fn (var c: VirtioConsole) mmio_write(bar_off: UInt64, val: UInt64, mem: GuestMem) -> Bool uses ffi {
+  if bar_off >= 0x3000 && bar_off < 0x4000 {
+    return false // emerg_wr: not offered
+  }
+  match c.transport.write_common_or_notify(bar_off, val) {
+    Some(qidx) => {
+      if qidx == CONSOLE_Q_TX { return c.process_tx(mem) }
+      if qidx == CONSOLE_Q_CTRL_TX { return c.process_ctrl_tx(mem) }
+      // The guest posted receive buffers (data or control): deliver what is waiting.
+      c.flush(mem)
+    }
+    None => {
+      if bar_off == 0x14 && (val & 0xff) == 0 { c.reset_session() }
+      false
+    }
+  }
+}
+
+fn (var c: VirtioConsole) reset_session() {
+  c.driver_ready = false
+  c.port_ready = false
+  c.guest_open = false
+  c.ctrl_pending = []
+  c.rx_pending = "".bytes()
+  c.tx_in = "".bytes()
+  c.session = c.session + 1
+}
+
+// Reads one device-readable descriptor chain from queue qidx; None when the ring is empty.
+fn console_pop_readable(var q: VirtQueue, mem: GuestMem) -> (UInt16, Bytes)? uses ffi {
+  match q.pop_avail(mem) {
+    None => None
+    Some(head) => {
+      var b = BytesBuilder.new()
+      var idx = head
+      var guard = 0
+      while guard < 64 {
+        guard = guard + 1
+        let d = q.read_desc(mem, idx)
+        if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
+          b.write(mem.read_bytes(d.addr, Int(d.len)))
+        }
+        if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+        idx = d.next
+      }
+      Some((head, b.freeze()))
+    }
+  }
+}
+
+// Writes data into one device-writable chain; returns how many bytes fit.
+fn console_fill_writable(q: VirtQueue, mem: GuestMem, head: UInt16, data: Bytes) -> Int uses ffi {
+  var off = 0
+  var idx = head
+  var guard = 0
+  while guard < 64 && off < data.len() {
+    guard = guard + 1
+    let d = q.read_desc(mem, idx)
+    if (d.flags & VRING_DESC_F_WRITE) != 0 && d.len > 0 {
+      let room = Int(d.len)
+      let take = if data.len() - off < room { data.len() - off } else { room }
+      if mem.write_bytes(d.addr, data[off..off + take].clone()) {
+        off = off + take
+      }
+    }
+    if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+    idx = d.next
+  }
+  off
+}
+
+fn (var c: VirtioConsole) process_tx(mem: GuestMem) -> Bool uses ffi {
+  var q = c.transport.queues[CONSOLE_Q_TX]
+  var completed = false
+  var got = BytesBuilder.new()
+  got.write(c.tx_in)
+  while let Some((head, data)) = console_pop_readable(q, mem) {
+    got.write(data)
+    c.bytes_from_guest = c.bytes_from_guest + data.len()
+    q.push_used(mem, head, 0)
+    completed = true
+  }
+  c.tx_in = got.freeze()
+  c.transport.queues[CONSOLE_Q_TX] = q
+  if completed { c.transport.raise_queue_irq(CONSOLE_Q_TX) }
+  completed
+}
+
+fn (var c: VirtioConsole) process_ctrl_tx(mem: GuestMem) -> Bool uses ffi {
+  var q = c.transport.queues[CONSOLE_Q_CTRL_TX]
+  var completed = false
+  var msgs: List[Bytes] = []
+  while let Some((head, data)) = console_pop_readable(q, mem) {
+    msgs.push(data)
+    q.push_used(mem, head, 0)
+    completed = true
+  }
+  c.transport.queues[CONSOLE_Q_CTRL_TX] = q
+  if completed { c.transport.raise_queue_irq(CONSOLE_Q_CTRL_TX) }
+  for m in msgs { c.handle_ctrl(m) }
+  let flushed = c.flush(mem)
+  completed || flushed
+}
+
+// Applies one driver -> device control message (VirtIO 1.2 section 5.3.6.2).
+pub fn (var c: VirtioConsole) handle_ctrl(m: Bytes) {
+  if m.len() < 8 { return }
+  let id = Int(vsock_u32(m, 0))
+  let event = Int(vsock_u16(m, 4))
+  let value = Int(vsock_u16(m, 6))
+  if event == CONSOLE_DEVICE_READY {
+    if value == 1 {
+      c.driver_ready = true
+      c.ctrl_pending.push(console_ctrl_msg(0, CONSOLE_DEVICE_ADD, 1, "".bytes()))
+    }
+  } else if event == CONSOLE_PORT_READY && id == 0 {
+    if value == 1 {
+      c.port_ready = true
+      c.ctrl_pending.push(console_ctrl_msg(0, CONSOLE_PORT_NAME, 1, c.port_name.bytes()))
+      // The host end is always connected, so guest reads block for data instead of
+      // returning end-of-file and guest writes do not wait for a host open.
+      c.ctrl_pending.push(console_ctrl_msg(0, CONSOLE_PORT_OPEN, 1, "".bytes()))
+    }
+  } else if event == CONSOLE_PORT_OPEN && id == 0 {
+    let open = value == 1
+    if open && !c.guest_open { c.session = c.session + 1 }
+    if !open {
+      c.rx_pending = "".bytes()
+      c.tx_in = "".bytes()
+    }
+    c.guest_open = open
+  }
+}
+
+// Delivers pending control messages and port data into the guest's receive buffers.
+pub fn (var c: VirtioConsole) flush(mem: GuestMem) -> Bool uses ffi {
+  var delivered = false
+  var cq = c.transport.queues[CONSOLE_Q_CTRL_RX]
+  var sent = 0
+  while sent < c.ctrl_pending.len() {
+    match cq.pop_avail(mem) {
+      None => break
+      Some(head) => {
+        let msg = c.ctrl_pending[sent]
+        let n = console_fill_writable(cq, mem, head, msg)
+        cq.push_used(mem, head, UInt32(n))
+        sent = sent + 1
+        delivered = true
+      }
+    }
+  }
+  c.transport.queues[CONSOLE_Q_CTRL_RX] = cq
+  if sent > 0 {
+    var rest: List[Bytes] = []
+    for i in sent..c.ctrl_pending.len() { rest.push(c.ctrl_pending[i]) }
+    c.ctrl_pending = rest
+    c.transport.raise_queue_irq(CONSOLE_Q_CTRL_RX)
+  }
+
+  if c.guest_open && c.rx_pending.len() > 0 {
+    var rq = c.transport.queues[CONSOLE_Q_RX]
+    var off = 0
+    var any = false
+    while off < c.rx_pending.len() {
+      match rq.pop_avail(mem) {
+        None => break
+        Some(head) => {
+          let n = console_fill_writable(rq, mem, head, c.rx_pending[off..c.rx_pending.len()].clone())
+          rq.push_used(mem, head, UInt32(n))
+          off = off + n
+          any = true
+          if n == 0 { break }
+        }
+      }
+    }
+    c.transport.queues[CONSOLE_Q_RX] = rq
+    if off > 0 {
+      c.bytes_to_guest = c.bytes_to_guest + off
+      c.rx_pending = c.rx_pending[off..c.rx_pending.len()].clone()
+    }
+    if any {
+      c.transport.raise_queue_irq(CONSOLE_Q_RX)
+      delivered = true
+    }
+  }
+  delivered
+}
+
+// Queues host -> guest bytes; false (dropped) while the guest does not have the port open.
+pub fn (var c: VirtioConsole) host_send(data: Bytes) -> Bool {
+  if !c.guest_open { return false }
+  var b = BytesBuilder.with_capacity(c.rx_pending.len() + data.len())
+  b.write(c.rx_pending)
+  b.write(data)
+  c.rx_pending = b.freeze()
+  true
+}
+
+// Takes the guest -> host bytes collected since the last call.
+pub fn (var c: VirtioConsole) take_tx() -> Bytes {
+  let out = c.tx_in
+  c.tx_in = "".bytes()
+  out
+}
+
+pub fn (c: VirtioConsole) rx_backlog() -> Int {
+  c.rx_pending.len()
+}

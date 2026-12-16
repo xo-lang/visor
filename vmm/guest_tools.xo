@@ -415,6 +415,13 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  }\n" +
   "});\n" +
   "EOF\n" +
+  "fi\n" +
+  "# The agent's virtio-console port (ADR 0016) is root-only by default; uaccess gives the\n" +
+  "# logged-in desktop user an ACL on it (the rule must sort before 73-seat-late.rules).\n" +
+  "if [ -d /etc/udev/rules.d ] && [ -w /etc/udev/rules.d ]; then\n" +
+  "  echo 'SUBSYSTEM==\"virtio-ports\", ATTR{name}==\"org.visor.agent.0\", TAG+=\"uaccess\"' > /etc/udev/rules.d/70-visor-agent.rules\n" +
+  "  udevadm control --reload 2>/dev/null || true\n" +
+  "  udevadm trigger --subsystem-match=virtio-ports 2>/dev/null || true\n" +
   "fi\n\n" +
   "echo '[4/5] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
   "[ -d /mnt/visor ] || mkdir -p /mnt/visor || true\n" +
@@ -525,6 +532,7 @@ pub fn linux_guest_tools_uninstall_sh() -> Str {
   "pkill -f 'visor-clip-helper\\.py' 2>/dev/null || true\n" +
   "rm -f /usr/local/bin/visor-agent\n" +
   "rm -f /etc/polkit-1/rules.d/50-visor-agent.rules\n" +
+  "rm -f /etc/udev/rules.d/70-visor-agent.rules\n" +
   "rm -f /etc/environment.d/90-visor-zink.conf /usr/share/drirc.d/90-visor-zink.conf\n" +
   "if grep -q 'Installed by Visor Guest Tools' /etc/drirc 2>/dev/null; then rm -f /etc/drirc; fi\n" +
   "rm -f \"$TARGET_HOME/.config/autostart/visor-agent.desktop\"\n" +
