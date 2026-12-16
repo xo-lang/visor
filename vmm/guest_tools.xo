@@ -330,7 +330,22 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "TARGET_USER=\"$" + "{SUDO_USER:-root}\"\n" +
   "TARGET_HOME=\"$(getent passwd \"$TARGET_USER\" | cut -d: -f6)\"\n" +
   "TARGET_UID=\"$(id -u \"$TARGET_USER\")\"\n" +
-  "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
+  "# Primary group, not a same-named group: NixOS users default to the shared 'users' group.\n" +
+  "TARGET_GROUP=\"$(id -gn \"$TARGET_USER\")\"\n" +
+  "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n" +
+  "# NixOS: no /usr/local, a store-managed /etc/fstab, and Mesa data in the read-only store.\n" +
+  "NIXOS=0\n" +
+  "[ -e /etc/NIXOS ] && NIXOS=1\n" +
+  "has_venus_icd() {\n" +
+  "  for f in /usr/share/vulkan/icd.d/virtio_icd*.json /run/opengl-driver/share/vulkan/icd.d/virtio_icd*.json; do\n" +
+  "    [ -e \"$f\" ] && return 0\n" +
+  "  done\n" +
+  "  return 1\n" +
+  "}\n" +
+  "remove_visor_drirc() {\n" +
+  "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
+  "  if grep -q 'Installed by Visor Guest Tools' /etc/drirc 2>/dev/null; then rm -f /etc/drirc; fi\n" +
+  "}\n\n" +
   "echo '[1/5] Installing /usr/local/bin/visor-agent...'\n" +
   "pkill -TERM -x visor-agent 2>/dev/null || true\n" +
   "for _ in 1 2 3 4 5; do\n" +
@@ -346,19 +361,27 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  echo 'ERROR: visor-agent binary not found on VISOR_TOOLS disc.'\n" +
   "  exit 1\n" +
   "fi\n" +
+  "mkdir -p /usr/local/bin\n" +
   "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n\n" +
-  "echo '[2/5] Ensuring Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
-  "if ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
+  "echo '[2/5] Ensuring python3 and Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
+  "# visor-agent runs its vsock bridge and clipboard helper under python3.\n" +
+  "if ! command -v python3 >/dev/null 2>&1 || ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
   "  if command -v apt-get >/dev/null 2>&1; then\n" +
-  "    apt-get update -qq && apt-get install -y -qq wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    apt-get update -qq && apt-get install -y -qq python3 wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v dnf >/dev/null 2>&1; then\n" +
-  "    dnf install -y -q wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    dnf install -y -q python3 wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v pacman >/dev/null 2>&1; then\n" +
-  "    pacman -Sy --noconfirm wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    pacman -Sy --noconfirm python wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v zypper >/dev/null 2>&1; then\n" +
-  "    zypper --non-interactive --quiet install wl-clipboard xclip >/dev/null 2>&1 || true\n" +
+  "    zypper --non-interactive --quiet install python3 wl-clipboard xclip >/dev/null 2>&1 || true\n" +
   "  elif command -v apk >/dev/null 2>&1; then\n" +
   "    apk add --no-cache wl-clipboard xclip python3 >/dev/null 2>&1 || true\n" +
+  "  fi\n" +
+  "fi\n" +
+  "if ! command -v python3 >/dev/null 2>&1; then\n" +
+  "  echo '  WARNING: python3 not found; visor-agent cannot reach the Mac (clipboard, drag and drop) without it.'\n" +
+  "  if [ \"$NIXOS\" = 1 ]; then\n" +
+  "    echo '  On NixOS add python3 (plus wl-clipboard and xclip) to environment.systemPackages and run nixos-rebuild switch.'\n" +
   "  fi\n" +
   "fi\n\n" +
   "echo '[3/5] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +
@@ -373,7 +396,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "Terminal=false\n" +
   "X-GNOME-Autostart-enabled=true\n" +
   "EOF\n" +
-  "chown -R \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/.config/autostart\"\n" +
+  "chown -R \"$TARGET_USER:$TARGET_GROUP\" \"$TARGET_HOME/.config/autostart\"\n" +
   "if [ -d /etc/polkit-1/rules.d ]; then\n" +
   "  cat > /etc/polkit-1/rules.d/50-visor-agent.rules <<EOF\n" +
   "polkit.addRule(function(action, subject) {\n" +
@@ -388,19 +411,23 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "echo '[4/5] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
   "[ -d /mnt/visor ] || mkdir -p /mnt/visor || true\n" +
   "if grep -qE ' /mnt/visor virtiofs ' /proc/mounts 2>/dev/null || mount -t virtiofs visor /mnt/visor 2>/dev/null; then\n" +
-  "  if ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
+  "  if [ -L /etc/fstab ]; then\n" +
+  "    # NixOS links /etc/fstab into the read-only store; the mount must be declared in configuration.nix.\n" +
+  "    echo '  /etc/fstab is managed by the OS. To mount at boot, add to configuration.nix:'\n" +
+  "    echo '    fileSystems.\"/mnt/visor\" = { device = \"visor\"; fsType = \"virtiofs\"; options = [ \"nofail\" ]; };'\n" +
+  "  elif ! grep -qE '^[[:space:]]*visor[[:space:]]+/mnt/visor[[:space:]]+virtiofs' /etc/fstab 2>/dev/null; then\n" +
   "    echo 'visor /mnt/visor virtiofs defaults,nofail,x-systemd.automount 0 0' >> /etc/fstab\n" +
   "    systemctl daemon-reload 2>/dev/null || true\n" +
   "  fi\n" +
   "  if [ ! -e \"$TARGET_HOME/Visor-Shared\" ]; then\n" +
   "    ln -s /mnt/visor \"$TARGET_HOME/Visor-Shared\"\n" +
-  "    chown -h \"$TARGET_USER:$TARGET_USER\" \"$TARGET_HOME/Visor-Shared\"\n" +
+  "    chown -h \"$TARGET_USER:$TARGET_GROUP\" \"$TARGET_HOME/Visor-Shared\"\n" +
   "  fi\n" +
   "  echo '  Mounted Mac shared folder at /mnt/visor (and ~/Visor-Shared).'\n" +
   "else\n" +
   "  if [ -L \"$TARGET_HOME/Visor-Shared\" ]; then rm -f \"$TARGET_HOME/Visor-Shared\"; fi\n" +
   "  umount /mnt/visor 2>/dev/null || true\n" +
-  "  if [ -f /etc/fstab ]; then\n" +
+  "  if [ -f /etc/fstab ] && [ ! -L /etc/fstab ]; then\n" +
   "    sed -i '\\|^[[:space:]]*visor[[:space:]]\\+/mnt/visor[[:space:]]\\+virtiofs|d' /etc/fstab || true\n" +
   "  fi\n" +
   "  systemctl daemon-reload 2>/dev/null || true\n" +
@@ -419,12 +446,12 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "# Mesa reads /usr/share/drirc.d, not /etc/drirc.d. Older installers wrote /etc/environment.d.\n" +
   "rm -f /etc/environment.d/90-visor-zink.conf\n" +
   "if [ \"$" + "{VISOR_NO_ZINK:-0}\" = 1 ]; then\n" +
-  "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
+  "  remove_visor_drirc\n" +
   "  echo '  Skipped (VISOR_NO_ZINK=1); apps use VirGL (OpenGL 3.0).'\n" +
   "elif [ \"$VIRTIO_3D\" = 1 ]; then\n" +
   "  # Zink needs Mesa's Venus Vulkan driver; openSUSE ships it separately (libvulkan_virtio).\n" +
   "  # Without it Zink finds no GPU and OpenGL falls back to llvmpipe (software).\n" +
-  "  if ! ls /usr/share/vulkan/icd.d/virtio_icd*.json >/dev/null 2>&1; then\n" +
+  "  if ! has_venus_icd; then\n" +
   "    echo '  Installing the Mesa Venus Vulkan driver...'\n" +
   "    if command -v apt-get >/dev/null 2>&1; then apt-get install -y -qq mesa-vulkan-drivers >/dev/null 2>&1 || true\n" +
   "    elif command -v dnf >/dev/null 2>&1; then dnf install -y -q mesa-vulkan-drivers >/dev/null 2>&1 || true\n" +
@@ -432,16 +459,21 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "    elif command -v pacman >/dev/null 2>&1; then pacman -S --needed --noconfirm vulkan-virtio >/dev/null 2>&1 || true\n" +
   "    fi\n" +
   "  fi\n" +
-  "  if ls /usr/share/vulkan/icd.d/virtio_icd*.json >/dev/null 2>&1; then\n" +
-  "    mkdir -p /usr/share/drirc.d\n" +
-  "    cat > /usr/share/drirc.d/90-visor-zink.conf <<'DRIRC'\n" + linux_zink_drirc() + "DRIRC\n" +
-  "    echo '  New OpenGL apps use Zink (OpenGL 4.6); the desktop compositor stays on VirGL.'\n" +
-  "  else\n" +
-  "    rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
+  "  # Mesa reads /usr/share/drirc.d; NixOS keeps that in the read-only store, so use /etc/drirc there.\n" +
+  "  DRIRC_FILE=/usr/share/drirc.d/90-visor-zink.conf\n" +
+  "  [ \"$NIXOS\" = 1 ] && DRIRC_FILE=/etc/drirc\n" +
+  "  if ! has_venus_icd; then\n" +
+  "    remove_visor_drirc\n" +
   "    echo '  No Mesa Venus Vulkan driver available; OpenGL stays on VirGL (3.0).'\n" +
+  "  elif [ \"$DRIRC_FILE\" = /etc/drirc ] && [ -e /etc/drirc ] && ! grep -q 'Installed by Visor Guest Tools' /etc/drirc; then\n" +
+  "    echo '  /etc/drirc exists and was not written by Visor; left OpenGL unchanged.'\n" +
+  "  else\n" +
+  "    mkdir -p \"$(dirname \"$DRIRC_FILE\")\"\n" +
+  "    cat > \"$DRIRC_FILE\" <<'DRIRC'\n" + linux_zink_drirc() + "DRIRC\n" +
+  "    echo '  New OpenGL apps use Zink (OpenGL 4.6); the desktop compositor stays on VirGL.'\n" +
   "  fi\n" +
   "else\n" +
-  "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
+  "  remove_visor_drirc\n" +
   "  echo '  No 3D GPU found (enable 3D in Visor Settings and re-run); left OpenGL unchanged.'\n" +
   "fi\n\n" +
   "# Start visor-agent immediately in the active desktop session (no reboot required).\n" +
@@ -486,11 +518,12 @@ pub fn linux_guest_tools_uninstall_sh() -> Str {
   "rm -f /usr/local/bin/visor-agent\n" +
   "rm -f /etc/polkit-1/rules.d/50-visor-agent.rules\n" +
   "rm -f /etc/environment.d/90-visor-zink.conf /usr/share/drirc.d/90-visor-zink.conf\n" +
+  "if grep -q 'Installed by Visor Guest Tools' /etc/drirc 2>/dev/null; then rm -f /etc/drirc; fi\n" +
   "rm -f \"$TARGET_HOME/.config/autostart/visor-agent.desktop\"\n" +
   "rm -rf \"$TARGET_HOME/.cache/visor\"\n" +
   "if [ -L \"$TARGET_HOME/Visor-Shared\" ]; then rm -f \"$TARGET_HOME/Visor-Shared\"; fi\n" +
   "umount /mnt/visor 2>/dev/null || true\n" +
-  "if [ -f /etc/fstab ]; then\n" +
+  "if [ -f /etc/fstab ] && [ ! -L /etc/fstab ]; then\n" +
   "  sed -i '\\|^[[:space:]]*visor[[:space:]]\\+/mnt/visor[[:space:]]\\+virtiofs|d' /etc/fstab || true\n" +
   "fi\n" +
   "echo 'Done! Visor Guest Tools removed.'\n"

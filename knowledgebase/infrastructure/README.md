@@ -8,4 +8,5 @@ How Visor is structured, built, signed, tested, and optimized on macOS Apple Sil
 - [memory-and-power-strategy.md](memory-and-power-strategy.md): Sparse RAM, `virtio-balloon` + `madvise` reclamation, zero-CPU idle auto-freeze (`--idle-freeze-ms`), and snapshot/restore (`storage/snapshot.xo` + `hv_gic_state_*`).
 - [releases-and-signing.md](releases-and-signing.md): End-to-end release checklist, relocatable `Visor.app` + CLI tarball packaging, Developer ID signing & notarization (`scripts/sign-macos.sh`, `scripts/release.sh`), and GitHub Actions CI/Release workflows.
 - [sandbox-benchmarks.md](sandbox-benchmarks.md): Reproducible 3-run sandbox cold-boot, `exec` round-trip, live ISO direct-boot, `v0.2.0` binary size, and `.xo` codebase share measurements.
+- [linux-guest-distro-matrix.md](linux-guest-distro-matrix.md): Six reference Linux guests (Debian, openSUSE, Rocky, Pop!_OS, Kali, NixOS) and what works on each: OpenGL/Vulkan driver, agent, virtiofs, DropFile.
 - [xo-language-gaps.md](xo-language-gaps.md): Living log of Xo language, stdlib, FFI, and compiler gaps/requests discovered while building Visor.

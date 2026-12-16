@@ -85,3 +85,9 @@ For each item, record:
      - `derive Json` support for integer-keyed `Map` and for `Set[T]` (as a JSON array), matching Go.
      - `BytesBuilder.write_le_u64` / `write_be_u64`, or a `write_le` that accepts any integer type.
      - Typing an integer literal from the argument of a conversion call (`UInt64(lit)`).
+
+10. **No `AF_VSOCK` sockets in `std/net` (Observed 2026-12-15, Linux guest agent on NixOS):**
+   - *Area:* Stdlib (`std/net`) / FFI
+   - *Symptom:* `guest/agent-linux` cannot open a vsock stream from Xo, so it spawns `python3 -c` with a small socket bridge (`vsock_bridge_py_script`) and a Python clipboard helper. On a guest without `python3` (NixOS by default, minimal Arch) the agent process runs but never connects: no clipboard, no drag and drop, `agent_connected: false`, and no error is printed.
+   - *Current Workaround:* The installer now installs `python3` with the clipboard tools and warns (with a NixOS `environment.systemPackages` hint) when it is still missing.
+   - *Proposed Xo Addition:* `net.vsock_connect(cid, port)` / `net.vsock_listen(port)` returning the same stream type as TCP (Linux `AF_VSOCK`, `sockaddr_vm`), or a documented `use c` recipe for raw `socket`/`connect` with a custom `sockaddr` that yields an Xo stream. Either removes the Python dependency from the Linux agent.

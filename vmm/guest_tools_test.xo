@@ -51,6 +51,20 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("/usr/share/drirc.d/90-visor-zink.conf"))
   expect(lin_sh.contains("rm -f /etc/environment.d/90-visor-zink.conf"))
   expect(lin_sh.contains("zypper --non-interactive"))
+  // NixOS: no /usr/local, store-linked /etc/fstab, ICDs under /run/opengl-driver, Mesa drirc.d in the store.
+  expect(lin_sh.contains("mkdir -p /usr/local/bin"))
+  // The agent's vsock bridge needs python3, which NixOS (and minimal Arch) lack by default.
+  expect(lin_sh.contains("command -v python3"))
+  expect(lin_sh.contains("apt-get install -y -qq python3"))
+  expect(lin_sh.contains("pacman -Sy --noconfirm python "))
+  expect(lin_sh.contains("TARGET_GROUP=\"$(id -gn"))
+  expect(!lin_sh.contains("$TARGET_USER:$TARGET_USER"))
+  expect(lin_sh.contains("/run/opengl-driver/share/vulkan/icd.d/virtio_icd*.json"))
+  expect(lin_sh.contains("DRIRC_FILE=/etc/drirc"))
+  expect(lin_sh.contains("if [ -L /etc/fstab ]; then"))
+  expect(lin_sh.contains("[ -f /etc/fstab ] && [ ! -L /etc/fstab ]"))
+  expect(lin_un.contains("'Installed by Visor Guest Tools' /etc/drirc"))
+  expect(lin_un.contains("[ -f /etc/fstab ] && [ ! -L /etc/fstab ]"))
   // Zink only once a Venus ICD exists (openSUSE ships it as libvulkan_virtio; without it Zink is llvmpipe).
   expect(lin_sh.contains("/usr/share/vulkan/icd.d/virtio_icd*.json"))
   expect(lin_sh.contains("install libvulkan_virtio"))

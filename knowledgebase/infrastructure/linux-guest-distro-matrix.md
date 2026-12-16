@@ -1,0 +1,18 @@
+# Linux guest distro matrix
+
+Reference VMs installed 2026-12-15 on an M5 Ultra host (4 vCPU, 8 GiB RAM, 64 GiB disk, 3D GPU on, `--no-audio`), user `joe`. They are kept in `~/Visor/` for regression checks. Unattended install files live outside the repo (preseed, AutoYaST, kickstart, NixOS script), served to the installer from the VM's shared folder over `http://10.0.2.2:5501/`.
+
+| Distro | Desktop / session | Install | Mesa | OpenGL default (after guest tools) | Vulkan | Agent, virtiofs, DropFile |
+|---|---|---|---|---|---|---|
+| Debian 13.8 | GNOME, Wayland | preseed, about 10 min | 25.0.7 | Zink 4.6 | Venus 1.3 | pass |
+| openSUSE Tumbleweed 20261212 | KDE Plasma, Wayland (SDDM on X11) | AutoYaST, about 4 min | 26.2.8 | Zink 4.6 (installer adds `libvulkan_virtio`) | Venus 1.4 | pass |
+| Rocky Linux 10.3 | GNOME, Wayland | kickstart (boot ISO + network), about 6 min | 26.1.1 | VirGL 3.0 (EL10 Mesa has no Venus) | llvmpipe only | pass |
+| Pop!_OS 24.04 | COSMIC, Wayland | GUI installer, under 1 min | 25.1.5 (pop) | Zink 4.6 | Venus 1.4 | pass |
+| Kali 2026.3 | Xfce, X11 (LightDM) | preseed plus one serial answer, about 7 min | 26.2.8 | Zink 4.6 (Xorg glamor on VirGL) | Venus 1.4 | pass |
+| NixOS 26.05 | GNOME, Wayland | scripted `nixos-install`, about 2 min | 26.1.8 | Zink 4.6 via `/etc/drirc` | Venus 1.4 | pass (needs `python3`) |
+
+glxgears and vkcube rendered on every distro. Clipboard sync was not exercised (the test run avoided touching the host clipboard).
+
+Distro-specific traps are recorded in `knowledgebase/gotchas/virgl-desktop-opengl-30-angle-metal.md` (Zink default per distro) and `knowledgebase/gotchas/linux-guest-tools-nixos.md`.
+
+Arch Linux ARM was not tested: it ships per-board root tarballs, not a generic UEFI installer ISO.
