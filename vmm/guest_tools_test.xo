@@ -72,6 +72,8 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("|Xorg\\.bin|"))
   // COSMIC shell clients (panel, applets, portal) stay on VirGL like gnome-shell.
   expect(lin_sh.contains("|cosmic-.*|"))
+  // mutter-x11-frames draws Xwayland decorations for gnome-shell; keep it with the compositor on VirGL.
+  expect(lin_sh.contains("^(gnome-shell.*|mutter.*|"))
   let drirc = linux_zink_drirc()
   expect(drirc.contains("<option name=\"dri_driver\" value=\"zink\" />"))
   expect(drirc.contains("<option name=\"dri_driver\" value=\"virtio_gpu\" />"))

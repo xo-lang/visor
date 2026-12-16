@@ -314,7 +314,7 @@ pub fn linux_zink_drirc() -> Str {
 
 // Executables that must keep VirGL: compositors, display servers, shells and greeters.
 pub fn linux_virgl_compositor_regexp() -> Str {
-  "^(gnome-shell|mutter|gdm.*|Xorg|Xorg\\.bin|Xorg\\.wrap|Xwayland|X|kwin_wayland|kwin_x11|kwin_wayland_wrapper|plasmashell|ksmserver|ksplashqml|kscreenlocker_greet|sddm.*|cosmic-.*|xdg-desktop-portal.*|sway|Hyprland|labwc|wayfire|weston|xfwm4|xfdesktop|lightdm.*|gnome-session.*)$"
+  "^(gnome-shell.*|mutter.*|gdm.*|Xorg|Xorg\\.bin|Xorg\\.wrap|Xwayland|X|kwin_wayland|kwin_x11|kwin_wayland_wrapper|plasmashell|ksmserver|ksplashqml|kscreenlocker_greet|sddm.*|cosmic-.*|xdg-desktop-portal.*|sway|Hyprland|labwc|wayfire|weston|xfwm4|xfdesktop|lightdm.*|gnome-session.*)$"
 }
 
 pub fn linux_guest_tools_install_sh() -> Str {

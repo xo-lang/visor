@@ -76,3 +76,7 @@ Pop ships Venus (Mesa 25.1.5 pop build), so the installer enables Zink. COSMIC's
 ### Kali Rolling Xfce (Observed 2026-12-15)
 
 Xfce on Xorg (LightDM). Mesa 26.2.8 includes Venus. With the drirc, Xorg's glamor reports `virgl (Apple M5 Ultra)` (the `Xorg` entry matches) and the session starts after a reboot; `glxinfo` default is Zink 4.6, vkcube runs on Venus, glxgears on Zink, agent and DropFile work. Kali's CD preseed (`simple-cdd`) asks the language question before the network preseed loads even with `auto=true priority=critical locale=en_US.UTF-8`; answer it once (Enter) on the serial console, after which the install is unattended (~7 minutes).
+
+### mutter-x11-frames (Observed 2026-12-15)
+
+A regression re-run of the final installer on Debian 13 still showed one Zink warning tagged `gnome-shell[pid]`; the pid was `/usr/libexec/mutter-x11-frames`, mutter's helper that draws title bars for Xwayland windows (its output is logged under gnome-shell). The VirGL list now uses `gnome-shell.*` and `mutter.*`. After a reboot only app-side helpers (`gsd-xsettings`, `localsearch`, the gjs Screencast service) run on Zink; agent and DropFile still work.
