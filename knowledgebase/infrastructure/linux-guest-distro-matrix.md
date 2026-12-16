@@ -1,6 +1,6 @@
 # Linux guest distro matrix
 
-Reference VMs installed 2026-12-15 on an M5 Ultra host (4 vCPU, 8 GiB RAM, 64 GiB disk, 3D GPU on, `--no-audio`), user `joe`. They are kept in `~/Visor/` for regression checks. Unattended install files live outside the repo (preseed, AutoYaST, kickstart, NixOS script), served to the installer from the VM's shared folder over `http://10.0.2.2:5501/`.
+Reference VMs installed 2026-12-15 (Ubuntu 2026-12-16) on an M5 Ultra host (4 vCPU, 8 GiB RAM, 64 GiB disk, 3D GPU on, `--no-audio`), user `joe`. They are kept in `~/Visor/` for regression checks. Unattended install files live outside the repo (preseed, AutoYaST, kickstart, NixOS script), served to the installer from the VM's shared folder over `http://10.0.2.2:5501/`.
 
 | Distro | Desktop / session | Install | Mesa | OpenGL default (after guest tools) | Vulkan | Agent, virtiofs, DropFile | Clipboard (agent mode) |
 |---|---|---|---|---|---|---|---|
@@ -10,6 +10,8 @@ Reference VMs installed 2026-12-15 on an M5 Ultra host (4 vCPU, 8 GiB RAM, 64 Gi
 | Pop!_OS 24.04 | COSMIC, Wayland | GUI installer, under 1 min | 25.1.5 (pop) | Zink 4.6 | Venus 1.4 | pass | pass (wayland-watch) |
 | Kali 2026.3 | Xfce, X11 (LightDM) | preseed plus one serial answer, about 7 min | 26.2.8 | Zink 4.6 (Xorg glamor on VirGL) | Venus 1.4 | pass | pass (x11-poll) |
 | NixOS 26.05 | GNOME, Wayland | scripted `nixos-install`, about 2 min | 26.1.8 | Zink 4.6 via `/etc/drirc` | Venus 1.4 | pass | pass (x11-poll) |
+| Ubuntu 26.04.1 LTS | GNOME, Wayland | desktop GUI installer, about 7 min | 26.0.8 | Zink 4.6 | Venus 1.4 | pass | pass (x11-poll) |
+| Fedora 45 (existing VM, re-run 2026-12-16) | KDE Plasma, Wayland | existing VM | 26.2.8 | Zink 4.6 | Venus 1.4 | pass (agent on the console port) | pass (manual wl-copy/pbpaste check) |
 | Arch Linux ARM (archboot 2026.12.11) | GNOME 51, Wayland | archboot shell + scripted `pacstrap`, about 4 min | 26.3.2 | Zink 4.6 | Venus 1.4 | pass | pass (x11-poll) |
 
 glxgears and vkcube rendered on every distro. Clipboard was tested 2026-12-15 in both directions after a reboot and login, with the Xo clipboard bridge (ADR 0015). With the old Python helper, guest -> Mac failed on Debian and NixOS (GNOME) and both directions failed on Rocky (no clipboard tools).
