@@ -51,6 +51,11 @@ test "guest tools scripts contain UAC elevation, pnputil ARM64, DisplaySwitch, a
   expect(lin_sh.contains("/usr/share/drirc.d/90-visor-zink.conf"))
   expect(lin_sh.contains("rm -f /etc/environment.d/90-visor-zink.conf"))
   expect(lin_sh.contains("zypper --non-interactive"))
+  // Zink only once a Venus ICD exists (openSUSE ships it as libvulkan_virtio; without it Zink is llvmpipe).
+  expect(lin_sh.contains("/usr/share/vulkan/icd.d/virtio_icd*.json"))
+  expect(lin_sh.contains("install libvulkan_virtio"))
+  // openSUSE names the X server Xorg.bin; SDDM's Xorg on Zink aborts in Venus.
+  expect(lin_sh.contains("|Xorg\\.bin|"))
   let drirc = linux_zink_drirc()
   expect(drirc.contains("<option name=\"dri_driver\" value=\"zink\" />"))
   expect(drirc.contains("<option name=\"dri_driver\" value=\"virtio_gpu\" />"))

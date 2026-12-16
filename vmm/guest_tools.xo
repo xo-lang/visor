@@ -314,7 +314,7 @@ pub fn linux_zink_drirc() -> Str {
 
 // Executables that must keep VirGL: compositors, display servers, shells and greeters.
 pub fn linux_virgl_compositor_regexp() -> Str {
-  "^(gnome-shell|mutter|gdm.*|Xorg|Xwayland|X|kwin_wayland|kwin_x11|kwin_wayland_wrapper|plasmashell|ksmserver|sddm.*|cosmic-comp|cosmic-greeter|sway|Hyprland|labwc|wayfire|weston|xfwm4|xfdesktop|lightdm.*|gnome-session.*)$"
+  "^(gnome-shell|mutter|gdm.*|Xorg|Xorg\\.bin|Xorg\\.wrap|Xwayland|X|kwin_wayland|kwin_x11|kwin_wayland_wrapper|plasmashell|ksmserver|ksplashqml|kscreenlocker_greet|sddm.*|cosmic-comp|cosmic-greeter|sway|Hyprland|labwc|wayfire|weston|xfwm4|xfdesktop|lightdm.*|gnome-session.*)$"
 }
 
 pub fn linux_guest_tools_install_sh() -> Str {
@@ -422,9 +422,24 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
   "  echo '  Skipped (VISOR_NO_ZINK=1); apps use VirGL (OpenGL 3.0).'\n" +
   "elif [ \"$VIRTIO_3D\" = 1 ]; then\n" +
-  "  mkdir -p /usr/share/drirc.d\n" +
-  "  cat > /usr/share/drirc.d/90-visor-zink.conf <<'DRIRC'\n" + linux_zink_drirc() + "DRIRC\n" +
-  "  echo '  New OpenGL apps use Zink (OpenGL 4.6); the desktop compositor stays on VirGL.'\n" +
+  "  # Zink needs Mesa's Venus Vulkan driver; openSUSE ships it separately (libvulkan_virtio).\n" +
+  "  # Without it Zink finds no GPU and OpenGL falls back to llvmpipe (software).\n" +
+  "  if ! ls /usr/share/vulkan/icd.d/virtio_icd*.json >/dev/null 2>&1; then\n" +
+  "    echo '  Installing the Mesa Venus Vulkan driver...'\n" +
+  "    if command -v apt-get >/dev/null 2>&1; then apt-get install -y -qq mesa-vulkan-drivers >/dev/null 2>&1 || true\n" +
+  "    elif command -v dnf >/dev/null 2>&1; then dnf install -y -q mesa-vulkan-drivers >/dev/null 2>&1 || true\n" +
+  "    elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive --quiet install libvulkan_virtio >/dev/null 2>&1 || true\n" +
+  "    elif command -v pacman >/dev/null 2>&1; then pacman -S --needed --noconfirm vulkan-virtio >/dev/null 2>&1 || true\n" +
+  "    fi\n" +
+  "  fi\n" +
+  "  if ls /usr/share/vulkan/icd.d/virtio_icd*.json >/dev/null 2>&1; then\n" +
+  "    mkdir -p /usr/share/drirc.d\n" +
+  "    cat > /usr/share/drirc.d/90-visor-zink.conf <<'DRIRC'\n" + linux_zink_drirc() + "DRIRC\n" +
+  "    echo '  New OpenGL apps use Zink (OpenGL 4.6); the desktop compositor stays on VirGL.'\n" +
+  "  else\n" +
+  "    rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
+  "    echo '  No Mesa Venus Vulkan driver available; OpenGL stays on VirGL (3.0).'\n" +
+  "  fi\n" +
   "else\n" +
   "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
   "  echo '  No 3D GPU found (enable 3D in Visor Settings and re-run); left OpenGL unchanged.'\n" +

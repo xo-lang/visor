@@ -55,3 +55,12 @@ Traps:
 Verified on Debian 13 with the driconf: GNOME logs in normally, gnome-shell logs no Zink warning, plain `glxinfo`
 reports Zink OpenGL 4.6, `vkcube` and `glxgears` render, and forcing `MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu`
 still gives VirGL OpenGL 3.0.
+
+### openSUSE Tumbleweed (Observed 2026-12-15)
+
+Two more traps, both fixed in the installer:
+
+- **No Venus ICD by default.** Tumbleweed (Mesa 26.2.8, KDE pattern) installs only `libvulkan_lvp`; the Venus driver is the separate `libvulkan_virtio` package. With the drirc in place and no Venus ICD, Zink cannot pick a GPU (`ZINK: failed to choose pdev`) and every OpenGL app falls back to llvmpipe, which is worse than VirGL. The installer now installs the distro's Venus package when `/usr/share/vulkan/icd.d/virtio_icd*.json` is missing (`mesa-vulkan-drivers` on apt/dnf, `libvulkan_virtio` on zypper, `vulkan-virtio` on pacman) and only writes the drirc if that ICD then exists. An AutoYaST install from the DVD has only the DVD repo, which does not carry `libvulkan_virtio`; add the online OSS repo (`zypper ar -f http://download.opensuse.org/ports/aarch64/tumbleweed/repo/oss/ oss`).
+- **The X server binary is `Xorg.bin`.** openSUSE's `/usr/bin/Xorg` is a wrapper that execs `Xorg.bin`, and driconf matches the executable name, so the catch-all sent SDDM's X11 greeter server to Zink. glamor then aborted inside `libvulkan_virtio` while importing the root pixmap (`glamor_back_pixmap_from_fd` -> `dri2_query_image` -> abort), SDDM logged `Failed to read display number from pipe` and the VM booted to a text console. `Xorg\.bin`, `Xorg\.wrap`, `ksplashqml` and `kscreenlocker_greet` are now in the VirGL list. Debian escaped because GDM and GNOME there run on Wayland.
+
+Verified after the fix: SDDM and Plasma Wayland start, `glxinfo` reports `zink Vulkan 1.4(Virtio-GPU Venus (Apple M5 Ultra))` OpenGL 4.6, vulkaninfo lists Venus, and glxgears and vkcube render.
