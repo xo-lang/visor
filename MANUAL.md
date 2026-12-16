@@ -327,6 +327,40 @@ sudo mkdir -p /mnt/host
 sudo mount -t virtiofs visor /mnt/host
 ```
 
+### Guest Tools and 3D Graphics on Linux
+
+With **3D acceleration** on, Linux has two OpenGL drivers: **VirGL** (OpenGL 3.0 / ES 3.0, rendered through ANGLE on Metal) and **Zink** (OpenGL 4.6 / ES 3.2, on Mesa's Venus Vulkan driver over KosmicKrisp). Vulkan apps use **Venus** directly. `install-visor-tools.sh` makes Zink the default for applications while the desktop shell, compositor, X server and login screen stay on VirGL:
+
+- It installs the distro's Venus Vulkan driver if it is missing, and only switches to Zink when that driver is present. Without Venus, OpenGL stays on VirGL.
+- The setting is a per-program Mesa driconf file: `/usr/share/drirc.d/90-visor-zink.conf`, or `/etc/drirc` on NixOS. Delete it (or re-run the installer with `sudo VISOR_NO_ZINK=1 bash install-visor-tools.sh`) to keep every program on VirGL.
+- Check what an app gets with `glxinfo -B` (`zink Vulkan 1.x(Virtio-GPU Venus ...)` vs `virgl (...)`) and `vulkaninfo --summary`. Zink prints a harmless `fillModeNonSolid` warning (wireframe polygon mode is missing on Metal).
+- The agent needs `python3` (for its vsock bridge and clipboard helper); the installer installs it on apt, dnf, zypper and pacman systems.
+
+### Tested Linux Desktops
+
+Tested with 4 vCPUs, 8 GiB RAM, a 64 GiB disk and 3D on, after running the guest tools (December 2026):
+
+| Distro | Desktop | OpenGL for apps | Vulkan | Notes |
+| --- | --- | --- | --- | --- |
+| Debian 13 | GNOME (Wayland) | Zink 4.6 | Venus 1.3 | Works as installed. |
+| Ubuntu 25.10+ | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Zink 4.6 confirmed with a manual Mesa override; not yet re-run with the current installer. |
+| Fedora 45 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | Zink 4.6 confirmed earlier; not yet re-run with the current installer. Disc mounts at `/run/media/$USER/VISOR_TOOLS`. |
+| openSUSE Tumbleweed | KDE Plasma (Wayland) | Zink 4.6 | Venus 1.4 | Venus ships separately as `libvulkan_virtio`; the installer adds it. An AutoYaST install from the DVD has only the DVD repo, which lacks it: add the online OSS repo first. |
+| Rocky / AlmaLinux / RHEL 10 | GNOME (Wayland) | VirGL 3.0 | llvmpipe (software) | EL10's Mesa is built without Venus, so no Zink and no hardware Vulkan. |
+| Pop!_OS 24.04 | COSMIC (Wayland) | Zink 4.6 | Venus 1.4 | The COSMIC shell stays on VirGL. The installer has no time zone step (clock starts on UTC). |
+| Kali Rolling | Xfce (X11) | Zink 4.6 | Venus 1.4 | Xorg stays on VirGL. |
+| NixOS 26.05 | GNOME (Wayland) | Zink 4.6 | Venus 1.4 | See below. |
+
+**NixOS:** the installer can't edit the store-managed `/etc/fstab`, and NixOS has no `python3` by default. Add this to `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`, then run the guest tools:
+
+```nix
+hardware.graphics.enable = true;
+environment.systemPackages = with pkgs; [ python3 wl-clipboard xclip ];
+fileSystems."/mnt/visor" = { device = "visor"; fsType = "virtiofs"; options = [ "nofail" ]; };
+```
+
+**Arch Linux ARM** has no generic UEFI installer ISO (it ships per-board root tarballs) and is not covered by the table.
+
 ---
 
 ## 8. Windows 11 ARM64 & Host ↔ Guest Integration
