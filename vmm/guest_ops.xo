@@ -60,8 +60,15 @@ pub struct GuestOps {
   // Pings sent to ask an answering agent for its AgentHello (agents re-announce on Ping).
   pub hello_probes: Int
   pub last_probe_ms: Int
-  // When the agent first answered after this connect (for HELLO_GRACE_MS).
+  // When the agent first answered after this connect or its last handshake (for
+  // HELLO_GRACE_MS).
   pub answered_ms: Int
+  // Guest process id from the AgentHello (0 when unknown), so a restart is visible.
+  pub hello_pid: Int
+  // When the last frame of any kind came from the agent (-1 before the first). WaitReady
+  // completes only on a frame received after it was asked, so a dead agent whose
+  // connection has not closed yet is never reported ready.
+  pub last_rx_ms: Int
 }
 
 pub fn guest_ops_new() -> GuestOps {
@@ -80,6 +87,8 @@ pub fn guest_ops_new() -> GuestOps {
     hello_probes: 0,
     last_probe_ms: 0,
     answered_ms: 0,
+    hello_pid: 0,
+    last_rx_ms: -1,
   }
 }
 
@@ -97,8 +106,34 @@ pub fn (g: GuestOps) settled(now_ms: Int) -> Bool {
 
 fn (var g: GuestOps) flush_waits(now_ms: Int) uses sync {
   if g.waits.len() == 0 || !g.settled(now_ms) { return }
-  for w in g.waits { w.reply_ch.send(ready_json(g, now_ms - w.start_ms)) }
-  g.waits = []
+  var keep: List[PendingWait] = []
+  for w in g.waits {
+    if g.last_rx_ms >= w.start_ms {
+      w.reply_ch.send(ready_json(g, now_ms - w.start_ms))
+    } else {
+      keep.push(w)
+    }
+  }
+  g.waits = keep
+}
+
+// A WaitReady arrived after the agent's last frame: the agent must prove it is alive.
+fn (g: GuestOps) has_stale_wait() -> Bool {
+  for w in g.waits {
+    if w.start_ms > g.last_rx_ms { return true }
+  }
+  false
+}
+
+// The agent opened a new session (its handshake Ping): forget what the previous process
+// announced until the new one says hello.
+fn (var g: GuestOps) reset_session(now_ms: Int) {
+  g.hello_version = ""
+  g.hello_os = ""
+  g.caps = []
+  g.hello_pid = 0
+  g.hello_probes = 0
+  g.answered_ms = now_ms
 }
 
 // Whether the VM loop should Ping the agent now: to make a quiet agent answer while
@@ -106,14 +141,21 @@ fn (var g: GuestOps) flush_waits(now_ms: Int) uses sync {
 // An agent from before ADR 0017 never sends a hello, so probing stops after a few tries.
 pub fn (g: GuestOps) should_ping(now_ms: Int) -> Bool {
   if !g.connected { return false }
-  if now_ms - g.last_probe_ms < if g.answered { HELLO_PROBE_INTERVAL_MS } else { 1000 } { return false }
-  if !g.answered { return g.pending_count() > 0 }
-  g.hello_version == "" && g.hello_probes < HELLO_PROBE_LIMIT
+  let since = now_ms - g.last_probe_ms
+  if g.has_stale_wait() { return since >= 1000 }
+  if !g.answered { return g.pending_count() > 0 && since >= 1000 }
+  g.hello_version == "" && g.hello_probes < HELLO_PROBE_LIMIT && since >= HELLO_PROBE_INTERVAL_MS
 }
 
 pub fn (var g: GuestOps) note_ping(now_ms: Int) {
   g.last_probe_ms = now_ms
-  if g.answered { g.hello_probes = g.hello_probes + 1 }
+  if g.answered && g.hello_version == "" { g.hello_probes = g.hello_probes + 1 }
+}
+
+// An agent that answers but has not sent an AgentHello within HELLO_GRACE_MS predates
+// ADR 0017 (Visor 0.3.71).
+pub fn (g: GuestOps) is_old_agent(now_ms: Int) -> Bool {
+  g.answered && g.hello_version == "" && now_ms - g.answered_ms >= HELLO_GRACE_MS
 }
 
 pub fn (g: GuestOps) ready() -> Bool {
@@ -132,27 +174,37 @@ pub fn (g: GuestOps) pending_count() -> Int {
 
 // Why a guest operation needing `cap` cannot start now, or None when it can. `enabled`
 // is the VM's guest_exec setting.
-pub fn guest_op_precheck(enabled: Bool, connected: Bool, g: GuestOps, cap: Str) -> Str? {
+pub const OLD_AGENT_MSG: Str = "visor-agent in the guest predates Visor 0.3.71: it would ignore cwd, env, stdin and timeouts (the oldest builds also ignore the guest's --allow-exec opt-in) and it cannot transfer files; update it with `visor vm update-agent VM`"
+
+// `allow_old` lets a plain ExecReq through to an agent from before ADR 0017 (only
+// `visor vm update-agent` asks for it, to replace that agent).
+pub fn guest_op_precheck(enabled: Bool, connected: Bool, g: GuestOps, cap: Str, now_ms: Int, allow_old: Bool) -> Str? {
   if !enabled { return Some(GUEST_EXEC_DISABLED_MSG) }
   if !connected { return Some("guest agent not connected (send WaitReady first)") }
   if g.has_cap(proto.CAP_EXEC_DISABLED) {
-    return Some("visor-agent in the guest runs without --allow-exec; update the Visor guest tools in the guest (Update-Visor-Agent) to turn it on")
+    return Some("visor-agent in the guest runs without --allow-exec, so the guest has turned exec and file transfer off; to turn them on, reinstall the Visor guest tools in the guest or start the agent with --allow-exec")
   }
   if g.has_cap(cap) { return None }
   if !g.answered { return Some("guest agent has not answered yet (send WaitReady first)") }
-  // An agent from before ADR 0017 sends no AgentHello. It may still run a plain ExecReq
-  // when started with --allow-exec, so let exec through; file transfer needs the new agent.
-  if cap == proto.CAP_EXEC && g.hello_version == "" { return None }
-  Some("visor-agent in the guest is too old for this (update the Visor guest tools in the guest)")
+  if g.hello_version == "" {
+    if !g.is_old_agent(now_ms) { return Some("guest agent has not announced itself yet (send WaitReady first)") }
+    if allow_old && cap == proto.CAP_EXEC { return None }
+    return Some(OLD_AGENT_MSG)
+  }
+  Some("visor-agent in the guest does not offer '${cap}' (update it with `visor vm update-agent VM`)")
 }
 
 fn ready_json(g: GuestOps, waited_ms: Int) -> Str {
-  "{\"ok\":true,\"ready\":true,\"waited_ms\":${waited_ms},\"agent_version\":${json.encode_str(g.hello_version)},\"agent_os\":${json.encode_str(g.hello_os)},\"caps\":${json.encode_str(g.caps)}}"
+  "{\"ok\":true,\"ready\":true,\"waited_ms\":${waited_ms},\"agent_version\":${json.encode_str(g.hello_version)},\"agent_os\":${json.encode_str(g.hello_os)},\"agent_pid\":${g.hello_pid},\"caps\":${json.encode_str(g.caps)}}"
 }
 
 // Agent-facing state for Stats.
-pub fn (g: GuestOps) stats_json_fields() -> Str {
-  ",\"agent_ready\":${g.ready()},\"agent_version\":${json.encode_str(g.hello_version)},\"agent_caps\":${json.encode_str(g.caps)}"
+// `agent_idle_ms` is how long since the agent last sent anything (-1 before the first
+// frame): a killed agent whose connection never closed still shows agent_connected, but
+// its idle time keeps growing.
+pub fn (g: GuestOps) stats_json_fields(now_ms: Int) -> Str {
+  let idle = if g.last_rx_ms < 0 { -1 } else { now_ms - g.last_rx_ms }
+  ",\"agent_idle_ms\":${idle},\"agent_ready\":${g.ready()},\"agent_version\":${json.encode_str(g.hello_version)},\"agent_pid\":${g.hello_pid},\"agent_caps\":${json.encode_str(g.caps)}"
 }
 
 // Records the agent transport state once per VM-loop pass. A disconnect fails every
@@ -161,10 +213,7 @@ pub fn (var g: GuestOps) set_connected(connected: Bool, fs: Fs) uses (fs, sync) 
   if g.connected && !connected {
     g.fail_all("guest agent disconnected", fs)
     g.answered = false
-    g.hello_version = ""
-    g.hello_os = ""
-    g.caps = []
-    g.hello_probes = 0
+    g.reset_session(0)
   }
   g.connected = connected
 }
@@ -200,11 +249,9 @@ fn close_get_file(p: PendingGet, fs: Fs) uses fs {
   }
 }
 
+// Always waits for a frame received after now (the VM loop pings the agent at once), so
+// an agent that died without closing its connection is not reported ready.
 pub fn (var g: GuestOps) add_wait(reply_ch: Chan[Str], now_ms: Int, timeout_ms: Int) uses sync {
-  if g.settled(now_ms) {
-    reply_ch.send(ready_json(g, 0))
-    return
-  }
   g.waits.push(PendingWait{reply_ch: reply_ch, start_ms: now_ms, deadline_ms: now_ms + timeout_ms})
 }
 
@@ -248,16 +295,33 @@ pub fn (g: GuestOps) owns_get(id: Int) -> Bool {
 // Handles one agent frame. Returns true when the frame was a reply to a request tracked
 // here (the VM loop then skips its own handling of it).
 pub fn (var g: GuestOps) on_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) -> Bool uses (fs, sync) {
+  g.last_rx_ms = now_ms
   if !g.answered {
     g.answered = true
     g.answered_ms = now_ms
   }
+  let handled = g.handle_agent_msg(m, now_ms, fs)
+  g.flush_waits(now_ms)
+  handled
+}
+
+fn (var g: GuestOps) handle_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) -> Bool uses (fs, sync) {
   match m {
-    proto.AgentMsg.AgentHello(version, os_name, caps) => {
+    // Agents send Ping only as their connect handshake: a new agent session. Requests sent
+    // to the previous process will never be answered (its connection may not have closed
+    // yet), so fail them now instead of at their timeouts.
+    proto.AgentMsg.Ping(_) => {
+      if g.hello_version != "" || g.pending_count() > g.waits.len() + g.types.len() {
+        g.fail_all("guest agent restarted before it replied", fs)
+      }
+      g.reset_session(now_ms)
+      false
+    }
+    proto.AgentMsg.AgentHello(version, os_name, caps, pid) => {
       g.hello_version = version
       g.hello_os = os_name
       g.caps = caps
-      g.flush_waits(now_ms)
+      g.hello_pid = pid ?? 0
       false
     }
     proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr, timed_out, truncated) => {

@@ -25,7 +25,7 @@ pub fn exec_disabled_resp(id: Int) -> proto.AgentMsg {
     id: id,
     exit_code: -1,
     stdout: "",
-    stderr: "host exec disabled (start visor-agent with --allow-exec to enable)",
+    stderr: "host exec disabled (start visor-agent with --allow-exec to enable)\n",
     timed_out: None,
     truncated: None,
   )
@@ -49,8 +49,8 @@ pub fn inline_reply(msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.Agen
   }
 }
 
-pub fn agent_hello(os_name: Str, allow_exec: Bool) -> proto.AgentMsg {
-  proto.AgentMsg.AgentHello(version: proto.AGENT_PROTO_VERSION, os: os_name, caps: agent_caps(allow_exec))
+pub fn agent_hello(os_name: Str, allow_exec: Bool, pid: Int) -> proto.AgentMsg {
+  proto.AgentMsg.AgentHello(version: proto.AGENT_PROTO_VERSION, os: os_name, caps: agent_caps(allow_exec), pid: Some(pid))
 }
 
 pub fn split_env_kv(kv: Str) -> (Str, Str)? {
@@ -82,8 +82,11 @@ struct CapturedOutput {
   truncated: Bool
 }
 
-fn exec_err(id: Int, code: Int, msg: Str) -> proto.AgentMsg {
-  proto.AgentMsg.ExecResp(id: id, exit_code: code, stdout: "", stderr: msg, timed_out: Some(false), truncated: Some(false))
+// Errors the agent reports itself (not the program's own stderr) end with a newline, so
+// the next line of a terminal does not run onto them.
+pub fn exec_err(id: Int, code: Int, msg: Str) -> proto.AgentMsg {
+  let text = if msg.ends_with("\n") { msg } else { msg + "\n" }
+  proto.AgentMsg.ExecResp(id: id, exit_code: code, stdout: "", stderr: text, timed_out: Some(false), truncated: Some(false))
 }
 
 // Runs one ExecReq to completion and sends its ExecResp. Call it on its own task: it

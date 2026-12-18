@@ -1,0 +1,201 @@
+// `visor vm update-agent` (ADR 0017 amendment): the guest-side commands and scripts that
+// replace a running visor-agent from the Mac. Pure builders; cmd/visor/vmops.xo drives
+// them through GuestExec / GuestPutFile.
+//
+// Two staging paths:
+// - An agent with the file-put capability gets the binary through GuestPutFile.
+// - An agent from before ADR 0017 runs only a plain ExecReq (program and args), so the
+//   binary goes in base64 chunks: reg.exe values under HKCU on Windows (one fast process
+//   per 32000-character command line), `printf >>` on Linux; one PowerShell or sh step
+//   then decodes it and prints its SHA-256.
+// The update script itself runs detached (it stops the agent that started it), checks the
+// SHA-256, replaces the agent in whichever layout the guest uses, makes the launcher pass
+// --allow-exec, and starts the new agent unelevated as the desktop user.
+use std/base64
+use std/charset
+
+pub const WIN_UPDATE_REG_KEY: Str = "HKCU\\Software\\Visor\\AgentUpdate"
+// 24000 bytes -> 32000 base64 characters, under the 32767-character Windows command line.
+pub const WIN_STAGE_CHUNK_BYTES: Int = 24000
+// 65535 bytes -> 87380 base64 characters, under Linux's 128 KiB limit for one argument.
+// Both sizes are multiples of 3: the chunks are encoded one by one and concatenated, so
+// none but the last may carry '=' padding.
+pub const LINUX_STAGE_CHUNK_BYTES: Int = 65535
+pub const AGENT_UPDATE_LOG_NAME: Str = "visor-agent-update.log"
+
+pub fn ps_quote(s: Str) -> Str {
+  "'" + s.replace("'", "''") + "'"
+}
+
+pub fn sh_quote(s: Str) -> Str {
+  "'" + s.replace("'", "'\\''") + "'"
+}
+
+// powershell.exe running `script` from -EncodedCommand (UTF-16LE base64), which needs no
+// quoting and works on every agent version.
+pub fn ps_encoded_argv(script: Str) -> (Str, List[Str]) {
+  let utf16 = charset.encode(script, charset.Charset.Utf16Le) ?? _ => Bytes.zeroed(0)
+  ("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", base64.encode(utf16)])
+}
+
+// Prints the guest user's temp directory.
+pub fn temp_dir_probe_argv(guest_os: Str) -> (Str, List[Str]) {
+  if guest_os == "windows" { return ("cmd.exe", ["/c", "echo %TEMP%"]) }
+  ("/bin/sh", ["-c", "printf '%s\\n' \"\${TMPDIR:-/tmp}\""])
+}
+
+pub fn guest_join(guest_os: Str, dir: Str, name: Str) -> Str {
+  let sep = if guest_os == "windows" { "\\" } else { "/" }
+  if dir.ends_with(sep) { dir + name } else { dir + sep + name }
+}
+
+pub fn stage_chunk_bytes(guest_os: Str) -> Int {
+  if guest_os == "windows" { WIN_STAGE_CHUNK_BYTES } else { LINUX_STAGE_CHUNK_BYTES }
+}
+
+pub fn win_chunk_name(i: Int) -> Str {
+  let n = "${i}"
+  var pad = ""
+  for _ in n.len()..5 { pad = pad + "0" }
+  "c${pad}${n}"
+}
+
+// Clears what an earlier, interrupted update left (Windows; failure is fine).
+pub fn win_stage_reset_argv() -> (Str, List[Str]) {
+  ("reg.exe", ["delete", WIN_UPDATE_REG_KEY, "/f"])
+}
+
+// Stores chunk `i` (base64) for a later assemble step.
+pub fn stage_chunk_argv(guest_os: Str, i: Int, b64: Str, staging_path: Str) -> (Str, List[Str]) {
+  if guest_os == "windows" {
+    return ("reg.exe", ["add", WIN_UPDATE_REG_KEY, "/v", win_chunk_name(i), "/t", "REG_SZ", "/d", b64, "/f"])
+  }
+  let op = if i == 0 { ">" } else { ">>" }
+  ("/bin/sh", ["-c", "printf %s \"$1\" ${op} \"$2\"", "sh", b64, staging_path])
+}
+
+// Decodes the staged chunks into `dest` and prints the file's lowercase SHA-256.
+pub fn assemble_argv(guest_os: Str, n_chunks: Int, staging_path: Str, dest: Str) -> (Str, List[Str]) {
+  if guest_os == "windows" {
+    let script =
+      "$ErrorActionPreference = 'Stop'\n" +
+      "$k = 'Registry::HKEY_CURRENT_USER\\Software\\Visor\\AgentUpdate'\n" +
+      "$p = Get-ItemProperty -Path $k\n" +
+      "$sb = New-Object System.Text.StringBuilder\n" +
+      "for ($i = 0; $i -lt ${n_chunks}; $i++) { [void]$sb.Append($p.('c{0:D5}' -f $i)) }\n" +
+      "[IO.File]::WriteAllBytes(${ps_quote(dest)}, [Convert]::FromBase64String($sb.ToString()))\n" +
+      "Remove-Item -Path $k -Recurse -Force\n" +
+      "(Get-FileHash -Algorithm SHA256 -Path ${ps_quote(dest)}).Hash.ToLower()\n"
+    return ps_encoded_argv(script)
+  }
+  ("/bin/sh", ["-c", "base64 -d \"$1\" > \"$2\" && rm -f \"$1\" && sha256sum \"$2\" | cut -c1-64", "sh", staging_path, dest])
+}
+
+// The Windows update script. Layouts, in order:
+// 1. C:\ProgramData\Visor with the installer's HKLM Run entry (folder writable by Users):
+//    replace the exe; a legacy per-user Run entry is removed so one agent starts. Both
+//    must exist: a stray exe there must not cost the user their only autostart entry.
+// 2. A per-user Run entry naming a .vbs (installs before the guest tools, e.g. C:\Visor\
+//    start-agent.vbs): replace the exe next to it and rewrite the .vbs.
+// 3. The running agent's own folder, or %LOCALAPPDATA%\Visor, with a new per-user Run entry.
+// Every launcher it writes passes --allow-exec (the installer default).
+pub fn win_update_script(new_path: Str, want_sha: Str) -> Str {
+  "$ErrorActionPreference = 'Stop'\n" +
+  "$log = Join-Path $env:TEMP '${AGENT_UPDATE_LOG_NAME}'\n" +
+  "function Log($m) { Add-Content -Path $log -Value ((Get-Date -Format s) + ' ' + $m) }\n" +
+  "$new = ${ps_quote(new_path)}\n" +
+  "$vbs = $null\n" +
+  "$runKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'\n" +
+  "$mySession = (Get-Process -Id $PID).SessionId\n" +
+  "$running = @(Get-Process -Name visor-agent -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession })\n" +
+  "try {\n" +
+  "  Log 'visor-agent update starting'\n" +
+  "  $got = (Get-FileHash -Algorithm SHA256 -Path $new).Hash.ToLower()\n" +
+  "  if ($got -ne '${want_sha}') { throw \"checksum mismatch: $got\" }\n" +
+  "  $userRun = (Get-ItemProperty -Path $runKey -Name VisorAgent -ErrorAction SilentlyContinue).VisorAgent\n" +
+  "  $std = 'C:\\ProgramData\\Visor\\visor-agent.exe'\n" +
+  "  $machineRun = (Get-ItemProperty -Path 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name VisorAgent -ErrorAction SilentlyContinue).VisorAgent\n" +
+  "  if ((Test-Path $std) -and $machineRun) {\n" +
+  "    $exe = $std\n" +
+  "    $vbs = 'C:\\ProgramData\\Visor\\Launch-Visor-Agent.vbs'\n" +
+  "    if ($userRun) { Remove-ItemProperty -Path $runKey -Name VisorAgent; Log \"removed per-user Run entry: $userRun\" }\n" +
+  "  } elseif ($userRun -and ($userRun -match '([A-Za-z]:\\\\[^\"]*?\\.vbs)')) {\n" +
+  "    $vbs = $Matches[1]\n" +
+  "    $exe = Join-Path (Split-Path $vbs) 'visor-agent.exe'\n" +
+  "  } else {\n" +
+  "    $paths = @($running | ForEach-Object { $_.Path } | Where-Object { $_ })\n" +
+  "    if ($paths.Count -gt 0) { $dir = Split-Path $paths[0] } else { $dir = Join-Path $env:LOCALAPPDATA 'Visor' }\n" +
+  "    New-Item -ItemType Directory -Force -Path $dir | Out-Null\n" +
+  "    $exe = Join-Path $dir 'visor-agent.exe'\n" +
+  "    $vbs = Join-Path $dir 'Launch-Visor-Agent.vbs'\n" +
+  "    Set-ItemProperty -Path $runKey -Name VisorAgent -Value ('wscript.exe //B \"' + $vbs + '\"')\n" +
+  "  }\n" +
+  "  Log \"agent $exe, launcher $vbs\"\n" +
+  "  Set-Content -Path $vbs -Encoding ASCII -Value ('CreateObject(\"WScript.Shell\").Run \"\"\"' + $exe + '\"\" --allow-exec\", 0, False')\n" +
+  "  Start-Sleep -Milliseconds 800\n" +
+  "  foreach ($p in $running) { try { Stop-Process -Id $p.Id -Force } catch { Log \"could not stop pid $($p.Id): $_\" } }\n" +
+  "  $done = $false\n" +
+  "  for ($i = 0; $i -lt 30 -and -not $done; $i++) {\n" +
+  "    try { Copy-Item -Force -Path $new -Destination $exe; $done = $true } catch { Start-Sleep -Milliseconds 500 }\n" +
+  "  }\n" +
+  "  if (-not $done) { throw \"could not replace $exe (is an elevated agent still running?)\" }\n" +
+  "  Remove-Item -Force -Path $new -ErrorAction SilentlyContinue\n" +
+  "  Start-Process -FilePath 'wscript.exe' -ArgumentList @('//B', ('\"' + $vbs + '\"'))\n" +
+  "  Log 'new agent started'\n" +
+  "} catch {\n" +
+  "  Log \"update failed: $_\"\n" +
+  "  $alive = @(Get-Process -Name visor-agent -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySession })\n" +
+  "  if ($alive.Count -eq 0 -and $vbs -and (Test-Path $vbs)) { Start-Process -FilePath 'wscript.exe' -ArgumentList @('//B', ('\"' + $vbs + '\"')) }\n" +
+  "}\n"
+}
+
+// The Linux update script. /usr/local/bin is root-owned and the agent runs as the desktop
+// user, so the new agent goes to ~/.local/share/visor/visor-agent and the user's autostart
+// entry points there (the guest-tools installer points it back at /usr/local/bin).
+pub fn linux_update_script(new_path: Str, want_sha: Str) -> Str {
+  "#!/bin/sh\n" +
+  "new=${sh_quote(new_path)}\n" +
+  "log=\"\${TMPDIR:-/tmp}/${AGENT_UPDATE_LOG_NAME}\"\n" +
+  "exec >>\"$log\" 2>&1\n" +
+  "echo \"$(date) visor-agent update starting\"\n" +
+  "got=$(sha256sum \"$new\" | cut -c1-64)\n" +
+  "if [ \"$got\" != '${want_sha}' ]; then echo \"checksum mismatch: $got\"; exit 1; fi\n" +
+  "dir=\"\${XDG_DATA_HOME:-$HOME/.local/share}/visor\"\n" +
+  "mkdir -p \"$dir\" && cp \"$new\" \"$dir/visor-agent.new\" && chmod 0755 \"$dir/visor-agent.new\" && mv -f \"$dir/visor-agent.new\" \"$dir/visor-agent\" || { echo 'install failed'; exit 1; }\n" +
+  "as=\"\${XDG_CONFIG_HOME:-$HOME/.config}/autostart\"\n" +
+  "mkdir -p \"$as\"\n" +
+  "printf '[Desktop Entry]\\nType=Application\\nName=Visor Guest Agent\\nComment=Bidirectional Mac <-> Linux clipboard and drag-and-drop bridge\\nExec=%s --allow-exec\\nTerminal=false\\nX-GNOME-Autostart-enabled=true\\n' \"$dir/visor-agent\" > \"$as/visor-agent.desktop\"\n" +
+  "sleep 1\n" +
+  "pkill -u \"$(id -u)\" -x visor-agent\n" +
+  "sleep 1\n" +
+  "rm -f \"$new\"\n" +
+  "(setsid \"$dir/visor-agent\" --allow-exec || \"$dir/visor-agent\" --allow-exec) </dev/null >/dev/null 2>&1 &\n" +
+  "echo \"$(date) new agent started from $dir/visor-agent\"\n"
+}
+
+// Writes `script` to `script_path` and starts it detached from the agent (it stops the
+// agent), then prints "started".
+pub fn launch_detached_argv(guest_os: Str, script: Str, script_path: Str) -> (Str, List[Str]) {
+  if guest_os == "windows" {
+    let launcher =
+      "$ErrorActionPreference = 'Stop'\n" +
+      "$s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${base64.encode(script.bytes())}'))\n" +
+      "Set-Content -Path ${ps_quote(script_path)} -Value $s -Encoding UTF8\n" +
+      "Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('\"' + ${ps_quote(script_path)} + '\"'))\n" +
+      "'started'\n"
+    return ps_encoded_argv(launcher)
+  }
+  ("/bin/sh", ["-c", "printf %s \"$1\" > \"$2\" && (setsid sh \"$2\" || sh \"$2\") </dev/null >/dev/null 2>&1 & echo started", "sh", script, script_path])
+}
+
+// Splits `data` into base64 chunks of at most `chunk_bytes` raw bytes.
+pub fn b64_chunks(data: Bytes, chunk_bytes: Int) -> List[Str] {
+  var out: List[Str] = []
+  var off = 0
+  while off < data.len() {
+    let end = if off + chunk_bytes < data.len() { off + chunk_bytes } else { data.len() }
+    out.push(base64.encode(data[off..end]))
+    off = end
+  }
+  out
+}

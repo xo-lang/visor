@@ -36,8 +36,9 @@ pub enum AgentMsg {
   // missing optional variant field as None, so both directions stay compatible.
   ExecReq(id: Int, cmd: Str, args: List[Str], cwd: Str?, env: List[Str]?, stdin_b64: Str?, timeout_ms: Int?)
   ExecResp(id: Int, exit_code: Int, stdout: Str, stderr: Str, timed_out: Bool?, truncated: Bool?)
-  // Agent -> host, sent once per connection after the handshake Ping.
-  AgentHello(version: Str, os: Str, caps: List[Str])
+  // Agent -> host, sent after the handshake Ping and after every host Ping. `pid` is the
+  // agent's guest process id (so the host can see a restart).
+  AgentHello(version: Str, os: Str, caps: List[Str], pid: Int?)
   // Host -> agent: stream the guest file at `path` back as FileBegin(purpose "get")/FileChunk/FileEnd.
   FileGet(id: Int, path: Str)
   // Agent -> host: outcome of a "put" transfer, or the failure of a FileGet.

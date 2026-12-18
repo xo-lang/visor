@@ -1,6 +1,6 @@
 # ADR 0017: Guest command exec, file transfer, and readiness over the control API
 
-**Status:** Accepted (2026-12-17). Amends the "optional host-to-guest command execution" part of [ADR 0005](0005-dual-target-xo-guest-agent-over-vsock.md).
+**Status:** Accepted (2026-12-17), revised 2026-12-17 (old agents, `update-agent`, readiness freshness; see "Revision" below). Amends the "optional host-to-guest command execution" part of [ADR 0005](0005-dual-target-xo-guest-agent-over-vsock.md).
 
 ## Context
 
@@ -47,6 +47,17 @@ The agent protocol already had `ExecReq`/`ExecResp`, but nothing on the Mac sent
 **Ephemeral runs.** `visor run SOURCE --ephemeral [--name N]` makes an APFS clone (`cp -c`), marks it `.visor-ephemeral`, renames the VM inside, runs it, and deletes it on exit, including on SIGINT/SIGTERM (first signal sends Shutdown to the VM's own control address; a second exits 130). `visor vm prune` (and every `--ephemeral` start) removes ephemeral bundles left by a crash. The copied `vm.lock` is harmless (flock based).
 
 **Smaller fixes.** `visor run` parses its own flags (`vmm/runargs.xo`), so `--help`/`-h` work anywhere before `--`, `--host-forward` is repeatable and validated for GUI and headless runs, and errors print one line (`VISOR_DEBUG=1` keeps the trace). Bundles resolve by display name when no folder matches, and `vm list` notes a mismatch. Serial output to a non-TTY is passed through a stateful ANSI stripper (`VISOR_RAW_SERIAL=1` keeps the raw bytes).
+
+## Revision (2026-12-17, after the first headless run on v0.3.71)
+
+Feedback from driving the base Windows VM showed four gaps:
+
+- **Old agents ran exec silently wrong.** An agent from before this ADR sends no `AgentHello`; it ran `GuestExec` while ignoring `cwd`, `env`, `stdin` and `timeout_ms` (a 3 s timeout ran 13 s and ended "no reply"), and the oldest builds have no `--allow-exec` check at all. Now an agent that has answered but sent no hello within `HELLO_GRACE_MS` is "old", and `GuestExec`, `GuestPutFile` and `GuestGetFile` refuse it with a message pointing at `visor vm update-agent`. `GuestExec` takes `allow_old_agent: true` to run plain program+args on an old agent (cwd/env/stdin are still refused); only `update-agent` uses it. The Mac-side `guest_exec` gate applies to it too.
+- **No way to update the agent from the Mac.** `visor vm update-agent VM` (`vmm/agent_update.xo`): stage this Visor's agent build in the guest temp folder (`GuestPutFile` on current agents; on old agents base64 chunks through plain exec: `reg.exe add` values under `HKCU\Software\Visor\AgentUpdate` on Windows, 24000 bytes per 32000-character command line, or `printf >>` on Linux, then one decode step that prints the SHA-256), then start a detached script that checks the SHA-256, replaces the agent in the guest's layout, writes a launcher with `--allow-exec`, stops the old agent and starts the new one unelevated, logging to `visor-agent-update.log` in the guest temp folder. The CLI waits for an `AgentHello` from a new pid. Windows layouts: `C:\ProgramData\Visor` when its exe and the installer's HKLM Run entry both exist (a per-user Run entry is then removed so one agent starts); else the `.vbs` named by the HKCU Run entry (older installs such as `C:\Visor\start-agent.vbs`); else the running agent's folder or `%LOCALAPPDATA%\Visor` with a new HKCU Run entry. Linux: `~/.local/share/visor/visor-agent` and the user's autostart entry (`/usr/local/bin` is root-owned). An agent started without `--allow-exec` refuses, so the guest's opt-out holds.
+- **`WaitReady` answered from a dead agent's cached state.** A killed agent's connection can stay open (observed with the Windows agent), so the host kept its caps. Now `WaitReady` replies only after a frame received after it was asked (the loop pings every second while one waits), the agent's handshake `Ping` resets the session (caps cleared until the new hello), and that handshake fails requests still pending on the previous process ("guest agent restarted before it replied") instead of leaving them to their timeouts. `AgentHello` carries the agent `pid` (optional field), reported by `WaitReady` and Stats (`agent_pid`); Stats also reports `agent_idle_ms`.
+- **Smaller:** per-subcommand help for `vm wait|put|get|ctl|prune|update-agent`, and errors the agent reports itself end with a newline.
+
+Verified 2026-12-17 on ephemeral clones of "Windows 11 ARM64": a v0.3.70 agent was refused exec and put with the update-agent message; `update-agent` replaced it through 173 `reg.exe` chunks in 22 s and through `GuestPutFile` in 12 s (layout `C:\Visor`, launcher rewritten with `--allow-exec`); an exec whose command killed the agent failed after 21 s (when the new agent connected) instead of 300 s; `vm wait` after an agent kill waited 14.7 s for the new pid while Stats still showed the dead one connected. The Linux update path is covered by unit tests only (no Linux VM with auto-login was available).
 
 ## Consequences
 

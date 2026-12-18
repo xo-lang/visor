@@ -160,7 +160,7 @@ fn find_substr(hay: Str, needle: Str, start: Int) -> Int {
   -1
 }
 
-fn sha256_hex(data: Bytes) -> Str {
+pub fn sha256_hex(data: Bytes) -> Str {
   let digest = crypto.sha256(data)
   let hex = "0123456789abcdef".bytes()
   var out = BytesBuilder.with_capacity(digest.len() * 2)

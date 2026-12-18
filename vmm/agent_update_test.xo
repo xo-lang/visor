@@ -1,0 +1,80 @@
+use std/base64
+
+test "staged chunks concatenate to the base64 of the whole file" {
+  for size in [0, 1, 2, 3, WIN_STAGE_CHUNK_BYTES - 1, WIN_STAGE_CHUNK_BYTES, WIN_STAGE_CHUNK_BYTES * 2 + 7] {
+    var b = BytesBuilder.new()
+    for i in 0..size { b.write_byte(UInt8(i % 251)) }
+    let data = b.freeze()
+    let chunks = b64_chunks(data, WIN_STAGE_CHUNK_BYTES)
+    var joined = ""
+    for c in chunks { joined = joined + c }
+    expect(joined == base64.encode(data))
+    for c in chunks { expect(c.len() <= 32000) }
+  }
+  expect(WIN_STAGE_CHUNK_BYTES % 3 == 0)
+  expect(LINUX_STAGE_CHUNK_BYTES % 3 == 0)
+  // One Linux chunk stays under the 128 KiB single-argument limit.
+  expect((LINUX_STAGE_CHUNK_BYTES / 3) * 4 < 131072)
+}
+
+test "Windows chunk commands fit one command line and sort by name" {
+  expect(win_chunk_name(0) == "c00000")
+  expect(win_chunk_name(42) == "c00042")
+  expect(win_chunk_name(12345) == "c12345")
+  var big = ""
+  for _ in 0..32000 { big = big + "A" }
+  let (prog, args) = stage_chunk_argv("windows", 7, big, "")
+  expect(prog == "reg.exe")
+  var line = prog.len()
+  for a in args { line = line + a.len() + 3 }
+  expect(line < 32767)
+  expect(args.contains("c00007"))
+}
+
+test "Linux chunks truncate on the first and append after" {
+  let (_, a0) = stage_chunk_argv("linux", 0, "QUJD", "/tmp/x.b64")
+  let (_, a1) = stage_chunk_argv("linux", 1, "REVG", "/tmp/x.b64")
+  expect(a0[1].contains("> \"$2\"") && !a0[1].contains(">>"))
+  expect(a1[1].contains(">> \"$2\""))
+  expect(a0[3] == "QUJD" && a0[4] == "/tmp/x.b64")
+}
+
+test "PowerShell -EncodedCommand is UTF-16LE base64 of the script" {
+  let (prog, args) = ps_encoded_argv("ab")
+  expect(prog == "powershell.exe")
+  expect(args[args.len() - 1] == base64.encode("a\u{0}b\u{0}".bytes()))
+}
+
+test "quoting survives quotes in paths" {
+  expect(ps_quote("C:\\O'Brien\\x") == "'C:\\O''Brien\\x'")
+  expect(sh_quote("/home/o'b") == "'/home/o'\\''b'")
+}
+
+test "update scripts check the checksum and start the agent with --allow-exec" {
+  let w = win_update_script("C:\\Users\\me\\AppData\\Local\\Temp\\visor-agent-update.exe", "abc123")
+  expect(w.contains("'abc123'"))
+  expect(w.contains("--allow-exec"))
+  expect(w.contains("C:\\ProgramData\\Visor\\visor-agent.exe"))
+  expect(w.contains("Remove-ItemProperty -Path $runKey -Name VisorAgent"))
+  // The installed layout needs both the exe and the installer's HKLM Run entry.
+  expect(w.contains("if ((Test-Path $std) -and $machineRun)"))
+  let l = linux_update_script("/tmp/visor-agent-update", "abc123")
+  expect(l.contains("'abc123'"))
+  expect(l.contains("Exec=%s --allow-exec"))
+  expect(l.contains("pkill -u \"$(id -u)\" -x visor-agent"))
+}
+
+test "the Windows launcher carries the whole update script" {
+  let script = win_update_script("C:\\t\\new.exe", "ff")
+  let (_, args) = launch_detached_argv("windows", script, "C:\\t\\u.ps1")
+  // The encoded launcher must fit a Windows command line.
+  var line = 0
+  for a in args { line = line + a.len() + 3 }
+  expect(line < 32767)
+}
+
+test "guest paths join with the guest's separator" {
+  expect(guest_join("windows", "C:\\Temp", "a.exe") == "C:\\Temp\\a.exe")
+  expect(guest_join("windows", "C:\\Temp\\", "a.exe") == "C:\\Temp\\a.exe")
+  expect(guest_join("linux", "/tmp", "a") == "/tmp/a")
+}

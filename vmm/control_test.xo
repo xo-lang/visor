@@ -32,7 +32,7 @@ test "control server JSON command decoding and ASCII key expansion" {
 
 test "new control commands decode with their optional fields left out or given" {
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"whoami\"}") {
-    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms)) => {
+    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, _)) => {
       expect(program == "whoami")
       expect(args == None)
       expect(cwd == None)
@@ -43,7 +43,7 @@ test "new control commands decode with their optional fields left out or given" 
     _ => expect(false)
   }
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cmd.exe\",\"args\":[\"/c\",\"ver\"],\"cwd\":\"C:\\\\\",\"timeout_ms\":5000}") {
-    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms)) => {
+    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms, _)) => {
       expect((args ?? []).len() == 2)
       expect(cwd == Some("C:\\"))
       expect(timeout_ms == Some(5000))

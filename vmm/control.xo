@@ -26,7 +26,9 @@ pub enum ControlCmd {
   // Replies once the guest agent is connected and has answered (ADR 0017).
   WaitReady(timeout_ms: Int?)
   // Runs a program in the guest through visor-agent; needs the VM's guest_exec setting.
-  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?)
+  // allow_old_agent: run on an agent from before ADR 0017 (program and args only; used by
+  // `visor vm update-agent` to replace that agent).
+  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?, allow_old_agent: Bool?)
   // Copies host file `src` to absolute guest path `dest`; needs guest_exec.
   GuestPutFile(src: Str, dest: Str, timeout_ms: Int?)
   // Copies guest file `src` to host path `dest`; needs guest_exec.

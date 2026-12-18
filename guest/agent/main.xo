@@ -734,7 +734,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
         let write_mu = Mutex.new(0)
         // Initial handshake ping, then the capabilities this agent offers.
         let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.Ping(seq: 1))
-        let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("windows", allow_exec))
+        let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("windows", allow_exec, os.proc.pid()))
         let send_fn: agentops.SendFn = fn(m: proto.AgentMsg) -> Bool uses (fs.write, net, proc, sync) {
           send_frame_locked(conn, write_mu, m)
         }
@@ -867,7 +867,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                       }
                       // Re-announce capabilities: the host pings when it has none on record
                       // (it missed the hello, or restored from a snapshot).
-                      let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("windows", allow_exec))
+                      let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("windows", allow_exec, os.proc.pid()))
                     }
                     proto.AgentMsg.ExecReq(id, cmd, args, cwd, env, stdin_b64, timeout_ms) => {
                       match agentops.inline_reply(m, allow_exec) {

@@ -5,23 +5,26 @@ fn take(ch: Chan[Str]) -> Str uses sync {
   ch.try_recv() ?? ""
 }
 
-test "WaitReady replies at once when the agent has answered, else on its first frame" uses (fs, sync) {
+test "WaitReady replies on the first fresh frame once the agent has said hello" uses (fs, sync) {
   var g = guest_ops_new()
   let early: Chan[Str] = Chan.new(1)
   g.add_wait(early, 1000, 5000)
   expect(take(early) == "")
   g.set_connected(true, os.fs)
   expect(take(early) == "")
-  let hello = proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC])
+  let hello = proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC], pid: Some(4242))
   expect(!g.on_agent_msg(hello, 1500, os.fs))
   let r = take(early)
   expect(r.contains("\"ready\":true"))
   expect(r.contains("\"waited_ms\":500"))
   expect(g.ready())
   expect(g.has_cap(proto.CAP_EXEC))
+  // A later WaitReady needs a fresh frame (the VM loop pings at once).
   let late: Chan[Str] = Chan.new(1)
   g.add_wait(late, 2000, 5000)
-  expect(take(late).contains("\"waited_ms\":0"))
+  expect(take(late) == "")
+  expect(!g.on_agent_msg(proto.AgentMsg.Pong(seq: 2), 2003, os.fs))
+  expect(take(late).contains("\"waited_ms\":3"))
 }
 
 test "WaitReady holds for the hello so the reply carries caps; an old agent settles after the grace" uses (fs, sync) {
@@ -33,7 +36,7 @@ test "WaitReady holds for the hello so the reply carries caps; an old agent sett
   expect(!g.on_agent_msg(proto.AgentMsg.Ping(seq: 1), 100, os.fs))
   g.expire(150, os.fs)
   expect(take(w) == "")
-  expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "linux", caps: [proto.CAP_EXEC]), 200, os.fs))
+  expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "linux", caps: [proto.CAP_EXEC], pid: Some(4242)), 200, os.fs))
   let r = take(w)
   expect(r.contains("\"agent_version\":\"2\""))
   expect(r.contains("\"waited_ms\":200"))
@@ -166,21 +169,62 @@ test "TypeText wait replies once its keys are delivered" uses sync {
 
 test "guest_op_precheck explains each reason a guest operation cannot start" {
   var g = guest_ops_new()
-  expect((guest_op_precheck(false, true, g, proto.CAP_EXEC) ?? "").contains("guest_exec"))
-  expect((guest_op_precheck(true, false, g, proto.CAP_EXEC) ?? "").contains("not connected"))
+  expect((guest_op_precheck(false, true, g, proto.CAP_EXEC, 0, false) ?? "").contains("guest_exec"))
+  expect((guest_op_precheck(true, false, g, proto.CAP_EXEC, 0, false) ?? "").contains("not connected"))
   // Connected, nothing heard yet.
   g.connected = true
-  expect((guest_op_precheck(true, true, g, proto.CAP_FILE_GET) ?? "").contains("not answered"))
-  // An old agent (no hello) may still exec, but not transfer files.
+  expect((guest_op_precheck(true, true, g, proto.CAP_FILE_GET, 0, false) ?? "").contains("not answered"))
+  // Answered at 1000 with no hello: not yet known to be old.
   g.answered = true
-  expect(guest_op_precheck(true, true, g, proto.CAP_EXEC) == None)
-  expect((guest_op_precheck(true, true, g, proto.CAP_FILE_PUT) ?? "").contains("too old"))
+  g.answered_ms = 1000
+  expect((guest_op_precheck(true, true, g, proto.CAP_EXEC, 1500, false) ?? "").contains("not announced"))
   // A new agent started without --allow-exec.
   g.hello_version = "2"
   g.caps = [proto.CAP_EXEC_DISABLED]
-  expect((guest_op_precheck(true, true, g, proto.CAP_EXEC) ?? "").contains("--allow-exec"))
+  expect((guest_op_precheck(true, true, g, proto.CAP_EXEC, 9000, false) ?? "").contains("--allow-exec"))
   g.caps = [proto.CAP_EXEC, proto.CAP_FILE_PUT, proto.CAP_FILE_GET]
-  expect(guest_op_precheck(true, true, g, proto.CAP_FILE_GET) == None)
+  expect(guest_op_precheck(true, true, g, proto.CAP_FILE_GET, 9000, false) == None)
+}
+
+test "an agent from before ADR 0017 is refused exec unless update-agent asks for it" {
+  var g = guest_ops_new()
+  g.connected = true
+  g.answered = true
+  g.answered_ms = 1000
+  let later = 1000 + HELLO_GRACE_MS
+  expect(g.is_old_agent(later))
+  // Feedback 2026-12-17: an old agent ran exec while silently dropping cwd, env, stdin
+  // and timeouts, and without the guest's --allow-exec opt-in.
+  expect((guest_op_precheck(true, true, g, proto.CAP_EXEC, later, false) ?? "").contains("update-agent"))
+  expect(guest_op_precheck(true, true, g, proto.CAP_EXEC, later, true) == None)
+  // allow_old never extends to file transfer.
+  expect((guest_op_precheck(true, true, g, proto.CAP_FILE_PUT, later, true) ?? "").contains("predates"))
+  // The Mac-side gate still holds for update-agent.
+  expect((guest_op_precheck(false, true, g, proto.CAP_EXEC, later, true) ?? "").contains("guest_exec"))
+}
+
+test "WaitReady never answers from a dead agent's cached state" uses (fs, sync) {
+  // Feedback 2026-12-17: right after an agent restart, WaitReady returned at once with
+  // the old process's caps; the new agent's caps came about 10 s later.
+  var g = guest_ops_new()
+  g.set_connected(true, os.fs)
+  expect(!g.on_agent_msg(proto.AgentMsg.Ping(seq: 1), 100, os.fs))
+  expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC_DISABLED], pid: Some(10)), 110, os.fs))
+  // The old process dies; its connection stays up. A new WaitReady must not reply yet.
+  let w: Chan[Str] = Chan.new(1)
+  g.add_wait(w, 5000, 60000)
+  g.expire(5001, os.fs)
+  expect(take(w) == "")
+  expect(g.should_ping(5001))
+  // The new agent connects: handshake Ping (caps forgotten), then its hello.
+  expect(!g.on_agent_msg(proto.AgentMsg.Ping(seq: 1), 6000, os.fs))
+  expect(g.caps.len() == 0)
+  expect(take(w) == "")
+  expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC, proto.CAP_FILE_PUT], pid: Some(20)), 6010, os.fs))
+  let r = take(w)
+  expect(r.contains("\"agent_pid\":20"))
+  expect(r.contains("file-put"))
+  expect(!r.contains("exec-disabled"))
 }
 
 test "the loop pings a quiet agent only while someone waits, and asks for a missing hello a few times" {
@@ -216,4 +260,23 @@ test "the loop pings a quiet agent only while someone waits, and asks for a miss
 test "only the newest TCP bridge connection may mark the bridge disconnected" {
   expect(bridge_conn_is_current(3, 3))
   expect(!bridge_conn_is_current(4, 3))
+}
+
+test "a new agent session fails the requests the previous process never answered" uses (fs, sync) {
+  // Observed 2026-12-17: an exec whose command killed the agent waited its full 300 s
+  // although a new agent had connected (the dead one's connection never closed).
+  var g = guest_ops_new()
+  g.set_connected(true, os.fs)
+  expect(!g.on_agent_msg(proto.AgentMsg.Ping(seq: 1), 100, os.fs))
+  expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC], pid: Some(10)), 110, os.fs))
+  let e: Chan[Str] = Chan.new(1)
+  let w: Chan[Str] = Chan.new(1)
+  g.add_exec(7, e, 200, 300000)
+  g.add_wait(w, 200, 60000)
+  expect(!g.on_agent_msg(proto.AgentMsg.Ping(seq: 1), 5000, os.fs))
+  expect(take(e).contains("restarted"))
+  // WaitReady keeps waiting for the new process's hello.
+  expect(take(w) == "")
+  expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC], pid: Some(11)), 5010, os.fs))
+  expect(take(w).contains("\"agent_pid\":11"))
 }

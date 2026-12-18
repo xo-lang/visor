@@ -1,6 +1,7 @@
-// `visor run` and the scripted guest commands `visor vm exec|wait|put|get|ctl|prune`
-// (ADR 0017), plus per-command help text.
+// `visor run` and the scripted guest commands `visor vm exec|wait|put|get|ctl|prune|
+// update-agent` (ADR 0017), plus per-command help text.
 use std/json
+use github.com/xo-lang/visor/guest/proto
 use github.com/xo-lang/visor/net as vnet
 use github.com/xo-lang/visor/vmm
 
@@ -46,7 +47,67 @@ pub fn vm_help() -> Str {
   "  exec VM [flags] --shell \"COMMAND\"    Run COMMAND in PowerShell (Windows) or /bin/sh (Linux)\n" +
   "  put VM HOST_FILE GUEST_PATH          Copy a Mac file to an absolute guest path\n" +
   "  get VM GUEST_PATH HOST_FILE          Copy a guest file to the Mac\n" +
-  "  ctl VM 'JSON'                        Send one raw control command and print the reply\n"
+  "  ctl VM 'JSON'                        Send one raw control command and print the reply\n" +
+  "  update-agent VM                      Replace the guest's visor-agent with this Visor's build\n" +
+  "\n" +
+  "`visor vm <command> --help` describes one command.\n"
+}
+
+pub fn vm_wait_help() -> Str {
+  "usage: visor vm wait <VM> [--timeout-ms N] [--dir DIR]\n" +
+  "\n" +
+  "Waits until the guest agent answers a fresh ping and has announced itself, then prints\n" +
+  "{\"ready\":true, \"agent_version\", \"agent_os\", \"agent_pid\", \"caps\"}. An agent from before\n" +
+  "Visor 0.3.71 is reported with empty caps. Exits 1 on timeout (default 300000 ms).\n"
+}
+
+pub fn vm_put_help() -> Str {
+  "usage: visor vm put <VM> <MAC_FILE> <GUEST_PATH> [--timeout-ms N] [--dir DIR]\n" +
+  "\n" +
+  "Copies one Mac file to an absolute guest path (C:\\Users\\me\\in.zip, /home/me/in.zip),\n" +
+  "streamed in chunks, any size. The guest file is written to GUEST_PATH.visor-part and\n" +
+  "renamed when complete; missing folders are created. Default timeout 600000 ms.\n" +
+  "Needs --allow-guest-exec (or \"guest_exec\": true) and visor-agent 0.3.71 or newer in the\n" +
+  "guest (see `visor vm update-agent --help`).\n"
+}
+
+pub fn vm_get_help() -> Str {
+  "usage: visor vm get <VM> <GUEST_PATH> <MAC_FILE> [--timeout-ms N] [--dir DIR]\n" +
+  "\n" +
+  "Copies one guest file (absolute path) to the Mac, streamed in chunks, any size. The Mac\n" +
+  "file is written next to MAC_FILE and renamed when complete. Default timeout 600000 ms.\n" +
+  "Needs --allow-guest-exec (or \"guest_exec\": true) and visor-agent 0.3.71 or newer.\n"
+}
+
+pub fn vm_ctl_help() -> Str {
+  "usage: visor vm ctl <VM> 'JSON' [--timeout-ms N] [--dir DIR]\n" +
+  "\n" +
+  "Sends one control API command to a running VM and prints the reply. Exits 1 when the\n" +
+  "reply is not ok. The commands are listed in MANUAL.md section 10, for example:\n" +
+  "  visor vm ctl VM '{\"cmd\":\"Stats\"}'\n" +
+  "  visor vm ctl VM '{\"cmd\":\"MouseClick\",\"button\":0,\"x\":640,\"y\":400,\"units\":\"px\"}'\n"
+}
+
+pub fn vm_prune_help() -> Str {
+  "usage: visor vm prune [--dir DIR]\n" +
+  "\n" +
+  "Deletes stopped --ephemeral clones left behind when a run was killed.\n"
+}
+
+pub fn vm_update_agent_help() -> Str {
+  "usage: visor vm update-agent <VM> [--timeout-ms N] [--dir DIR]\n" +
+  "\n" +
+  "Replaces visor-agent in the running guest with the one shipped with this Visor, and\n" +
+  "starts it with --allow-exec as the signed-in user. Works on agents from before 0.3.71\n" +
+  "(they get the binary in chunks through plain exec) and on both Windows layouts:\n" +
+  "  C:\\ProgramData\\Visor (guest-tools installer) and older per-user installs such as\n" +
+  "  C:\\Visor\\start-agent.vbs started from the HKCU Run key (rewritten to pass --allow-exec).\n" +
+  "On Linux the new agent goes to ~/.local/share/visor/visor-agent and the user's autostart\n" +
+  "entry points there. A log is left in the guest's temp folder (visor-agent-update.log).\n" +
+  "\n" +
+  "Needs the run started with --allow-guest-exec (or \"guest_exec\": true). An agent that the\n" +
+  "guest started without --allow-exec refuses; reinstall the guest tools in the guest then.\n" +
+  "To update a saved VM for good, run it (not --ephemeral), update, and shut it down.\n"
 }
 
 pub fn vm_exec_help() -> Str {
@@ -79,7 +140,17 @@ pub fn help_for(args: List[Str]) -> Str? {
   match args[0] {
     "run" => Some(run_help())
     "vm" => {
-      if args.len() >= 2 && args[1] == "exec" { Some(vm_exec_help()) } else { Some(vm_help()) }
+      let sub = if args.len() >= 2 { args[1] } else { "" }
+      match sub {
+        "exec" => Some(vm_exec_help())
+        "wait" => Some(vm_wait_help())
+        "put" => Some(vm_put_help())
+        "get" => Some(vm_get_help())
+        "ctl" => Some(vm_ctl_help())
+        "prune" => Some(vm_prune_help())
+        "update-agent" => Some(vm_update_agent_help())
+        _ => Some(vm_help())
+      }
     }
     _ => None
   }
@@ -193,7 +264,131 @@ fn abs_host_path(os: Os, p: Str) -> Str uses fs {
   "${cwd}/${p}"
 }
 
-// `visor vm wait|exec|put|get|ctl|prune`. Returns false when `sub` is not one of them.
+// The parts of a WaitReady reply update-agent needs.
+struct WaitReplyView {
+  ok: Bool = false
+  agent_version: Str = ""
+  agent_os: Str = ""
+  agent_pid: Int = 0
+  caps: List[Str] = []
+  error: Str = ""
+} derive Json
+
+fn wait_ready(os: Os, ctl: Str, timeout_ms: Int) -> WaitReplyView ! vmm.VmErr uses (net.dial, clock) {
+  let reply = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"WaitReady\",\"timeout_ms\":${timeout_ms}}", Duration.from_millis(timeout_ms + 15000))?
+  match json.decode[WaitReplyView](reply.bytes()) {
+    Ok(w) => Ok(w)
+    Err(_) => Err(vmm.VmErr.Io(msg: "bad WaitReady reply: ${reply}"))
+  }
+}
+
+// One GuestExec that may run on an agent from before ADR 0017 (program and args only).
+fn ctl_exec_any_agent(os: Os, ctl: Str, prog: Str, args: List[Str], timeout_ms: Int) -> vmm.GuestExecReply ! vmm.VmErr uses (net.dial, clock) {
+  let req = "{\"cmd\":\"GuestExec\",\"program\":${json.encode_str(prog)},\"args\":${json.encode_str(args)},\"timeout_ms\":${timeout_ms},\"allow_old_agent\":true}"
+  let reply = vmm.send_vm_control_cmd(os, ctl, req, Duration.from_millis(timeout_ms + 30000))?
+  if !reply_ok(reply) { return Err(vmm.VmErr.Io(msg: reply_error(reply))) }
+  json.decode[vmm.GuestExecReply](reply.bytes()).map_err(fn(_) { vmm.VmErr.Io(msg: "bad GuestExec reply: ${reply}") })
+}
+
+fn first_line(s: Str) -> Str {
+  let line = match s.find("\n") {
+    Some(i) => s[0..i]
+    None => s
+  }
+  line.trim()
+}
+
+// `visor vm update-agent`: stage this Visor's agent build in the guest, run the detached
+// update script (vmm/agent_update.xo), and wait for a hello from a new agent process.
+fn update_agent(os: Os, cfg: vmm.VmConfig, ctl: Str, timeout_ms: Int) -> () ! vmm.VmErr uses (clock, env, fs, net.dial, stdio) {
+  let before = wait_ready(os, ctl, 60000)?
+  if !before.ok { return Err(vmm.VmErr.Io(msg: "guest agent not ready: ${before.error}")) }
+  if before.caps.contains(proto.CAP_EXEC_DISABLED) {
+    return Err(vmm.VmErr.Io(msg: "visor-agent in the guest was started without --allow-exec, so the guest has turned remote changes off; reinstall the Visor guest tools in the guest (Devices > Mount Visor Guest Tools)"))
+  }
+  let guest_os = if before.agent_os != "" { before.agent_os } else { vmm.config_guest_os(cfg) }
+  if guest_os != "windows" && guest_os != "linux" {
+    return Err(vmm.VmErr.Io(msg: "update-agent supports Windows and Linux guests (this VM's guest_os is '${guest_os}')"))
+  }
+  let old_agent = before.agent_version == ""
+  let can_put = !old_agent && before.caps.contains(proto.CAP_FILE_PUT)
+  let local = match if guest_os == "windows" { vmm.find_visor_agent_exe(os) } else { vmm.find_visor_agent_linux(os) } {
+    Some(p) => p
+    None => return Err(vmm.VmErr.Io(msg: "no ${guest_os} visor-agent build next to this visor binary (run scripts/build.sh)"))
+  }
+  let data = os.fs.read(local).map_err(fn(e) { vmm.VmErr.Io(msg: "read ${local}: ${e.display()}") })?
+  let sha = vmm.sha256_hex(data)
+  let from = if old_agent { "an agent from before 0.3.71" } else { "agent version ${before.agent_version}, pid ${before.agent_pid}" }
+  os.stdio.println("updating visor-agent in '${cfg.name}' (${guest_os}, ${from}) with ${local} (${data.len()} bytes)")
+
+  let (tp, ta) = vmm.temp_dir_probe_argv(guest_os)
+  let tr = ctl_exec_any_agent(os, ctl, tp, ta, 60000)?
+  let tmp = first_line(tr.stdout)
+  if tr.exit_code != 0 || tmp == "" || tmp.contains("%TEMP%") {
+    return Err(vmm.VmErr.Io(msg: "could not find the guest's temp folder: ${tr.stderr}${tr.stdout}"))
+  }
+  let staged = vmm.guest_join(guest_os, tmp, if guest_os == "windows" { "visor-agent-update.exe" } else { "visor-agent-update" })
+
+  if can_put {
+    let req = "{\"cmd\":\"GuestPutFile\",\"src\":${json.encode_str(abs_host_path(os, local))},\"dest\":${json.encode_str(staged)}}"
+    let reply = vmm.send_vm_control_cmd(os, ctl, req, Duration.from_millis(vmm.DEFAULT_GUEST_FILE_MS + 15000))?
+    if !reply_ok(reply) { return Err(vmm.VmErr.Io(msg: "copy the agent into the guest: ${reply_error(reply)}")) }
+  } else {
+    let chunks = vmm.b64_chunks(data, vmm.stage_chunk_bytes(guest_os))
+    os.stdio.println("the guest agent cannot receive files; sending ${chunks.len()} chunks through exec")
+    if guest_os == "windows" {
+      let (rp, ra) = vmm.win_stage_reset_argv()
+      let _ = ctl_exec_any_agent(os, ctl, rp, ra, 60000)?
+    }
+    let staging = staged + ".b64"
+    var i = 0
+    var next_report = 25
+    for c in chunks {
+      let (cp, ca) = vmm.stage_chunk_argv(guest_os, i, c, staging)
+      let r = ctl_exec_any_agent(os, ctl, cp, ca, 60000)?
+      if r.exit_code != 0 {
+        return Err(vmm.VmErr.Io(msg: "staging chunk ${i + 1}/${chunks.len()} failed (exit ${r.exit_code}): ${r.stderr}${r.stdout}"))
+      }
+      i = i + 1
+      if i * 100 / chunks.len() >= next_report {
+        os.stdio.println("  ${i}/${chunks.len()} chunks")
+        next_report = next_report + 25
+      }
+    }
+    let (ap, aa) = vmm.assemble_argv(guest_os, chunks.len(), staging, staged)
+    let ar = ctl_exec_any_agent(os, ctl, ap, aa, 120000)?
+    let got = first_line(ar.stdout)
+    if ar.exit_code != 0 || got != sha {
+      return Err(vmm.VmErr.Io(msg: "the staged agent does not match (want sha256 ${sha}, got '${got}'): ${ar.stderr}"))
+    }
+  }
+
+  let script = if guest_os == "windows" { vmm.win_update_script(staged, sha) } else { vmm.linux_update_script(staged, sha) }
+  let script_path = vmm.guest_join(guest_os, tmp, if guest_os == "windows" { "visor-agent-update.ps1" } else { "visor-agent-update.sh" })
+  let (lp, la) = vmm.launch_detached_argv(guest_os, script, script_path)
+  let lr = ctl_exec_any_agent(os, ctl, lp, la, 60000)?
+  if lr.exit_code != 0 || !lr.stdout.contains("started") {
+    return Err(vmm.VmErr.Io(msg: "could not start the update script in the guest (exit ${lr.exit_code}): ${lr.stderr}${lr.stdout}"))
+  }
+  os.stdio.println("update script started in the guest; waiting for the new agent")
+
+  let log_hint = vmm.guest_join(guest_os, tmp, vmm.AGENT_UPDATE_LOG_NAME)
+  let deadline = os.clock.now() + Duration.from_millis(timeout_ms)
+  while os.clock.now() < deadline {
+    let w = wait_ready(os, ctl, 10000)?
+    if w.ok && w.agent_version != "" && w.agent_pid != 0 && w.agent_pid != before.agent_pid {
+      if w.caps.contains(proto.CAP_EXEC) {
+        os.stdio.println("visor-agent updated in '${cfg.name}': version ${w.agent_version}, pid ${w.agent_pid}, caps ${json.encode_str(w.caps)}")
+        return Ok(())
+      }
+      return Err(vmm.VmErr.Io(msg: "a new agent started (pid ${w.agent_pid}) but reports caps ${json.encode_str(w.caps)}; see ${log_hint} in the guest"))
+    }
+    os.clock.sleep(1s)
+  }
+  Err(vmm.VmErr.Io(msg: "no new agent answered within ${timeout_ms} ms; see ${log_hint} in the guest"))
+}
+
+// `visor vm wait|exec|put|get|ctl|prune|update-agent`. Returns false when `sub` is not one of them.
 pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! vmm.VmErr uses (clock, env, fs, net, proc, stdio) {
   if sub == "prune" {
     let gone = vmm.prune_ephemeral_bundles(os.fs, lib_dir)
@@ -201,7 +396,7 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
     if gone.len() == 0 { os.stdio.println("no leftover ephemeral clones in ${lib_dir}") }
     return Ok(true)
   }
-  if sub != "wait" && sub != "exec" && sub != "put" && sub != "get" && sub != "ctl" { return Ok(false) }
+  if sub != "wait" && sub != "exec" && sub != "put" && sub != "get" && sub != "ctl" && sub != "update-agent" { return Ok(false) }
 
   // Positional arguments after `vm <sub>`, skipping --dir and its value.
   var pos: List[Str] = []
@@ -236,8 +431,16 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
       pos.push(a); i = i + 1
     }
   }
+  let sub_help = match sub {
+    "exec" => vm_exec_help()
+    "wait" => vm_wait_help()
+    "put" => vm_put_help()
+    "get" => vm_get_help()
+    "ctl" => vm_ctl_help()
+    _ => vm_update_agent_help()
+  }
   if pos.len() == 0 {
-    die_usage(os, "vm ${sub}: missing VM name", if sub == "exec" { vm_exec_help() } else { vm_help() })
+    die_usage(os, "vm ${sub}: missing VM name", sub_help)
     return Ok(true)
   }
   let (cfg, ctl) = running_ctl(os, lib_dir, pos[0])?
@@ -246,6 +449,16 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
   let wait_ms = if timeout_ms > 0 { timeout_ms } else { 600000 }
   let wait = Duration.from_millis(wait_ms + 15000)
 
+  if sub == "update-agent" {
+    match update_agent(os, cfg, ctl, if timeout_ms > 0 { timeout_ms } else { 120000 }) {
+      Ok(_) => {}
+      Err(e) => {
+        os.stdio.eprintln("visor vm update-agent: ${e.display()}")
+        os.proc.exit(1)
+      }
+    }
+    return Ok(true)
+  }
   if sub == "wait" {
     let reply = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"WaitReady\"${t_opt}}", wait)?
     os.stdio.println(reply)
@@ -254,7 +467,7 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
   }
   if sub == "ctl" {
     if pos.len() < 2 {
-      die_usage(os, "vm ctl: missing JSON command", vm_help())
+      die_usage(os, "vm ctl: missing JSON command", vm_ctl_help())
       return Ok(true)
     }
     let reply = vmm.send_vm_control_cmd(os, ctl, pos[1], wait)?
@@ -264,7 +477,7 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
   }
   if sub == "put" || sub == "get" {
     if pos.len() < 3 {
-      die_usage(os, "vm ${sub}: needs a source and a destination", vm_help())
+      die_usage(os, "vm ${sub}: needs a source and a destination", sub_help)
       return Ok(true)
     }
     let (src, dest) = if sub == "put" { (abs_host_path(os, pos[1]), pos[2]) } else { (pos[1], abs_host_path(os, pos[2])) }
