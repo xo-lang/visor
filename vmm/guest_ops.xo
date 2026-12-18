@@ -428,6 +428,14 @@ fn (var g: GuestOps) handle_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) ->
 }
 
 // Reports TypeText waits whose keys have all been delivered.
+// Ends every TypeText wait with an error: the user took over the window (ADR 0027).
+pub fn (var g: GuestOps) interrupt_types(why: Str) uses sync {
+  for t in g.types {
+    t.reply_ch.send("{\"ok\":false,\"interrupted\":true,\"error\":${json.encode_str(why)}}")
+  }
+  g.types = []
+}
+
 pub fn (var g: GuestOps) on_keys_delivered(total: Int) uses sync {
   g.keys_delivered = total
   if g.types.len() == 0 { return }

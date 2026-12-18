@@ -160,3 +160,13 @@ test "sandbox_apply_branch writes only sandbox/<name>" {
   expect(mcp_apply_branch_name(".mcp-4242") == "sandbox/mcp-4242")
   expect(vmm.sandbox_branch_name_ok(mcp_apply_branch_name(".mcp-4242")))
 }
+
+test "vm screen helpers: formats, WaitScreen JSON and Stats fields" {
+  expect((mcp_screen_format("").ok() ?? ("", "")) == ("jpg", "image/jpeg"))
+  expect((mcp_screen_format("PNG").ok() ?? ("", "")) == ("png", "image/png"))
+  expect(mcp_screen_format("gif").ok().is_none())
+  expect(mcp_wait_screen_json(7, 300, 5000, "/b/x.jpg", false) == "{\"cmd\":\"WaitScreen\",\"since\":7,\"settle_ms\":300,\"timeout_ms\":5000,\"path\":\"/b/x.jpg\",\"crop\":false}")
+  expect(mcp_wait_screen_json(-1, 100, 30000, "", true) == "{\"cmd\":\"WaitScreen\",\"settle_ms\":100,\"timeout_ms\":30000,\"crop\":true}")
+  expect(mcp_screen_state("{\"ok\":true,\"display_seq\":42,\"user_idle_ms\":900}") == (42, 900))
+  expect(mcp_screen_state("{\"ok\":true}") == (-1, -1))
+}

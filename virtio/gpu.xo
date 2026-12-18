@@ -677,6 +677,12 @@ pub struct VirtioGpu {
   pub scanout_h: Int = 0
   pub scanout_synced_res: UInt32 = 0
   pub flush_count: Int
+  // Union of the scanout rectangles flushed since the last take_dirty_rect (x0, y0, x1, y1
+  // exclusive; empty while x1 <= x0): what changed on screen, for agents (ADR 0027).
+  pub dirty_x0: Int = 0
+  pub dirty_y0: Int = 0
+  pub dirty_x1: Int = 0
+  pub dirty_y1: Int = 0
   pub reset_count: Int = 0
   pub os_content_seen: Bool = false
   pub cursor_res_id: UInt32 = 0
@@ -2075,6 +2081,7 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
           let res_id = read_u32_le(req, 40)
           if res_id == g.scanout_res_id && res_id != 0 {
             g.flush_count = g.flush_count + 1
+            g.note_dirty(Int(read_u32_le(req, 24)), Int(read_u32_le(req, 28)), Int(read_u32_le(req, 32)), Int(read_u32_le(req, 36)))
             flushed = true
           }
         } else if cmd_type == GPU_CMD_GET_EDID {
@@ -2879,4 +2886,31 @@ pub fn (var g: VirtioGpu) load_state(st: GpuState, mem: GuestMem) uses ffi {
   g.cursor_hot_y = st.cursor_hot_y
   g.cursor_img_seq = g.cursor_img_seq + 1
   g.cursor_pos_seq = g.cursor_pos_seq + 1
+}
+
+// Adds a flushed rectangle (virtio_gpu_rect: x, y, width, height) to the dirty union.
+pub fn (var g: VirtioGpu) note_dirty(x: Int, y: Int, w: Int, h: Int) {
+  if w <= 0 || h <= 0 { return }
+  if g.dirty_x1 <= g.dirty_x0 {
+    g.dirty_x0 = x
+    g.dirty_y0 = y
+    g.dirty_x1 = x + w
+    g.dirty_y1 = y + h
+    return
+  }
+  if x < g.dirty_x0 { g.dirty_x0 = x }
+  if y < g.dirty_y0 { g.dirty_y0 = y }
+  if x + w > g.dirty_x1 { g.dirty_x1 = x + w }
+  if y + h > g.dirty_y1 { g.dirty_y1 = y + h }
+}
+
+// Returns and clears the dirty union as (x, y, width, height); None when nothing changed.
+pub fn (var g: VirtioGpu) take_dirty_rect() -> (Int, Int, Int, Int)? {
+  if g.dirty_x1 <= g.dirty_x0 { return None }
+  let r = (g.dirty_x0, g.dirty_y0, g.dirty_x1 - g.dirty_x0, g.dirty_y1 - g.dirty_y0)
+  g.dirty_x0 = 0
+  g.dirty_y0 = 0
+  g.dirty_x1 = 0
+  g.dirty_y1 = 0
+  Some(r)
 }

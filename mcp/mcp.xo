@@ -83,6 +83,40 @@ pub fn mcp_snapshot_restore_json(dir: Str) -> Str {
   j_obj([("cmd", j_str("RestoreSnapshot")), ("dir", j_str(dir))]).encode()
 }
 
+pub fn mcp_wait_screen_json(since: Int, settle_ms: Int, timeout_ms: Int, path: Str, crop: Bool, min_area: Int = 0) -> Str {
+  var f: List[(Str, json.Value)] = [("cmd", j_str("WaitScreen"))]
+  if since >= 0 { f.push(("since", j_int(since))) }
+  f.push(("settle_ms", j_int(settle_ms)))
+  f.push(("timeout_ms", j_int(timeout_ms)))
+  if path != "" { f.push(("path", j_str(path))) }
+  f.push(("crop", j_bool(crop)))
+  if min_area > 0 { f.push(("min_area", j_int(min_area))) }
+  j_obj(f).encode()
+}
+
+// "jpeg" (default: ~10x smaller, ~14x faster to make) or "png" (exact pixels).
+pub fn mcp_screen_format(raw: Str) -> (Str, Str) ! Str {
+  let f = raw.trim().to_lower()
+  if f == "" || f == "jpeg" || f == "jpg" { return Ok(("jpg", "image/jpeg")) }
+  if f == "png" { return Ok(("png", "image/png")) }
+  Err("format must be \"jpeg\" or \"png\"")
+}
+
+// The VM's display_seq and how long ago the user last used its window (-1: never), read
+// from Stats; (-1, -1) when the VM predates them.
+pub fn mcp_screen_state(stats_json: Str) -> (Int, Int) {
+  let v = json.parse_value(stats_json) ?? _ => json.Value.Null
+  let seq = match v.get("display_seq") {
+    Some(json.Value.Int(n)) => n
+    _ => -1
+  }
+  let idle = match v.get("user_idle_ms") {
+    Some(json.Value.Int(n)) => n
+    _ => -1
+  }
+  (seq, idle)
+}
+
 pub fn mcp_screenshot_json(path: Str) -> Str {
   j_obj([("cmd", j_str("Screenshot")), ("path", j_str(path))]).encode()
 }
@@ -138,13 +172,13 @@ fn mcp_text_result(text: Str, is_error: Bool = false) -> json.Value {
   ])
 }
 
-fn mcp_image_result(png_b64: Str, caption: Str) -> json.Value {
+fn mcp_image_result(png_b64: Str, caption: Str, mime: Str = "image/png") -> json.Value {
   j_obj([
     ("content", j_list([
       j_obj([
         ("type", j_str("image")),
         ("data", j_str(png_b64)),
-        ("mimeType", j_str("image/png")),
+        ("mimeType", j_str(mime)),
       ]),
       j_obj([
         ("type", j_str("text")),
@@ -424,8 +458,25 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
     ))
     tools.push(tool_def(
       "vm_screenshot",
-      "Capture a live PNG screenshot of a running GUI VM and return it as an MCP image.",
-      [("vm", schema_prop("string", "VM name or .visorvm bundle path."))],
+      "Capture a live screenshot of a running GUI VM and return it as an MCP image (JPEG by default).",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("format", schema_prop("string", "\"jpeg\" (default, small and fast) or \"png\" (exact pixels).")),
+      ],
+      ["vm"],
+    ))
+    tools.push(tool_def(
+      "vm_watch",
+      "Wait for the VM's screen to change, then return only the part that changed (an image plus its x, y, w, h in screen pixels) once it has been still for settle_ms. Pass the display_seq of the last result as 'since' to get the next change; with no 'since' it waits for the next change from now. Faster and smaller than polling vm_screenshot.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("since", schema_prop("integer", "display_seq from an earlier result; changes after it are returned.")),
+        ("timeout_ms", schema_prop("integer", "Longest wait for a change (default 30000).")),
+        ("settle_ms", schema_prop("integer", "How long the screen must be still before returning (default 100).")),
+        ("crop", schema_prop("boolean", "Return only the changed region (default true); false for the whole screen.")),
+        ("min_area", schema_prop("integer", "Ignore changes smaller than this many pixels, such as a blinking text cursor (default 100).")),
+        ("format", schema_prop("string", "\"jpeg\" (default) or \"png\".")),
+      ],
       ["vm"],
     ))
     tools.push(tool_def(
@@ -435,6 +486,8 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
         ("text", schema_prop("string", "Text to type (supports \\n for Enter).")),
         ("wait", schema_prop("boolean", "Return only after every key has been delivered (default true).")),
+        ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "text"],
     ))
@@ -445,6 +498,8 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
         ("keycode", schema_prop("integer", "macOS virtual keycode (e.g. 36=Return, 53=Escape, 48=Tab).")),
         ("down", schema_prop("boolean", "true for key down, false for key up.")),
+        ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "keycode", "down"],
     ))
@@ -456,6 +511,8 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("x", schema_prop("integer", "X coordinate, in screenshot pixels by default.")),
         ("y", schema_prop("integer", "Y coordinate, in screenshot pixels by default.")),
         ("units", schema_prop("string", "\"px\" (default): pixels of vm_screenshot's image; \"abs\": normalized 0..32767.")),
+        ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "x", "y"],
     ))
@@ -468,6 +525,8 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("y", schema_prop("integer", "Y coordinate, in screenshot pixels by default.")),
         ("button", schema_prop("integer", "Mouse button: 0=left (default), 1=right.")),
         ("units", schema_prop("string", "\"px\" (default): pixels of vm_screenshot's image; \"abs\": normalized 0..32767.")),
+        ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "x", "y"],
     ))
@@ -695,6 +754,50 @@ fn resolve_running_vm(os: Os, cfg: McpConfig, target: Str) -> (Str, vmm.VmConfig
     return Err(vmm.VmErr.Io(msg: "VM '${vcfg.name}' is not running or has no control endpoint"))
   }
   Ok((bdir, vcfg, ctl))
+}
+
+// Waits on the VM's screen (WaitScreen) and returns the image it wrote with the reply as
+// the caption; a text result when no image was written (ADR 0027).
+fn mcp_wait_screen_result(os: Os, ctl: Str, bdir: Str, since: Int, settle_ms: Int, timeout_ms: Int, crop: Bool, fmt_raw: Str, caption: Str, min_area: Int = 0) -> json.Value uses (fs, net.dial, clock) {
+  let (ext, mime) = match mcp_screen_format(fmt_raw) {
+    Ok(t) => t
+    Err(msg) => return mcp_text_result(msg, true)
+  }
+  let tmp = "${bdir}/.mcp-screen-${os.clock.now().unix_millis()}.${ext}"
+  defer { os.fs.remove(tmp).ignore_err("cleanup mcp screen image") }
+  let req = mcp_wait_screen_json(since, settle_ms, timeout_ms, tmp, crop, min_area)
+  let reply = match vmm.send_vm_control_cmd(os, ctl, req, Duration.from_millis(timeout_ms + 15000)) {
+    Ok(r) => r
+    Err(e) => return mcp_text_result("${caption} wait for screen failed: ${e.display()}", true)
+  }
+  let text = if caption == "" { reply } else { "${caption} screen: ${reply}" }
+  if !reply.contains("\"image\":") {
+    return mcp_text_result(text, !reply.contains("\"ok\":true"))
+  }
+  match os.fs.read(tmp) {
+    Ok(b) => mcp_image_result(base64.encode(b), text, mime)
+    Err(e) => mcp_text_result("${text} (reading the image failed: ${e.display()})", true)
+  }
+}
+
+// Sends an agent's input to a VM, unless the user has used the VM window within
+// USER_PRIORITY_MS (the user always wins, ADR 0027). With settle_ms, also waits for the
+// screen to react and settle and returns it.
+fn mcp_vm_input(os: Os, ctl: Str, bdir: Str, tool_name: Str, req_json: Str, wait: Duration, args: json.Value) -> json.Value uses (fs, net.dial, clock) {
+  let stats = vmm.send_vm_control_cmd(os, ctl, MCP_CTL_STATUS_JSON) ?? _ => ""
+  let (seq, idle) = mcp_screen_state(stats)
+  if idle >= 0 && idle < vmm.USER_PRIORITY_MS {
+    return mcp_text_result("the user is using the VM window (last input ${idle} ms ago), so agent input is paused; wait a few seconds and try again", true)
+  }
+  let resp = match vmm.send_vm_control_cmd(os, ctl, req_json, wait) {
+    Ok(r) => r
+    Err(e) => return mcp_text_result("${tool_name} failed: ${e.display()}", true)
+  }
+  let settle = arg_int(args, "settle_ms", -1)
+  if settle < 0 || resp.contains("\"ok\":false") {
+    return mcp_text_result(resp, resp.contains("\"ok\":false"))
+  }
+  mcp_wait_screen_result(os, ctl, bdir, seq, settle, arg_int(args, "max_wait_ms", vmm.DEFAULT_SCREEN_WAIT_MS), false, arg_str(args, "format", ""), "${tool_name}: ${resp}")
 }
 
 fn dispatch_mcp_tool(
@@ -951,8 +1054,24 @@ fn dispatch_mcp_tool(
         Err(e) => return mcp_text_result("vm_status failed: ${e.display()}", true)
       }
     }
+    if tool_name == "vm_watch" {
+      var since = arg_int(args, "since", -1)
+      if since < 0 {
+        let stats = vmm.send_vm_control_cmd(os, ctl, MCP_CTL_STATUS_JSON) ?? _ => ""
+        let (seq, _) = mcp_screen_state(stats)
+        if seq < 0 {
+          return mcp_text_result("this VM's Visor is too old for vm_watch; restart the VM with this Visor", true)
+        }
+        since = seq
+      }
+      return mcp_wait_screen_result(os, ctl, bdir, since, arg_int(args, "settle_ms", 100), arg_int(args, "timeout_ms", 30000), arg_bool(args, "crop", true), arg_str(args, "format", ""), "", arg_int(args, "min_area", 100))
+    }
     if tool_name == "vm_screenshot" {
-      let tmp_png = "${bdir}/.mcp-screenshot-${os.clock.now().unix_millis()}.png"
+      let (ext, mime) = match mcp_screen_format(arg_str(args, "format", "")) {
+        Ok(t) => t
+        Err(msg) => return mcp_text_result(msg, true)
+      }
+      let tmp_png = "${bdir}/.mcp-screenshot-${os.clock.now().unix_millis()}.${ext}"
       let req_json = mcp_screenshot_json(tmp_png)
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => {
@@ -962,6 +1081,7 @@ fn dispatch_mcp_tool(
               return mcp_image_result(
                 base64.encode(png_bytes),
                 "Captured screenshot of VM '${vcfg.name}' (${png_bytes.len()} bytes). Control response: ${resp}",
+                mime,
               )
             }
             Err(e) => {
@@ -976,10 +1096,7 @@ fn dispatch_mcp_tool(
     if tool_name == "vm_type_text" {
       let text = arg_str(args, "text", "")
       let req_json = mcp_type_text_json(text, arg_bool(args, "wait", true))
-      match vmm.send_vm_control_cmd(os, ctl, req_json, 120s) {
-        Ok(resp) => return mcp_text_result(resp, false)
-        Err(e) => return mcp_text_result("vm_type_text failed: ${e.display()}", true)
-      }
+      return mcp_vm_input(os, ctl, bdir, tool_name, req_json, 120s, args)
     }
     if tool_name == "vm_key_event" {
       let kc = arg_int(args, "keycode", -1)
@@ -988,29 +1105,20 @@ fn dispatch_mcp_tool(
       }
       let down = arg_bool(args, "down", true)
       let req_json = mcp_key_event_json(kc, down)
-      match vmm.send_vm_control_cmd(os, ctl, req_json) {
-        Ok(resp) => return mcp_text_result(resp, false)
-        Err(e) => return mcp_text_result("vm_key_event failed: ${e.display()}", true)
-      }
+      return mcp_vm_input(os, ctl, bdir, tool_name, req_json, 30s, args)
     }
     if tool_name == "vm_mouse_move" {
       let x = arg_int(args, "x", 0)
       let y = arg_int(args, "y", 0)
       let req_json = mcp_mouse_move_json(x, y, arg_str(args, "units", "px"))
-      match vmm.send_vm_control_cmd(os, ctl, req_json) {
-        Ok(resp) => return mcp_text_result(resp, false)
-        Err(e) => return mcp_text_result("vm_mouse_move failed: ${e.display()}", true)
-      }
+      return mcp_vm_input(os, ctl, bdir, tool_name, req_json, 30s, args)
     }
     if tool_name == "vm_mouse_click" {
       let x = arg_int(args, "x", 0)
       let y = arg_int(args, "y", 0)
       let btn = arg_int(args, "button", 0)
       let req_json = mcp_mouse_click_json(btn, x, y, arg_str(args, "units", "px"))
-      match vmm.send_vm_control_cmd(os, ctl, req_json) {
-        Ok(resp) => return mcp_text_result(resp, false)
-        Err(e) => return mcp_text_result("vm_mouse_click failed: ${e.display()}", true)
-      }
+      return mcp_vm_input(os, ctl, bdir, tool_name, req_json, 30s, args)
     }
     if tool_name == "vm_wait_ready" {
       let t = arg_int(args, "timeout_ms", vmm.DEFAULT_WAIT_READY_MS)

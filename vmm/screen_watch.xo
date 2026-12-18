@@ -1,0 +1,145 @@
+// Waiting on the guest's screen for agents (ADR 0027): the VM loop counts scanout flushes
+// (display_seq), remembers when the last one came, and collects the union of flushed
+// rectangles. A WaitScreen request finishes when the screen changed after `since` and then
+// stayed still for `settle_ms`, or at its deadline. The decision here is pure, for tests;
+// machine.xo does the capture and the reply.
+
+pub const DEFAULT_SETTLE_MS: Int = 250
+pub const DEFAULT_SCREEN_WAIT_MS: Int = 5000
+pub const MAX_SCREEN_WAIT_MS: Int = 120000
+// Agent input is refused (MCP) and queued agent keys are dropped (VM loop) while the user
+// has used the VM window this recently: the user always wins (ADR 0027).
+pub const USER_PRIORITY_MS: Int = 1500
+
+pub const SCREEN_JPEG_QUALITY: Int = 85
+
+pub fn screen_path_is_jpeg(path: Str) -> Bool {
+  let l = path.to_lower()
+  l.ends_with(".jpg") || l.ends_with(".jpeg")
+}
+
+pub struct ScreenRect {
+  pub x: Int = 0
+  pub y: Int = 0
+  pub w: Int = 0
+  pub h: Int = 0
+} derive Json
+
+pub fn screen_rect_union(a: ScreenRect?, b: ScreenRect) -> ScreenRect {
+  match a {
+    None => b
+    Some(r) => {
+      let x0 = if r.x < b.x { r.x } else { b.x }
+      let y0 = if r.y < b.y { r.y } else { b.y }
+      let x1 = if r.x + r.w > b.x + b.w { r.x + r.w } else { b.x + b.w }
+      let y1 = if r.y + r.h > b.y + b.h { r.y + r.h } else { b.y + b.h }
+      ScreenRect{x: x0, y: y0, w: x1 - x0, h: y1 - y0}
+    }
+  }
+}
+
+// Clamps r to a frame of fw x fh; None when nothing of it is inside.
+pub fn screen_rect_clamp(r: ScreenRect, fw: Int, fh: Int) -> ScreenRect? {
+  let x0 = if r.x < 0 { 0 } else { r.x }
+  let y0 = if r.y < 0 { 0 } else { r.y }
+  let x1 = if r.x + r.w > fw { fw } else { r.x + r.w }
+  let y1 = if r.y + r.h > fh { fh } else { r.y + r.h }
+  if x1 <= x0 || y1 <= y0 { return None }
+  Some(ScreenRect{x: x0, y: y0, w: x1 - x0, h: y1 - y0})
+}
+
+pub struct ScreenWaiter {
+  pub reply_ch: Chan[Str]
+  pub start_ms: Int
+  pub deadline_ms: Int
+  pub since: Int           // display_seq to wait past; -1: no change needed
+  pub settle_ms: Int
+  pub path: Str            // PNG to write when done ("" = none)
+  pub crop: Bool           // write only the changed region
+  pub rect: ScreenRect?    // union of flushed rectangles seen while waiting
+  pub base: Bytes = b""    // with crop: the frame to diff against (w x h RGBA)
+  pub base_w: Int = 0
+  pub base_h: Int = 0
+  pub min_area: Int = 0    // with crop: smaller pixel changes (a blinking caret) are ignored
+}
+
+// None: keep waiting. Some((changed, settled)): finish now.
+pub fn screen_wait_step(since: Int, settle_ms: Int, deadline_ms: Int, now_ms: Int, seq: Int, last_change_ms: Int) -> (Bool, Bool)? {
+  let changed = since < 0 || seq > since
+  if !changed {
+    if now_ms >= deadline_ms { return Some((false, false)) }
+    return None
+  }
+  if now_ms - last_change_ms >= settle_ms { return Some((true, true)) }
+  if now_ms >= deadline_ms { return Some((true, false)) }
+  None
+}
+
+// Copies the rect r out of a w-pixel-wide RGBA frame.
+pub fn crop_rgba(rgba: Bytes, w: Int, r: ScreenRect) -> Bytes {
+  var b = BytesBuilder.with_capacity(r.w * r.h * 4)
+  for row in 0..r.h {
+    let off = ((r.y + row) * w + r.x) * 4
+    b.write(rgba[off..(off + r.w * 4)])
+  }
+  b.freeze()
+}
+
+// The bounding box of the pixels that differ between two w x h RGBA frames; None when they
+// are the same. Some guest drivers (Windows' virtio-gpu) flush the whole screen for any
+// change, so the flush rectangles alone cannot say what changed. Rows are compared whole,
+// and columns 32 pixels at a time before pixel by pixel.
+pub fn screen_diff_rect(a: Bytes, b: Bytes, w: Int, h: Int) -> ScreenRect? {
+  let row = w * 4
+  if a.len() != b.len() || a.len() < row * h { return Some(ScreenRect{x: 0, y: 0, w: w, h: h}) }
+  var y0 = -1
+  var y1 = -1
+  for y in 0..h {
+    let o = y * row
+    if a[o..(o + row)] != b[o..(o + row)] {
+      if y0 < 0 { y0 = y }
+      y1 = y
+    }
+  }
+  if y0 < 0 { return None }
+  var x0 = w
+  var x1 = 0
+  let chunk = 32
+  for y in y0..(y1 + 1) {
+    let o = y * row
+    if a[o..(o + row)] == b[o..(o + row)] { continue }
+    // Leftmost differing pixel, if left of what is known.
+    var x = 0
+    while x < x0 {
+      let n = if x + chunk > w { w - x } else { chunk }
+      if a[(o + x * 4)..(o + (x + n) * 4)] != b[(o + x * 4)..(o + (x + n) * 4)] {
+        var px = x
+        while px < x + n {
+          if a[(o + px * 4)..(o + px * 4 + 4)] != b[(o + px * 4)..(o + px * 4 + 4)] { break }
+          px = px + 1
+        }
+        if px < x0 { x0 = px }
+        break
+      }
+      x = x + n
+    }
+    // Rightmost differing pixel, if right of what is known.
+    var e = w
+    while e > x1 + 1 {
+      let n = if e - chunk < 0 { e } else { chunk }
+      let s = e - n
+      if a[(o + s * 4)..(o + e * 4)] != b[(o + s * 4)..(o + e * 4)] {
+        var px = e - 1
+        while px >= s {
+          if a[(o + px * 4)..(o + px * 4 + 4)] != b[(o + px * 4)..(o + px * 4 + 4)] { break }
+          px = px - 1
+        }
+        if px + 1 > x1 { x1 = px + 1 }
+        break
+      }
+      e = s
+    }
+  }
+  if x1 <= x0 { return Some(ScreenRect{x: 0, y: y0, w: w, h: y1 - y0 + 1}) }
+  Some(ScreenRect{x: x0, y: y0, w: x1 - x0, h: y1 - y0 + 1})
+}

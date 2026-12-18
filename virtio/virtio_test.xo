@@ -3037,3 +3037,13 @@ test "fuse attrs carry the link type and the host execute bits (ADR 0020)" {
   let ro_exe = encode_attr_out(5, FsNodeStat{is_dir: false, size: 4, mtime_sec: 1, mode: 0x1ed}, true)
   expect(attr_mode_of(ro_exe) == 0x816d)
 }
+
+test "virtio-gpu collects the union of flushed rectangles until taken" {
+  var g = virtio_gpu_new(2, 640, 480)
+  expect(g.take_dirty_rect().is_none())
+  g.note_dirty(100, 50, 10, 10)
+  g.note_dirty(20, 200, 5, 5)
+  g.note_dirty(0, 0, 0, 7)   // empty: ignored
+  expect(g.take_dirty_rect() == Some((20, 50, 90, 155)))
+  expect(g.take_dirty_rect().is_none())
+}

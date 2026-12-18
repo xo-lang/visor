@@ -1,0 +1,54 @@
+test "a screen wait needs a change past since, then stillness for settle_ms" {
+  // No change yet: keep waiting, then time out unchanged.
+  expect(screen_wait_step(10, 250, 5000, 1000, 10, 0).is_none())
+  expect(screen_wait_step(10, 250, 5000, 5000, 10, 0) == Some((false, false)))
+  // Changed at 1000: not still long enough at 1100, settled at 1250.
+  expect(screen_wait_step(10, 250, 5000, 1100, 11, 1000).is_none())
+  expect(screen_wait_step(10, 250, 5000, 1250, 12, 1000) == Some((true, true)))
+  // Still changing at the deadline: changed but not settled.
+  expect(screen_wait_step(10, 250, 5000, 5000, 40, 4990) == Some((true, false)))
+  // No since: an already-still screen returns at once.
+  expect(screen_wait_step(-1, 250, 5000, 2000, 5, 100) == Some((true, true)))
+}
+
+test "changed regions are unioned and clamped to the frame" {
+  let u = screen_rect_union(Some(ScreenRect{x: 10, y: 10, w: 5, h: 5}), ScreenRect{x: 0, y: 12, w: 4, h: 20})
+  expect(u.x == 0 && u.y == 10 && u.w == 15 && u.h == 22)
+  let c = screen_rect_clamp(ScreenRect{x: -5, y: 90, w: 20, h: 50}, 100, 100) ?? ScreenRect{}
+  expect(c.x == 0 && c.y == 90 && c.w == 15 && c.h == 10)
+  expect(screen_rect_clamp(ScreenRect{x: 200, y: 0, w: 5, h: 5}, 100, 100).is_none())
+}
+
+test "crop copies the rows of a region" {
+  // 3x2 frame, pixel value = index.
+  var b = BytesBuilder.with_capacity(24)
+  for i in 0..6 { for _ in 0..4 { b.write_byte(UInt8(i)) } }
+  let out = crop_rgba(b.freeze(), 3, ScreenRect{x: 1, y: 0, w: 2, h: 2})
+  expect(out.len() == 16)
+  expect(out[0] == 1 && out[4] == 2 && out[8] == 4 && out[12] == 5)
+}
+
+test "screenshots ending in .jpg are JPEG" {
+  expect(screen_path_is_jpeg("/b/.mcp-screen-1.jpg") && screen_path_is_jpeg("X.JPEG"))
+  expect(!screen_path_is_jpeg("/b/s.png"))
+}
+
+test "the pixel diff finds the changed box, also when flushes cover the whole screen" {
+  let w = 100
+  let h = 40
+  let a = Bytes.zeroed(w * h * 4)
+  var bb = BytesBuilder.with_capacity(w * h * 4)
+  bb.write(a)
+  var b = bb.freeze()
+  expect(screen_diff_rect(a, b, w, h).is_none())
+  // Change pixels (70, 5) and (33, 20): box x 33..70, y 5..20.
+  b.put((5 * w + 70) * 4, b"\x01")
+  b.put((20 * w + 33) * 4 + 2, b"\x09")
+  let r = screen_diff_rect(a, b, w, h) ?? ScreenRect{}
+  expect(r.x == 33 && r.y == 5 && r.w == 38 && r.h == 16)
+  // Edges: last pixel of the frame.
+  var c = Bytes.zeroed(w * h * 4)
+  c.put((h * w - 1) * 4 + 3, b"\xff")
+  let r2 = screen_diff_rect(a, c, w, h) ?? ScreenRect{}
+  expect(r2.x == 99 && r2.y == 39 && r2.w == 1 && r2.h == 1)
+}

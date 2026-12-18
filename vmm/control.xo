@@ -33,6 +33,12 @@ pub enum ControlCmd {
   GuestPutFile(src: Str, dest: Str, timeout_ms: Int?)
   // Copies guest file `src` to host path `dest`; needs guest_exec.
   GuestGetFile(src: Str, dest: Str, timeout_ms: Int?)
+  // Replies once the screen changed after display_seq `since` (from Stats or an earlier
+  // WaitScreen; leave out to not need a change) and then stayed still for settle_ms, or at
+  // timeout_ms. With path, writes a PNG of the screen (crop: only the region that changed
+  // while waiting, found by comparing pixels with the frame of the last WaitScreen; a
+  // redraw with no visible change, or one under min_area pixels, does not count). ADR 0027.
+  WaitScreen(since: Int?, settle_ms: Int?, timeout_ms: Int?, path: Str?, crop: Bool?, min_area: Int?)
 } derive Json(tag: "cmd")
 
 pub const DEFAULT_WAIT_READY_MS: Int = 300000

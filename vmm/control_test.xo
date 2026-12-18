@@ -112,3 +112,14 @@ test "count_untypable counts non-ASCII bytes but not the CR of CRLF" {
   expect(count_untypable("abc\r\n") == 0)
   expect(count_untypable("caf\u{e9}") == 2)
 }
+
+test "WaitScreen decodes with every field optional" {
+  match decode_control_cmd("{\"cmd\":\"WaitScreen\"}") {
+    Ok(ControlCmd.WaitScreen(since, settle, t, path, crop, min_area)) => expect(since == None && settle == None && t == None && path == None && crop == None && min_area == None)
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"WaitScreen\",\"since\":3,\"settle_ms\":250,\"path\":\"a.jpg\",\"crop\":true}") {
+    Ok(ControlCmd.WaitScreen(since, settle, _, path, crop, _)) => expect(since == Some(3) && settle == Some(250) && path == Some("a.jpg") && crop == Some(true))
+    _ => expect(false)
+  }
+}

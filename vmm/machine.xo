@@ -4,6 +4,7 @@
 use std/base64
 use std/image
 use std/png
+use std/jpeg
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/storage
@@ -935,19 +936,42 @@ fn capture_active_rgba(bus_mu: Mutex[MachineBus], deps: MachineDeps) -> (Int, In
   }
 }
 
+// Writes the screen (or the part of it in `crop`) as a PNG; returns the reply fields without
+// braces, e.g. "\"width\":..,\"height\":..". Err is the error text.
+fn write_screen_png(os: Os, path: Str, sw: Int, sh: Int, rgba: Bytes, crop: ScreenRect?) -> Str ! Str uses fs {
+  let r = match crop {
+    Some(c) => screen_rect_clamp(c, sw, sh) ?? ScreenRect{x: 0, y: 0, w: sw, h: sh}
+    None => ScreenRect{x: 0, y: 0, w: sw, h: sh}
+  }
+  let pix = if r.w == sw && r.h == sh { rgba } else { crop_rgba(rgba, sw, r) }
+  let img = image.Image{width: r.w, height: r.h, model: image.Model.NRGBA, pix: pix, stride: r.w * 4}
+  let png_bytes = encode_screen_image(img, path)?
+  os.fs.write(path, png_bytes).map_err(fn(e) { "write image: ${e.display()}" })?
+  Ok("\"screen_width\":${sw},\"screen_height\":${sh},\"x\":${r.x},\"y\":${r.y},\"width\":${r.w},\"height\":${r.h},\"bytes\":${png_bytes.len()}")
+}
+
+// A screen image in the format its path names: JPEG (quality 85) for .jpg/.jpeg, about 10x
+// smaller and 14x faster to make than PNG for a desktop (ADR 0027), else PNG.
+fn encode_screen_image(img: image.Image, path: Str) -> Bytes ! Str {
+  if screen_path_is_jpeg(path) {
+    return jpeg.encode(img, SCREEN_JPEG_QUALITY).map_err(fn(e) { "encode jpeg: ${e.display()}" })
+  }
+  png.encode(img).map_err(fn(e) { "encode png: ${e.display()}" })
+}
+
 fn save_gpu_png_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, os: Os, path: Str) -> Str uses (fs, sync, ffi) {
   let snap = capture_active_rgba(bus_mu, deps)
   match snap {
     Some((sw, sh, rgba)) => {
       let img = image.Image{width: sw, height: sh, model: image.Model.NRGBA, pix: rgba, stride: sw * 4}
-      match png.encode(img) {
+      match encode_screen_image(img, path) {
         Ok(png_bytes) => {
           match os.fs.write(path, png_bytes) {
             Ok(_) => "{\"ok\":true,\"width\":${sw},\"height\":${sh},\"bytes\":${png_bytes.len()}}"
             Err(e) => "{\"ok\":false,\"error\":\"write png: ${e.display()}\"}"
           }
         }
-        Err(e) => "{\"ok\":false,\"error\":\"encode png: ${e.display()}\"}"
+        Err(e) => "{\"ok\":false,\"error\":${json_quote(e)}}"
       }
     }
     None => "{\"ok\":false,\"error\":\"no active scanout\"}"
@@ -2589,6 +2613,17 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   // Running totals for TypeText {"wait": true}: a wait completes once delivered >= its target.
   var keys_enqueued = 0
   var keys_delivered = 0
+  // Screen changes for WaitScreen (ADR 0027): flushes seen, when the last came, waiters.
+  var screen_seq = 0
+  var screen_last_change_ms = os.clock.now().unix_millis()
+  var screen_waiters: List[ScreenWaiter] = []
+  // The frame the last WaitScreen answered with, and its display_seq: the next wait from
+  // that seq diffs against it, so a vm_watch chain reports what changed since it last looked.
+  var screen_ref_seq = -1
+  var screen_ref: (Int, Int, Bytes)? = None
+  // Keys an agent's TypeText holds down, released if the user takes over mid-text.
+  var agent_keys_down: Map[Int, Bool] = {}
+  var agent_type_ms = 0
   // Control requests answered by the guest agent (GuestExec, file put/get, WaitReady).
   var guest_ops = guest_ops_new()
   let put_fail_ch: Chan[(Int, Str)] = Chan.new(64)
@@ -2607,6 +2642,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var console_stream = proto.frame_stream_new()
   var vsock_stall_ctr = 0
   let host_xfer_id = Atomic.new(1000)
+  // Last input from the user in the VM window (ms); agents yield to it (ADR 0027).
+  let last_user_input_ms = Atomic.new(0)
   let host_clip_stage_dir = "${default_library_dir(os)}/.visor-clip-staging"
   var last_host_clip_file = ""
   var pending_drag_path = ""
@@ -2920,6 +2957,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         if retire_stale_vblank_now(deps, now_ms, 22) {
           wake_vcpus(frozen, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
         }
+      }
+      if had_input {
+        last_user_input_ms.set(os.clock.now().unix_millis())
       }
       if had_input && !manual_paused.get() {
         wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui-input", os)
@@ -3274,8 +3314,22 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
       None => {}
     }
+    // The user took over the window while an agent was typing: drop the rest of its text and
+    // release the keys it holds, so a held Shift or Ctrl never sticks (ADR 0027).
+    if pending_key_head < pending_keys.len() && last_user_input_ms.get() > agent_type_ms {
+      for (kc_held, is_down) in agent_keys_down.entries() {
+        if is_down { inject_mac_key(bus_mu, deps, kc_held, false) }
+      }
+      agent_keys_down = {}
+      let dropped = pending_keys.len() - pending_key_head
+      pending_keys = []
+      pending_key_head = 0
+      keys_delivered = keys_enqueued
+      guest_ops.interrupt_types("the user took over the VM window; ${dropped} queued key events were dropped")
+    }
     if pending_key_head < pending_keys.len() {
       let (kc, down) = pending_keys[pending_key_head]
+      if kc >= 0 { agent_keys_down[kc] = down }
       pending_key_head = pending_key_head + 1
       if pending_key_head >= pending_keys.len() {
         pending_keys = []
@@ -3326,6 +3380,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
               ControlCmd.TypeText(text, wait) => {
                 let evs = expand_text_to_keys(text)
                 for ev in evs { pending_keys.push(ev) }
+                agent_type_ms = os.clock.now().unix_millis()
                 keys_enqueued = keys_enqueued + evs.len()
                 let untypable = count_untypable(text)
                 wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-type", os)
@@ -3377,8 +3432,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
               }
               ControlCmd.Stats => {
                 let base = query_stats_json(bus_mu, deps, frozen.get(), agent_ch.is_connected())
-                // Append the agent session fields before the closing brace.
-                req.reply_ch.send("${base[0..(base.len() - 1)]}${guest_ops.stats_json_fields(os.clock.now().unix_millis())},\"guest_exec\":${ucfg.guest_exec}}")
+                let now_s = os.clock.now().unix_millis()
+                let lui = last_user_input_ms.get()
+                let user_idle = if lui == 0 { -1 } else { now_s - lui }
+                // Append the agent session and screen fields before the closing brace.
+                req.reply_ch.send("${base[0..(base.len() - 1)]}${guest_ops.stats_json_fields(now_s)},\"guest_exec\":${ucfg.guest_exec},\"display_seq\":${screen_seq},\"screen_still_ms\":${now_s - screen_last_change_ms},\"user_idle_ms\":${user_idle}}")
               }
               ControlCmd.WaitReady(timeout_ms) => {
                 let now_w = os.clock.now().unix_millis()
@@ -3450,6 +3508,45 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     }
                   }
                 }
+              }
+              ControlCmd.WaitScreen(since, settle_ms, timeout_ms, path, crop, min_area) => {
+                let now_w = os.clock.now().unix_millis()
+                var t = timeout_ms ?? DEFAULT_SCREEN_WAIT_MS
+                if t > MAX_SCREEN_WAIT_MS { t = MAX_SCREEN_WAIT_MS }
+                let want_crop = crop ?? false
+                var bw = 0
+                var bh = 0
+                var bpix = b""
+                if want_crop {
+                  let reuse = match screen_ref {
+                    Some((rw, rh, rpix)) => if (since ?? -2) == screen_ref_seq { Some((rw, rh, rpix)) } else { None }
+                    None => None
+                  }
+                  match reuse ?? capture_active_rgba(bus_mu, deps) {
+                    Some((cw, ch, cpix)) => {
+                      bw = cw
+                      bh = ch
+                      bpix = cpix
+                    }
+                    None => {}
+                  }
+                }
+                screen_waiters.push(ScreenWaiter{
+                  reply_ch: req.reply_ch,
+                  start_ms: now_w,
+                  deadline_ms: now_w + t,
+                  since: since ?? -1,
+                  settle_ms: settle_ms ?? DEFAULT_SETTLE_MS,
+                  path: path ?? "",
+                  crop: want_crop,
+                  rect: None,
+                  base: bpix,
+                  base_w: bw,
+                  base_h: bh,
+                  min_area: min_area ?? 0,
+                })
+                // An idle-frozen guest must run to finish what the last input started.
+                wake_vcpus(frozen, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait-screen", os)
               }
               ControlCmd.GuestGetFile(src, dest, timeout_ms) => {
                 match guest_op_precheck(ucfg.guest_exec, agent_ch.is_connected(), guest_ops, proto.CAP_FILE_GET, os.clock.now().unix_millis(), false) {
@@ -4119,6 +4216,92 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "idle timeout", os) {
           freeze_count = freeze_count + 1
         }
+      }
+    }
+
+    // Screen changes and WaitScreen requests (ADR 0027).
+    if deps.has_gpu {
+      let (fc, dirty) = deps.gpu_mu.with(fn(var g) { (g.flush_count, g.take_dirty_rect()) })
+      let now_sc = os.clock.now().unix_millis()
+      if fc != screen_seq {
+        screen_seq = fc
+        screen_last_change_ms = now_sc
+      }
+      match dirty {
+        Some((dx, dy, dw, dh)) => {
+          let dr = ScreenRect{x: dx, y: dy, w: dw, h: dh}
+          var upd: List[ScreenWaiter] = []
+          for w in screen_waiters {
+            var w2 = w
+            w2.rect = Some(screen_rect_union(w.rect, dr))
+            upd.push(w2)
+          }
+          screen_waiters = upd
+        }
+        None => {}
+      }
+      if screen_waiters.len() > 0 {
+        var keep: List[ScreenWaiter] = []
+        for w in screen_waiters {
+          match screen_wait_step(w.since, w.settle_ms, w.deadline_ms, now_sc, screen_seq, screen_last_change_ms) {
+            None => keep.push(w)
+            Some((changed, settled)) => {
+              // With crop, what changed is the pixel diff against the caller's last frame
+              // (flush rectangles can be the whole screen). A redraw that changed nothing
+              // visible, or less than min_area pixels, does not count: keep waiting.
+              var frame: (Int, Int, Bytes)? = None
+              var crop_r: ScreenRect? = None
+              var pixels_changed = true
+              if w.crop || w.path != "" { frame = capture_active_rgba(bus_mu, deps) }
+              if w.crop && changed {
+                match frame {
+                  Some((sw, sh, rgba)) => {
+                    if w.base_w == sw && w.base_h == sh && w.base.len() > 0 {
+                      match screen_diff_rect(w.base, rgba, sw, sh) {
+                        Some(d) => {
+                          if d.w * d.h < w.min_area { pixels_changed = false } else { crop_r = Some(d) }
+                        }
+                        None => { pixels_changed = false }
+                      }
+                    }
+                  }
+                  None => {}
+                }
+              }
+              if w.crop && changed && !pixels_changed && now_sc < w.deadline_ms {
+                var again = w
+                again.since = screen_seq
+                keep.push(again)
+                continue
+              }
+              let lui = last_user_input_ms.get()
+              let user_idle = if lui == 0 { -1 } else { now_sc - lui }
+              let shown = changed && pixels_changed
+              var reply = "{\"ok\":true,\"changed\":${shown},\"settled\":${settled},\"waited_ms\":${now_sc - w.start_ms},\"display_seq\":${screen_seq},\"user_idle_ms\":${user_idle}"
+              match crop_r {
+                Some(d) => { reply = reply + ",\"changed_rect\":{\"x\":${d.x},\"y\":${d.y},\"w\":${d.w},\"h\":${d.h}}" }
+                None => {}
+              }
+              match frame {
+                Some((sw, sh, rgba)) => {
+                  if w.path != "" && (!w.crop || shown) {
+                    match write_screen_png(os, w.path, sw, sh, rgba, crop_r) {
+                      Ok(fields) => { reply = reply + ",\"image\":{${fields}}" }
+                      Err(e) => { reply = reply + ",\"image_error\":${json_quote(e)}" }
+                    }
+                  }
+                  screen_ref = Some((sw, sh, rgba))
+                  screen_ref_seq = screen_seq
+                }
+                None => {
+                  if w.path != "" { reply = reply + ",\"image_error\":\"no active scanout\"" }
+                }
+              }
+              w.reply_ch.send(reply + "}")
+            }
+          }
+        }
+        screen_waiters = keep
       }
     }
 
