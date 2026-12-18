@@ -108,7 +108,7 @@ Example persistent configuration that survives Claude Code / Cursor / Claude Des
 ### 3. Optional flags for multi-sandbox and GUI VM automation
 
 - **`--allow-multi`:** Enables `sandbox_start`, `sandbox_list`, `sandbox_stop`, and `sandbox_rm` so the agent can manage multiple parallel sandboxes. All sandboxes still inherit the host-pinned image, network allowlist, and workspace bounds (optional `subdir` arguments are validated to prevent `..` or absolute path escapes).
-- **`--enable-vm-tools`:** Enables autonomous GUI VM automation (`vm_list`, `vm_status`, `vm_screenshot`, `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click`, `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore`) against running `.visorvm` bundles in `~/Visor/` (or `--vm-dir DIR`). `vm_screenshot` returns the live Windows 11 or Linux display directly as a native MCP `image/png` content block. `vm_snapshot_save` / `vm_snapshot_restore` capture and restore the full VM (RAM, vCPUs, devices, disk) under `<bundle>/snapshots/`; VMs using 3D GPU acceleration, virtio-fs or virtio-snd are refused with a reason.
+- **`--enable-vm-tools`:** Enables autonomous GUI VM automation (`vm_list`, `vm_status`, `vm_screenshot`, `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click`, `vm_wait_ready`, `vm_exec`, `vm_put_file`, `vm_get_file`, `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore`) against running `.visorvm` bundles in `~/Visor/` (or `--vm-dir DIR`). `vm_screenshot` returns the live Windows 11 or Linux display directly as a native MCP `image/png` content block. `vm_snapshot_save` / `vm_snapshot_restore` capture and restore the full VM (RAM, vCPUs, devices, disk) under `<bundle>/snapshots/`; VMs using 3D GPU acceleration, virtio-fs or virtio-snd are refused with a reason.
 
 Example enabling both multi-sandbox and GUI VM automation:
 
@@ -139,7 +139,8 @@ Example enabling both multi-sandbox and GUI VM automation:
 | **Core** *(always on)* | `sandbox_reset` | Destroy and recreate the sandbox cleanly (fresh rootfs and fresh `--copy` APFS CoW workspace). |
 | **Multi-sandbox** *(`--allow-multi`)* | `sandbox_start`, `sandbox_list`, `sandbox_stop`, `sandbox_rm` | Manage named sandboxes strictly bounded by the host-pinned workspace root and network policy. |
 | **GUI VM** *(`--enable-vm-tools`)* | `vm_list`, `vm_status`, `vm_screenshot` | List `.visorvm` bundles, query status, and capture live PNG screenshots as native MCP `image/png` blocks. |
-| **GUI VM** *(`--enable-vm-tools`)* | `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click` | Drive virtual HID keyboard and absolute pointer (`0..32767`) for autonomous GUI testing. |
+| **GUI VM** *(`--enable-vm-tools`)* | `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click` | Drive the virtual HID keyboard and pointer. Mouse coordinates are **screenshot pixels** by default (pass `units: "abs"` for the `0..32767` scale used before ADR 0017); `vm_type_text` waits until the keys reach the guest. |
+| **GUI VM** *(`--enable-vm-tools`)* | `vm_wait_ready`, `vm_exec`, `vm_put_file`, `vm_get_file` | Wait for the guest agent, run a command (`command` through PowerShell or `/bin/sh`, or `argv`), and move files up to 8 MiB inline. Needs the VM started with `--allow-guest-exec` (or `"guest_exec": true`). See ADR 0017. |
 | **GUI VM** *(`--enable-vm-tools`)* | `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore` | Pause/resume vCPU execution (0% host CPU while paused); save and restore full VM snapshots under `<bundle>/snapshots/` (not yet for 3D GPU, virtio-fs or virtio-snd VMs). |
 
 ---

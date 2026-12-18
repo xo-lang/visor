@@ -93,3 +93,28 @@ For each item, record:
    - *Proposed Xo Addition:* `net.vsock_connect(cid, port)` / `net.vsock_listen(port)` returning the same stream type as TCP (Linux `AF_VSOCK`, `sockaddr_vm`), or a documented `use c` recipe for raw `socket`/`connect` with a custom `sockaddr` that yields an Xo stream. Either removes the Python dependency from the Linux agent.
    - *Update 2026-12-15:* Visor no longer depends on this: the agent's first transport is a virtio-console port (ADR 0016). In Xo, `os.net.dial("vsock:CID:PORT")` exists on the unreleased branch `vsock-dial` (Xo ADR 0824); its static linux/arm64 probe connected to Visor's host CID 2 port 5500 from a Debian 13 guest and got `connection refused` on an unused port. Once released, the agent can drop the python3 bridge.
    - *Resolved 2026-12-16 (Xo 0.63.0):* `os.net.dial("vsock:2:5500")` is in the release. The agent dials vsock directly and the python3 bridge is gone (ADR 0016 revision).
+
+11. **Enum variant fields cannot have default values (Observed 2026-12-17, ADR 0017 protocol and control commands):**
+   - *Area:* Language
+   - *Symptom:* Adding a field to a wire enum variant (`ExecReq`, `TypeText`, `MouseMove`) breaks every construction site and every pattern, and `Field: T = default` is rejected on variant fields although it works on struct fields.
+   - *Current Workaround:* New fields are `T?` (a missing JSON key decodes as `None`, which also keeps old peers compatible) and every construction site passes `None` explicitly; patterns gain a `_`.
+   - *Proposed Xo Addition:* Defaults on enum variant fields with the struct-field rules, used by constructors and by `derive Json` for a missing key; optionally `..` in variant patterns to ignore remaining fields.
+
+12. **`??` binds looser than `==` inside a match-arm default (Observed 2026-12-17):**
+   - *Area:* Language (precedence)
+   - *Symptom:* `x ?? _ => true == false` parsed the default as `(true == false)`; a test passed for the wrong reason until rewritten with `let` bindings.
+   - *Current Workaround:* Bind the `??` result with `let` before comparing.
+   - *Proposed Xo Addition:* A lint (or error) when a `??` operand is an unparenthesized comparison, as Go vet and Rust clippy do for mixed precedence.
+
+13. **`os.fs.create_temp_dir` returns the same name to parallel tests (Observed 2026-12-17):**
+   - *Area:* Stdlib / test runner
+   - *Symptom:* Tests run in parallel with a seeded per-test random source, so two tests calling `create_temp_dir("visor-ops")` got the same directory and stepped on each other's files.
+   - *Current Workaround:* `"${temp_dir(os.env)}/prefix-${tag}-${os.proc.pid()}"` with a per-test tag.
+   - *Proposed Xo Addition:* Make `create_temp_dir` use `mkdtemp` semantics (atomic create with retry on `EEXIST`) regardless of the seeded random source, or seed per-test from the test name.
+
+14. **Capability values in tests are not `Os` (Observed 2026-12-17):**
+   - *Area:* Stdlib / test runner
+   - *Symptom:* A `test` block's `os` is `TestOs`, so a function taking `os: Os` cannot be called from a test; exec and file helpers had to take `proc: Proc, fs: Fs, clock: Clock, tasks: task.Group` separately.
+   - *Current Workaround:* Pass the individual capabilities (which is arguably better style anyway).
+   - *Proposed Xo Addition:* Document the pattern in the testing guide, or let `TestOs` satisfy `Os` under `--real`.
+

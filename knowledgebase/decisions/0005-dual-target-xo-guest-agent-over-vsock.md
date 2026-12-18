@@ -1,6 +1,6 @@
 # 0005: Dual-Target Shared Xo Guest Agent over `virtio-vsock`
 
-Status: Accepted (2026-12-12)
+Status: Accepted (2026-12-12). Host-to-guest command execution amended by [ADR 0017](0017-guest-exec-control-and-file-transfer.md) (2026-12-17): gated per VM on the Mac, installers start the agent with `--allow-exec`.
 
 ## Context
 

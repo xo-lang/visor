@@ -163,6 +163,8 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 | `visor vm create <NAME> [flags]` | Create a new `.visorvm` bundle (`--preset`, `--disk-gb`, and any VM flag). |
 | `visor vm clone <SRC> <NEW_NAME> [--dir DIR]` | APFS CoW clone a stopped `.visorvm` bundle. |
 | `visor vm stop <NAME\|BUNDLE> [--dir DIR]` | Gracefully shut down a running VM bundle. |
+| `visor vm wait\|exec\|put\|get\|ctl <NAME> …` | Wait for the guest agent, run a guest command, copy files, or send a raw control command (see [section 10](#10-autonomous-control-api---control-addr)). |
+| `visor vm prune [--dir DIR]` | Delete `--ephemeral` bundles left behind by a crash. |
 | `visor vm delete <NAME\|BUNDLE> [--dir DIR]` | Delete a stopped `.visorvm` bundle. |
 | `visor firmware pull [--dir DIR]` | Download and extract the latest official ARM64 UEFI Secure Boot firmware (`AAVMF_CODE.ms.fd`, `AAVMF_VARS.ms.fd`, `AAVMF_CODE.fd`) into `~/Visor/` (or `--dir`). |
 | `visor firmware status [--dir DIR]` | Show detected UEFI firmware paths for Windows 11 Secure Boot and Linux UEFI. |
@@ -184,6 +186,14 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 - `--timeout-ms N`: Stop automatically after `N` ms (useful for CI/scripts).
 - `--control-addr HOST:PORT`: Bind the JSON control server to an explicit address (defaults to ephemeral `127.0.0.1:0`).
 - `--prompt TEXT` / `--send TEXT`: Auto-type `TEXT` to the serial console once `TEXT` in `--prompt` appears.
+- `--gpu-3d` / `--no-gpu-3d`: Override the saved 3D acceleration setting.
+- `--share-dir DIR` / `--share-ro` / `--no-share`: Override the Mac shared folder for this run.
+- `--host-forward GUEST_PORT:HOST_PORT` (or `GUEST_PORT:HOST_ADDR:HOST_PORT`, repeatable): let the guest reach a Mac service at `10.0.2.2:GUEST_PORT`, in GUI and headless runs. Saved per VM as `host_forwards` in `config.json`.
+- `--allow-guest-exec`: Allow `GuestExec`, `GuestPutFile` and `GuestGetFile` for this run (saved per VM as `"guest_exec": true`; off by default, ADR 0017).
+- `--ephemeral [--name NAME]`: Run a throwaway APFS clone of the VM (named `NAME`, default `<VM> (ephemeral <pid>)`) and delete it when the VM stops, including on Ctrl-C. The source VM must be stopped.
+- `--help` / `-h`: Show these flags.
+
+Serial and log output written to a file or pipe has ANSI escape sequences removed; set `VISOR_RAW_SERIAL=1` to keep them. Errors print one line; set `VISOR_DEBUG=1` for a stack trace.
 
 ### Shared VM Flags (`visor linux`, `visor uefi`, and `visor vm create`)
 
@@ -468,10 +478,14 @@ Passing `--control-addr 127.0.0.1:PORT` (enabled automatically on an ephemeral p
 ```json
 {"cmd":"Stats"}
 {"cmd":"Screenshot","path":"work/screen.png"}
-{"cmd":"TypeText","text":"hello\n"}
+{"cmd":"TypeText","text":"hello\n","wait":true}
 {"cmd":"Key","code":36,"down":true}
 {"cmd":"MouseMove","x":16384,"y":16384}
-{"cmd":"MouseClick","button":0,"x":16384,"y":16384}
+{"cmd":"MouseClick","button":0,"x":640,"y":400,"units":"px"}
+{"cmd":"WaitReady","timeout_ms":300000}
+{"cmd":"GuestExec","program":"powershell.exe","args":["-NoProfile","-Command","Get-Date"],"cwd":"C:\\Users","env":["K=V"],"stdin":"","timeout_ms":60000}
+{"cmd":"GuestPutFile","src":"/Users/me/in.zip","dest":"C:\\Users\\me\\in.zip"}
+{"cmd":"GuestGetFile","src":"C:\\Users\\me\\out.log","dest":"/Users/me/out.log"}
 {"cmd":"SerialSend","text":"root\n"}
 {"cmd":"DropFile","path":"/Users/me/file.png"}
 {"cmd":"Pause"}
@@ -482,7 +496,11 @@ Passing `--control-addr 127.0.0.1:PORT` (enabled automatically on an ephemeral p
 {"cmd":"Shutdown"}
 ```
 
-The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anything else returns an `invalid json command` error. `Key.code` is a macOS virtual keycode (36 = Return, 53 = Escape, 55 = Command/Windows). Mouse coordinates use normalized absolute tablet units `0..32767`. `TypeText` queues keystrokes and can drop characters when long strings are sent back to back in a busy Windows guest; send one character per request with a short delay when exact input matters (passwords). `SaveSnapshot` freezes the guest, captures RAM, vCPUs, GIC, every device and a CoW clone of the disk into `dir`, and resumes it; it fails with a reason (and the VM keeps running) for VMs using 3D GPU acceleration, virtio-fs or virtio-snd. `RestoreSnapshot` restarts the VM in the same window from `dir`, including its disk; the reply arrives before the restart. See [ADR 0014](knowledgebase/decisions/0014-device-state-snapshots.md).
+The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anything else returns an `invalid json command` error. `Key.code` is a macOS virtual keycode (36 = Return, 53 = Escape, 55 = Command/Windows). Mouse coordinates use normalized absolute tablet units `0..32767` by default; pass `"units":"px"` to give screenshot pixels instead (the reply echoes the `abs_x`/`abs_y` it sent). `TypeText` queues keystrokes and replies with `queued` and `untypable` (characters it cannot type, skipped); with `"wait":true` the reply comes only after the last key reached the guest (`"delivered":true`). It can still drop characters when long strings are sent back to back in a busy Windows guest; send one character per request with a short delay when exact input matters (passwords). The Win+R box keeps only about 260 characters, so use `GuestExec` for anything longer.
+
+**Guest agent commands (ADR 0017).** `WaitReady` replies once the guest agent has answered and announced itself: `{"ready":true,"waited_ms":…,"agent_version":"2","agent_os":"windows","caps":["exec","file-put","file-get"]}`, or `{"ok":false,"error":"timed out: …"}`. An agent older than ADR 0017 answers with empty `caps` after a 2.5 s grace. `GuestExec` runs a program as the signed-in desktop user and replies `{exit_code, stdout, stderr, timed_out, truncated, duration_ms}` (each stream capped at 3 MiB; on timeout the whole process tree is killed). `GuestPutFile` and `GuestGetFile` copy one file between an absolute Mac path and an absolute guest path. These three work only when the VM was started with `--allow-guest-exec` or has `"guest_exec": true` in `config.json`, and the agent was started with `--allow-exec` (the guest-tools installer does this). `Stats` reports `agent_connected`, `agent_ready`, `agent_version`, `agent_caps` and `guest_exec`.
+
+The CLI wraps these: `visor vm wait VM`, `visor vm exec VM [--shell] [--cwd DIR] [--env K=V] [--stdin-file F] [--timeout-ms N] [--json] -- PROGRAM ARGS` (exits with the guest's code, 124 on timeout, 127 when the program cannot start), `visor vm put VM MAC_PATH GUEST_PATH`, `visor vm get VM GUEST_PATH MAC_PATH`, and `visor vm ctl VM 'JSON'`. `SaveSnapshot` freezes the guest, captures RAM, vCPUs, GIC, every device and a CoW clone of the disk into `dir`, and resumes it; it fails with a reason (and the VM keeps running) for VMs using 3D GPU acceleration, virtio-fs or virtio-snd. `RestoreSnapshot` restarts the VM in the same window from `dir`, including its disk; the reply arrives before the restart. See [ADR 0014](knowledgebase/decisions/0014-device-state-snapshots.md).
 
 ---
 

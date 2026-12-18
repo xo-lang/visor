@@ -5,52 +5,8 @@
 // Mac <-> Linux text & file clipboard sync (Wayland wl-clipboard + X11 xclip/xsel),
 // Mac -> Linux drag-and-drop onto ~/Desktop, OpenURL on Mac, and graceful power actions.
 use std/base64
+use github.com/xo-lang/visor/guest/agentops
 use github.com/xo-lang/visor/guest/proto
-
-pub fn check_agent_msg_policy(msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.AgentMsg? {
-  match msg {
-    proto.AgentMsg.Ping(seq) => Some(proto.AgentMsg.Pong(seq: seq))
-    proto.AgentMsg.ExecReq(id, _, _) => {
-      if !allow_exec {
-        Some(proto.AgentMsg.ExecResp(
-          id: id,
-          exit_code: -1,
-          stdout: "",
-          stderr: "host exec disabled (start visor-agent with --allow-exec to enable)",
-        ))
-      } else {
-        None
-      }
-    }
-    _ => None
-  }
-}
-
-pub fn handle_agent_msg(os: Os, msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.AgentMsg? uses proc {
-  match check_agent_msg_policy(msg, allow_exec) {
-    Some(reply) => return Some(reply)
-    None => {}
-  }
-  match msg {
-    proto.AgentMsg.ExecReq(id, cmd, args) => {
-      match os.proc.run(cmd, args) {
-        Ok(out) => Some(proto.AgentMsg.ExecResp(
-          id: id,
-          exit_code: out.code,
-          stdout: out.stdout.to_str_lossy(),
-          stderr: out.stderr.to_str_lossy(),
-        ))
-        Err(e) => Some(proto.AgentMsg.ExecResp(
-          id: id,
-          exit_code: -1,
-          stdout: "",
-          stderr: e.display(),
-        ))
-      }
-    }
-    _ => None
-  }
-}
 
 struct IncomingGuestFile {
   tmp_path: Str
@@ -233,7 +189,7 @@ fn stream_guest_file_to_host(os: Os, conn: AgentConn, write_mu: Mutex[Int], id: 
   match os.fs.open(path) {
     Ok(rf) => {
       defer { rf.close().ignore_err("close guest clip file") }
-      if !send_frame_locked(conn, write_mu, proto.AgentMsg.FileBegin(id: id, name: safe_name, size: size, purpose: purpose)) {
+      if !send_frame_locked(conn, write_mu, proto.AgentMsg.FileBegin(id: id, name: safe_name, size: size, purpose: purpose, dest: None)) {
         return false
       }
       while true {
@@ -325,8 +281,12 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
         let alive = Atomic.new(true)
         let write_mu = Mutex.new(0)
         let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.Ping(seq: 1))
+        let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("linux", allow_exec))
+        let send_fn: agentops.SendFn = fn(m: proto.AgentMsg) -> Bool uses (fs.write, net, proc, sync) {
+          send_frame_locked(conn, write_mu, m)
+        }
 
-        let _ = os.tasks.spawn_background(fn() uses env, fs, net, proc, sync {
+        let _ = os.tasks.spawn_background(fn() uses clock, env, fs, net, proc, sync {
           var incoming: Map[Int, IncomingGuestFile] = {}
           defer {
             for (_, inf) in incoming {
@@ -347,31 +307,43 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                     proto.AgentMsg.SetClipboard(text) => {
                       clip.set_text(os, text)
                     }
-                    proto.AgentMsg.FileBegin(id, name, _size, purpose) => {
-                      let safe_name = proto.sanitize_transfer_filename(name)
-                      let dest_dir = if purpose == "drop" { desktop_dir(os) } else { clip_staging_dir(os) }
-                      os.fs.create_dir_all(dest_dir).ignore_err("mkdir file dest")
-                      let final_path = if purpose == "drop" {
-                        unique_dest_path(os, dest_dir, safe_name)
-                      } else {
-                        "${dest_dir}/${safe_name}"
-                      }
-                      let tmp_path = "${final_path}.visor-part"
-                      match os.fs.write(tmp_path, "".bytes()) {
-                        Ok(_) => {
-                          match os.fs.open_rw(tmp_path) {
-                            Ok(wf) => {
-                              incoming.put(id, IncomingGuestFile{
-                                tmp_path: tmp_path,
-                                final_path: final_path,
-                                purpose: purpose,
-                                file: wf,
-                              })
-                            }
-                            Err(_) => { os.fs.remove(tmp_path).ignore_err("rm tmp") }
+                    proto.AgentMsg.FileBegin(id, name, _size, purpose, put_dest) => {
+                      if purpose == "put" {
+                        // Host-requested write to an absolute guest path (ADR 0017).
+                        match agentops.begin_put(os.fs, put_dest ?? "", allow_exec) {
+                          Ok(op) => {
+                            incoming.put(id, IncomingGuestFile{tmp_path: op.tmp_path, final_path: op.final_path, purpose: purpose, file: op.file})
+                          }
+                          Err(msg) => {
+                            let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.FileDone(id: id, ok: false, error: msg))
                           }
                         }
-                        Err(_) => {}
+                      } else {
+                        let safe_name = proto.sanitize_transfer_filename(name)
+                        let dest_dir = if purpose == "drop" { desktop_dir(os) } else { clip_staging_dir(os) }
+                        os.fs.create_dir_all(dest_dir).ignore_err("mkdir file dest")
+                        let final_path = if purpose == "drop" {
+                          unique_dest_path(os, dest_dir, safe_name)
+                        } else {
+                          "${dest_dir}/${safe_name}"
+                        }
+                        let tmp_path = "${final_path}.visor-part"
+                        match os.fs.write(tmp_path, "".bytes()) {
+                          Ok(_) => {
+                            match os.fs.open_rw(tmp_path) {
+                              Ok(wf) => {
+                                incoming.put(id, IncomingGuestFile{
+                                  tmp_path: tmp_path,
+                                  final_path: final_path,
+                                  purpose: purpose,
+                                  file: wf,
+                                })
+                              }
+                              Err(_) => { os.fs.remove(tmp_path).ignore_err("rm tmp") }
+                            }
+                          }
+                          Err(_) => {}
+                        }
                       }
                     }
                     proto.AgentMsg.FileChunk(id, data_b64) => {
@@ -389,6 +361,10 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                       match incoming.remove(id) {
                         Some(inf) => {
                           inf.file.close().ignore_err("close file")
+                          if inf.purpose == "put" {
+                            let _ = send_frame_locked(conn, write_mu, agentops.finish_put(os.fs, id, inf.tmp_path, inf.final_path))
+                            continue
+                          }
                           if inf.purpose != "drop" {
                             os.fs.remove(inf.final_path).ignore_err("replace staged clip")
                           }
@@ -432,12 +408,33 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                         os.proc.exit(0)
                       }
                     }
-                    proto.AgentMsg.Ping(_) | proto.AgentMsg.ExecReq(_, _, _) => {
-                      match handle_agent_msg(os, m, allow_exec) {
-                        Some(reply) => {
-                          let _ = send_frame_locked(conn, write_mu, reply)
-                        }
+                    proto.AgentMsg.Ping(_) => {
+                      match agentops.inline_reply(m, allow_exec) {
+                        Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
                         None => {}
+                      }
+                      // Re-announce capabilities: the host pings when it has none on record
+                      // (it missed the hello, or restored from a snapshot).
+                      let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("linux", allow_exec))
+                    }
+                    proto.AgentMsg.ExecReq(id, cmd, args, cwd, env, stdin_b64, timeout_ms) => {
+                      match agentops.inline_reply(m, allow_exec) {
+                        Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
+                        None => {
+                          let _ = os.tasks.spawn_background(fn() uses (clock, fs, net, proc, sync) {
+                            agentops.run_exec(os.proc, os.fs, os.clock, os.tasks, id, cmd, args, cwd ?? "", env ?? [], stdin_b64 ?? "", timeout_ms ?? 0, send_fn)
+                          })
+                        }
+                      }
+                    }
+                    proto.AgentMsg.FileGet(id, path) => {
+                      match agentops.inline_reply(m, allow_exec) {
+                        Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
+                        None => {
+                          let _ = os.tasks.spawn_background(fn() uses (fs, net, proc, sync) {
+                            agentops.stream_file_get(os.fs, id, path, send_fn)
+                          })
+                        }
                       }
                     }
                     _ => {}
@@ -507,7 +504,7 @@ fn main(os: Os) ! {
       os.stdio.eprintln("visor-agent-linux self-test stream split failed")
       os.proc.exit(1)
     }
-    match handle_agent_msg(os, msgs2[0]) {
+    match agentops.inline_reply(msgs2[0]) {
       Some(proto.AgentMsg.Pong(seq)) => {
         os.stdio.println("visor-agent-linux protocol OK (pong seq=${seq}, frame=${f.len()} B)")
         return Ok(())

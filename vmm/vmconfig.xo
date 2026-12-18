@@ -35,10 +35,15 @@ pub struct VmConfig {
   pub mac_address: Str = ""           // optional fixed MAC; auto-derived per VM if empty
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
+  // GUEST_PORT:HOST_PORT or GUEST_PORT:HOST_ADDR:HOST_PORT: the guest reaches the Mac
+  // service at 10.0.2.2:GUEST_PORT (NAT only).
+  pub host_forwards: List[Str] = []
   pub idle_freeze_ms: Int = 0
   pub balloon_auto: Bool = true
   pub balloon_target_mb: Int = 0
   pub trace_mmio: Bool = false
+  // Allow the GuestExec, GuestPutFile and GuestGetFile control commands (ADR 0017).
+  pub guest_exec: Bool = false
 } derive Json
 
 pub struct VmRunState {
@@ -261,6 +266,8 @@ pub fn bundle_to_uefi_config(bundle_dir: Str, home_dir: Str, cfg: VmConfig) -> U
     mac_address: cfg.mac_address,
     net_allow: cfg.net_allow,
     net_deny: cfg.net_deny,
+    host_forwards: cfg.host_forwards,
+    guest_exec: cfg.guest_exec,
     idle_freeze_ms: if cfg.idle_freeze_ms > 0 { cfg.idle_freeze_ms } else { 0 },
     balloon_auto: cfg.balloon_auto,
     balloon_target_mb: if cfg.balloon_target_mb > 0 { cfg.balloon_target_mb } else { 0 },
@@ -286,6 +293,16 @@ pub fn save_vm_bundle(fs: Fs, bundle_dir: Str, cfg: VmConfig) -> () ! VmErr uses
   fs.write("${bundle_dir}/config.json", out.freeze())
     .map_err(fn(e) { VmErr.Io(msg: "write ${bundle_dir}/config.json: ${e.display()}") })?
   Ok(())
+}
+
+// "Name.visorvm" for ".../Name.visorvm".
+pub fn bundle_dir_basename(bundle_dir: Str) -> Str {
+  let b = bundle_dir.bytes()
+  var last = -1
+  for i in 0..b.len() {
+    if b[i] == 0x2f { last = i }
+  }
+  if last < 0 { bundle_dir } else { bundle_dir[(last + 1)..bundle_dir.len()] }
 }
 
 fn dir_of_path(path: Str) -> Str {
@@ -318,12 +335,48 @@ pub fn load_vm_bundle(fs: Fs, lib_dir: Str, target: Str) -> (Str, VmConfig) ! Vm
       bundle_dir = "${lib_dir}/${bundle_dir}"
       cfg_path = "${bundle_dir}/config.json"
     } else {
-      return Err(VmErr.Io(msg: "VM bundle not found: ${target}"))
+      // The VM's display name can differ from its bundle folder (a bundle copied in
+      // Finder, or a VM renamed in the UI): match config.json names in lib_dir.
+      match find_bundle_by_vm_name(fs, lib_dir, bundle_dir)? {
+        Some(found) => {
+          bundle_dir = found
+          cfg_path = "${found}/config.json"
+        }
+        None => return Err(VmErr.Io(msg: "VM bundle not found: ${target} (see `visor vm list`)"))
+      }
     }
   }
   let raw = fs.read(cfg_path).map_err(fn(e) { VmErr.Io(msg: "read ${cfg_path}: ${e.display()}") })?
   let cfg = json.decode[VmConfig](raw).map_err(fn(e) { VmErr.Io(msg: "parse ${cfg_path}: ${e.display()}") })?
   Ok((bundle_dir, cfg))
+}
+
+// The bundle in lib_dir whose config.json names the VM `name` (case-insensitive). An
+// Err when two bundles carry the same name.
+pub fn find_bundle_by_vm_name(fs: Fs, lib_dir: Str, name: Str) -> Str? ! VmErr uses fs.read {
+  let entries = match fs.read_dir(lib_dir) {
+    Ok(xs) => xs
+    Err(_) => return Ok(None)
+  }
+  let want = name.trim().to_lower()
+  var found: List[Str] = []
+  for fi in entries {
+    if !fi.is_dir || !fi.name.ends_with(".visorvm") { continue }
+    let p = "${lib_dir}/${fi.name}/config.json"
+    match fs.read(p) {
+      Ok(raw) => {
+        match json.decode[VmConfig](raw) {
+          Ok(c) => if c.name.trim().to_lower() == want { found.push("${lib_dir}/${fi.name}") }
+          Err(_) => {}
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  if found.len() > 1 {
+    return Err(VmErr.Io(msg: "more than one bundle holds a VM named '${name}': ${found.join(", ")}; pass the bundle path"))
+  }
+  Ok(if found.len() == 1 { Some(found[0]) } else { None })
 }
 
 pub fn probe_bundle_running(fs: Fs, bundle_dir: Str) -> (Bool, Int, Str) uses fs {
@@ -458,21 +511,37 @@ pub fn delete_vm_bundle(fs: Fs, bundle_dir: Str) -> () ! VmErr uses fs {
   Ok(())
 }
 
-// Sends a single newline-delimited JSON command to a running VM's control server.
-pub fn send_vm_control_cmd(os: Os, control_addr: Str, cmd_json: Str) -> Str ! VmErr uses net.dial {
+// Sends a single newline-delimited JSON command to a running VM's control server and
+// returns its one-line reply. `wait` bounds how long the reply may take: GuestExec and
+// WaitReady answer only when the guest does.
+pub fn send_vm_control_cmd(os: Os, control_addr: Str, cmd_json: Str, wait: Duration = 30s) -> Str ! VmErr uses (net.dial, clock) {
   if control_addr == "" {
     return Err(VmErr.Io(msg: "VM has no active control address"))
   }
   let conn = os.net.dial_timeout(control_addr, 3s)
     .map_err(fn(e) { VmErr.Io(msg: "connect control ${control_addr}: ${e.display()}") })?
   defer { conn.close() }
+  conn.set_read_deadline(os.clock, Some(os.clock.now() + wait))
   conn.write("${cmd_json}\n".bytes())
     .map_err(fn(e) { VmErr.Io(msg: "send control cmd: ${e.display()}") })?
-  match conn.read(4096) {
-    Ok(Some(b)) => Ok(b.to_str_lossy().trim())
-    Ok(None) => Ok("{\"ok\":true}")
-    Err(e) => Err(VmErr.Io(msg: "read control reply: ${e.display()}"))
+  var buf = BytesBuilder.new()
+  while true {
+    match conn.read(65536) {
+      Ok(Some(b)) => {
+        buf.write(b)
+        if control_reply_complete(b) { break }
+      }
+      Ok(None) => break
+      Err(e) => return Err(VmErr.Io(msg: "read control reply: ${e.display()}"))
+    }
   }
+  let reply = buf.freeze().to_str_lossy().trim()
+  if reply == "" { Ok("{\"ok\":true}") } else { Ok(reply) }
+}
+
+// The control server ends every reply with one newline; JSON escapes any inside it.
+pub fn control_reply_complete(chunk: Bytes) -> Bool {
+  chunk.len() > 0 && chunk[chunk.len() - 1] == 0x0a
 }
 
 fn record_bundle_err(fs: Fs, bundle_dir: Str, msg: Str) uses fs.write {

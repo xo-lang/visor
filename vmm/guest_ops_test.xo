@@ -1,0 +1,219 @@
+use std/base64
+use github.com/xo-lang/visor/guest/proto
+
+fn take(ch: Chan[Str]) -> Str uses sync {
+  ch.try_recv() ?? ""
+}
+
+test "WaitReady replies at once when the agent has answered, else on its first frame" uses (fs, sync) {
+  var g = guest_ops_new()
+  let early: Chan[Str] = Chan.new(1)
+  g.add_wait(early, 1000, 5000)
+  expect(take(early) == "")
+  g.set_connected(true, os.fs)
+  expect(take(early) == "")
+  let hello = proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC])
+  expect(!g.on_agent_msg(hello, 1500, os.fs))
+  let r = take(early)
+  expect(r.contains("\"ready\":true"))
+  expect(r.contains("\"waited_ms\":500"))
+  expect(g.ready())
+  expect(g.has_cap(proto.CAP_EXEC))
+  let late: Chan[Str] = Chan.new(1)
+  g.add_wait(late, 2000, 5000)
+  expect(take(late).contains("\"waited_ms\":0"))
+}
+
+test "WaitReady holds for the hello so the reply carries caps; an old agent settles after the grace" uses (fs, sync) {
+  var g = guest_ops_new()
+  g.set_connected(true, os.fs)
+  let w: Chan[Str] = Chan.new(1)
+  g.add_wait(w, 0, 60000)
+  // A current agent answers the handshake Ping before its hello.
+  expect(!g.on_agent_msg(proto.AgentMsg.Ping(seq: 1), 100, os.fs))
+  g.expire(150, os.fs)
+  expect(take(w) == "")
+  expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "linux", caps: [proto.CAP_EXEC]), 200, os.fs))
+  let r = take(w)
+  expect(r.contains("\"agent_version\":\"2\""))
+  expect(r.contains("\"waited_ms\":200"))
+  // An old agent: answers, never says hello, settles after HELLO_GRACE_MS.
+  var o = guest_ops_new()
+  o.set_connected(true, os.fs)
+  let ow: Chan[Str] = Chan.new(1)
+  o.add_wait(ow, 0, 60000)
+  expect(!o.on_agent_msg(proto.AgentMsg.Pong(seq: 2), 1000, os.fs))
+  o.expire(1000 + HELLO_GRACE_MS - 1, os.fs)
+  expect(take(ow) == "")
+  o.expire(1000 + HELLO_GRACE_MS, os.fs)
+  expect(take(ow).contains("\"ready\":true"))
+}
+
+test "WaitReady times out with the reason" uses (fs, sync) {
+  var g = guest_ops_new()
+  let ch: Chan[Str] = Chan.new(1)
+  g.add_wait(ch, 0, 100)
+  g.expire(50, os.fs)
+  expect(take(ch) == "")
+  g.expire(100, os.fs)
+  let r = take(ch)
+  expect(r.contains("\"ok\":false"))
+  expect(r.contains("not connected"))
+}
+
+test "an ExecResp answers its own GuestExec and no other" uses (fs, sync) {
+  var g = guest_ops_new()
+  g.set_connected(true, os.fs)
+  let a: Chan[Str] = Chan.new(1)
+  let b: Chan[Str] = Chan.new(1)
+  g.add_exec(1, a, 0, 10000)
+  g.add_exec(2, b, 0, 10000)
+  let resp = proto.AgentMsg.ExecResp(id: 2, exit_code: 7, stdout: "hi\n", stderr: "", timed_out: Some(false), truncated: None)
+  expect(g.on_agent_msg(resp, 40, os.fs))
+  expect(take(a) == "")
+  let r = take(b)
+  expect(r.contains("\"exit_code\":7"))
+  expect(r.contains("\"stdout\":\"hi\\n\""))
+  expect(r.contains("\"duration_ms\":40"))
+  // An ExecResp nobody asked for (an old host-initiated exec) is left to the VM loop.
+  expect(!g.on_agent_msg(resp, 50, os.fs))
+}
+
+test "a disconnect fails every outstanding guest request" uses (fs, sync) {
+  var g = guest_ops_new()
+  g.set_connected(true, os.fs)
+  let e: Chan[Str] = Chan.new(1)
+  let p: Chan[Str] = Chan.new(1)
+  let w: Chan[Str] = Chan.new(1)
+  g.add_exec(1, e, 0, 10000)
+  g.add_put(2, p, 0, 10000, 10, "C:\\x")
+  g.add_wait(w, 0, 10000)
+  g.set_connected(false, os.fs)
+  expect(take(e).contains("disconnected"))
+  expect(take(p).contains("disconnected"))
+  // WaitReady keeps waiting through a disconnect: the agent may come back.
+  expect(take(w) == "")
+  expect(g.pending_count() == 1)
+}
+
+test "exec and put requests time out at their deadlines" uses (fs, sync) {
+  var g = guest_ops_new()
+  let e: Chan[Str] = Chan.new(1)
+  let p: Chan[Str] = Chan.new(1)
+  g.add_exec(1, e, 0, 100)
+  g.add_put(2, p, 0, 200, 1, "/x")
+  g.expire(100, os.fs)
+  expect(take(e).contains("timed out"))
+  expect(take(p) == "")
+  g.expire(200, os.fs)
+  expect(take(p).contains("timed out"))
+  expect(g.pending_count() == 0)
+}
+
+test "FileDone answers a put, success or failure" uses (fs, sync) {
+  var g = guest_ops_new()
+  let ok_ch: Chan[Str] = Chan.new(1)
+  let bad_ch: Chan[Str] = Chan.new(1)
+  g.add_put(1, ok_ch, 0, 1000, 42, "C:\\out\\a.txt")
+  g.add_put(2, bad_ch, 0, 1000, 1, "rel")
+  expect(g.on_agent_msg(proto.AgentMsg.FileDone(id: 1, ok: true, error: ""), 10, os.fs))
+  expect(g.on_agent_msg(proto.AgentMsg.FileDone(id: 2, ok: false, error: "must be absolute"), 10, os.fs))
+  let r = take(ok_ch)
+  expect(r.contains("\"ok\":true"))
+  expect(r.contains("\"bytes\":42"))
+  expect(take(bad_ch).contains("must be absolute"))
+}
+
+test "a get writes the streamed file to its host destination" uses (env, fs, proc, sync) {
+  let root = "${temp_dir(os.env)}/visor-guestops-get-${os.proc.pid()}"
+  os.fs.create_dir_all(root).ignore_err("mkdir")
+  defer { os.fs.remove_all(root).ignore_err("cleanup") }
+  var g = guest_ops_new()
+  let ch: Chan[Str] = Chan.new(1)
+  let dest = "${root}/result.txt"
+  g.add_get(9, ch, 0, 1000, dest)
+  expect(g.owns_get(9))
+  expect(!g.owns_get(10))
+  expect(g.on_agent_msg(proto.AgentMsg.FileBegin(id: 9, name: "result.txt", size: 5, purpose: "get", dest: None), 1, os.fs))
+  expect(g.on_agent_msg(proto.AgentMsg.FileChunk(id: 9, data_b64: base64.encode("he".bytes())), 2, os.fs))
+  expect(g.on_agent_msg(proto.AgentMsg.FileChunk(id: 9, data_b64: base64.encode("llo".bytes())), 3, os.fs))
+  expect(g.on_agent_msg(proto.AgentMsg.FileEnd(id: 9), 4, os.fs))
+  let r = take(ch)
+  expect(r.contains("\"ok\":true"))
+  expect(r.contains("\"bytes\":5"))
+  match os.fs.read(dest) {
+    Ok(b) => expect(b.to_str_lossy() == "hello")
+    Err(_) => expect(false)
+  }
+  expect(!(os.fs.exists("${dest}.visor-part") ?? _ => true))
+}
+
+test "a clipboard FileBegin is not taken by the get tracker" uses (fs, sync) {
+  var g = guest_ops_new()
+  expect(!g.on_agent_msg(proto.AgentMsg.FileBegin(id: 3, name: "a.txt", size: 1, purpose: "clip", dest: None), 0, os.fs))
+  expect(!g.on_agent_msg(proto.AgentMsg.FileEnd(id: 3), 0, os.fs))
+}
+
+test "TypeText wait replies once its keys are delivered" uses sync {
+  var g = guest_ops_new()
+  let ch: Chan[Str] = Chan.new(1)
+  g.add_type_wait(ch, 10, 10, 0)
+  g.on_keys_delivered(9)
+  expect(take(ch) == "")
+  g.on_keys_delivered(10)
+  expect(take(ch).contains("\"delivered\":true"))
+}
+
+test "guest_op_precheck explains each reason a guest operation cannot start" {
+  var g = guest_ops_new()
+  expect((guest_op_precheck(false, true, g, proto.CAP_EXEC) ?? "").contains("guest_exec"))
+  expect((guest_op_precheck(true, false, g, proto.CAP_EXEC) ?? "").contains("not connected"))
+  // Connected, nothing heard yet.
+  g.connected = true
+  expect((guest_op_precheck(true, true, g, proto.CAP_FILE_GET) ?? "").contains("not answered"))
+  // An old agent (no hello) may still exec, but not transfer files.
+  g.answered = true
+  expect(guest_op_precheck(true, true, g, proto.CAP_EXEC) == None)
+  expect((guest_op_precheck(true, true, g, proto.CAP_FILE_PUT) ?? "").contains("too old"))
+  // A new agent started without --allow-exec.
+  g.hello_version = "2"
+  g.caps = [proto.CAP_EXEC_DISABLED]
+  expect((guest_op_precheck(true, true, g, proto.CAP_EXEC) ?? "").contains("--allow-exec"))
+  g.caps = [proto.CAP_EXEC, proto.CAP_FILE_PUT, proto.CAP_FILE_GET]
+  expect(guest_op_precheck(true, true, g, proto.CAP_FILE_GET) == None)
+}
+
+test "the loop pings a quiet agent only while someone waits, and asks for a missing hello a few times" {
+  var g = guest_ops_new()
+  expect(!g.should_ping(10000))
+  g.connected = true
+  // Quiet, nobody waiting: no ping.
+  expect(!g.should_ping(10000))
+  let ch: Chan[Str] = Chan.new(1)
+  g.waits.push(PendingWait{reply_ch: ch, start_ms: 0, deadline_ms: 99999})
+  expect(g.should_ping(10000))
+  g.note_ping(10000)
+  expect(!g.should_ping(10500))
+  // Answering but no hello: up to HELLO_PROBE_LIMIT probes, spaced out.
+  g.waits = []
+  g.answered = true
+  var sent = 0
+  var t = 20000
+  for _ in 0..20 {
+    if g.should_ping(t) {
+      g.note_ping(t)
+      sent = sent + 1
+    }
+    t = t + HELLO_PROBE_INTERVAL_MS
+  }
+  expect(sent == HELLO_PROBE_LIMIT)
+  // A hello on record: no more probes.
+  g.hello_version = "2"
+  g.hello_probes = 0
+  expect(!g.should_ping(t + 10000))
+}
+
+test "only the newest TCP bridge connection may mark the bridge disconnected" {
+  expect(bridge_conn_is_current(3, 3))
+  expect(!bridge_conn_is_current(4, 3))
+}

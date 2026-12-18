@@ -1,0 +1,93 @@
+test "parse_run_args takes the VM anywhere and reads every per-run flag" {
+  match parse_run_args(["run", "--headless", "Windows 11", "--no-audio", "--share-dir", "/tmp/s", "--share-ro", "--host-forward", "8080:8080", "--host-forward", "9000:127.0.0.1:9001", "--allow-guest-exec", "--ephemeral", "--name", "t1", "--timeout-ms", "5000"], "/lib") {
+    Ok(r) => {
+      expect(r.target == "Windows 11")
+      expect(r.lib_dir == "/lib")
+      expect(r.gui == 0)
+      expect(r.audio == 0)
+      expect(r.share_dir == "/tmp/s")
+      expect(r.share_ro)
+      expect(r.host_forwards.len() == 2)
+      expect(r.host_forwards[1] == "9000:127.0.0.1:9001")
+      expect(r.allow_guest_exec)
+      expect(r.ephemeral)
+      expect(r.ephemeral_name == "t1")
+      expect(r.timeout_ms == 5000)
+    }
+    Err(_) => expect(false)
+  }
+}
+
+test "parse_run_args treats --help as help, not as the VM name" {
+  match parse_run_args(["run", "--help"], "/lib") {
+    Ok(r) => {
+      expect(r.help)
+      expect(r.target == "")
+    }
+    Err(_) => expect(false)
+  }
+  match parse_run_args(["run", "-h"], "/lib") {
+    Ok(r) => expect(r.help)
+    Err(_) => expect(false)
+  }
+}
+
+test "parse_run_args reports usage errors" {
+  match parse_run_args(["run"], "/lib") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("missing VM"))
+  }
+  match parse_run_args(["run", "vm", "--timeout-ms", "soon"], "/lib") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("number"))
+  }
+  match parse_run_args(["run", "vm", "--share-dir", "/a", "--no-share"], "/lib") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("together"))
+  }
+  match parse_run_args(["run", "vm", "--name", "x"], "/lib") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("--ephemeral"))
+  }
+  match parse_run_args(["run", "vm", "extra"], "/lib") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("unexpected"))
+  }
+  match parse_run_args(["run", "vm", "--bogus"], "/lib") {
+    Ok(r) => expect(r.warnings.len() == 1)
+    Err(_) => expect(false)
+  }
+}
+
+test "apply_run_overrides changes only what was asked" {
+  var base = VmConfig{}
+  base.share_dir = "/orig"
+  base.audio = true
+  base.host_forwards = ["1:1"]
+  let r1 = parse_run_args(["run", "vm", "--no-audio", "--no-share", "--host-forward", "2:2", "--allow-guest-exec"], "/l") ?? _ => RunArgs{}
+  let c1 = apply_run_overrides(base, r1)
+  expect(!c1.audio)
+  expect(c1.share_dir == "")
+  expect(c1.host_forwards.len() == 2)
+  expect(c1.guest_exec)
+  let r2 = parse_run_args(["run", "vm"], "/l") ?? _ => RunArgs{}
+  let c2 = apply_run_overrides(base, r2)
+  expect(c2.audio)
+  expect(c2.share_dir == "/orig")
+  expect(!c2.guest_exec)
+}
+
+test "guest_shell_argv picks PowerShell for Windows and sh otherwise" {
+  let (wp, wa) = guest_shell_argv("windows", "Get-Date")
+  expect(wp == "powershell.exe")
+  expect(wa[wa.len() - 1] == "Get-Date")
+  expect(wa.contains("-NonInteractive"))
+  let (lp, la) = guest_shell_argv("linux", "uname -a")
+  expect(lp == "/bin/sh")
+  expect(la == ["-c", "uname -a"])
+}
+
+test "ephemeral clone names default to the source name and pid" {
+  expect(ephemeral_clone_name("Windows 11", "", 42) == "Windows 11 (ephemeral 42)")
+  expect(ephemeral_clone_name("Windows 11", " t1 ", 42) == "t1")
+}

@@ -166,7 +166,7 @@ pub fn guest_tools_ps1_script() -> Str {
   "  $destExe = Join-Path $destDir 'visor-agent.exe'\r\n" +
   "  Copy-Item -Force $agentSrc $destExe\r\n" +
   "  $vbsPath = Join-Path $destDir 'Launch-Visor-Agent.vbs'\r\n" +
-  "  Set-Content -Path $vbsPath -Encoding ASCII -Value 'CreateObject(\"WScript.Shell\").Run \"\"\"C:\\ProgramData\\Visor\\visor-agent.exe\"\"\", 0, False'\r\n" +
+  "  Set-Content -Path $vbsPath -Encoding ASCII -Value 'CreateObject(\"WScript.Shell\").Run \"\"\"C:\\ProgramData\\Visor\\visor-agent.exe\"\" --allow-exec\", 0, False'\r\n" +
   "  Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'VisorAgent' -Value \"wscript.exe `\"$vbsPath`\"\"\r\n" +
   "  Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$vbsPath`\"\" -WindowStyle Hidden\r\n" +
   "  Write-Host \"  Installed and started $destExe\" -ForegroundColor Green\r\n" +
@@ -267,7 +267,7 @@ pub fn guest_tools_update_agent_ps1_script() -> Str {
   "$destExe = Join-Path $destDir 'visor-agent.exe'\r\n" +
   "Copy-Item -Force $agentSrc $destExe\r\n" +
   "$vbsPath = Join-Path $destDir 'Launch-Visor-Agent.vbs'\r\n" +
-  "Set-Content -Path $vbsPath -Encoding ASCII -Value 'CreateObject(\"WScript.Shell\").Run \"\"\"C:\\ProgramData\\Visor\\visor-agent.exe\"\"\", 0, False'\r\n" +
+  "Set-Content -Path $vbsPath -Encoding ASCII -Value 'CreateObject(\"WScript.Shell\").Run \"\"\"C:\\ProgramData\\Visor\\visor-agent.exe\"\" --allow-exec\", 0, False'\r\n" +
   "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'VisorAgent' -Value \"wscript.exe `\"$vbsPath`\"\"\r\n" +
   "Write-Host '[3/3] Starting updated Visor Guest Agent...' -ForegroundColor Yellow\r\n" +
   "Start-Process -FilePath 'wscript.exe' -ArgumentList \"`\"$vbsPath`\"\" -WindowStyle Hidden\r\n" +
@@ -283,7 +283,8 @@ fn guest_tools_readme() -> Str {
   "  1. Install all Microsoft-signed ARM64 VirtIO drivers from virtio-win.iso\r\n" +
   "     (viostor, NetKVM, viogpudo, vioinput, Balloon, vioscsi, viofs, viosock).\r\n" +
   "  2. Switch Windows deterministically to single-monitor VirtIO-GPU mode.\r\n" +
-  "  3. Install and start visor-agent.exe (clipboard, file copy/paste, drag-and-drop, OpenURL).\r\n" +
+  "  3. Install and start visor-agent.exe (clipboard, file copy/paste, drag-and-drop, OpenURL,\r\n" +
+  "     and commands/file copies from the Mac when the VM allows guest exec).\r\n" +
   "  4. Automatically restart Windows when finished.\r\n\r\n" +
   "Double-click Update-Visor-Agent.cmd to:\r\n" +
   "  - Upgrade visor-agent.exe in place with NO Windows restart required.\r\n\r\n" +
@@ -291,7 +292,14 @@ fn guest_tools_readme() -> Str {
   "  1. Remove all VirtIO drivers except viostor.inf (preserves C: boot disk).\r\n" +
   "  2. Remove visor-agent.exe and its startup entry.\r\n" +
   "  3. Automatically restart Windows when finished.\r\n\r\n" +
-  "When a Mac folder is shared in Visor, browse http://10.0.2.2:5501/ in Windows.\r\n"
+  "When a Mac folder is shared in Visor, browse http://10.0.2.2:5501/ in Windows. The share\r\n" +
+  "is WebDAV (PUT, MKCOL, DELETE) so the guest can hand files back to the Mac, e.g.\r\n" +
+  "  Invoke-WebRequest -Method Put -InFile .\\result.txt http://10.0.2.2:5501/result.txt\r\n" +
+  "\r\n" +
+  "visor-agent.exe starts with --allow-exec so the Mac can run commands (`visor vm exec`)\r\n" +
+  "and copy files (`visor vm put|get`) as the signed-in user. The Mac refuses these unless\r\n" +
+  "the VM allows guest exec. To turn them off in this guest as well, remove --allow-exec\r\n" +
+  "from C:\\ProgramData\\Visor\\Launch-Visor-Agent.vbs.\r\n"
 }
 
 // Mesa driconf selecting Zink for applications on virtio-gpu while compositors, display
@@ -397,7 +405,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "Type=Application\n" +
   "Name=Visor Guest Agent\n" +
   "Comment=Bidirectional Mac <-> Linux clipboard and drag-and-drop bridge\n" +
-  "Exec=/usr/local/bin/visor-agent\n" +
+  "Exec=/usr/local/bin/visor-agent --allow-exec\n" +
   "Terminal=false\n" +
   "X-GNOME-Autostart-enabled=true\n" +
   "EOF\n" +
@@ -499,7 +507,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  if [ -f \"$a\" ]; then XAUTH=\"$a\"; break; fi\n" +
   "done\n" +
   "DISP_VAL=\"$" + "{DISPLAY:-:0}\"\n" +
-  "su - \"$TARGET_USER\" -c \"XDG_RUNTIME_DIR='$RUN_DIR' WAYLAND_DISPLAY='$WL_SOCK' DISPLAY='$DISP_VAL' XAUTHORITY='$XAUTH' nohup /usr/local/bin/visor-agent >/dev/null 2>&1 &\"\n\n" +
+  "su - \"$TARGET_USER\" -c \"XDG_RUNTIME_DIR='$RUN_DIR' WAYLAND_DISPLAY='$WL_SOCK' DISPLAY='$DISP_VAL' XAUTHORITY='$XAUTH' nohup /usr/local/bin/visor-agent --allow-exec >/dev/null 2>&1 &\"\n\n" +
   "echo ''\n" +
   "echo 'Done! Visor Guest Agent is installed and running (no reboot needed).'\n" +
   "echo '  - Mac <-> Linux clipboard & file copy/paste are now active.'\n" +
@@ -558,7 +566,10 @@ pub fn linux_guest_tools_readme() -> Str {
   "  - OpenGL 4.6 for apps on 3D-enabled VMs (Zink over Venus Vulkan, via\n" +
   "    /usr/share/drirc.d/90-visor-zink.conf); the desktop compositor stays on\n" +
   "    VirGL. Install with VISOR_NO_ZINK=1 to keep VirGL (OpenGL 3.0) everywhere.\n" +
-  "  - Host command execution (ExecReq) is disabled by default; pass --allow-exec to opt in.\n\n" +
+  "  - Commands and file copies from the Mac (`visor vm exec|put|get`), run as the desktop\n" +
+  "    user. The agent starts with --allow-exec; the Mac still refuses them unless the VM\n" +
+  "    allows guest exec (\"guest_exec\": true or `visor run --allow-guest-exec`). Remove\n" +
+  "    --allow-exec from ~/.config/autostart/visor-agent.desktop to turn them off here too.\n\n" +
   "Uninstall:\n" +
   "  sudo bash uninstall-visor-tools.sh\n"
 }

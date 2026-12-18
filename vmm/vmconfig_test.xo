@@ -460,3 +460,29 @@ test "parse_and_unpack_arm64_kernel handles Image.zst, zboot-zstd, and PE32+ UKI
     Err(_) => expect(false)
   }
 }
+
+test "load_vm_bundle finds a VM by display name when its bundle folder is named differently" uses (env, fs, proc) {
+  let lib = "${temp_dir(os.env)}/visor-vmname-${os.proc.pid()}"
+  defer { os.fs.remove_all(lib).ignore_err("cleanup") }
+  var cfg = VmConfig{}
+  cfg.name = "Windows 11 - 3D"
+  save_vm_bundle(os.fs, "${lib}/Windows 11 Copy.visorvm", cfg) ?? _ => {}
+  match load_vm_bundle(os.fs, lib, "Windows 11 - 3D") {
+    Ok((dir, c)) => {
+      expect(dir == "${lib}/Windows 11 Copy.visorvm")
+      expect(c.name == "Windows 11 - 3D")
+    }
+    Err(_) => expect(false)
+  }
+  // The folder name still works too.
+  match load_vm_bundle(os.fs, lib, "Windows 11 Copy") {
+    Ok((dir, _)) => expect(dir == "${lib}/Windows 11 Copy.visorvm")
+    Err(_) => expect(false)
+  }
+  // Two bundles with one name is an error, not a guess.
+  save_vm_bundle(os.fs, "${lib}/Other.visorvm", cfg) ?? _ => {}
+  match load_vm_bundle(os.fs, lib, "windows 11 - 3d") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.display().contains("more than one"))
+  }
+}

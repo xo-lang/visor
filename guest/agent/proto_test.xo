@@ -81,9 +81,9 @@ test "agent clipboard helper handles WM_QUERYENDSESSION and WM_CLIPBOARDUPDATE" 
     _ => expect(false)
   }
 
-  let fb = proto.encode_frame(proto.AgentMsg.FileBegin(id: 7, name: "report.pdf", size: 4096, purpose: "drop"))
+  let fb = proto.encode_frame(proto.AgentMsg.FileBegin(id: 7, name: "report.pdf", size: 4096, purpose: "drop", dest: None))
   match proto.decode_frame(fb) {
-    Some(proto.AgentMsg.FileBegin(id, name, size, purpose)) => {
+    Some(proto.AgentMsg.FileBegin(id, name, size, purpose, _)) => {
       expect(id == 7 && name == "report.pdf" && size == 4096 && purpose == "drop")
     }
     _ => expect(false)

@@ -52,6 +52,10 @@ test "mcp_tools_list exposes exact tool surface per policy flags" {
   expect(full_txt.contains("\"vm_key_event\""))
   expect(full_txt.contains("\"vm_mouse_move\""))
   expect(full_txt.contains("\"vm_mouse_click\""))
+  expect(full_txt.contains("\"vm_wait_ready\""))
+  expect(full_txt.contains("\"vm_exec\""))
+  expect(full_txt.contains("\"vm_put_file\""))
+  expect(full_txt.contains("\"vm_get_file\""))
   expect(full_txt.contains("\"vm_pause\""))
   expect(full_txt.contains("\"vm_resume\""))
   expect(full_txt.contains("\"vm_snapshot_save\""))
@@ -74,19 +78,49 @@ test "mcp VM tool requests decode as vmm.ControlCmd on the control server" {
     _ => expect(false)
   }
   match vmm.decode_control_cmd(mcp_type_text_json("hi")) {
-    Ok(vmm.ControlCmd.TypeText(text)) => expect(text == "hi")
+    Ok(vmm.ControlCmd.TypeText(text, w)) => expect(text == "hi" && w == Some(false))
     _ => expect(false)
   }
   match vmm.decode_control_cmd(mcp_mouse_move_json(10, 20)) {
-    Ok(vmm.ControlCmd.MouseMove(x, y)) => expect(x == 10 && y == 20)
+    Ok(vmm.ControlCmd.MouseMove(x, y, u)) => expect(x == 10 && y == 20 && u == Some("abs"))
     _ => expect(false)
   }
   match vmm.decode_control_cmd(mcp_mouse_click_json(1, 3, 4)) {
-    Ok(vmm.ControlCmd.MouseClick(b, x, y)) => expect(b == 1 && x == 3 && y == 4)
+    Ok(vmm.ControlCmd.MouseClick(b, x, y, u)) => expect(b == 1 && x == 3 && y == 4 && u == Some("abs"))
     _ => expect(false)
   }
   match vmm.decode_control_cmd(mcp_screenshot_json("/tmp/s.png")) {
     Ok(vmm.ControlCmd.Screenshot(p)) => expect(p == "/tmp/s.png")
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_mouse_click_json(0, 5, 6, "px")) {
+    Ok(vmm.ControlCmd.MouseClick(_, _, _, u)) => expect(u == Some("px"))
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_type_text_json("hi", true)) {
+    Ok(vmm.ControlCmd.TypeText(t, w)) => expect(t == "hi" && w == Some(true))
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_wait_ready_json(5000)) {
+    Ok(vmm.ControlCmd.WaitReady(t)) => expect(t == Some(5000))
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_guest_exec_json("powershell.exe", ["-Command", "Get-Date"], "C:\\", "", 1000)) {
+    Ok(vmm.ControlCmd.GuestExec(p, a, cwd, _, stdin, t)) => {
+      expect(p == "powershell.exe")
+      expect((a ?? []).len() == 2)
+      expect(cwd == Some("C:\\"))
+      expect(stdin == None)
+      expect(t == Some(1000))
+    }
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_guest_file_json("GuestPutFile", "/b/.mcp-file", "C:\\in.txt")) {
+    Ok(vmm.ControlCmd.GuestPutFile(src, dest, _)) => expect(src == "/b/.mcp-file" && dest == "C:\\in.txt")
+    _ => expect(false)
+  }
+  match vmm.decode_control_cmd(mcp_guest_file_json("GuestGetFile", "C:\\out.txt", "/b/.mcp-file")) {
+    Ok(vmm.ControlCmd.GuestGetFile(src, dest, _)) => expect(src == "C:\\out.txt" && dest == "/b/.mcp-file")
     _ => expect(false)
   }
   expect(vmm.decode_control_cmd(MCP_CTL_STATUS_JSON) == Ok(vmm.ControlCmd.Stats))

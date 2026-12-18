@@ -1,0 +1,71 @@
+// Strips terminal control sequences from guest serial output when Visor's stdout is a
+// file or pipe (vm.log, `visor run ... > visor.log`). The UEFI console draws with ANSI
+// CSI sequences (cursor moves, colors, clears) that turn a log into noise. Stateful, so a
+// sequence split across two writes is still removed.
+
+enum AnsiState {
+  Text
+  Esc      // after ESC
+  Csi      // inside ESC [ ... final byte
+  Osc      // inside ESC ] ... BEL or ESC \
+  OscEsc   // ESC seen inside an OSC
+}
+
+pub struct AnsiStripper {
+  state: AnsiState
+  last: UInt8
+}
+
+pub fn ansi_stripper_new() -> AnsiStripper {
+  AnsiStripper{state: AnsiState.Text, last: 0x0a}
+}
+
+pub fn (var s: AnsiStripper) push(input: Bytes) -> Bytes {
+  var out = BytesBuilder.with_capacity(input.len())
+  for i in 0..input.len() {
+    let c = input[i]
+    match s.state {
+      AnsiState.Text => {
+        if c == 0x1b {
+          s.state = AnsiState.Esc
+        } else if c == 0x0a || c == 0x09 || (c >= 0x20 && c != 0x7f) {
+          out.write_byte(c)
+          s.last = c
+        }
+        // Other control bytes (CR, BEL, backspace, NUL) are dropped.
+      }
+      AnsiState.Esc => {
+        if c == 0x5b {
+          s.state = AnsiState.Csi
+        } else if c == 0x5d {
+          s.state = AnsiState.Osc
+        } else {
+          // Two-byte escape (ESC c, ESC 7, ...): drop both.
+          s.state = AnsiState.Text
+        }
+      }
+      AnsiState.Csi => {
+        if c >= 0x40 && c <= 0x7e {
+          s.state = AnsiState.Text
+          // A cursor-position or erase-display move usually starts a new screen line;
+          // keep log lines apart.
+          if (c == 0x48 || c == 0x66 || c == 0x4a) && s.last != 0x0a {
+            out.write_byte(0x0a)
+            s.last = 0x0a
+          }
+        }
+      }
+      AnsiState.Osc => {
+        if c == 0x07 {
+          s.state = AnsiState.Text
+        } else if c == 0x1b {
+          s.state = AnsiState.OscEsc
+        }
+      }
+      AnsiState.OscEsc => {
+        s.state = if c == 0x5c { AnsiState.Text } else { AnsiState.Osc }
+      }
+    }
+  }
+  out.freeze()
+}

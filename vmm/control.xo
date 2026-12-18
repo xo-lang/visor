@@ -4,12 +4,16 @@
 // PL011 serial input, query live VMM statistics, and cleanly shut down the VM.
 use std/json
 
+// Optional (`T?`) fields may be left out of the JSON; they decode as None, so older
+// scripts that never send them keep working.
 pub enum ControlCmd {
   Screenshot(path: Str)
   Key(code: Int, down: Bool)
-  TypeText(text: Str)
-  MouseMove(x: Int, y: Int)
-  MouseClick(button: Int, x: Int, y: Int)
+  // wait: reply only once every queued key event has reached the guest.
+  TypeText(text: Str, wait: Bool?)
+  // units: "abs" (default, 0..32767 on each axis) or "px" (pixels of the screenshot frame).
+  MouseMove(x: Int, y: Int, units: Str?)
+  MouseClick(button: Int, x: Int, y: Int, units: Str?)
   SerialSend(text: Str)
   DropFile(path: Str)
   Stats
@@ -19,7 +23,87 @@ pub enum ControlCmd {
   RestoreSnapshot(dir: Str)
   PowerButton
   Shutdown
+  // Replies once the guest agent is connected and has answered (ADR 0017).
+  WaitReady(timeout_ms: Int?)
+  // Runs a program in the guest through visor-agent; needs the VM's guest_exec setting.
+  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?)
+  // Copies host file `src` to absolute guest path `dest`; needs guest_exec.
+  GuestPutFile(src: Str, dest: Str, timeout_ms: Int?)
+  // Copies guest file `src` to host path `dest`; needs guest_exec.
+  GuestGetFile(src: Str, dest: Str, timeout_ms: Int?)
 } derive Json(tag: "cmd")
+
+pub const DEFAULT_WAIT_READY_MS: Int = 300000
+pub const DEFAULT_GUEST_EXEC_MS: Int = 300000
+pub const DEFAULT_GUEST_FILE_MS: Int = 600000
+// Extra time the host waits past a guest-side exec timeout for the (killed) result.
+pub const GUEST_EXEC_GRACE_MS: Int = 10000
+
+pub const GUEST_EXEC_DISABLED_MSG: Str = "guest exec disabled for this VM (set \"guest_exec\": true in config.json or pass --allow-guest-exec to visor run)"
+
+pub struct GuestExecReply {
+  pub ok: Bool = true
+  pub exit_code: Int = 0
+  pub stdout: Str = ""
+  pub stderr: Str = ""
+  pub timed_out: Bool = false
+  pub truncated: Bool = false
+  pub duration_ms: Int = 0
+} derive Json
+
+pub fn guest_exec_reply_json(exit_code: Int, stdout: Str, stderr: Str, timed_out: Bool, truncated: Bool, duration_ms: Int) -> Str {
+  json.encode_str(GuestExecReply{
+    ok: true,
+    exit_code: exit_code,
+    stdout: stdout,
+    stderr: stderr,
+    timed_out: timed_out,
+    truncated: truncated,
+    duration_ms: duration_ms,
+  })
+}
+
+pub struct ControlErrReply {
+  pub ok: Bool = false
+  pub error: Str = ""
+} derive Json
+
+pub fn control_err_json(msg: Str) -> Str {
+  "{\"ok\":false,\"error\":${json.encode_str(msg)}}"
+}
+
+// Maps a pixel coordinate in a frame `extent` pixels wide (or tall) onto the 0..32767
+// absolute pointer range, so pixel 0 and pixel extent-1 land on the two edges.
+pub fn px_to_abs(px: Int, extent: Int) -> Int {
+  if extent <= 1 { return 0 }
+  let p = if px < 0 { 0 } else if px >= extent { extent - 1 } else { px }
+  (p * 32767 + (extent - 1) / 2) / (extent - 1)
+}
+
+// Whether a pointer command's `units` asks for pixels. An unknown unit is an error.
+pub fn pointer_units_px(units: Str?) -> Bool ! Str {
+  match units {
+    None => Ok(false)
+    Some(u) => {
+      if u == "" || u == "abs" { return Ok(false) }
+      if u == "px" { return Ok(true) }
+      Err("unknown units \"${u}\" (use \"abs\" or \"px\")")
+    }
+  }
+}
+
+// Bytes of `text` that TypeText cannot type (non-ASCII or unmapped control bytes). The
+// \r of a \r\n pair is not counted: it is folded into the Return key.
+pub fn count_untypable(text: Str) -> Int {
+  let b = text.bytes()
+  var n = 0
+  for i in 0..b.len() {
+    if b[i] == 0x0d && i + 1 < b.len() && b[i + 1] == 0x0a { continue }
+    let (kc, _) = ascii_to_mac_key(b[i])
+    if kc < 0 { n = n + 1 }
+  }
+  n
+}
 
 pub struct ControlReq {
   pub cmd: ControlCmd
@@ -214,7 +298,7 @@ pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (ne
                             None => "{\"ok\":false,\"error\":\"vm stopped\"}"
                           }
                         }
-                        Err(msg) => "{\"ok\":false,\"error\":\"${msg}\"}"
+                        Err(msg) => control_err_json(msg)
                       }
                       conn.write("${resp}\n".bytes()).ignore_err("ctl write")
                     }

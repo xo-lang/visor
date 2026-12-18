@@ -70,20 +70,3 @@ test "agent dials the console port first, then native vsock, then the TCP compat
   // The vsock address names the host (CID 2) and the protocol's agent port.
   expect(AGENT_VSOCK_ADDR == "vsock:2:${proto.AGENT_VSOCK_PORT}")
 }
-
-test "visor-agent-linux disables ExecReq by default" {
-  let req = proto.AgentMsg.ExecReq(id: 5, cmd: "echo", args: ["hi"])
-  match check_agent_msg_policy(req) {
-    Some(proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr)) => {
-      expect(id == 5)
-      expect(exit_code == -1)
-      expect(stdout == "")
-      expect(stderr.contains("--allow-exec"))
-    }
-    _ => expect(false)
-  }
-  match check_agent_msg_policy(req, true) {
-    None => expect(true)
-    Some(_) => expect(false)
-  }
-}

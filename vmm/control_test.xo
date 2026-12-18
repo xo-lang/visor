@@ -1,10 +1,12 @@
+use std/json
 test "control server JSON command decoding and ASCII key expansion" {
   match decode_control_cmd("{\"cmd\":\"Screenshot\",\"path\":\"work/s.png\"}") {
     Ok(ControlCmd.Screenshot(path)) => expect(path == "work/s.png")
     _ => expect(false)
   }
   match decode_control_cmd("{\"cmd\":\"MouseClick\",\"button\":0,\"x\":16384,\"y\":8192}") {
-    Ok(ControlCmd.MouseClick(button, x, y)) => {
+    Ok(ControlCmd.MouseClick(button, x, y, units)) => {
+      expect(units == None)
       expect(button == 0)
       expect(x == 16384)
       expect(y == 8192)
@@ -12,7 +14,8 @@ test "control server JSON command decoding and ASCII key expansion" {
     _ => expect(false)
   }
   match decode_control_cmd("{\"cmd\":\"TypeText\",\"text\":\"Ab!\\n\"}") {
-    Ok(ControlCmd.TypeText(text)) => {
+    Ok(ControlCmd.TypeText(text, wait)) => {
+      expect(wait == None)
       let evs = expand_text_to_keys(text)
       // 'A' = shift+a (4 evs), 'b' = b (2 evs), '!' = shift+1 (4 evs), '\n' = Return (2 evs) => 12 events.
       expect(evs.len() == 12)
@@ -25,4 +28,87 @@ test "control server JSON command decoding and ASCII key expansion" {
     }
     _ => expect(false)
   }
+}
+
+test "new control commands decode with their optional fields left out or given" {
+  match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"whoami\"}") {
+    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms)) => {
+      expect(program == "whoami")
+      expect(args == None)
+      expect(cwd == None)
+      expect(env == None)
+      expect(stdin == None)
+      expect(timeout_ms == None)
+    }
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cmd.exe\",\"args\":[\"/c\",\"ver\"],\"cwd\":\"C:\\\\\",\"timeout_ms\":5000}") {
+    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms)) => {
+      expect((args ?? []).len() == 2)
+      expect(cwd == Some("C:\\"))
+      expect(timeout_ms == Some(5000))
+    }
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"WaitReady\"}") {
+    Ok(ControlCmd.WaitReady(t)) => expect(t == None)
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"GuestGetFile\",\"src\":\"C:\\\\r.txt\",\"dest\":\"/tmp/r.txt\"}") {
+    Ok(ControlCmd.GuestGetFile(src, dest, _)) => {
+      expect(src == "C:\\r.txt")
+      expect(dest == "/tmp/r.txt")
+    }
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"TypeText\",\"text\":\"x\",\"wait\":true}") {
+    Ok(ControlCmd.TypeText(_, wait)) => expect(wait == Some(true))
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"MouseClick\",\"button\":0,\"x\":10,\"y\":20,\"units\":\"px\"}") {
+    Ok(ControlCmd.MouseClick(_, _, _, units)) => expect(units == Some("px"))
+    _ => expect(false)
+  }
+}
+
+test "decode errors come back as valid JSON even when the message has quotes" {
+  match decode_control_cmd("{\"cmd\":\"Nope\"}") {
+    Ok(_) => expect(false)
+    Err(msg) => {
+      let j = control_err_json(msg)
+      expect(j.starts_with("{\"ok\":false,\"error\":\""))
+      match json.decode[GuestExecReply]("{}".bytes()) {
+        Ok(_) => expect(true)
+        Err(_) => expect(false)
+      }
+    }
+  }
+  expect(control_err_json("a \"b\"") == "{\"ok\":false,\"error\":\"a \\\"b\\\"\"}")
+}
+
+test "px_to_abs maps pixel edges onto the absolute pointer range" {
+  expect(px_to_abs(0, 1280) == 0)
+  expect(px_to_abs(1279, 1280) == 32767)
+  expect(px_to_abs(640, 1281) == 16384)
+  expect(px_to_abs(-5, 1280) == 0)
+  expect(px_to_abs(5000, 1280) == 32767)
+  expect(px_to_abs(3, 1) == 0)
+}
+
+test "pointer units accept abs and px only" {
+  let none_px = pointer_units_px(None) ?? _ => true
+  let abs_px = pointer_units_px(Some("abs")) ?? _ => true
+  let px_px = pointer_units_px(Some("px")) ?? _ => false
+  expect(!none_px)
+  expect(!abs_px)
+  expect(px_px)
+  match pointer_units_px(Some("pt")) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("pt"))
+  }
+}
+
+test "count_untypable counts non-ASCII bytes but not the CR of CRLF" {
+  expect(count_untypable("abc\r\n") == 0)
+  expect(count_untypable("caf\u{e9}") == 2)
 }

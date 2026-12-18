@@ -40,17 +40,36 @@ pub fn mcp_key_event_json(code: Int, down: Bool) -> Str {
   j_obj([("cmd", j_str("Key")), ("code", j_int(code)), ("down", j_bool(down))]).encode()
 }
 
-pub fn mcp_type_text_json(text: Str) -> Str {
-  j_obj([("cmd", j_str("TypeText")), ("text", j_str(text))]).encode()
+pub fn mcp_type_text_json(text: Str, wait: Bool = false) -> Str {
+  j_obj([("cmd", j_str("TypeText")), ("text", j_str(text)), ("wait", j_bool(wait))]).encode()
 }
 
-pub fn mcp_mouse_move_json(x: Int, y: Int) -> Str {
-  j_obj([("cmd", j_str("MouseMove")), ("x", j_int(x)), ("y", j_int(y))]).encode()
+pub fn mcp_mouse_move_json(x: Int, y: Int, units: Str = "abs") -> Str {
+  j_obj([("cmd", j_str("MouseMove")), ("x", j_int(x)), ("y", j_int(y)), ("units", j_str(units))]).encode()
 }
 
-pub fn mcp_mouse_click_json(button: Int, x: Int, y: Int) -> Str {
-  j_obj([("cmd", j_str("MouseClick")), ("button", j_int(button)), ("x", j_int(x)), ("y", j_int(y))]).encode()
+pub fn mcp_mouse_click_json(button: Int, x: Int, y: Int, units: Str = "abs") -> Str {
+  j_obj([("cmd", j_str("MouseClick")), ("button", j_int(button)), ("x", j_int(x)), ("y", j_int(y)), ("units", j_str(units))]).encode()
 }
+
+pub fn mcp_wait_ready_json(timeout_ms: Int) -> Str {
+  j_obj([("cmd", j_str("WaitReady")), ("timeout_ms", j_int(timeout_ms))]).encode()
+}
+
+pub fn mcp_guest_exec_json(program: Str, args: List[Str], cwd: Str, stdin: Str, timeout_ms: Int) -> Str {
+  var f: List[(Str, json.Value)] = [("cmd", j_str("GuestExec")), ("program", j_str(program)), ("args", j_str_list(args))]
+  if cwd != "" { f.push(("cwd", j_str(cwd))) }
+  if stdin != "" { f.push(("stdin", j_str(stdin))) }
+  f.push(("timeout_ms", j_int(timeout_ms)))
+  j_obj(f).encode()
+}
+
+pub fn mcp_guest_file_json(cmd: Str, src: Str, dest: Str) -> Str {
+  j_obj([("cmd", j_str(cmd)), ("src", j_str(src)), ("dest", j_str(dest))]).encode()
+}
+
+// Largest file vm_get_file returns inline.
+pub const MCP_MAX_INLINE_FILE_BYTES: Int = 8 * 1024 * 1024
 
 pub fn mcp_snapshot_save_json(dir: Str) -> Str {
   j_obj([("cmd", j_str("SaveSnapshot")), ("dir", j_str(dir))]).encode()
@@ -326,10 +345,11 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
     ))
     tools.push(tool_def(
       "vm_type_text",
-      "Type UTF-8 text into a running GUI VM via its virtual HID keyboard.",
+      "Type ASCII text into a running GUI VM via its virtual HID keyboard (other characters are skipped and counted as untypable). Keys go to whatever window has focus; prefer vm_exec for commands.",
       [
         ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
         ("text", schema_prop("string", "Text to type (supports \\n for Enter).")),
+        ("wait", schema_prop("boolean", "Return only after every key has been delivered (default true).")),
       ],
       ["vm", "text"],
     ))
@@ -345,24 +365,68 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
     ))
     tools.push(tool_def(
       "vm_mouse_move",
-      "Move the absolute pointer inside a running GUI VM (normalized coordinates 0..32767).",
+      "Move the absolute pointer inside a running GUI VM.",
       [
         ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
-        ("x", schema_prop("integer", "Normalized X coordinate (0..32767).")),
-        ("y", schema_prop("integer", "Normalized Y coordinate (0..32767).")),
+        ("x", schema_prop("integer", "X coordinate, in screenshot pixels by default.")),
+        ("y", schema_prop("integer", "Y coordinate, in screenshot pixels by default.")),
+        ("units", schema_prop("string", "\"px\" (default): pixels of vm_screenshot's image; \"abs\": normalized 0..32767.")),
       ],
       ["vm", "x", "y"],
     ))
     tools.push(tool_def(
       "vm_mouse_click",
-      "Click the pointer at normalized coordinates (0..32767) inside a running GUI VM.",
+      "Click the pointer inside a running GUI VM.",
       [
         ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
-        ("x", schema_prop("integer", "Normalized X coordinate (0..32767).")),
-        ("y", schema_prop("integer", "Normalized Y coordinate (0..32767).")),
-        ("button", schema_prop("integer", "Mouse button: 0=left (default), 1=right, 2=middle.")),
+        ("x", schema_prop("integer", "X coordinate, in screenshot pixels by default.")),
+        ("y", schema_prop("integer", "Y coordinate, in screenshot pixels by default.")),
+        ("button", schema_prop("integer", "Mouse button: 0=left (default), 1=right.")),
+        ("units", schema_prop("string", "\"px\" (default): pixels of vm_screenshot's image; \"abs\": normalized 0..32767.")),
       ],
       ["vm", "x", "y"],
+    ))
+    tools.push(tool_def(
+      "vm_wait_ready",
+      "Wait until the VM's guest agent is connected and answering (the desktop is signed in). Returns the agent version and capabilities.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("timeout_ms", schema_prop("integer", "How long to wait (default 300000).")),
+      ],
+      ["vm"],
+    ))
+    tools.push(tool_def(
+      "vm_exec",
+      "Run a command inside a running VM through its guest agent and return {exit_code, stdout, stderr, timed_out, duration_ms}. On Windows 'command' runs in PowerShell, on Linux in /bin/sh, as the signed-in desktop user. Needs the VM's guest_exec setting.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("command", schema_prop("string", "Command line for the guest shell (provide either command or argv).")),
+        ("argv", schema_str_array("Program and arguments to run without a shell.")),
+        ("cwd", schema_prop("string", "Working directory in the guest.")),
+        ("stdin", schema_prop("string", "Text for standard input.")),
+        ("timeout_ms", schema_prop("integer", "Kill the command after this long (default 300000).")),
+      ],
+      ["vm"],
+    ))
+    tools.push(tool_def(
+      "vm_put_file",
+      "Write a file inside a running VM at an absolute guest path. Needs the VM's guest_exec setting.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("path", schema_prop("string", "Absolute guest path, e.g. C:\\\\Users\\\\me\\\\in.txt or /home/me/in.txt.")),
+        ("content", schema_prop("string", "UTF-8 file content (or use content_b64).")),
+        ("content_b64", schema_prop("string", "Base64 file content, for binary files.")),
+      ],
+      ["vm", "path"],
+    ))
+    tools.push(tool_def(
+      "vm_get_file",
+      "Read a file from a running VM (absolute guest path, up to 8 MiB). Returns the text, or base64 when it is not UTF-8. Needs the VM's guest_exec setting.",
+      [
+        ("vm", schema_prop("string", "VM name or .visorvm bundle path.")),
+        ("path", schema_prop("string", "Absolute guest path.")),
+      ],
+      ["vm", "path"],
     ))
     tools.push(tool_def(
       "vm_pause",
@@ -672,8 +736,8 @@ fn dispatch_mcp_tool(
     }
     if tool_name == "vm_type_text" {
       let text = arg_str(args, "text", "")
-      let req_json = mcp_type_text_json(text)
-      match vmm.send_vm_control_cmd(os, ctl, req_json) {
+      let req_json = mcp_type_text_json(text, arg_bool(args, "wait", true))
+      match vmm.send_vm_control_cmd(os, ctl, req_json, 120s) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_type_text failed: ${e.display()}", true)
       }
@@ -693,7 +757,7 @@ fn dispatch_mcp_tool(
     if tool_name == "vm_mouse_move" {
       let x = arg_int(args, "x", 0)
       let y = arg_int(args, "y", 0)
-      let req_json = mcp_mouse_move_json(x, y)
+      let req_json = mcp_mouse_move_json(x, y, arg_str(args, "units", "px"))
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_mouse_move failed: ${e.display()}", true)
@@ -703,10 +767,84 @@ fn dispatch_mcp_tool(
       let x = arg_int(args, "x", 0)
       let y = arg_int(args, "y", 0)
       let btn = arg_int(args, "button", 0)
-      let req_json = mcp_mouse_click_json(btn, x, y)
+      let req_json = mcp_mouse_click_json(btn, x, y, arg_str(args, "units", "px"))
       match vmm.send_vm_control_cmd(os, ctl, req_json) {
         Ok(resp) => return mcp_text_result(resp, false)
         Err(e) => return mcp_text_result("vm_mouse_click failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_wait_ready" {
+      let t = arg_int(args, "timeout_ms", vmm.DEFAULT_WAIT_READY_MS)
+      match vmm.send_vm_control_cmd(os, ctl, mcp_wait_ready_json(t), Duration.from_millis(t + 15000)) {
+        Ok(resp) => return mcp_text_result(resp, !resp.contains("\"ok\":true"))
+        Err(e) => return mcp_text_result("vm_wait_ready failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_exec" {
+      let command = arg_str(args, "command", "")
+      let argv = arg_str_list(args, "argv")
+      var program = ""
+      var pargs: List[Str] = []
+      if command != "" {
+        let (p, a) = vmm.guest_shell_argv(vmm.config_guest_os(vcfg), command)
+        program = p
+        pargs = a
+      } else if argv.len() > 0 {
+        program = argv[0]
+        for k in 1..argv.len() { pargs.push(argv[k]) }
+      } else {
+        return mcp_text_result("vm_exec requires either 'command' (string) or 'argv' (string array)", true)
+      }
+      let t = arg_int(args, "timeout_ms", vmm.DEFAULT_GUEST_EXEC_MS)
+      let req_json = mcp_guest_exec_json(program, pargs, arg_str(args, "cwd", ""), arg_str(args, "stdin", ""), t)
+      match vmm.send_vm_control_cmd(os, ctl, req_json, Duration.from_millis(t + vmm.GUEST_EXEC_GRACE_MS + 15000)) {
+        Ok(resp) => return mcp_text_result(resp, !resp.contains("\"ok\":true"))
+        Err(e) => return mcp_text_result("vm_exec failed: ${e.display()}", true)
+      }
+    }
+    if tool_name == "vm_put_file" || tool_name == "vm_get_file" {
+      let gpath = arg_str(args, "path", "").trim()
+      if gpath == "" {
+        return mcp_text_result("${tool_name} requires 'path'", true)
+      }
+      // Host-side bytes stay in a temp file inside the bundle: MCP callers never name Mac paths.
+      let tmp = "${bdir}/.mcp-file-${os.proc.pid()}-${os.clock.now().unix_millis()}"
+      defer { os.fs.remove(tmp).ignore_err("cleanup mcp file") }
+      if tool_name == "vm_put_file" {
+        let b64 = arg_str(args, "content_b64", "")
+        let data = if b64 != "" {
+          match base64.decode(b64) {
+            Ok(d) => d
+            Err(_) => return mcp_text_result("vm_put_file: content_b64 is not valid base64", true)
+          }
+        } else {
+          arg_str(args, "content", "").bytes()
+        }
+        match os.fs.write(tmp, data) {
+          Ok(_) => {}
+          Err(e) => return mcp_text_result("vm_put_file: stage file: ${e.display()}", true)
+        }
+        match vmm.send_vm_control_cmd(os, ctl, mcp_guest_file_json("GuestPutFile", tmp, gpath), Duration.from_millis(vmm.DEFAULT_GUEST_FILE_MS + 15000)) {
+          Ok(resp) => return mcp_text_result(resp, !resp.contains("\"ok\":true"))
+          Err(e) => return mcp_text_result("vm_put_file failed: ${e.display()}", true)
+        }
+      }
+      match vmm.send_vm_control_cmd(os, ctl, mcp_guest_file_json("GuestGetFile", gpath, tmp), Duration.from_millis(vmm.DEFAULT_GUEST_FILE_MS + 15000)) {
+        Ok(resp) => {
+          if !resp.contains("\"ok\":true") { return mcp_text_result(resp, true) }
+          let data = match os.fs.read(tmp) {
+            Ok(d) => d
+            Err(e) => return mcp_text_result("vm_get_file: read staged file: ${e.display()}", true)
+          }
+          if data.len() > MCP_MAX_INLINE_FILE_BYTES {
+            return mcp_text_result("vm_get_file: ${data.len()} bytes is over the ${MCP_MAX_INLINE_FILE_BYTES}-byte inline limit", true)
+          }
+          match data.to_str() {
+            Some(text) => return mcp_text_result(j_obj([("path", j_str(gpath)), ("bytes", j_int(data.len())), ("content", j_str(text))]).encode(), false)
+            None => return mcp_text_result(j_obj([("path", j_str(gpath)), ("bytes", j_int(data.len())), ("content_b64", j_str(base64.encode(data)))]).encode(), false)
+          }
+        }
+        Err(e) => return mcp_text_result("vm_get_file failed: ${e.display()}", true)
       }
     }
     if tool_name == "vm_pause" {

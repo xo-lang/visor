@@ -36,6 +36,12 @@ pub fn agent_tcp_bridge_none() -> AgentTcpBridge {
   }
 }
 
+// Whether a closing bridge connection is still the newest one (and so may mark the
+// bridge disconnected).
+pub fn bridge_conn_is_current(latest_gen: Int, my_gen: Int) -> Bool {
+  latest_gen == my_gen
+}
+
 pub fn agent_tcp_bridge_start(os: Os) -> AgentTcpBridge ! VmErr uses (net.listen, sync) {
   let listener = os.net.listen("127.0.0.1:0")
     .map_err(fn(e) { VmErr.Io(msg: "agent bridge listen: ${e.display()}") })?
@@ -44,6 +50,10 @@ pub fn agent_tcp_bridge_start(os: Os) -> AgentTcpBridge ! VmErr uses (net.listen
   let rx_ch: Chan[proto.AgentMsg] = Chan.new(64)
   let tx_mu: Mutex[Chan[Bytes]?] = Mutex.new(None)
   let closed = Atomic.new(false)
+  // Bumped per accepted connection: only the newest connection's reader may mark the
+  // bridge disconnected (a restarted agent connects before its predecessor's socket
+  // finishes closing through the NAT).
+  let conn_gen = Atomic.new(0)
 
   let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
     while !closed.get() {
@@ -58,6 +68,7 @@ pub fn agent_tcp_bridge_start(os: Os) -> AgentTcpBridge ! VmErr uses (net.listen
             }
             cur = Some(tx_ch)
           })
+          let my_gen = conn_gen.add(1)
           connected.set(true)
           let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
             while !closed.get() {
@@ -77,7 +88,7 @@ pub fn agent_tcp_bridge_start(os: Os) -> AgentTcpBridge ! VmErr uses (net.listen
             defer {
               conn.close()
               tx_ch.close()
-              connected.set(false)
+              if bridge_conn_is_current(conn_gen.get(), my_gen) { connected.set(false) }
             }
             var stream = proto.frame_stream_new()
             while !closed.get() {

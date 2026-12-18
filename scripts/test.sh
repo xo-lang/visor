@@ -11,9 +11,12 @@ file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
 file ./bin/visor-agent-linux | grep -q "ELF 64-bit.*ARM aarch64"
 file ./bin/visor-sandboxd | grep -q "ELF 64-bit.*ARM aarch64"
 
-echo "==> Unit tests (board, vmm, mcp, virtio, tpm, usb, net, storage, guest/agent, guest/agent-linux, guest/sandboxproto)"
-xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/sandboxproto
+echo "==> Unit tests (board, vmm, mcp, virtio, tpm, usb, net, storage, guest/agent, guest/agent-linux, guest/agentops, guest/sandboxproto)"
+xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/agentops ./guest/sandboxproto
 xo test ./mcp
+
+echo "==> Effectful tests (real processes, files, clocks: guest exec/put/get, guest ops tracker, ephemeral clones)"
+xo test --real ./guest/agentops ./vmm
 
 if [ -f "$root/work/virgl/lib/libvirglrenderer.1.dylib" ]; then
   echo "==> 3D renderer tests (VirGL ANGLE Metal, Venus KosmicKrisp, Neptune DXMT, pixel verify, leak check)"

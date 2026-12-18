@@ -128,3 +128,13 @@ test "Windows 11 and Linux presets configure audio, ramfb, scsi, and tpm cleanly
   expect(!lin_uefi.enable_ramfb)
   expect(!lin_uefi.enable_tpm)
 }
+
+test "guest tools start visor-agent with --allow-exec (ADR 0017)" {
+  // The VBS launcher passes the flag after the quoted exe path, on install and on update.
+  let launch = "visor-agent.exe\"\" --allow-exec\", 0, False"
+  expect(guest_tools_ps1_script().contains(launch))
+  expect(guest_tools_update_agent_ps1_script().contains(launch))
+  let sh = linux_guest_tools_install_sh()
+  expect(sh.contains("Exec=/usr/local/bin/visor-agent --allow-exec\n"))
+  expect(sh.contains("nohup /usr/local/bin/visor-agent --allow-exec "))
+}

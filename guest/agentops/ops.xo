@@ -1,0 +1,351 @@
+// Host-requested guest operations shared by the Windows and Linux agents (ADR 0017):
+// command execution with cwd/env/stdin/timeout, and absolute-path file put/get.
+// Both agents gate every entry point here on their own --allow-exec flag; the host gates
+// the matching control commands on the VM's `guest_exec` setting.
+use std/base64
+use std/proctree
+use std/task
+use github.com/xo-lang/visor/guest/proto
+
+// Frame sender supplied by each agent (it owns the connection and its write lock). The
+// Linux agent's virtio-console transport writes a device file, hence fs.write.
+pub type SendFn = fn(proto.AgentMsg) -> Bool uses (fs.write, net, proc, sync)
+
+// Capabilities this agent build advertises in AgentHello.
+pub fn agent_caps(allow_exec: Bool) -> List[Str] {
+  if allow_exec {
+    [proto.CAP_EXEC, proto.CAP_FILE_PUT, proto.CAP_FILE_GET]
+  } else {
+    [proto.CAP_EXEC_DISABLED]
+  }
+}
+
+pub fn exec_disabled_resp(id: Int) -> proto.AgentMsg {
+  proto.AgentMsg.ExecResp(
+    id: id,
+    exit_code: -1,
+    stdout: "",
+    stderr: "host exec disabled (start visor-agent with --allow-exec to enable)",
+    timed_out: None,
+    truncated: None,
+  )
+}
+
+pub const TRANSFER_DISABLED_MSG: Str = "file transfer disabled (start visor-agent with --allow-exec to enable)"
+
+// The reply an agent gives inline, on its read loop: Pong for Ping, and an immediate
+// refusal for ExecReq/FileGet when exec is disabled. None means the message needs no
+// inline reply (with exec allowed, ExecReq and FileGet then run on their own tasks).
+pub fn inline_reply(msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.AgentMsg? {
+  match msg {
+    proto.AgentMsg.Ping(seq) => Some(proto.AgentMsg.Pong(seq: seq))
+    proto.AgentMsg.ExecReq(id, _, _, _, _, _, _) => {
+      if allow_exec { None } else { Some(exec_disabled_resp(id)) }
+    }
+    proto.AgentMsg.FileGet(id, _) => {
+      if allow_exec { None } else { Some(proto.AgentMsg.FileDone(id: id, ok: false, error: TRANSFER_DISABLED_MSG)) }
+    }
+    _ => None
+  }
+}
+
+pub fn agent_hello(os_name: Str, allow_exec: Bool) -> proto.AgentMsg {
+  proto.AgentMsg.AgentHello(version: proto.AGENT_PROTO_VERSION, os: os_name, caps: agent_caps(allow_exec))
+}
+
+pub fn split_env_kv(kv: Str) -> (Str, Str)? {
+  let b = kv.bytes()
+  for i in 0..b.len() {
+    if b[i] == 0x3d {
+      if i == 0 { return None }
+      return Some((kv[0..i], kv[(i + 1)..kv.len()]))
+    }
+  }
+  None
+}
+
+// Appends `chunk` to `out` without letting it grow past `cap` bytes. Returns true when
+// any byte was dropped.
+pub fn append_capped(var out: BytesBuilder, chunk: Bytes, cap: Int) -> Bool {
+  let room = cap - out.len()
+  if room <= 0 { return chunk.len() > 0 }
+  if chunk.len() <= room {
+    out.write(chunk)
+    return false
+  }
+  out.write(chunk[0..room])
+  true
+}
+
+struct CapturedOutput {
+  data: Bytes
+  truncated: Bool
+}
+
+fn exec_err(id: Int, code: Int, msg: Str) -> proto.AgentMsg {
+  proto.AgentMsg.ExecResp(id: id, exit_code: code, stdout: "", stderr: msg, timed_out: Some(false), truncated: Some(false))
+}
+
+// Runs one ExecReq to completion and sends its ExecResp. Call it on its own task: it
+// blocks until the process exits or `timeout_ms` (when > 0) kills it.
+pub fn run_exec(
+  proc: Proc,
+  fs: Fs,
+  clock: Clock,
+  tasks: task.Group,
+  id: Int,
+  prog: Str,
+  args: List[Str],
+  cwd: Str,
+  env: List[Str],
+  stdin_b64: Str,
+  timeout_ms: Int,
+  send: SendFn,
+) uses (clock, fs, net, proc, sync) {
+  if prog == "" {
+    let _ = send(exec_err(id, 127, "empty command"))
+    return
+  }
+  var cmd = proc.cmd(prog, args)
+  if cwd != "" {
+    let is_dir = match fs.stat(cwd) {
+      Ok(Some(fi)) => fi.is_dir
+      _ => false
+    }
+    if !is_dir {
+      let _ = send(exec_err(id, 127, "cwd does not exist: ${cwd}"))
+      return
+    }
+    cmd = cmd.dir(cwd)
+  }
+  for kv in env {
+    match split_env_kv(kv) {
+      Some((k, v)) => { cmd = cmd.set_env(k, v) }
+      None => {}
+    }
+  }
+  var has_stdin = false
+  if stdin_b64 != "" {
+    match base64.decode(stdin_b64) {
+      Ok(raw) => {
+        cmd = cmd.stdin(raw)
+        has_stdin = true
+      }
+      Err(_) => {
+        let _ = send(exec_err(id, 127, "stdin is not valid base64"))
+        return
+      }
+    }
+  }
+  let child = match cmd.spawn() {
+    Ok(c) => c
+    Err(e) => {
+      let _ = send(exec_err(id, 127, "spawn ${prog}: ${e.display()}"))
+      return
+    }
+  }
+  if !has_stdin {
+    child.close_stdin()
+  }
+
+  let done = Atomic.new(false)
+  let timed_out = Atomic.new(false)
+  if timeout_ms > 0 {
+    let start_ms = clock.now().unix_millis()
+    let _ = tasks.spawn_background(fn() uses (clock, proc, sync) {
+      while !done.get() {
+        if clock.now().unix_millis() - start_ms >= timeout_ms {
+          timed_out.set(true)
+          kill_with_descendants(proc, child)
+          return
+        }
+        clock.sleep(50ms)
+      }
+    })
+  }
+
+  let out_task = tasks.spawn(fn() -> CapturedOutput uses (proc, sync) {
+    var b = BytesBuilder.new()
+    var trunc = false
+    while true {
+      match child.read(65536) {
+        Ok(Some(chunk)) => {
+          if append_capped(b, chunk, proto.MAX_EXEC_OUTPUT_BYTES) { trunc = true }
+        }
+        Ok(None) | Err(_) => break
+      }
+    }
+    CapturedOutput{data: b.freeze(), truncated: trunc}
+  })
+  let err_task = tasks.spawn(fn() -> CapturedOutput uses (proc, sync) {
+    var b = BytesBuilder.new()
+    var trunc = false
+    while true {
+      match child.read_err(65536) {
+        Ok(Some(chunk)) => {
+          if append_capped(b, chunk, proto.MAX_EXEC_OUTPUT_BYTES) { trunc = true }
+        }
+        Ok(None) | Err(_) => break
+      }
+    }
+    CapturedOutput{data: b.freeze(), truncated: trunc}
+  })
+  let out = out_task.await
+  let err = err_task.await
+  let code = match child.wait() {
+    Ok(c) => c
+    Err(_) => -1
+  }
+  done.set(true)
+  let _ = send(proto.AgentMsg.ExecResp(
+    id: id,
+    exit_code: code,
+    stdout: out.data.to_str_lossy(),
+    stderr: err.data.to_str_lossy(),
+    timed_out: Some(timed_out.get()),
+    truncated: Some(out.truncated || err.truncated),
+  ))
+}
+
+// Kills `child` and every process it started (a shell's or PowerShell's own children
+// would otherwise keep the output pipes open and the exec would never finish). The
+// descendants are listed before the child dies, while their parent links still exist.
+fn kill_with_descendants(proc: Proc, child: Child) uses proc {
+  let kids = match proctree.descendants(proc, child.pid()) {
+    Ok(xs) => xs
+    Err(_) => []
+  }
+  child.kill()
+  for k in kids {
+    proc.kill(k.pid, "KILL").ignore_err("kill exec descendant")
+  }
+}
+
+// Where a "put" transfer lands: the requested absolute path, with a temp file beside it.
+pub struct PutTarget {
+  pub final_path: Str
+  pub tmp_path: Str
+}
+
+pub fn is_abs_guest_path(path: Str) -> Bool {
+  if path.starts_with("/") { return true }
+  // Windows: C:\... or C:/... and UNC \\server\share.
+  let b = path.bytes()
+  if b.len() >= 3 && b[1] == 0x3a && (b[2] == 0x5c || b[2] == 0x2f) {
+    let c = b[0] | 0x20
+    return c >= 0x61 && c <= 0x7a
+  }
+  path.starts_with("\\\\")
+}
+
+pub fn parent_dir(path: Str) -> Str {
+  let b = path.bytes()
+  var last = -1
+  for i in 0..b.len() {
+    if b[i] == 0x2f || b[i] == 0x5c { last = i }
+  }
+  if last <= 0 { return "" }
+  // Keep "C:\" rather than "C:".
+  if last == 2 && b[1] == 0x3a { return path[0..3] }
+  path[0..last]
+}
+
+// Validates a host-requested put destination and prepares its parent directory.
+pub fn prepare_put(fs: Fs, dest: Str) -> PutTarget ! Str uses fs {
+  let d = dest.trim()
+  if d == "" { return Err("put destination is empty") }
+  if !is_abs_guest_path(d) { return Err("put destination must be an absolute guest path: ${d}") }
+  if d.ends_with("/") || d.ends_with("\\") { return Err("put destination names a directory, not a file: ${d}") }
+  match fs.stat(d) {
+    Ok(Some(fi)) => {
+      if fi.is_dir { return Err("put destination is a directory: ${d}") }
+    }
+    _ => {}
+  }
+  let parent = parent_dir(d)
+  if parent != "" {
+    fs.create_dir_all(parent).map_err(fn(e) { "create ${parent}: ${e.display()}" })?
+  }
+  Ok(PutTarget{final_path: d, tmp_path: "${d}.visor-part"})
+}
+
+// An open "put" transfer: chunks are written to `file` (at tmp_path) until FileEnd.
+pub struct OpenPut {
+  pub tmp_path: Str
+  pub final_path: Str
+  pub file: File
+}
+
+// Starts a host-requested "put" (FileBegin purpose "put"): validates the destination and
+// opens its temp file. An Err is the message for FileDone(ok: false).
+pub fn begin_put(fs: Fs, dest: Str, allow_exec: Bool) -> OpenPut ! Str uses fs {
+  if !allow_exec { return Err(TRANSFER_DISABLED_MSG) }
+  let t = prepare_put(fs, dest)?
+  fs.write(t.tmp_path, "".bytes()).map_err(fn(e) { "create ${t.tmp_path}: ${e.display()}" })?
+  match fs.open_rw(t.tmp_path) {
+    Ok(f) => Ok(OpenPut{tmp_path: t.tmp_path, final_path: t.final_path, file: f})
+    Err(e) => {
+      fs.remove(t.tmp_path).ignore_err("rm put tmp")
+      Err("open ${t.tmp_path}: ${e.display()}")
+    }
+  }
+}
+
+// Finishes a "put" after its FileEnd: moves the temp file into place, and returns the
+// FileDone to send.
+pub fn finish_put(fs: Fs, id: Int, tmp_path: Str, final_path: Str) -> proto.AgentMsg uses fs {
+  fs.remove(final_path).ignore_err("replace put target")
+  match fs.rename(tmp_path, final_path) {
+    Ok(_) => proto.AgentMsg.FileDone(id: id, ok: true, error: "")
+    Err(e) => {
+      fs.remove(tmp_path).ignore_err("cleanup failed put")
+      proto.AgentMsg.FileDone(id: id, ok: false, error: "rename to ${final_path}: ${e.display()}")
+    }
+  }
+}
+
+// Streams a host-requested guest file back as FileBegin(purpose "get")/FileChunk/FileEnd,
+// or a FileDone(ok: false) explaining why it cannot.
+pub fn stream_file_get(fs: Fs, id: Int, path: Str, send: SendFn) uses (fs, net, proc, sync) {
+  let size = match fs.stat(path) {
+    Ok(Some(fi)) => {
+      if fi.is_dir {
+        let _ = send(proto.AgentMsg.FileDone(id: id, ok: false, error: "is a directory: ${path}"))
+        return
+      }
+      fi.size
+    }
+    Ok(None) => {
+      let _ = send(proto.AgentMsg.FileDone(id: id, ok: false, error: "no such file: ${path}"))
+      return
+    }
+    Err(e) => {
+      let _ = send(proto.AgentMsg.FileDone(id: id, ok: false, error: "stat ${path}: ${e.display()}"))
+      return
+    }
+  }
+  let rf = match fs.open(path) {
+    Ok(f) => f
+    Err(e) => {
+      let _ = send(proto.AgentMsg.FileDone(id: id, ok: false, error: "open ${path}: ${e.display()}"))
+      return
+    }
+  }
+  defer { rf.close().ignore_err("close get file") }
+  let name = proto.sanitize_transfer_filename(path)
+  if !send(proto.AgentMsg.FileBegin(id: id, name: name, size: size, purpose: "get", dest: None)) { return }
+  while true {
+    match rf.read(proto.FILE_CHUNK_BYTES) {
+      Ok(Some(chunk)) => {
+        if chunk.len() == 0 { break }
+        if !send(proto.AgentMsg.FileChunk(id: id, data_b64: base64.encode(chunk))) { return }
+      }
+      Ok(None) => break
+      Err(e) => {
+        let _ = send(proto.AgentMsg.FileDone(id: id, ok: false, error: "read ${path}: ${e.display()}"))
+        return
+      }
+    }
+  }
+  let _ = send(proto.AgentMsg.FileEnd(id: id))
+}

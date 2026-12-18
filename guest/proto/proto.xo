@@ -7,6 +7,16 @@ pub const AGENT_VSOCK_PORT: Int = 5500
 pub const MAX_AGENT_FRAME_BYTES: Int = 8 * 1024 * 1024
 pub const FILE_CHUNK_BYTES: Int = 65536
 pub const MAX_AUTO_CLIP_FILE_BYTES: Int = 100 * 1024 * 1024
+// Each of stdout and stderr in one ExecResp; together they stay under MAX_AGENT_FRAME_BYTES
+// after JSON escaping of typical text output.
+pub const MAX_EXEC_OUTPUT_BYTES: Int = 3 * 1024 * 1024
+pub const AGENT_PROTO_VERSION: Str = "2"
+
+// Capabilities an agent lists in AgentHello.
+pub const CAP_EXEC: Str = "exec"
+pub const CAP_FILE_PUT: Str = "file-put"
+pub const CAP_FILE_GET: Str = "file-get"
+pub const CAP_EXEC_DISABLED: Str = "exec-disabled"
 
 pub enum AgentMsg {
   Ping(seq: Int)
@@ -15,14 +25,23 @@ pub enum AgentMsg {
   SetClipboard(text: Str)
   OpenUrl(url: Str)
   PowerAction(action: Str)
-  FileBegin(id: Int, name: Str, size: Int, purpose: Str)
+  // `dest` is only set for purpose "put": the absolute guest path the host asked for.
+  FileBegin(id: Int, name: Str, size: Int, purpose: Str, dest: Str?)
   FileChunk(id: Int, data_b64: Str)
   FileEnd(id: Int)
   QueryDragFile(seq: Int)
   DragFileReady(seq: Int, path: Str, name: Str, size: Int)
   PullDragFile(id: Int, path: Str)
-  ExecReq(id: Int, cmd: Str, args: List[Str])
-  ExecResp(id: Int, exit_code: Int, stdout: Str, stderr: Str)
+  // Optional fields are absent on the wire from older hosts and agents; Xo decodes a
+  // missing optional variant field as None, so both directions stay compatible.
+  ExecReq(id: Int, cmd: Str, args: List[Str], cwd: Str?, env: List[Str]?, stdin_b64: Str?, timeout_ms: Int?)
+  ExecResp(id: Int, exit_code: Int, stdout: Str, stderr: Str, timed_out: Bool?, truncated: Bool?)
+  // Agent -> host, sent once per connection after the handshake Ping.
+  AgentHello(version: Str, os: Str, caps: List[Str])
+  // Host -> agent: stream the guest file at `path` back as FileBegin(purpose "get")/FileChunk/FileEnd.
+  FileGet(id: Int, path: Str)
+  // Agent -> host: outcome of a "put" transfer, or the failure of a FileGet.
+  FileDone(id: Int, ok: Bool, error: Str)
 } derive Json(tag: "type")
 
 pub fn encode_frame(msg: AgentMsg) -> Bytes {

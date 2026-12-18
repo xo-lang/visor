@@ -21,6 +21,10 @@
 
 Automated guest tests launch VMs with `visor run <bundle> --no-audio` so guests do not play sound on the host.
 
+Tests whose `test` block has a `uses (...)` clause (real processes, files, clocks) are **skipped** by plain `xo test`; `scripts/test.sh` runs `xo test --real ./guest/agentops ./vmm` for them (guest exec/put/get, the `GuestOps` tracker, ephemeral clones). Without `--real` the summary shows them as skipped, not failed.
+
+Headless guest automation (ADR 0017): start a throwaway copy with `visor run "<VM>" --ephemeral --name <tmp> --headless --no-audio --allow-guest-exec`, then `visor vm wait <tmp>`, `visor vm exec <tmp> --shell '...'`, `visor vm put|get`, and `visor vm stop <tmp>` (the clone is deleted on exit or Ctrl-C; `visor vm prune` removes leftovers from a crash). The guest agent must be ADR 0017 or newer for put/get.
+
 ## Codesigning & Entitlements
 
 `xo build --entitlement=com.apple.security.hypervisor` embeds `com.apple.security.hypervisor` directly in its ad-hoc macOS signature (verified working with no root on macOS 27.2). `scripts/build.sh` uses this automatically.

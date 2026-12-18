@@ -1,0 +1,188 @@
+// `visor run` argument parsing, per-run config overrides, ephemeral clones, and the
+// guest command wrapping used by `visor vm exec --shell`. Pure Xo, unit tested.
+
+pub struct RunArgs {
+  pub target: Str = ""
+  pub lib_dir: Str = ""
+  pub gui: Int = -1            // -1 keep config, 0 headless, 1 gui
+  pub gpu3d: Int = -1
+  pub audio: Int = -1
+  pub cdrom: Str = ""
+  pub timeout_ms: Int = 0
+  pub control_addr: Str = ""
+  pub send: Str = ""
+  pub prompt: Str = ""
+  pub share_dir: Str = ""
+  pub share_ro: Bool = false
+  pub no_share: Bool = false
+  pub host_forwards: List[Str] = []
+  pub allow_guest_exec: Bool = false
+  pub ephemeral: Bool = false
+  pub ephemeral_name: Str = ""
+  pub help: Bool = false
+  pub warnings: List[Str] = []
+}
+
+fn parse_nonneg_int(s: Str) -> Int? {
+  let b = s.bytes()
+  if b.len() == 0 { return None }
+  var v = 0
+  for i in 0..b.len() {
+    let c = b[i]
+    if c < 48 || c > 57 { return None }
+    v = v * 10 + Int(c - 48)
+  }
+  Some(v)
+}
+
+// Parses `visor run` arguments (args[0] == "run"). The VM target is the first argument
+// that is not a flag, so flags may come before it. An Err is a usage error.
+pub fn parse_run_args(args: List[Str], default_lib_dir: Str) -> RunArgs ! Str {
+  var r = RunArgs{lib_dir: default_lib_dir}
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    let has_val = i + 1 < args.len()
+    if a == "--help" || a == "-h" || a == "help" {
+      r.help = true; i = i + 1
+    } else if a == "--dir" {
+      if !has_val { return Err("--dir needs a value") }
+      r.lib_dir = args[i + 1]; i = i + 2
+    } else if a == "--gui" {
+      r.gui = 1; i = i + 1
+    } else if a == "--headless" {
+      r.gui = 0; i = i + 1
+    } else if a == "--cdrom" {
+      if !has_val { return Err("--cdrom needs a value") }
+      r.cdrom = args[i + 1]; i = i + 2
+    } else if a == "--timeout-ms" {
+      if !has_val { return Err("--timeout-ms needs a value") }
+      r.timeout_ms = parse_nonneg_int(args[i + 1]) ?? return Err("--timeout-ms needs a number, got ${args[i + 1]}")
+      i = i + 2
+    } else if a == "--control-addr" {
+      if !has_val { return Err("--control-addr needs a value") }
+      r.control_addr = args[i + 1]; i = i + 2
+    } else if a == "--send" {
+      if !has_val { return Err("--send needs a value") }
+      r.send = args[i + 1]; i = i + 2
+    } else if a == "--prompt" {
+      if !has_val { return Err("--prompt needs a value") }
+      r.prompt = args[i + 1]; i = i + 2
+    } else if a == "--gpu-3d" {
+      r.gpu3d = 1; i = i + 1
+    } else if a == "--no-gpu-3d" {
+      r.gpu3d = 0; i = i + 1
+    } else if a == "--audio" {
+      r.audio = 1; i = i + 1
+    } else if a == "--no-audio" {
+      r.audio = 0; i = i + 1
+    } else if a == "--share-dir" {
+      if !has_val { return Err("--share-dir needs a value") }
+      r.share_dir = args[i + 1]; i = i + 2
+    } else if a == "--share-ro" {
+      r.share_ro = true; i = i + 1
+    } else if a == "--no-share" {
+      r.no_share = true; i = i + 1
+    } else if a == "--host-forward" {
+      if !has_val { return Err("--host-forward needs a value") }
+      r.host_forwards.push(args[i + 1]); i = i + 2
+    } else if a == "--allow-guest-exec" {
+      r.allow_guest_exec = true; i = i + 1
+    } else if a == "--ephemeral" {
+      r.ephemeral = true; i = i + 1
+    } else if a == "--name" {
+      if !has_val { return Err("--name needs a value") }
+      r.ephemeral_name = args[i + 1]; i = i + 2
+    } else if a.starts_with("-") {
+      r.warnings.push("ignoring unknown flag ${a}")
+      i = i + 1
+    } else if r.target == "" {
+      r.target = a; i = i + 1
+    } else {
+      return Err("unexpected argument ${a} (the VM is already ${r.target})")
+    }
+  }
+  if r.help { return Ok(r) }
+  if r.target == "" { return Err("missing VM name or bundle path") }
+  if r.no_share && r.share_dir != "" { return Err("--share-dir and --no-share cannot be used together") }
+  if r.ephemeral_name != "" && !r.ephemeral { return Err("--name only applies with --ephemeral") }
+  Ok(r)
+}
+
+// Applies the per-run overrides to a loaded config. The bundle's config.json is not
+// rewritten (except an ephemeral clone, which is deleted after the run).
+pub fn apply_run_overrides(cfg: VmConfig, r: RunArgs) -> VmConfig {
+  var c = cfg
+  if r.gpu3d == 1 { c.gpu_3d = true }
+  if r.gpu3d == 0 { c.gpu_3d = false }
+  if r.audio == 1 { c.audio = true }
+  if r.audio == 0 { c.audio = false }
+  if r.no_share { c.share_dir = "" }
+  if r.share_dir != "" {
+    c.share_dir = r.share_dir
+    c.share_ro = r.share_ro
+  } else if r.share_ro {
+    c.share_ro = true
+  }
+  for hf in r.host_forwards { c.host_forwards.push(hf) }
+  if r.allow_guest_exec { c.guest_exec = true }
+  c
+}
+
+// Marker file inside an ephemeral clone; `visor vm prune` and later --ephemeral runs
+// delete stopped bundles that carry it.
+pub const EPHEMERAL_MARKER: Str = ".visor-ephemeral"
+
+pub fn ephemeral_clone_name(src_name: Str, requested: Str, pid: Int) -> Str {
+  if requested.trim() != "" { return requested.trim() }
+  "${src_name} (ephemeral ${pid})"
+}
+
+// Wraps a command line for the guest's shell: PowerShell on Windows, /bin/sh elsewhere.
+pub fn guest_shell_argv(guest_os: Str, command: Str) -> (Str, List[Str]) {
+  if guest_os == "windows" {
+    ("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command])
+  } else {
+    ("/bin/sh", ["-c", command])
+  }
+}
+
+// "windows" for the windows11 preset, else "linux".
+pub fn config_guest_os(cfg: VmConfig) -> Str {
+  if cfg.os_preset == "windows11" { "windows" } else { "linux" }
+}
+
+pub fn is_ephemeral_bundle(fs: Fs, bundle_dir: Str) -> Bool uses fs {
+  fs.exists("${bundle_dir}/${EPHEMERAL_MARKER}") ?? _ => false
+}
+
+// Clones `src_target` (copy-on-write disk) into a marked, throwaway bundle in lib_dir and
+// returns its directory and config.
+pub fn create_ephemeral_clone(fs: Fs, lib_dir: Str, src_target: Str, name: Str) -> (Str, VmConfig) ! VmErr uses (ffi, fs) {
+  let dst = clone_vm_bundle(fs, src_target, name, lib_dir)?
+  fs.write("${dst}/${EPHEMERAL_MARKER}", "visor run --ephemeral clone; deleted when the run ends\n".bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "write ${dst}/${EPHEMERAL_MARKER}: ${e.display()}") })?
+  load_vm_bundle(fs, lib_dir, dst)
+}
+
+// Deletes ephemeral clones in lib_dir that are not running (left behind when a run was
+// killed). Returns the deleted bundle directories.
+pub fn prune_ephemeral_bundles(fs: Fs, lib_dir: Str) -> List[Str] uses fs {
+  var out: List[Str] = []
+  let entries = match fs.read_dir(lib_dir) {
+    Ok(xs) => xs
+    Err(_) => return out
+  }
+  for fi in entries {
+    if !fi.is_dir || !fi.name.ends_with(".visorvm") { continue }
+    let bdir = "${lib_dir}/${fi.name}"
+    if !is_ephemeral_bundle(fs, bdir) { continue }
+    let (running, _, _) = probe_bundle_running(fs, bdir)
+    if running { continue }
+    match delete_vm_bundle(fs, bdir) {
+      Ok(_) => out.push(bdir)
+      Err(_) => {}
+    }
+  }
+  out
+}

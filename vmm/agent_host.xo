@@ -121,7 +121,7 @@ pub fn (var h: AgentHost) process_vsock_tx(pkts: List[virtio.VsockPacket]) -> Li
       proto.AgentMsg.Pong(seq) => {
         actions.push(HostAction.GuestPong(seq: seq))
       }
-      proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr) => {
+      proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr, _, _) => {
         actions.push(HostAction.GuestExecResp(
           id: id,
           exit_code: exit_code,

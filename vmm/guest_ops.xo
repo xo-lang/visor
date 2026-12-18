@@ -1,0 +1,421 @@
+// Host-side bookkeeping for control commands answered by the guest agent (ADR 0017):
+// GuestExec, GuestPutFile, GuestGetFile and WaitReady. The VM loop owns one GuestOps,
+// feeds it agent frames and the clock, and it replies on each request's channel exactly
+// once: with the result, a guest-side error, a timeout, or an agent disconnect.
+use std/base64
+use std/json
+use github.com/xo-lang/visor/guest/proto
+
+struct PendingExec {
+  reply_ch: Chan[Str]
+  start_ms: Int
+  deadline_ms: Int
+}
+
+struct PendingPut {
+  reply_ch: Chan[Str]
+  start_ms: Int
+  deadline_ms: Int
+  bytes: Int
+  dest: Str
+}
+
+struct PendingGet {
+  reply_ch: Chan[Str]
+  start_ms: Int
+  deadline_ms: Int
+  dest: Str
+  tmp_path: Str
+  file: File?
+  received: Int
+}
+
+struct PendingWait {
+  reply_ch: Chan[Str]
+  start_ms: Int
+  deadline_ms: Int
+}
+
+struct PendingType {
+  reply_ch: Chan[Str]
+  target: Int
+  queued: Int
+  untypable: Int
+}
+
+pub struct GuestOps {
+  execs: Map[Int, PendingExec]
+  puts: Map[Int, PendingPut]
+  gets: Map[Int, PendingGet]
+  waits: List[PendingWait]
+  types: List[PendingType]
+  // Agent session state: `answered` flips on the first frame after a connect.
+  pub connected: Bool
+  pub answered: Bool
+  pub hello_version: Str
+  pub hello_os: Str
+  pub caps: List[Str]
+  // Key events handed to the guest so far, for TypeText wait.
+  pub keys_delivered: Int
+  // Pings sent to ask an answering agent for its AgentHello (agents re-announce on Ping).
+  pub hello_probes: Int
+  pub last_probe_ms: Int
+  // When the agent first answered after this connect (for HELLO_GRACE_MS).
+  pub answered_ms: Int
+}
+
+pub fn guest_ops_new() -> GuestOps {
+  GuestOps{
+    execs: {},
+    puts: {},
+    gets: {},
+    waits: [],
+    types: [],
+    connected: false,
+    answered: false,
+    hello_version: "",
+    hello_os: "",
+    caps: [],
+    keys_delivered: 0,
+    hello_probes: 0,
+    last_probe_ms: 0,
+    answered_ms: 0,
+  }
+}
+
+pub const HELLO_PROBE_LIMIT: Int = 3
+pub const HELLO_PROBE_INTERVAL_MS: Int = 2000
+// How long WaitReady holds an answering agent's reply for its AgentHello, so the reply
+// carries the agent's version and capabilities. An agent from before ADR 0017 never sends
+// one; its WaitReady completes after this grace with empty caps.
+pub const HELLO_GRACE_MS: Int = 2500
+
+// Ready, and either the hello is in or the agent is too old to send one.
+pub fn (g: GuestOps) settled(now_ms: Int) -> Bool {
+  g.ready() && (g.hello_version != "" || now_ms - g.answered_ms >= HELLO_GRACE_MS)
+}
+
+fn (var g: GuestOps) flush_waits(now_ms: Int) uses sync {
+  if g.waits.len() == 0 || !g.settled(now_ms) { return }
+  for w in g.waits { w.reply_ch.send(ready_json(g, now_ms - w.start_ms)) }
+  g.waits = []
+}
+
+// Whether the VM loop should Ping the agent now: to make a quiet agent answer while
+// someone waits for it, or to ask an answering agent with no hello on record to send one.
+// An agent from before ADR 0017 never sends a hello, so probing stops after a few tries.
+pub fn (g: GuestOps) should_ping(now_ms: Int) -> Bool {
+  if !g.connected { return false }
+  if now_ms - g.last_probe_ms < if g.answered { HELLO_PROBE_INTERVAL_MS } else { 1000 } { return false }
+  if !g.answered { return g.pending_count() > 0 }
+  g.hello_version == "" && g.hello_probes < HELLO_PROBE_LIMIT
+}
+
+pub fn (var g: GuestOps) note_ping(now_ms: Int) {
+  g.last_probe_ms = now_ms
+  if g.answered { g.hello_probes = g.hello_probes + 1 }
+}
+
+pub fn (g: GuestOps) ready() -> Bool {
+  g.connected && g.answered
+}
+
+// The agent named a capability in its AgentHello. An agent from before ADR 0017 sends
+// no hello, so has none.
+pub fn (g: GuestOps) has_cap(cap: Str) -> Bool {
+  g.caps.contains(cap)
+}
+
+pub fn (g: GuestOps) pending_count() -> Int {
+  g.execs.len() + g.puts.len() + g.gets.len() + g.waits.len() + g.types.len()
+}
+
+// Why a guest operation needing `cap` cannot start now, or None when it can. `enabled`
+// is the VM's guest_exec setting.
+pub fn guest_op_precheck(enabled: Bool, connected: Bool, g: GuestOps, cap: Str) -> Str? {
+  if !enabled { return Some(GUEST_EXEC_DISABLED_MSG) }
+  if !connected { return Some("guest agent not connected (send WaitReady first)") }
+  if g.has_cap(proto.CAP_EXEC_DISABLED) {
+    return Some("visor-agent in the guest runs without --allow-exec; update the Visor guest tools in the guest (Update-Visor-Agent) to turn it on")
+  }
+  if g.has_cap(cap) { return None }
+  if !g.answered { return Some("guest agent has not answered yet (send WaitReady first)") }
+  // An agent from before ADR 0017 sends no AgentHello. It may still run a plain ExecReq
+  // when started with --allow-exec, so let exec through; file transfer needs the new agent.
+  if cap == proto.CAP_EXEC && g.hello_version == "" { return None }
+  Some("visor-agent in the guest is too old for this (update the Visor guest tools in the guest)")
+}
+
+fn ready_json(g: GuestOps, waited_ms: Int) -> Str {
+  "{\"ok\":true,\"ready\":true,\"waited_ms\":${waited_ms},\"agent_version\":${json.encode_str(g.hello_version)},\"agent_os\":${json.encode_str(g.hello_os)},\"caps\":${json.encode_str(g.caps)}}"
+}
+
+// Agent-facing state for Stats.
+pub fn (g: GuestOps) stats_json_fields() -> Str {
+  ",\"agent_ready\":${g.ready()},\"agent_version\":${json.encode_str(g.hello_version)},\"agent_caps\":${json.encode_str(g.caps)}"
+}
+
+// Records the agent transport state once per VM-loop pass. A disconnect fails every
+// request that was waiting on the guest.
+pub fn (var g: GuestOps) set_connected(connected: Bool, fs: Fs) uses (fs, sync) {
+  if g.connected && !connected {
+    g.fail_all("guest agent disconnected", fs)
+    g.answered = false
+    g.hello_version = ""
+    g.hello_os = ""
+    g.caps = []
+    g.hello_probes = 0
+  }
+  g.connected = connected
+}
+
+pub fn (var g: GuestOps) fail_all(msg: Str, fs: Fs) uses (fs, sync) {
+  for (_, p) in g.execs { p.reply_ch.send(control_err_json(msg)) }
+  for (_, p) in g.puts { p.reply_ch.send(control_err_json(msg)) }
+  for (_, p) in g.gets {
+    close_get_file(p, fs)
+    p.reply_ch.send(control_err_json(msg))
+  }
+  g.execs = {}
+  g.puts = {}
+  g.gets = {}
+}
+
+// Fails every outstanding request, WaitReady and TypeText waits included (VM stopping).
+pub fn (var g: GuestOps) fail_everything(msg: Str, fs: Fs) uses (fs, sync) {
+  g.fail_all(msg, fs)
+  for w in g.waits { w.reply_ch.send(control_err_json(msg)) }
+  for t in g.types { t.reply_ch.send(control_err_json(msg)) }
+  g.waits = []
+  g.types = []
+}
+
+fn close_get_file(p: PendingGet, fs: Fs) uses fs {
+  match p.file {
+    Some(f) => {
+      f.close().ignore_err("close get file")
+      fs.remove(p.tmp_path).ignore_err("rm get partial")
+    }
+    None => {}
+  }
+}
+
+pub fn (var g: GuestOps) add_wait(reply_ch: Chan[Str], now_ms: Int, timeout_ms: Int) uses sync {
+  if g.settled(now_ms) {
+    reply_ch.send(ready_json(g, 0))
+    return
+  }
+  g.waits.push(PendingWait{reply_ch: reply_ch, start_ms: now_ms, deadline_ms: now_ms + timeout_ms})
+}
+
+pub fn (var g: GuestOps) add_type_wait(reply_ch: Chan[Str], target: Int, queued: Int, untypable: Int) uses sync {
+  if g.keys_delivered >= target {
+    reply_ch.send("{\"ok\":true,\"queued\":${queued},\"untypable\":${untypable},\"delivered\":true}")
+    return
+  }
+  g.types.push(PendingType{reply_ch: reply_ch, target: target, queued: queued, untypable: untypable})
+}
+
+pub fn (var g: GuestOps) add_exec(id: Int, reply_ch: Chan[Str], now_ms: Int, deadline_ms: Int) {
+  g.execs.put(id, PendingExec{reply_ch: reply_ch, start_ms: now_ms, deadline_ms: deadline_ms})
+}
+
+pub fn (var g: GuestOps) add_put(id: Int, reply_ch: Chan[Str], now_ms: Int, deadline_ms: Int, bytes: Int, dest: Str) {
+  g.puts.put(id, PendingPut{reply_ch: reply_ch, start_ms: now_ms, deadline_ms: deadline_ms, bytes: bytes, dest: dest})
+}
+
+pub fn (var g: GuestOps) add_get(id: Int, reply_ch: Chan[Str], now_ms: Int, deadline_ms: Int, dest: Str) {
+  g.gets.put(id, PendingGet{reply_ch: reply_ch, start_ms: now_ms, deadline_ms: deadline_ms, dest: dest, tmp_path: "${dest}.visor-part", file: None, received: 0})
+}
+
+// A put whose host-side streaming failed before the guest could answer.
+pub fn (var g: GuestOps) fail_put(id: Int, msg: Str) uses sync {
+  match g.puts.remove(id) {
+    Some(p) => p.reply_ch.send(control_err_json(msg))
+    None => {}
+  }
+}
+
+// Whether a FileBegin/FileChunk/FileEnd id belongs to a pending GuestGetFile (so the VM
+// loop must not treat it as a clipboard or drag transfer).
+pub fn (g: GuestOps) owns_get(id: Int) -> Bool {
+  match g.gets.get(id) {
+    Some(_) => true
+    None => false
+  }
+}
+
+// Handles one agent frame. Returns true when the frame was a reply to a request tracked
+// here (the VM loop then skips its own handling of it).
+pub fn (var g: GuestOps) on_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) -> Bool uses (fs, sync) {
+  if !g.answered {
+    g.answered = true
+    g.answered_ms = now_ms
+  }
+  match m {
+    proto.AgentMsg.AgentHello(version, os_name, caps) => {
+      g.hello_version = version
+      g.hello_os = os_name
+      g.caps = caps
+      g.flush_waits(now_ms)
+      false
+    }
+    proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr, timed_out, truncated) => {
+      match g.execs.remove(id) {
+        Some(p) => {
+          p.reply_ch.send(guest_exec_reply_json(exit_code, stdout, stderr, timed_out ?? false, truncated ?? false, now_ms - p.start_ms))
+          true
+        }
+        None => false
+      }
+    }
+    proto.AgentMsg.FileDone(id, ok, err) => {
+      match g.puts.remove(id) {
+        Some(p) => {
+          if ok {
+            p.reply_ch.send("{\"ok\":true,\"bytes\":${p.bytes},\"dest\":${json.encode_str(p.dest)},\"duration_ms\":${now_ms - p.start_ms}}")
+          } else {
+            p.reply_ch.send(control_err_json(err))
+          }
+          return true
+        }
+        None => {}
+      }
+      match g.gets.remove(id) {
+        Some(p) => {
+          close_get_file(p, fs)
+          p.reply_ch.send(control_err_json(if ok { "guest ended the transfer without data" } else { err }))
+          true
+        }
+        None => false
+      }
+    }
+    proto.AgentMsg.FileBegin(id, _, _, purpose, _) => {
+      if purpose != "get" { return false }
+      match g.gets.get(id) {
+        Some(p0) => {
+          var p = p0
+          let opened = match fs.write(p.tmp_path, "".bytes()) {
+            Ok(_) => fs.open_rw(p.tmp_path)
+            Err(e) => Err(e)
+          }
+          match opened {
+            Ok(f) => {
+              p.file = Some(f)
+              g.gets.put(id, p)
+            }
+            Err(e) => {
+              let _ = g.gets.remove(id)
+              fs.remove(p.tmp_path).ignore_err("rm get tmp")
+              p.reply_ch.send(control_err_json("write ${p.dest}: ${e.display()}"))
+            }
+          }
+          true
+        }
+        None => false
+      }
+    }
+    proto.AgentMsg.FileChunk(id, data_b64) => {
+      match g.gets.get(id) {
+        Some(p0) => {
+          var p = p0
+          match p.file {
+            Some(f) => {
+              match base64.decode(data_b64) {
+                Ok(raw) => {
+                  f.write(raw).ignore_err("write get chunk")
+                  p.received = p.received + raw.len()
+                  g.gets.put(id, p)
+                }
+                Err(_) => {}
+              }
+            }
+            None => {}
+          }
+          true
+        }
+        None => false
+      }
+    }
+    proto.AgentMsg.FileEnd(id) => {
+      match g.gets.remove(id) {
+        Some(p) => {
+          match p.file {
+            Some(f) => {
+              f.close().ignore_err("close get file")
+              fs.remove(p.dest).ignore_err("replace get dest")
+              match fs.rename(p.tmp_path, p.dest) {
+                Ok(_) => p.reply_ch.send("{\"ok\":true,\"bytes\":${p.received},\"dest\":${json.encode_str(p.dest)},\"duration_ms\":${now_ms - p.start_ms}}")
+                Err(e) => {
+                  fs.remove(p.tmp_path).ignore_err("rm get tmp")
+                  p.reply_ch.send(control_err_json("rename to ${p.dest}: ${e.display()}"))
+                }
+              }
+            }
+            None => p.reply_ch.send(control_err_json("guest ended the transfer before it began"))
+          }
+          true
+        }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+// Reports TypeText waits whose keys have all been delivered.
+pub fn (var g: GuestOps) on_keys_delivered(total: Int) uses sync {
+  g.keys_delivered = total
+  if g.types.len() == 0 { return }
+  var keep: List[PendingType] = []
+  for t in g.types {
+    if total >= t.target {
+      t.reply_ch.send("{\"ok\":true,\"queued\":${t.queued},\"untypable\":${t.untypable},\"delivered\":true}")
+    } else {
+      keep.push(t)
+    }
+  }
+  g.types = keep
+}
+
+// Times out requests past their deadline. Called once per VM-loop pass.
+pub fn (var g: GuestOps) expire(now_ms: Int, fs: Fs) uses (fs, sync) {
+  g.flush_waits(now_ms)
+  if g.waits.len() > 0 {
+    var keep: List[PendingWait] = []
+    for w in g.waits {
+      if now_ms >= w.deadline_ms {
+        let why = if g.connected { "guest agent connected but has not answered" } else { "guest agent not connected" }
+        w.reply_ch.send("{\"ok\":false,\"ready\":false,\"waited_ms\":${now_ms - w.start_ms},\"error\":${json.encode_str("timed out: " + why)}}")
+      } else {
+        keep.push(w)
+      }
+    }
+    g.waits = keep
+  }
+  var dead: List[Int] = []
+  for (id, p) in g.execs {
+    if now_ms >= p.deadline_ms {
+      p.reply_ch.send(control_err_json("guest exec timed out after ${now_ms - p.start_ms} ms with no reply from the agent"))
+      dead.push(id)
+    }
+  }
+  for id in dead { let _ = g.execs.remove(id) }
+  dead = []
+  for (id, p) in g.puts {
+    if now_ms >= p.deadline_ms {
+      p.reply_ch.send(control_err_json("put timed out after ${now_ms - p.start_ms} ms"))
+      dead.push(id)
+    }
+  }
+  for id in dead { let _ = g.puts.remove(id) }
+  dead = []
+  for (id, p) in g.gets {
+    if now_ms >= p.deadline_ms {
+      close_get_file(p, fs)
+      p.reply_ch.send(control_err_json("get timed out after ${now_ms - p.start_ms} ms"))
+      dead.push(id)
+    }
+  }
+  for id in dead { let _ = g.gets.remove(id) }
+}

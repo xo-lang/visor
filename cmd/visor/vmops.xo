@@ -1,0 +1,333 @@
+// `visor run` and the scripted guest commands `visor vm exec|wait|put|get|ctl|prune`
+// (ADR 0017), plus per-command help text.
+use std/json
+use github.com/xo-lang/visor/net as vnet
+use github.com/xo-lang/visor/vmm
+
+pub fn run_help() -> Str {
+  "usage: visor run <NAME|BUNDLE.visorvm> [flags]\n" +
+  "\n" +
+  "Starts a saved VM. Flags change this run only; config.json is not rewritten.\n" +
+  "\n" +
+  "  --dir DIR                VM library directory (default ~/Visor)\n" +
+  "  --gui | --headless       Show or hide the VM window\n" +
+  "  --audio | --no-audio     Turn audio on or off\n" +
+  "  --gpu-3d | --no-gpu-3d   Turn 3D acceleration on or off\n" +
+  "  --cdrom PATH             Attach an ISO\n" +
+  "  --share-dir DIR          Share DIR with the guest (virtio-fs, and WebDAV at 10.0.2.2:5501)\n" +
+  "  --share-ro               Make the share read-only\n" +
+  "  --no-share               Run without the configured share\n" +
+  "  --host-forward SPEC      Let the guest reach a Mac service at 10.0.2.2:GUEST_PORT;\n" +
+  "                           SPEC is GUEST_PORT:HOST_PORT or GUEST_PORT:HOST_ADDR:HOST_PORT (repeatable)\n" +
+  "  --allow-guest-exec       Allow GuestExec / GuestPutFile / GuestGetFile (visor vm exec|put|get)\n" +
+  "  --ephemeral              Run a copy-on-write clone and delete it when the run ends\n" +
+  "  --name NAME              Name of the --ephemeral clone (default \"<VM> (ephemeral <pid>)\")\n" +
+  "  --control-addr ADDR      Control API address (default 127.0.0.1:<random>, in vm.run.json)\n" +
+  "  --timeout-ms N           Stop the VM after N ms\n" +
+  "  --send TEXT --prompt P   Type TEXT on the serial console when P appears\n" +
+  "\n" +
+  "Example, a throwaway Windows test run that the Mac can script:\n" +
+  "  visor run \"Windows 11 ARM64\" --ephemeral --headless --no-audio --allow-guest-exec --share-dir ./out\n"
+}
+
+pub fn vm_help() -> Str {
+  "usage: visor vm <command> [args] [--dir DIR]\n" +
+  "\n" +
+  "  list                                 List saved VMs (name, state, bundle path)\n" +
+  "  create NAME [--preset P] [flags]     Create a VM bundle\n" +
+  "  clone SRC NEW_NAME                   Copy-on-write clone of a stopped VM\n" +
+  "  stop VM                              Shut a running VM down\n" +
+  "  delete VM                            Delete a stopped VM bundle\n" +
+  "  prune                                Delete leftover stopped --ephemeral clones\n" +
+  "\n" +
+  "Running VMs (through the control API; see `visor vm exec --help`):\n" +
+  "  wait VM [--timeout-ms N]             Wait until the guest agent is connected and answering\n" +
+  "  exec VM [flags] -- PROGRAM [ARGS]    Run a program in the guest, print its output, exit with its code\n" +
+  "  exec VM [flags] --shell \"COMMAND\"    Run COMMAND in PowerShell (Windows) or /bin/sh (Linux)\n" +
+  "  put VM HOST_FILE GUEST_PATH          Copy a Mac file to an absolute guest path\n" +
+  "  get VM GUEST_PATH HOST_FILE          Copy a guest file to the Mac\n" +
+  "  ctl VM 'JSON'                        Send one raw control command and print the reply\n"
+}
+
+pub fn vm_exec_help() -> Str {
+  "usage: visor vm exec <VM> [--cwd DIR] [--env K=V]... [--stdin-file PATH] [--timeout-ms N] [--json] -- PROGRAM [ARGS...]\n" +
+  "       visor vm exec <VM> [flags] --shell \"COMMAND\"\n" +
+  "\n" +
+  "Runs PROGRAM inside the running guest through visor-agent and exits with its exit code\n" +
+  "(124 on timeout). stdout and stderr are printed as the guest produced them; --json prints\n" +
+  "the whole reply instead. The VM needs \"guest_exec\": true in config.json or a run started\n" +
+  "with --allow-guest-exec, and the guest needs the current Visor guest tools.\n" +
+  "On Windows the command runs as the signed-in user, not elevated.\n"
+}
+
+fn die_usage(os: Os, msg: Str, help: Str) uses (stdio, proc) {
+  os.stdio.eprintln("visor: ${msg}")
+  os.stdio.eprint(help)
+  os.proc.exit(2)
+}
+
+// Help for `visor <cmd> ...` when the arguments ask for it, else None.
+pub fn help_for(args: List[Str]) -> Str? {
+  if args.len() == 0 { return None }
+  var wants = false
+  for a in args {
+    if a == "--" { break }
+    if a == "--help" || a == "-h" { wants = true }
+  }
+  if args.len() >= 2 && args[1] == "help" { wants = true }
+  if !wants { return None }
+  match args[0] {
+    "run" => Some(run_help())
+    "vm" => {
+      if args.len() >= 2 && args[1] == "exec" { Some(vm_exec_help()) } else { Some(vm_help()) }
+    }
+    _ => None
+  }
+}
+
+// `visor run`. Installs a SIGINT/SIGTERM handler that asks the VM to shut down through
+// its own control API, so the run ends cleanly (and an --ephemeral clone is deleted); a
+// second signal exits at once.
+pub fn handle_run(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
+  let r = match vmm.parse_run_args(args, vmm.default_library_dir(os)) {
+    Ok(v) => v
+    Err(e) => {
+      die_usage(os, "run: ${e}", run_help())
+      return Ok(())
+    }
+  }
+  if r.help {
+    os.stdio.print(run_help())
+    return Ok(())
+  }
+  for w in r.warnings { os.stdio.eprintln("visor run: warning: ${w}") }
+  for hf in r.host_forwards {
+    match vnet.parse_host_forward_spec(hf) {
+      Some(_) => {}
+      None => {
+        die_usage(os, "run: invalid --host-forward '${hf}' (use GUEST_PORT:HOST_PORT or GUEST_PORT:HOST_ADDR:HOST_PORT)", run_help())
+        return Ok(())
+      }
+    }
+  }
+
+  var bdir = ""
+  var cfg = vmm.VmConfig{}
+  if r.ephemeral {
+    for gone in vmm.prune_ephemeral_bundles(os.fs, r.lib_dir) {
+      os.stdio.eprintln("visor: removed leftover ephemeral clone ${gone}")
+    }
+    let (_, src_cfg) = vmm.load_vm_bundle(os.fs, r.lib_dir, r.target)?
+    let name = vmm.ephemeral_clone_name(src_cfg.name, r.ephemeral_name, os.proc.pid())
+    let (d, c) = vmm.create_ephemeral_clone(os.fs, r.lib_dir, r.target, name)?
+    os.stdio.eprintln("visor: ephemeral clone '${c.name}' at ${d} (deleted when this run ends)")
+    bdir = d
+    cfg = c
+  } else {
+    let (d, c) = vmm.load_vm_bundle(os.fs, r.lib_dir, r.target)?
+    bdir = d
+    cfg = c
+  }
+  cfg = vmm.apply_run_overrides(cfg, r)
+
+  let run_bdir = bdir
+  let sig_ch = os.proc.notify([Signal.Interrupt, Signal.Terminate])
+  let _ = os.tasks.spawn_background(fn() uses (clock, fs, net, proc, stdio, sync) {
+    var n = 0
+    while true {
+      match sig_ch.recv() {
+        None => return
+        Some(_) => {
+          n = n + 1
+          if n > 1 {
+            os.stdio.eprintln("visor: second signal, exiting now")
+            os.proc.exit(130)
+          }
+          let (running, _, ctl) = vmm.probe_bundle_running(os.fs, run_bdir)
+          if running && ctl != "" {
+            os.stdio.eprintln("visor: stopping the VM (send the signal again to exit at once)")
+            vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}", 5s).ignore_err("signal shutdown")
+          } else {
+            os.proc.exit(130)
+          }
+        }
+      }
+    }
+  })
+
+  let res = vmm.run_vm_bundle(os, bdir, cfg, r.gui, r.cdrom, r.timeout_ms, r.control_addr, r.send, r.prompt)
+  if r.ephemeral {
+    match vmm.delete_vm_bundle(os.fs, bdir) {
+      Ok(_) => os.stdio.eprintln("visor: deleted ephemeral clone ${bdir}")
+      Err(e) => os.stdio.eprintln("visor: could not delete ephemeral clone ${bdir}: ${e.display()} (run `visor vm prune`)")
+    }
+  }
+  res
+}
+
+// Resolves a running VM's control address, or exits with a message.
+fn running_ctl(os: Os, lib_dir: Str, target: Str) -> (vmm.VmConfig, Str) ! vmm.VmErr uses (fs, stdio, proc) {
+  let (bdir, cfg) = vmm.load_vm_bundle(os.fs, lib_dir, target)?
+  let (running, _, ctl) = vmm.probe_bundle_running(os.fs, bdir)
+  if !running || ctl == "" {
+    return Err(vmm.VmErr.Io(msg: "VM '${cfg.name}' is not running (start it with `visor run`)"))
+  }
+  Ok((cfg, ctl))
+}
+
+fn reply_ok(reply: Str) -> Bool {
+  reply.contains("\"ok\":true")
+}
+
+fn reply_error(reply: Str) -> Str {
+  match json.decode[vmm.ControlErrReply](reply.bytes()) {
+    Ok(e) => if e.error != "" { e.error } else { reply }
+    Err(_) => reply
+  }
+}
+
+// The control server resolves paths in its own working directory, so send absolute ones.
+fn abs_host_path(os: Os, p: Str) -> Str uses fs {
+  if p.starts_with("/") { return p }
+  let cwd = os.fs.cwd_path() ?? _ => "."
+  "${cwd}/${p}"
+}
+
+// `visor vm wait|exec|put|get|ctl|prune`. Returns false when `sub` is not one of them.
+pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! vmm.VmErr uses (clock, env, fs, net, proc, stdio) {
+  if sub == "prune" {
+    let gone = vmm.prune_ephemeral_bundles(os.fs, lib_dir)
+    for g in gone { os.stdio.println("deleted ${g}") }
+    if gone.len() == 0 { os.stdio.println("no leftover ephemeral clones in ${lib_dir}") }
+    return Ok(true)
+  }
+  if sub != "wait" && sub != "exec" && sub != "put" && sub != "get" && sub != "ctl" { return Ok(false) }
+
+  // Positional arguments after `vm <sub>`, skipping --dir and its value.
+  var pos: List[Str] = []
+  var timeout_ms = 0
+  var cwd = ""
+  var env: List[Str] = []
+  var stdin_file = ""
+  var shell_cmd = ""
+  var as_json = false
+  var cmd_argv: List[Str] = []
+  var i = 2
+  while i < args.len() {
+    let a = args[i]
+    if a == "--" {
+      for j in (i + 1)..args.len() { cmd_argv.push(args[j]) }
+      break
+    } else if a == "--dir" && i + 1 < args.len() {
+      i = i + 2
+    } else if a == "--timeout-ms" && i + 1 < args.len() {
+      timeout_ms = Int.parse(args[i + 1]) ?? 0; i = i + 2
+    } else if a == "--cwd" && i + 1 < args.len() {
+      cwd = args[i + 1]; i = i + 2
+    } else if a == "--env" && i + 1 < args.len() {
+      env.push(args[i + 1]); i = i + 2
+    } else if a == "--stdin-file" && i + 1 < args.len() {
+      stdin_file = args[i + 1]; i = i + 2
+    } else if a == "--shell" && i + 1 < args.len() {
+      shell_cmd = args[i + 1]; i = i + 2
+    } else if a == "--json" {
+      as_json = true; i = i + 1
+    } else {
+      pos.push(a); i = i + 1
+    }
+  }
+  if pos.len() == 0 {
+    die_usage(os, "vm ${sub}: missing VM name", if sub == "exec" { vm_exec_help() } else { vm_help() })
+    return Ok(true)
+  }
+  let (cfg, ctl) = running_ctl(os, lib_dir, pos[0])?
+  let t_opt = if timeout_ms > 0 { ",\"timeout_ms\":${timeout_ms}" } else { "" }
+  // The client waits past the server-side timeout so the server's own reply arrives.
+  let wait_ms = if timeout_ms > 0 { timeout_ms } else { 600000 }
+  let wait = Duration.from_millis(wait_ms + 15000)
+
+  if sub == "wait" {
+    let reply = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"WaitReady\"${t_opt}}", wait)?
+    os.stdio.println(reply)
+    if !reply_ok(reply) { os.proc.exit(1) }
+    return Ok(true)
+  }
+  if sub == "ctl" {
+    if pos.len() < 2 {
+      die_usage(os, "vm ctl: missing JSON command", vm_help())
+      return Ok(true)
+    }
+    let reply = vmm.send_vm_control_cmd(os, ctl, pos[1], wait)?
+    os.stdio.println(reply)
+    if !reply_ok(reply) { os.proc.exit(1) }
+    return Ok(true)
+  }
+  if sub == "put" || sub == "get" {
+    if pos.len() < 3 {
+      die_usage(os, "vm ${sub}: needs a source and a destination", vm_help())
+      return Ok(true)
+    }
+    let (src, dest) = if sub == "put" { (abs_host_path(os, pos[1]), pos[2]) } else { (pos[1], abs_host_path(os, pos[2])) }
+    let cmd = if sub == "put" { "GuestPutFile" } else { "GuestGetFile" }
+    let req = "{\"cmd\":\"${cmd}\",\"src\":${json.encode_str(src)},\"dest\":${json.encode_str(dest)}${t_opt}}"
+    let reply = vmm.send_vm_control_cmd(os, ctl, req, wait)?
+    if !reply_ok(reply) {
+      os.stdio.eprintln("visor vm ${sub}: ${reply_error(reply)}")
+      os.proc.exit(1)
+    }
+    os.stdio.println(reply)
+    return Ok(true)
+  }
+
+  // exec
+  var program = ""
+  var prog_args: List[Str] = []
+  if shell_cmd != "" {
+    if cmd_argv.len() > 0 {
+      die_usage(os, "vm exec: use either --shell \"COMMAND\" or -- PROGRAM ARGS, not both", vm_exec_help())
+      return Ok(true)
+    }
+    let (p, a) = vmm.guest_shell_argv(vmm.config_guest_os(cfg), shell_cmd)
+    program = p
+    prog_args = a
+  } else if cmd_argv.len() > 0 {
+    program = cmd_argv[0]
+    for j in 1..cmd_argv.len() { prog_args.push(cmd_argv[j]) }
+  } else {
+    die_usage(os, "vm exec: missing command (-- PROGRAM ARGS or --shell \"COMMAND\")", vm_exec_help())
+    return Ok(true)
+  }
+  var stdin_part = ""
+  if stdin_file != "" {
+    let raw = os.fs.read(stdin_file).map_err(fn(e) { vmm.VmErr.Io(msg: "read ${stdin_file}: ${e.display()}") })?
+    stdin_part = ",\"stdin\":${json.encode_str(raw.to_str_lossy())}"
+  }
+  let cwd_part = if cwd != "" { ",\"cwd\":${json.encode_str(cwd)}" } else { "" }
+  let env_part = if env.len() > 0 { ",\"env\":${json.encode_str(env)}" } else { "" }
+  let req = "{\"cmd\":\"GuestExec\",\"program\":${json.encode_str(program)},\"args\":${json.encode_str(prog_args)}${cwd_part}${env_part}${stdin_part}${t_opt}}"
+  let reply = vmm.send_vm_control_cmd(os, ctl, req, wait)?
+  if as_json {
+    os.stdio.println(reply)
+  }
+  match json.decode[vmm.GuestExecReply](reply.bytes()) {
+    Ok(r) => {
+      if !reply_ok(reply) {
+        if !as_json { os.stdio.eprintln("visor vm exec: ${reply_error(reply)}") }
+        os.proc.exit(1)
+      }
+      if !as_json {
+        os.stdio.print(r.stdout)
+        os.stdio.eprint(r.stderr)
+        if r.truncated { os.stdio.eprintln("visor vm exec: output truncated in the guest") }
+        if r.timed_out { os.stdio.eprintln("visor vm exec: timed out in the guest") }
+      }
+      if r.timed_out { os.proc.exit(124) }
+      os.proc.exit(if r.exit_code < 0 { 1 } else if r.exit_code > 255 { 1 } else { r.exit_code })
+    }
+    Err(_) => {
+      if !as_json { os.stdio.eprintln("visor vm exec: ${reply_error(reply)}") }
+      os.proc.exit(1)
+    }
+  }
+  Ok(true)
+}

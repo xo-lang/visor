@@ -122,7 +122,7 @@ test "agent host preserves daemon session during concurrent open-url vsock conne
   expect(host.connected && host.guest_port == 42000)
 
   // 4. Daemon sends FileBegin + FileChunk + FileEnd on port 42000.
-  let f_beg = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500, op: virtio.VSOCK_OP_RW, flags: 0, payload: proto.encode_frame(proto.AgentMsg.FileBegin(id: 7, name: "hello.txt", size: 5, purpose: "clip"))}
+  let f_beg = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500, op: virtio.VSOCK_OP_RW, flags: 0, payload: proto.encode_frame(proto.AgentMsg.FileBegin(id: 7, name: "hello.txt", size: 5, purpose: "clip", dest: None))}
   let f_end = virtio.VsockPacket{src_cid: 3, dst_cid: 2, src_port: 42000, dst_port: 5500, op: virtio.VSOCK_OP_RW, flags: 0, payload: proto.encode_frame(proto.AgentMsg.FileEnd(id: 7))}
   let msgs3 = host.process_vsock_tx_msgs([f_beg, f_end])
   expect(msgs3.len() == 2)

@@ -1,0 +1,291 @@
+use github.com/xo-lang/visor/guest/proto
+
+test "agent caps advertise exec and file transfer only when allowed" {
+  let on = agent_caps(true)
+  expect(on.contains(proto.CAP_EXEC))
+  expect(on.contains(proto.CAP_FILE_PUT))
+  expect(on.contains(proto.CAP_FILE_GET))
+  let off = agent_caps(false)
+  expect(!off.contains(proto.CAP_EXEC))
+  expect(off.contains(proto.CAP_EXEC_DISABLED))
+}
+
+test "split_env_kv splits on the first equals sign" {
+  match split_env_kv("A=b=c") {
+    Some((k, v)) => {
+      expect(k == "A")
+      expect(v == "b=c")
+    }
+    None => expect(false)
+  }
+  expect(split_env_kv("=x") == None)
+  expect(split_env_kv("NOEQ") == None)
+}
+
+test "append_capped keeps at most cap bytes and reports truncation" {
+  var b = BytesBuilder.new()
+  expect(!append_capped(b, "abc".bytes(), 5))
+  expect(append_capped(b, "defg".bytes(), 5))
+  expect(append_capped(b, "h".bytes(), 5))
+  expect(b.freeze().to_str_lossy() == "abcde")
+}
+
+test "is_abs_guest_path accepts POSIX, drive-letter and UNC paths only" {
+  expect(is_abs_guest_path("/tmp/x"))
+  expect(is_abs_guest_path("C:\\Users\\me\\x.txt"))
+  expect(is_abs_guest_path("d:/data/x"))
+  expect(is_abs_guest_path("\\\\server\\share\\x"))
+  expect(!is_abs_guest_path("x.txt"))
+  expect(!is_abs_guest_path("..\\x"))
+  expect(!is_abs_guest_path("1:\\x"))
+}
+
+test "parent_dir handles both separators and drive roots" {
+  expect(parent_dir("/tmp/a/b.txt") == "/tmp/a")
+  expect(parent_dir("C:\\Users\\me\\x.txt") == "C:\\Users\\me")
+  expect(parent_dir("C:\\x.txt") == "C:\\")
+  expect(parent_dir("x.txt") == "")
+}
+
+test "exec_disabled_resp names the agent flag" {
+  match exec_disabled_resp(9) {
+    proto.AgentMsg.ExecResp(id, code, _, stderr, _, _) => {
+      expect(id == 9)
+      expect(code == -1)
+      expect(stderr.contains("--allow-exec"))
+    }
+    _ => expect(false)
+  }
+}
+
+test "ExecReq from an older host decodes with the new optional fields absent" {
+  let raw = "{\"type\":\"ExecReq\",\"id\":3,\"cmd\":\"whoami\",\"args\":[]}"
+  var b = BytesBuilder.new()
+  b.write_le(raw.len(), 4)
+  b.write(raw.bytes())
+  match proto.decode_frame(b.freeze()) {
+    Some(proto.AgentMsg.ExecReq(id, cmd, _, cwd, env, stdin_b64, timeout_ms)) => {
+      expect(id == 3)
+      expect(cmd == "whoami")
+      expect(cwd == None)
+      expect(env == None)
+      expect(stdin_b64 == None)
+      expect(timeout_ms == None)
+    }
+    _ => expect(false)
+  }
+}
+
+fn collect_exec(os: testing.TestOs, prog: Str, args: List[Str], cwd: Str, env: List[Str], stdin_b64: Str, timeout_ms: Int) -> proto.AgentMsg? uses (clock, fs, net, proc, sync) {
+  let got: Mutex[List[proto.AgentMsg]] = Mutex.new([])
+  run_exec(os.proc, os.fs, os.clock, os.tasks, 1, prog, args, cwd, env, stdin_b64, timeout_ms, fn(m) uses (fs.write, net, proc, sync) {
+    got.with(fn(var xs) { xs.push(m) })
+    true
+  })
+  let xs = got.with_read(fn(v) { v })
+  if xs.len() == 1 { Some(xs[0]) } else { None }
+}
+
+test "run_exec captures stdout, stderr and the exit code" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  match collect_exec(os, "/bin/sh", ["-c", "echo out; echo err >&2; exit 3"], "", [], "", 0) {
+    Some(proto.AgentMsg.ExecResp(id, code, stdout, stderr, timed_out, truncated)) => {
+      expect(id == 1)
+      expect(code == 3)
+      expect(stdout == "out\n")
+      expect(stderr == "err\n")
+      expect(timed_out == Some(false))
+      expect(truncated == Some(false))
+    }
+    _ => expect(false)
+  }
+}
+
+test "run_exec applies cwd, env and stdin" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  // base64("hello") == "aGVsbG8="
+  match collect_exec(os, "/bin/sh", ["-c", "pwd; echo $VISOR_T; cat"], "/", ["VISOR_T=yes"], "aGVsbG8=", 0) {
+    Some(proto.AgentMsg.ExecResp(_, code, stdout, _, _, _)) => {
+      expect(code == 0)
+      expect(stdout == "/\nyes\nhello")
+    }
+    _ => expect(false)
+  }
+}
+
+test "run_exec reports a missing cwd without running anything" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  match collect_exec(os, "/bin/sh", ["-c", "echo ran"], "/definitely/not/here", [], "", 0) {
+    Some(proto.AgentMsg.ExecResp(_, code, stdout, stderr, _, _)) => {
+      expect(code == 127)
+      expect(stdout == "")
+      expect(stderr.contains("cwd does not exist"))
+    }
+    _ => expect(false)
+  }
+}
+
+test "run_exec kills the command and its children on timeout" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  let t0 = os.clock.now().unix_millis()
+  match collect_exec(os, "/bin/sh", ["-c", "sleep 30 & sleep 30; wait"], "", [], "", 300) {
+    Some(proto.AgentMsg.ExecResp(_, code, _, _, timed_out, _)) => {
+      expect(timed_out == Some(true))
+      expect(code != 0)
+    }
+    _ => expect(false)
+  }
+  expect(os.clock.now().unix_millis() - t0 < 10000)
+}
+
+test "run_exec reports a program that cannot start" uses (clock, fs, net, proc, sync) {
+  match collect_exec(os, "visor-no-such-program-xyz", [], "", [], "", 0) {
+    Some(proto.AgentMsg.ExecResp(_, code, _, stderr, _, _)) => {
+      expect(code == 127)
+      expect(stderr.contains("visor-no-such-program-xyz"))
+    }
+    _ => expect(false)
+  }
+}
+
+// Test randomness is seeded per test and tests run in parallel, so each test names its
+// own scratch prefix to keep two tests from sharing (and deleting) one directory.
+fn scratch(os: testing.TestOs, tag: Str) -> Str uses (env, fs, proc) {
+  let d = "${temp_dir(os.env)}/visor-agentops-${tag}-${os.proc.pid()}"
+  os.fs.create_dir_all(d).ignore_err("mkdir scratch")
+  d
+}
+
+test "prepare_put rejects relative and directory destinations and creates parents" uses (env, fs, proc) {
+  let root = scratch(os, "put")
+  defer { os.fs.remove_all(root).ignore_err("cleanup") }
+  match prepare_put(os.fs, "relative.txt") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("absolute"))
+  }
+  match prepare_put(os.fs, "${root}/out/") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("directory"))
+  }
+  match prepare_put(os.fs, "${root}/out/result.txt") {
+    Ok(t) => {
+      expect(t.final_path == "${root}/out/result.txt")
+      expect(t.tmp_path == "${root}/out/result.txt.visor-part")
+      expect(os.fs.exists("${root}/out") ?? _ => false)
+    }
+    Err(_) => expect(false)
+  }
+  os.fs.create_dir_all("${root}/dir").ignore_err("mkdir")
+  match prepare_put(os.fs, "${root}/dir") {
+    Ok(_) => expect(false)
+    Err(e) => expect(e.contains("is a directory"))
+  }
+}
+
+fn collect_get(os: testing.TestOs, path: Str) -> List[proto.AgentMsg] uses (fs, net, proc, sync) {
+  let got: Mutex[List[proto.AgentMsg]] = Mutex.new([])
+  stream_file_get(os.fs, 4, path, fn(m) uses (fs.write, net, proc, sync) {
+    got.with(fn(var xs) { xs.push(m) })
+    true
+  })
+  got.with_read(fn(v) { v })
+}
+
+test "stream_file_get sends begin, chunks and end for a file" uses (env, fs, net, proc, sync) {
+  let root = scratch(os, "get")
+  defer { os.fs.remove_all(root).ignore_err("cleanup") }
+  os.fs.write("${root}/r.txt", "results".bytes()).ignore_err("write")
+  let msgs = collect_get(os, "${root}/r.txt")
+  expect(msgs.len() == 3)
+  match msgs[0] {
+    proto.AgentMsg.FileBegin(id, name, size, purpose, _) => {
+      expect(id == 4)
+      expect(name == "r.txt")
+      expect(size == 7)
+      expect(purpose == "get")
+    }
+    _ => expect(false)
+  }
+  match msgs[2] {
+    proto.AgentMsg.FileEnd(id) => expect(id == 4)
+    _ => expect(false)
+  }
+}
+
+test "stream_file_get reports a missing file or a directory with FileDone" uses (env, fs, net, proc, sync) {
+  let root = scratch(os, "getmiss")
+  defer { os.fs.remove_all(root).ignore_err("cleanup") }
+  os.fs.create_dir_all("${root}/sub").ignore_err("mkdir")
+  for p in ["${root}/missing.txt", "${root}/sub"] {
+    let msgs = collect_get(os, p)
+    expect(msgs.len() == 1)
+    match msgs[0] {
+      proto.AgentMsg.FileDone(id, ok, err) => {
+        expect(id == 4)
+        expect(!ok)
+        expect(err != "")
+      }
+      _ => expect(false)
+    }
+  }
+}
+
+test "inline_reply refuses exec and file get unless allowed, and answers Ping" {
+  let req = proto.AgentMsg.ExecReq(id: 5, cmd: "echo", args: ["hi"], cwd: None, env: None, stdin_b64: None, timeout_ms: None)
+  match inline_reply(req) {
+    Some(proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr, _, _)) => {
+      expect(id == 5)
+      expect(exit_code == -1)
+      expect(stdout == "")
+      expect(stderr.contains("--allow-exec"))
+    }
+    _ => expect(false)
+  }
+  expect(inline_reply(req, true) == None)
+  let get = proto.AgentMsg.FileGet(id: 6, path: "/etc/hostname")
+  match inline_reply(get) {
+    Some(proto.AgentMsg.FileDone(id, ok, err)) => {
+      expect(id == 6)
+      expect(!ok)
+      expect(err.contains("--allow-exec"))
+    }
+    _ => expect(false)
+  }
+  expect(inline_reply(get, true) == None)
+  match inline_reply(proto.AgentMsg.Ping(seq: 4), false) {
+    Some(proto.AgentMsg.Pong(seq)) => expect(seq == 4)
+    _ => expect(false)
+  }
+}
+
+test "begin_put refuses when exec is disabled" uses fs {
+  match begin_put(os.fs, "/tmp/x.txt", false) {
+    Ok(_) => expect(false)
+    Err(e) => expect(e == TRANSFER_DISABLED_MSG)
+  }
+}
+
+test "begin_put then finish_put writes the file at its destination" uses (env, fs, proc) {
+  let root = scratch(os, "putfull")
+  defer { os.fs.remove_all(root).ignore_err("cleanup") }
+  let dest = "${root}/nested/out.txt"
+  match begin_put(os.fs, dest, true) {
+    Ok(op) => {
+      op.file.write("payload".bytes()).ignore_err("write")
+      op.file.close().ignore_err("close")
+      match finish_put(os.fs, 8, op.tmp_path, op.final_path) {
+        proto.AgentMsg.FileDone(id, ok, _) => {
+          expect(id == 8)
+          expect(ok)
+        }
+        _ => expect(false)
+      }
+      match os.fs.read(dest) {
+        Ok(b) => expect(b.to_str_lossy() == "payload")
+        Err(_) => expect(false)
+      }
+      expect(!(os.fs.exists(op.tmp_path) ?? _ => true))
+    }
+    Err(_) => expect(false)
+  }
+}

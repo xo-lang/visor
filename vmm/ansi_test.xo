@@ -1,0 +1,24 @@
+fn strip_all(parts: List[Str]) -> Str {
+  var s = ansi_stripper_new()
+  var out = ""
+  for p in parts { out = out + s.push(p.bytes()).to_str_lossy() }
+  out
+}
+
+test "ANSI stripper removes colors, cursor moves and carriage returns" {
+  expect(strip_all(["\u{1b}[1;37mBdsDxe:\u{1b}[0m loading\r\n"]) == "BdsDxe: loading\n")
+  expect(strip_all(["a\u{1b}[2J\u{1b}[01;01Hb"]) == "a\nb")
+}
+
+test "ANSI stripper handles a sequence split across writes" {
+  expect(strip_all(["x\u{1b}", "[3", "1mred\u{1b}[", "0m\n"]) == "xred\n")
+}
+
+test "ANSI stripper drops OSC titles and two-byte escapes" {
+  expect(strip_all(["\u{1b}]0;title\u{07}ok\u{1b}c\n"]) == "ok\n")
+  expect(strip_all(["\u{1b}]2;t\u{1b}\\done\n"]) == "done\n")
+}
+
+test "ANSI stripper keeps UTF-8 text intact" {
+  expect(strip_all(["caf\u{e9} \u{2713}\n"]) == "caf\u{e9} \u{2713}\n")
+}
