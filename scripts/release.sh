@@ -34,6 +34,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# The compiled-in fallback version is what a dev build, a symlinked binary that cannot be
+# resolved, or anything else without Info.plist/VERSION reports (MCP serverInfo included).
+# It drifted from 0.3.16 to 0.3.72 unnoticed, so refuse to release until it is bumped.
+const_ver=$(sed -n 's/^pub const VISOR_VERSION: Str = "\(.*\)"$/\1/p' "$root/vmm/version.xo")
+if [ "$const_ver" != "$version" ]; then
+  echo "release.sh: vmm/version.xo says VISOR_VERSION = \"$const_ver\" but the tag is $tag." >&2
+  echo "  Set it to \"$version\" and commit before releasing." >&2
+  exit 1
+fi
+
 dist="$root/build/release-$tag"
 rm -rf "$dist"
 mkdir -p "$dist"

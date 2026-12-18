@@ -1,0 +1,132 @@
+// Background jobs and file transfer for sandboxes (ADR 0023), built on the exec RPC so the
+// guest daemon needs no new operations. A job is a process group started with setsid; its
+// output, pid and exit code live in /tmp/visor-jobs/<id>.{out,pid,exit} in the guest.
+
+pub const SANDBOX_JOB_DIR: Str = "/tmp/visor-jobs"
+
+// Job ids are made by the start script ("<unix seconds>-<shell pid>"); anything else is
+// refused before it reaches a guest path.
+pub fn sandbox_job_id_ok(id: Str) -> Bool {
+  if id == "" || id.len() > 32 { return false }
+  for b in id.bytes() {
+    if !((b >= 0x30 && b <= 0x39) || b == 0x2d) { return false }
+  }
+  true
+}
+
+// argv for starting `command` in `cwd` as a background job; prints the job id.
+pub fn sandbox_job_start_argv(command: Str, cwd: Str) -> List[Str] {
+  let script = "d=" + SANDBOX_JOB_DIR + "; mkdir -p \"$d\" || exit 1\n" +
+    "cd \"$2\" || exit 1\n" +
+    "id=$(date +%s)-$$\n" +
+    "if [ -x /bin/bash ]; then sh_bin=/bin/bash; else sh_bin=/bin/sh; fi\n" +
+    "setsid /bin/sh -c '\"$1\" -c \"$2\"; echo $? > \"$3.exit\"' _ \"$sh_bin\" \"$1\" \"$d/$id\" > \"$d/$id.out\" 2>&1 < /dev/null &\n" +
+    "echo $! > \"$d/$id.pid\"\n" +
+    "echo \"$id\"\n"
+  ["/bin/sh", "-c", script, "_", command, cwd]
+}
+
+// argv that prints "state <running|exited|unknown>", "exit <code>", "size <bytes>", then a
+// line "--" and the last tail_bytes of output.
+pub fn sandbox_job_status_argv(id: Str, tail_bytes: Int) -> List[Str] {
+  let script = "f=" + SANDBOX_JOB_DIR + "/$1\n" +
+    "if [ ! -f \"$f.pid\" ]; then echo 'state unknown'; exit 0; fi\n" +
+    "if [ -f \"$f.exit\" ]; then echo 'state exited'; echo \"exit $(cat \"$f.exit\")\"\n" +
+    "elif kill -0 \"$(cat \"$f.pid\")\" 2>/dev/null; then echo 'state running'\n" +
+    "else echo 'state exited'; echo 'exit -1'; fi\n" +
+    "echo \"size $(wc -c < \"$f.out\" | tr -d ' ')\"\n" +
+    "echo --\n" +
+    "tail -c \"$2\" \"$f.out\"\n"
+  ["/bin/sh", "-c", script, "_", id, "${tail_bytes}"]
+}
+
+// argv that sends SIGTERM to the job's process group, then SIGKILL after 2 s.
+pub fn sandbox_job_stop_argv(id: Str) -> List[Str] {
+  let script = "f=" + SANDBOX_JOB_DIR + "/$1\n" +
+    "[ -f \"$f.pid\" ] || { echo 'no such job' >&2; exit 2; }\n" +
+    "p=$(cat \"$f.pid\")\n" +
+    "kill -TERM -- \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null\n" +
+    "i=0; while kill -0 \"$p\" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done\n" +
+    "kill -KILL -- \"-$p\" 2>/dev/null\n" +
+    "[ -f \"$f.exit\" ] || echo 143 > \"$f.exit\"\n" +
+    "echo stopped\n"
+  ["/bin/sh", "-c", script, "_", id]
+}
+
+// argv listing jobs as "<id> <running|exited> <exit code or ->" lines.
+pub fn sandbox_job_list_argv() -> List[Str] {
+  let script = "d=" + SANDBOX_JOB_DIR + "\n" +
+    "for p in \"$d\"/*.pid; do [ -f \"$p\" ] || continue; f=\${p%.pid}; id=\${f##*/}\n" +
+    "if [ -f \"$f.exit\" ]; then echo \"$id exited $(cat \"$f.exit\")\"\n" +
+    "elif kill -0 \"$(cat \"$p\")\" 2>/dev/null; then echo \"$id running -\"\n" +
+    "else echo \"$id exited -1\"; fi; done\n"
+  ["/bin/sh", "-c", script]
+}
+
+pub struct SandboxJobStatus {
+  pub state: Str = "unknown"
+  pub exit_code: Int? = None
+  pub output_bytes: Int = 0
+  pub tail: Str = ""
+}
+
+pub fn parse_sandbox_job_status(out: Str) -> SandboxJobStatus {
+  var st = SandboxJobStatus{}
+  let sep = match out.find("\n--\n") {
+    Some(i) => i
+    None => out.len()
+  }
+  for ln in out[0..sep].split("\n") {
+    if ln.starts_with("state ") { st.state = ln[6..ln.len()].trim() }
+    if ln.starts_with("exit ") { st.exit_code = Int.parse(ln[5..ln.len()].trim()) }
+    if ln.starts_with("size ") { st.output_bytes = Int.parse(ln[5..ln.len()].trim()) ?? 0 }
+  }
+  if sep + 4 <= out.len() { st.tail = out[(sep + 4)..out.len()] }
+  st
+}
+
+pub fn count_running_jobs(list_out: Str) -> Int {
+  var n = 0
+  for ln in list_out.split("\n") {
+    let parts = ln.trim().split(" ")
+    if parts.len() >= 2 && parts[1] == "running" { n = n + 1 }
+  }
+  n
+}
+
+// Number of running jobs in the sandbox at rpc, or 0 when it cannot be asked.
+pub fn sandbox_rpc_running_jobs(os: Os, rpc: Str) -> Int uses (net, clock, sync) {
+  if rpc == "" { return 0 }
+  match sandbox_rpc_exec_capture(os, rpc, sandbox_job_list_argv(), "/", [], "".bytes(), 10000) {
+    Ok(r) => count_running_jobs(r.stdout)
+    Err(_) => 0
+  }
+}
+
+// argv writing stdin to path (creating parent folders); base64 decodes it first.
+pub fn sandbox_write_file_argv(path: Str, base64: Bool, mode: Str) -> List[Str] {
+  let body = if base64 { "base64 -d > \"$1\"" } else { "cat > \"$1\"" }
+  let script = "mkdir -p \"$(dirname \"$1\")\" && " + body + " && { [ -z \"$2\" ] || chmod \"$2\" \"$1\"; } && wc -c < \"$1\" | tr -d ' '"
+  ["/bin/sh", "-c", script, "_", path, mode]
+}
+
+// argv printing "size <bytes>" then a line "--" then up to max_bytes from offset, as
+// text or base64.
+pub fn sandbox_read_file_argv(path: Str, offset: Int, max_bytes: Int, base64: Bool) -> List[Str] {
+  let tail = if base64 { " | base64 | tr -d '\\n'" } else { "" }
+  let script = "[ -f \"$1\" ] || { echo \"not a file: $1\" >&2; exit 2; }\n" +
+    "echo \"size $(wc -c < \"$1\" | tr -d ' ')\"\necho --\n" +
+    "tail -c +$(($2 + 1)) \"$1\" | head -c \"$3\"" + tail + "\n"
+  ["/bin/sh", "-c", script, "_", path, "${offset}", "${max_bytes}"]
+}
+
+// (file size, content) from sandbox_read_file_argv's output.
+pub fn parse_sandbox_read_file(out: Str) -> (Int, Str) {
+  let sep = match out.find("\n--\n") {
+    Some(i) => i
+    None => return (0, "")
+  }
+  let head = out[0..sep]
+  let size = if head.starts_with("size ") { Int.parse(head[5..head.len()].trim()) ?? 0 } else { 0 }
+  (size, out[(sep + 4)..out.len()])
+}

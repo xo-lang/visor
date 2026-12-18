@@ -337,6 +337,8 @@ sudo mkdir -p /mnt/host
 sudo mount -t virtiofs visor /mnt/host
 ```
 
+Symbolic links in the shared folder appear in the guest as links and are resolved inside the guest, so a link that points outside the shared folder leads nowhere; the Mac never follows one ([ADR 0020](knowledgebase/decisions/0020-confined-guest-shares.md)). `chmod +x` works and changes only the execute bits of the Mac file.
+
 ### Guest Tools and 3D Graphics on Linux
 
 With **3D acceleration** on, Linux has two OpenGL drivers: **VirGL** (OpenGL 3.0 / ES 3.0, rendered through ANGLE on Metal) and **Zink** (OpenGL 4.6 / ES 3.2, on Mesa's Venus Vulkan driver over KosmicKrisp). Vulkan apps use **Venus** directly. `install-visor-tools.sh` makes Zink the default for applications while the desktop shell, compositor, X server and login screen stay on VirGL:
@@ -508,6 +510,8 @@ The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm e
 
 ## 11. Linux ARM64 Agent Sandboxes (`visor sandbox`)
 
+**`visor` on your PATH:** run `visor install-cli` once (from `Visor.app/Contents/MacOS/visor` or `./bin/visor`). It links `visor` into `/usr/local/bin` if writable, else `~/.local/bin`, and prints the `export PATH=...` line if that folder is not on your PATH. Use `--dir DIR` to pick the folder.
+
 `visor sandbox` runs AI coding agents, untrusted builds, or throwaway scripts inside hardware-isolated ARM64 Linux microVMs (`Hypervisor.framework`) so your macOS home directory, `~/.ssh`, Keychain, and other projects are never visible to the guest.
 
 ### Security Defaults
@@ -536,6 +540,108 @@ The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm e
 ./bin/visor sandbox --dir ./my-repo
 ```
 
+### Bringing `--copy` Work Back (`diff` / `apply`)
+
+A `--copy` sandbox works on a clone, so its changes stay out of your folder until you bring them back ([ADR 0019](knowledgebase/decisions/0019-sandbox-diff-and-apply.md)):
+
+```sh
+./bin/visor sandbox start dev --image debian --dir ./my-repo --copy
+./bin/visor sandbox exec dev -- make fix-everything
+./bin/visor sandbox diff dev --stat          # A/M/D per path; drop --stat for a unified diff
+./bin/visor sandbox apply dev --dry-run      # what would be written, and any conflicts
+./bin/visor sandbox apply dev                # write it; refuses (writing nothing) if you edited the same files
+./bin/visor sandbox apply dev --branch       # git repos: fetch the sandbox's commits into sandbox/dev instead
+```
+
+`apply` writes a file only if your copy is still what the sandbox started from (or already matches). Symbolic links the agent created are held back unless you pass `--allow-symlinks`. `.git` is never copied in file mode; use `--branch` for commits. A restarted sandbox keeps its saved settings: `sandbox start NAME` with different flags is refused until you `sandbox rm NAME`.
+
+### Keeping API Keys Out of the Sandbox (`--credential-proxy`)
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...        # on the Mac only
+./bin/visor sandbox start agent --image debian --dir ./my-repo --copy --credential-proxy anthropic
+./bin/visor sandbox exec agent --tty -- claude   # sees ANTHROPIC_BASE_URL=http://10.0.2.2:7701 and a placeholder key
+./bin/visor mcp --image debian --dir ./my-repo --credential-proxy openai
+./bin/visor sandbox start tools --credential-proxy 'gh=https://api.github.com,Authorization=Bearer $GITHUB_TOKEN'   # $VISOR_PROXY_GH
+```
+
+The proxy runs on the Mac, swaps the placeholder for the real key on each request and streams responses ([ADR 0025](knowledgebase/decisions/0025-credential-proxy.md)). The sandbox can use the key through it but cannot read it. Upstreams must be `https://` (or `http://localhost` for a local model server). The variable must be set whenever the sandbox starts.
+
+### Running as a Non-Root User (`--user agent`)
+
+```sh
+./bin/visor sandbox start dev --image debian --dir ./my-repo --copy --user agent
+./bin/visor sandbox exec dev -- id                    # uid=1000(agent)
+./bin/visor sandbox exec dev --user root -- apt-get install -y ripgrep
+```
+
+Every image has a built-in user `agent` (uid 1000, home `/home/agent`). With `--user agent`, commands, shells and MCP tools run as that user, `/workspace` files show as owned by it (so `chmod` and git work), and system folders are read-only to it. `--user root` on `exec`/`shell` overrides it for one call. See [ADR 0026](knowledgebase/decisions/0026-sandbox-user-worktree-and-installers.md).
+
+### Parallel Agents on One Repository (`--worktree`)
+
+```sh
+./bin/visor sandbox start feat-a --image debian --dir ./my-repo --worktree
+./bin/visor sandbox start feat-b --image debian --dir ./my-repo --worktree
+# ...agents commit inside each sandbox...
+./bin/visor sandbox apply feat-a --branch    # fetched into branch sandbox/feat-a of ./my-repo
+```
+
+`--worktree` is `--copy` with its own branch `sandbox/NAME` checked out in the copy, so sandboxes never share files or a branch, and git works inside the guest. Your checkout and current branch are not touched; `apply --branch` brings each sandbox's commits back for you to review and merge. The image needs git (`--image` a saved image with it, or install it with `--net-allow`).
+
+### Reaching Sandbox Ports from the Mac (`--publish`)
+
+```sh
+./bin/visor sandbox start web --image debian --dir ./site -p 5173:5173 -p 8080:8000
+./bin/visor sandbox exec web -- sh -c "cd /workspace && npm run dev"   # then open http://localhost:5173
+```
+
+`-p HOST_PORT:GUEST_PORT` listens on the Mac's `127.0.0.1` (give `0.0.0.0:HOST_PORT:GUEST_PORT` to expose it to your network) and reaches the sandbox's port whether the server listens on `0.0.0.0` or only on the sandbox's `localhost` ([ADR 0024](knowledgebase/decisions/0024-sandbox-publish-inbound-ports.md)). Publishing does not give the sandbox internet access; add `--net` or `--net-allow` for that.
+
+### Network Request Log (`net-log`)
+
+Every DNS lookup, outbound TCP connection and new UDP flow is logged with its verdict, and refused ones name the rule ([ADR 0022](knowledgebase/decisions/0022-network-request-log.md)):
+
+```sh
+./bin/visor sandbox net-log dev            # last 200 lines; -n 0 for all, --json for JSON lines
+./bin/visor sandbox net-log dev --denied   # what to add to --net-allow
+./bin/visor sandbox net-log dev -f         # follow
+```
+
+```
+03:38:50Z  allowed  tcp  example.com (104.20.23.154):80
+03:38:50Z  denied   dns  pypi.org  (not in --net-allow)
+03:38:55Z  denied   tcp  1.1.1.1:80  (not resolved from a --net-allow name)
+```
+
+Only names, addresses, ports and verdicts are recorded, never contents. MCP clients get the same list from the `sandbox_net_log` tool.
+
+### Saved Images (`snapshot` / `--image NAME`)
+
+Set a sandbox up once and start fresh ones from it ([ADR 0021](knowledgebase/decisions/0021-saved-sandbox-images.md)):
+
+```sh
+./bin/visor sandbox start setup --image debian --no-dir --net nat
+./bin/visor sandbox exec setup -- sh -c "apt-get update && apt-get install -y python3-pip nodejs"
+./bin/visor sandbox snapshot setup --as py-node      # instant APFS clone; works while it runs
+./bin/visor sandbox start task1 --image py-node --dir ./my-repo --copy
+./bin/visor mcp --image py-node --dir ./my-repo --copy
+./bin/visor sandbox images                           # built-in and saved images
+./bin/visor sandbox images rm py-node
+```
+
+Only the sandbox's disk is saved, never `/workspace`. Anything typed into the sandbox (tokens, shell history) is saved too, so remove it before taking the snapshot. Alpine sandboxes run from RAM and cannot be saved.
+
+Or build one in a single step. Each `--run` runs as root in order in a throwaway sandbox with no folder shared; the first failure saves nothing:
+
+```sh
+./bin/visor sandbox images build dev --from debian --net-allow deb.debian.org \
+  --run 'apt-get update' --run 'apt-get install -y git ripgrep python3-pip'
+./bin/visor sandbox images build dev --from debian --run-file ./setup.sh   # a script, run with sh -c
+./bin/visor sandbox images build dev --replace                           # rebuild from its saved recipe
+```
+
+The steps, the base image and the network flags are saved in the image's `image.json`, so `--replace` alone rebuilds it (for fresh packages). `--env`, `--root` and `--credential-proxy` are never saved.
+
 ### Persistent Named Sandboxes (~15 ms `exec` & Interactive PTY)
 
 ```sh
@@ -551,7 +657,7 @@ The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm e
 
 # Open a full interactive PTY shell, list, stop, and remove
 ./bin/visor sandbox shell dev
-./bin/visor sandbox list
+./bin/visor sandbox list            # --all adds MCP-session and one-shot sandboxes (.mcp-*, .ephemeral-*)
 ./bin/visor sandbox stop dev
 ./bin/visor sandbox rm dev
 
@@ -566,7 +672,7 @@ The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm e
 `visor mcp` starts a pure-Xo stdio JSON-RPC 2.0 Model Context Protocol server whose workspace, network allowlist, and host-forward policies are pinned by host CLI flags (so tool callers can never widen permissions):
 
 ```sh
-# Session-persistent MCP sandbox (auto-starts on first sandbox_exec, cleans up on EOF)
+# Session-persistent MCP sandbox (auto-starts on first sandbox_exec, removed when the server exits)
 ./bin/visor mcp --image debian --dir ./my-repo --copy --net-allow github.com,registry.npmjs.org
 
 # Disk-persistent across restarts (`--name dev` keeps rootfs.raw; add `--keep-alive` to stay running)
@@ -576,7 +682,19 @@ The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm e
 ./bin/visor mcp --image debian --dir ./my-repo --copy --allow-multi --enable-vm-tools
 ```
 
-See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) for **when to use `visor mcp` vs. the `visor sandbox` CLI**, full Claude Code (`--disallowedTools Bash`) / Claude Desktop / Cursor / Antigravity configs, and the complete 18-tool reference.
+**Lifetime ([ADR 0018](knowledgebase/decisions/0018-sandbox-owner-lease-and-idle-timeout.md)):** sandboxes started by `visor mcp` power off when the server exits, even if the client kills it; the per-session default sandbox is deleted then, named ones keep their disk. A sandbox with no tool call for `--idle-timeout` (default `30m`, `0` = never) powers off and boots again, disk kept, on the next call; on `--image alpine` the root filesystem is in RAM, so packages installed there do not survive that. `--keep-alive` turns both off. One-shot `visor sandbox -- cmd` sandboxes are leased the same way, and any background sandbox stops cleanly on SIGINT/SIGTERM. The reason a sandbox stopped is in `~/Visor/sandboxes/instances/<name>/stop-reason`.
+
+**One-step client setup:** `visor mcp install` (run in your repository) writes `.mcp.json` for Claude Code and denies its Bash tool in `.claude/settings.json`, so commands go through the sandbox. Flags after `--` go to `visor mcp`:
+
+```sh
+visor mcp install -- --image debian --copy --user agent --credential-proxy anthropic
+visor mcp install --client claude-desktop -- --image debian --copy   # adds --dir $PWD
+visor mcp install --client cursor --dry-run                          # print, write nothing
+```
+
+Existing config files are merged (other servers and settings kept) and backed up as `FILE.bak`.
+
+See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) for **when to use `visor mcp` vs. the `visor sandbox` CLI**, full Claude Code (`--disallowedTools Bash`) / Claude Desktop / Cursor / Antigravity configs, and the complete 29-tool reference.
 
 ---
 

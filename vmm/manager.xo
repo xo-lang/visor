@@ -53,7 +53,7 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
   os.fs.create_dir_all(lib_dir)
     .map_err(fn(e) { VmErr.Io(msg: "create library dir ${lib_dir}: ${e.display()}") })?
 
-  let prog = os.env.program()
+  let prog = resolved_program_path(os)
   let visor_bin = if prog != "" { prog } else { "./bin/visor" }
   let ui_bin = resolve_sibling_binary(visor_bin, "visor-ui")
   if !(os.fs.exists(ui_bin) ?? _ => false) {

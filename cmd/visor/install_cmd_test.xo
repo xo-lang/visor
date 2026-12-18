@@ -1,0 +1,29 @@
+use std/json
+
+test "mcp install merges its server and keeps the others" {
+  let doc = json.parse_value("{\"mcpServers\":{\"other\":{\"command\":\"x\"}},\"x\":1}") ?? _ => json.Value.Null
+  let out = merge_mcp_servers(doc, "visor", mcp_server_entry("/bin/visor", ["--copy"])).encode()
+  expect(out == "{\"mcpServers\":{\"other\":{\"command\":\"x\"},\"visor\":{\"command\":\"/bin/visor\",\"args\":[\"mcp\",\"--copy\"]}},\"x\":1}")
+  // Running it again replaces the entry in place.
+  let again = merge_mcp_servers(json.parse_value(out) ?? _ => json.Value.Null, "visor", mcp_server_entry("/bin/visor", [])).encode()
+  expect(again == "{\"mcpServers\":{\"other\":{\"command\":\"x\"},\"visor\":{\"command\":\"/bin/visor\",\"args\":[\"mcp\"]}},\"x\":1}")
+}
+
+test "mcp install denies Bash once and keeps other permissions" {
+  let doc = json.parse_value("{\"permissions\":{\"allow\":[\"Read\"],\"deny\":[\"WebFetch\"]}}") ?? _ => json.Value.Null
+  let once = deny_bash_tool(doc)
+  let twice = deny_bash_tool(once)
+  expect(twice.encode() == "{\"permissions\":{\"allow\":[\"Read\"],\"deny\":[\"WebFetch\",\"Bash\"]}}")
+  expect(deny_bash_tool(json.Value.Object(fields: [])).encode() == "{\"permissions\":{\"deny\":[\"Bash\"]}}")
+}
+
+test "images build separates its own flags from the sandbox's" {
+  let b = split_images_build_args(["dev", "--from", "debian", "--net-allow", "deb.debian.org", "--run", "apt-get update", "--run-file", "s.sh", "--replace"]) ?? _ => ImagesBuildArgs{image: "", from: "", steps: [], replace: false, rest: []}
+  expect(b.image == "dev" && b.from == "debian" && b.replace && b.rest == ["--net-allow", "deb.debian.org"])
+  expect(b.steps == [(false, "apt-get update"), (true, "s.sh")])
+  expect(split_images_build_args(["dev", "--from", "alpine", "--run", "x"]).ok().is_none())
+  expect(split_images_build_args(["dev", "--from", "debian"]).ok().is_none())
+  expect(split_images_build_args(["dev", "--run", "x"]).ok().is_none())
+  expect(split_images_build_args(["dev", "--replace"]).ok().is_some())   // rebuild from the saved recipe
+  expect(split_images_build_args(["dev", "--from", "debian", "--run", "x", "--dir", "."]).ok().is_none())
+}

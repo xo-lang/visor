@@ -44,3 +44,14 @@ test "extract_codesign_team_id parses TeamIdentifier and ignores ad-hoc" {
   let adhoc = "Signature=adhoc\nTeamIdentifier=not set\n"
   expect(extract_codesign_team_id(adhoc) == "")
 }
+
+test "resolve_link_target joins relative symlink targets onto the link's folder" {
+  expect(resolve_link_target("/usr/local/bin/visor", "/Applications/Visor.app/Contents/MacOS/visor") == "/Applications/Visor.app/Contents/MacOS/visor")
+  expect(resolve_link_target("/opt/visor/bin/visor", "../libexec/visor") == "/opt/visor/bin/../libexec/visor")
+  expect(resolve_link_target("visor", "real-visor") == "./real-visor")
+}
+
+test "VISOR_VERSION fallback is a real semver, not left at a stale default" {
+  let (maj, min, pat) = parse_semver(VISOR_VERSION)
+  expect(maj > 0 || min > 3 || (min == 3 && pat >= 72))
+}

@@ -361,6 +361,12 @@ pub struct UefiConfig {
   pub net_deny: List[Str] = []
   pub host_forwards: List[Str] = []
   pub net_host_forwards_only: Bool = false
+  // --publish specs (ADR 0024): host listeners relayed into the guest by the NAT, to the
+  // guest's 127.0.0.1 when publish_to_loopback (needs route_localnet in the guest).
+  pub publish: List[Str] = []
+  pub publish_to_loopback: Bool = false
+  // JSON-lines network request log (ADR 0022); "" writes none.
+  pub net_log_path: Str = ""
   pub disable_host_agent: Bool = false
   // GuestExec/GuestPutFile/GuestGetFile control commands (ADR 0017). Off unless the VM's
   // config.json sets guest_exec or `visor run --allow-guest-exec` is passed.
@@ -379,6 +385,13 @@ pub struct UefiConfig {
   pub host_pid: Int = 0
   pub initrd_overlay: Bytes = "".bytes()
   pub sandbox_rpc_addr: Str = ""
+  // KEY=VALUE added to every sandbox exec before the caller's own (credential proxy URLs,
+  // ADR 0025); the caller's later entries win.
+  pub sandbox_env: List[Str] = []
+  // Guest user every sandbox exec runs as unless the request names one (ADR 0026).
+  pub sandbox_user: Str = ""
+  // uid/gid the shared folder's files are reported with (ADR 0026).
+  pub share_owner_uid: Int = 0
   pub quiet_serial: Bool = false
   pub interactive_serial: Bool = false
 }
@@ -2134,7 +2147,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
 
   var has_fs = false
   let share_tag = if ucfg.share_tag != "" { ucfg.share_tag } else { "visor" }
-  let fs_dev = virtio.virtio_fs_new(8, share_tag)
+  var fs_dev = virtio.virtio_fs_new(8, share_tag)
+  fs_dev.owner_uid = ucfg.share_owner_uid
   var fs_backend: virtio.FsBackend = virtio.mem_fs_backend_new(true)
   if ucfg.share_dir != "" {
     let st_opt = os.fs.stat(ucfg.share_dir)
@@ -2148,7 +2162,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       None => return Err(VmErr.Io(msg: "share directory not found: ${ucfg.share_dir}"))
     }
     pcie.add_virtio_pci(8, virtio.VIRTIO_ID_FS, 0x018000)
-    fs_backend = virtio.host_fs_backend_new(os.fs.sub(ucfg.share_dir), ucfg.share_ro)
+    // Confined: no symbolic link in or swapped into the share is ever followed (ADR 0020).
+    fs_backend = confined_fs_backend_new(os.fs, ucfg.share_dir, ucfg.share_ro)
+      .map_err(fn(e) { VmErr.Io(msg: "open share ${ucfg.share_dir}: ${e.display()}") })?
     has_fs = true
     let mode_lbl = if ucfg.share_ro { "ro" } else { "rw" }
     os.stdio.eprintln("visor: attached virtio-fs at PCI 00:08.0 (${ucfg.share_dir}, tag=${share_tag}, ${mode_lbl})")
@@ -2231,6 +2247,32 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   }
   let nat_router = vnet.host_nat_new(nat_policy, os.net, os.tasks, guest_mac, guest_ip)
   defer { nat_router.close() }
+  if has_net && ucfg.net_log_path != "" {
+    start_net_log_writer(os, ucfg.net_log_path, nat_router)
+  }
+  var publish_listeners: List[Listener] = []
+  defer {
+    for l in publish_listeners { l.close() }
+  }
+  if has_net {
+    let target: UInt32 = if ucfg.publish_to_loopback { UInt32(0x7f000001) } else { guest_ip }
+    for spec in ucfg.publish {
+      let (addr, gport) = match vnet.parse_publish_spec(spec) {
+        Some(x) => x
+        None => return Err(VmErr.Io(msg: "invalid --publish '${spec}' (use HOST_PORT:GUEST_PORT, PORT, or HOST_IP:HOST_PORT:GUEST_PORT)"))
+      }
+      let ln = os.net.listen(addr).map_err(fn(e) { VmErr.Io(msg: "--publish ${spec}: listen on ${addr}: ${e.display()}") })?
+      publish_listeners.push(ln)
+      let _ = os.tasks.spawn_background(fn() uses (net, sync, clock) {
+        while {
+          match ln.accept() {
+            Ok(c) => nat_router.accept_inbound(c, target, gport, os.clock)
+            Err(_) => break
+          }
+        }
+      })
+    }
+  }
   match vswitch_opt {
     Some(sw) => {
       sw.start_rx_loop(os.tasks, fn(pkt: Bytes) uses sync {
@@ -2362,7 +2404,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   let uart1_irq_high = Atomic.new(false)
   let ged_mu = Mutex.new(0)
   let sandbox_bridge = if ucfg.sandbox_rpc_addr != "" {
-    let sb = sandbox_bridge_start(os, ucfg.sandbox_rpc_addr, fn(raw: Bytes) uses (ffi, sync) {
+    let sb = sandbox_bridge_start(os, ucfg.sandbox_rpc_addr, ucfg.sandbox_env, ucfg.sandbox_user, fn(raw: Bytes) uses (ffi, sync) {
       uart1_mu.with(fn(var u) {
         for i in 0..raw.len() {
           u.push_rx(raw[i])

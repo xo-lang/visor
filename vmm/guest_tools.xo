@@ -3,7 +3,7 @@
 // (`Install-Visor-Tools.cmd` / `Install-Visor-Tools.ps1`) using stock macOS `hdiutil`.
 
 pub fn find_visor_agent_exe(os: Os) -> Str? uses (env, fs.read) {
-  let prog = os.env.program()
+  let prog = resolved_program_path(os)
   let bin_dir = dir_of_path(prog)
   let parent = dir_of_path(bin_dir)
   let candidates = [
@@ -21,7 +21,7 @@ pub fn find_visor_agent_exe(os: Os) -> Str? uses (env, fs.read) {
 }
 
 pub fn find_visor_agent_linux(os: Os) -> Str? uses (env, fs.read) {
-  let prog = os.env.program()
+  let prog = resolved_program_path(os)
   let bin_dir = dir_of_path(prog)
   let parent = dir_of_path(bin_dir)
   let candidates = [

@@ -1,0 +1,115 @@
+// Network request log (ADR 0022): every DNS lookup, outbound TCP connection and new UDP
+// flow the guest makes through the NAT, allowed or not, as JSON lines in a file the host
+// owns. For a sandbox it is <instance>/net.log, read with `visor sandbox net-log NAME`.
+use std/json
+use github.com/xo-lang/visor/net as vnet
+
+pub const NET_LOG_FILE: Str = "net.log"
+const NET_LOG_MAX_BYTES: Int = 4 * 1024 * 1024
+const NET_LOG_DEDUP_MS: Int = 5000
+
+pub struct NetLogLine {
+  pub ts_ms: Int = 0
+  pub kind: Str = ""
+  pub host: Str = ""
+  pub ip: Str = ""
+  pub port: Int = 0
+  pub verdict: Str = ""
+  pub why: Str = ""
+} derive Json
+
+pub fn net_log_line(ev: vnet.NetEvent, ts_ms: Int) -> NetLogLine {
+  NetLogLine{ts_ms: ts_ms, kind: ev.kind, host: ev.host, ip: ev.ip, port: ev.port, verdict: ev.verdict, why: ev.why}
+}
+
+// The same event again within a few seconds (a guest retrying a refused SYN or DNS query)
+// is one line, not ten.
+pub fn net_log_dedup_key(l: NetLogLine) -> Str {
+  "${l.kind}|${l.host}|${l.ip}|${l.port}|${l.verdict}"
+}
+
+pub fn net_log_is_repeat(last_seen: Map[Str, Int], l: NetLogLine) -> Bool {
+  match last_seen.get(net_log_dedup_key(l)) {
+    Some(t) => l.ts_ms - t < NET_LOG_DEDUP_MS
+    None => false
+  }
+}
+
+// Writes events from the NAT until it closes. The file is rotated to <path>.1 past 4 MiB.
+pub fn start_net_log_writer(os: Os, path: Str, nat: vnet.HostNat) uses (fs, clock, sync) {
+  let _ = os.tasks.spawn_background(fn() uses (fs, clock, sync) {
+    var last_seen: Map[Str, Int] = {}
+    while {
+      let ev = match nat.next_event() {
+        Some(e) => e
+        None => break
+      }
+      let line = net_log_line(ev, os.clock.now().unix_millis())
+      if net_log_is_repeat(last_seen, line) { continue }
+      if last_seen.len() > 4096 { last_seen = {} }
+      last_seen[net_log_dedup_key(line)] = line.ts_ms
+      let size = match os.fs.stat(path) {
+        Ok(Some(fi)) => fi.size
+        _ => 0
+      }
+      if size > NET_LOG_MAX_BYTES {
+        os.fs.rename(path, "${path}.1").ignore_err("rotate net log")
+      }
+      os.fs.append(path, (json.encode(line).to_str_lossy() + "\n").bytes()).ignore_err("append net log")
+    }
+  })
+}
+
+pub fn parse_net_log(raw: Str) -> List[NetLogLine] {
+  var out: List[NetLogLine] = []
+  for ln in raw.split("\n") {
+    let t = ln.trim()
+    if t == "" { continue }
+    match json.decode[NetLogLine](t.bytes()) {
+      Ok(l) => out.push(l)
+      Err(_) => {}
+    }
+  }
+  out
+}
+
+// The log's lines, oldest first, including the rotated file; denied_only keeps refusals.
+pub fn read_net_log(fs: Fs, path: Str, denied_only: Bool, limit: Int) -> List[NetLogLine] uses fs.read {
+  var all: List[NetLogLine] = []
+  for p in ["${path}.1", path] {
+    match fs.read(p) {
+      Ok(raw) => {
+        for l in parse_net_log(raw.to_str_lossy()) {
+          if !denied_only || l.verdict == "denied" { all.push(l) }
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  if limit > 0 && all.len() > limit {
+    var tail: List[NetLogLine] = []
+    for k in (all.len() - limit)..all.len() { tail.push(all[k]) }
+    return tail
+  }
+  all
+}
+
+fn two(n: Int) -> Str { if n < 10 { "0${n}" } else { "${n}" } }
+
+// "HH:MM:SS" in UTC with a 'Z', so lines sort and compare across machines.
+pub fn net_log_time(ts_ms: Int) -> Str {
+  let s = (ts_ms / 1000) % 86400
+  "${two(s / 3600)}:${two((s / 60) % 60)}:${two(s % 60)}Z"
+}
+
+pub fn format_net_log_line(l: NetLogLine) -> Str {
+  let dest = if l.kind == "dns" {
+    if l.ip != "" { "${l.host} -> ${l.ip}" } else { l.host }
+  } else if l.host != "" {
+    "${l.host} (${l.ip}):${l.port}"
+  } else {
+    "${l.ip}:${l.port}"
+  }
+  let why = if l.why != "" { "  (${l.why})" } else { "" }
+  "${net_log_time(l.ts_ms)}  ${l.verdict.pad_right(7)}  ${l.kind.pad_right(3)}  ${dest}${why}"
+}

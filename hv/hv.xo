@@ -961,3 +961,154 @@ pub fn virgl_renderer_name() -> Str uses ffi {
 pub fn virgl_diag_count(which: Int) -> Int uses ffi {
   Int(raw.vhv_virgl_diag_count(which))
 }
+
+// --- Confined share file access (hv/visor_cfs.c, ADR 0020) ---
+// Paths are resolved under a held root descriptor and no symbolic link is ever followed,
+// unlike std's Fs.sub, which only rejects `..` textually (xo-language-gaps.md).
+
+pub struct ConfinedDir {
+  pub fd: Int
+  pub root_path: Str
+}
+
+pub struct CfsStat {
+  pub kind: Int        // 1 file, 2 dir, 3 link, 4 other
+  pub mode: Int        // permission bits (07777)
+  pub size: Int
+  pub mtime_sec: Int
+  pub mtime_nsec: Int
+}
+
+pub struct CfsEntry {
+  pub name: Str
+  pub kind: Int
+  pub mode: Int
+  pub size: Int
+  pub mtime_sec: Int
+}
+
+pub const CFS_KIND_FILE: Int = 1
+pub const CFS_KIND_DIR: Int = 2
+pub const CFS_KIND_LINK: Int = 3
+
+pub const CFS_OPEN_RW: Int = 1
+pub const CFS_OPEN_CREATE: Int = 2
+pub const CFS_OPEN_EXCL: Int = 4
+pub const CFS_OPEN_TRUNC: Int = 8
+pub const CFS_OPEN_DIR: Int = 16
+
+// macOS errno values -> std FsErr, for the share backends' Linux errno mapping.
+pub fn cfs_errno_to_fs_err(e: Int, path: Str) -> FsErr {
+  if e == 2 { return FsErr.NotFound(path: path) }
+  if e == 17 { return FsErr.Exists(path: path) }
+  if e == 66 { return FsErr.NotEmpty(path: path) }
+  if e == 20 { return FsErr.NotDir(path: path) }
+  if e == 21 { return FsErr.IsDir(path: path) }
+  // EPERM, EACCES, ELOOP (a link on the way), EINVAL (a bad path): refused.
+  if e == 1 || e == 13 || e == 62 || e == 22 { return FsErr.Denied(path: path) }
+  FsErr.Io(path: path, msg: "errno ${e}")
+}
+
+fn cfs_err(path: Str) -> FsErr uses ffi {
+  cfs_errno_to_fs_err(Int(raw.vhv_cfs_errno()), path)
+}
+
+fn le_i64(b: Bytes, at: Int) -> Int {
+  var v: UInt64 = 0
+  for i in 0..8 {
+    v = v | (UInt64(b[at + i]) << UInt64(8 * i))
+  }
+  Int(v)
+}
+
+fn le_u16(b: Bytes, at: Int) -> Int {
+  Int(b[at]) | (Int(b[at + 1]) << 8)
+}
+
+pub fn cfs_open_root(path: Str) -> ConfinedDir ! FsErr uses ffi {
+  let fd = Int(raw.vhv_cfs_open_root(path))
+  if fd < 0 { return Err(cfs_err(path)) }
+  Ok(ConfinedDir{fd: fd, root_path: path})
+}
+
+pub fn (d: ConfinedDir) close() uses ffi {
+  let _ = raw.vhv_cfs_close(d.fd)
+}
+
+pub fn cfs_close_fd(fd: Int) uses ffi {
+  let _ = raw.vhv_cfs_close(fd)
+}
+
+// A descriptor for rel (CFS_OPEN_* flags); the caller owns it. Regular files only, unless
+// CFS_OPEN_DIR.
+pub fn (d: ConfinedDir) open_fd(rel: Str, flags: Int) -> Int ! FsErr uses ffi {
+  let fd = Int(raw.vhv_cfs_open(d.fd, rel, flags))
+  if fd < 0 { return Err(cfs_err(rel)) }
+  Ok(fd)
+}
+
+pub fn (d: ConfinedDir) stat(rel: Str) -> CfsStat ! FsErr uses ffi {
+  let b = raw.vhv_cfs_stat(d.fd, rel)
+  if b.len() < 40 { return Err(cfs_err(rel)) }
+  Ok(CfsStat{
+    kind: le_i64(b, 0),
+    mode: le_i64(b, 8),
+    size: le_i64(b, 16),
+    mtime_sec: le_i64(b, 24),
+    mtime_nsec: le_i64(b, 32),
+  })
+}
+
+pub fn cfs_decode_dir(b: Bytes) -> List[CfsEntry] {
+  var out: List[CfsEntry] = []
+  var at = 0
+  while at + 21 <= b.len() {
+    let kind = Int(b[at])
+    let mode = le_u16(b, at + 1)
+    let size = le_i64(b, at + 3)
+    let mt = le_i64(b, at + 11)
+    let nl = le_u16(b, at + 19)
+    if at + 21 + nl > b.len() { break }
+    let name = b[(at + 21)..(at + 21 + nl)].to_str_lossy()
+    out.push(CfsEntry{name: name, kind: kind, mode: mode, size: size, mtime_sec: mt})
+    at = at + 21 + nl
+  }
+  out
+}
+
+pub fn (d: ConfinedDir) read_dir(rel: Str) -> List[CfsEntry] ! FsErr uses ffi {
+  let b = raw.vhv_cfs_readdir(d.fd, rel)
+  if b.len() == 0 && raw.vhv_cfs_errno() != 0 { return Err(cfs_err(rel)) }
+  Ok(cfs_decode_dir(b))
+}
+
+pub fn (d: ConfinedDir) mkdir(rel: Str, mode: Int) -> () ! FsErr uses ffi {
+  if raw.vhv_cfs_mkdir(d.fd, rel, mode) != 0 { return Err(cfs_err(rel)) }
+  Ok(())
+}
+
+pub fn (d: ConfinedDir) remove(rel: Str) -> () ! FsErr uses ffi {
+  if raw.vhv_cfs_remove(d.fd, rel) != 0 { return Err(cfs_err(rel)) }
+  Ok(())
+}
+
+pub fn (d: ConfinedDir) rename(old_rel: Str, new_rel: Str) -> () ! FsErr uses ffi {
+  if raw.vhv_cfs_rename(d.fd, old_rel, new_rel) != 0 { return Err(cfs_err(old_rel)) }
+  Ok(())
+}
+
+pub fn (d: ConfinedDir) read_link(rel: Str) -> Str ! FsErr uses ffi {
+  let b = raw.vhv_cfs_readlink(d.fd, rel)
+  if b.len() == 0 { return Err(cfs_err(rel)) }
+  Ok(b.to_str_lossy())
+}
+
+pub fn (d: ConfinedDir) symlink(target: Str, rel: Str) -> () ! FsErr uses ffi {
+  if raw.vhv_cfs_symlink(d.fd, target, rel) != 0 { return Err(cfs_err(rel)) }
+  Ok(())
+}
+
+pub fn (d: ConfinedDir) chmod(rel: Str, mode: Int) -> () ! FsErr uses ffi {
+  if raw.vhv_cfs_chmod(d.fd, rel, mode) != 0 { return Err(cfs_err(rel)) }
+  Ok(())
+}

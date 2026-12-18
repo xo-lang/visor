@@ -172,8 +172,31 @@ pub fn sha256_hex(data: Bytes) -> Str {
   out.freeze().to_str_lossy()
 }
 
+// The running executable with symlinks followed. A `visor` symlinked onto PATH (for example
+// /usr/local/bin/visor -> /Applications/Visor.app/Contents/MacOS/visor) otherwise looks like
+// a bare CLI install: the version falls back to the stale constant, `visor update` targets
+// the symlink's folder and the guest agent binaries next to the real executable are missed.
+pub fn resolved_program_path(os: Os) -> Str uses (env, fs.read) {
+  var p = os.env.program()
+  for _ in 0..16 {
+    let target = match os.fs.read_link(p) {
+      Ok(Some(t)) => t
+      _ => return p
+    }
+    p = resolve_link_target(p, target)
+  }
+  p
+}
+
+// Joins a symlink's target onto the link's folder when the target is relative.
+pub fn resolve_link_target(link: Str, target: Str) -> Str {
+  if target.starts_with("/") || target == "" { return target }
+  let dir = dir_of_path(link)
+  if dir == "" { target } else { "${dir}/${target}" }
+}
+
 pub fn detect_install_location(os: Os) -> (Str, Str) uses (env, fs.read) {
-  let prog = os.env.program()
+  let prog = resolved_program_path(os)
   let app_suffix = ".app/Contents/MacOS/visor"
   if prog.ends_with(app_suffix) {
     let app_path = prog[0..(prog.len() - "/Contents/MacOS/visor".len())]
@@ -432,7 +455,7 @@ pub fn install_update(os: Os, info: UpdateInfo) -> UpdateInstallResult ! VmErr u
   if cs_verify.code != 0 {
     return Err(VmErr.Io(msg: "signature verification failed for updated visor binary"))
   }
-  let cur_team = codesign_team_id_of(os, os.env.program())
+  let cur_team = codesign_team_id_of(os, resolved_program_path(os))
   let new_team = codesign_team_id_of(os, new_visor)
   if cur_team != "" && new_team != cur_team {
     return Err(VmErr.Io(msg: "signing Team ID mismatch (running=${cur_team}, update=${new_team}); refusing to install"))

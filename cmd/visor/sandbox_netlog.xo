@@ -1,0 +1,111 @@
+// `visor sandbox net-log` (ADR 0022).
+use std/json
+use github.com/xo-lang/visor/vmm
+
+pub fn sandbox_net_log_help() -> Str {
+  "usage: visor sandbox net-log <NAME> [--denied] [-n N] [--follow|-f] [--json] [--root DIR]\n" +
+  "\n" +
+  "Shows the sandbox's network requests: DNS lookups, outbound TCP connections and new\n" +
+  "UDP flows, with allowed / denied / failed and the rule that refused each denied one.\n" +
+  "Repeats of the same request within 5 s are one line. Times are UTC.\n" +
+  "\n" +
+  "  --denied       Only refused requests (what to add to --net-allow)\n" +
+  "  -n N          Last N lines (default 200; 0 for all)\n" +
+  "  --follow, -f  Keep printing new lines until interrupted\n" +
+  "  --json        One JSON object per line\n"
+}
+
+pub fn sandbox_net_log_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, env, stdio, proc, clock) {
+  var name = ""
+  var denied = false
+  var limit = 200
+  var follow = false
+  var as_json = false
+  var root_override = ""
+  var i = 2
+  while i < args.len() {
+    let a = args[i]
+    if a == "--denied" {
+      denied = true; i = i + 1
+    } else if a == "-n" && i + 1 < args.len() {
+      limit = match Int.parse(args[i + 1]) {
+        Some(n) => n
+        None => {
+          os.stdio.eprint(sandbox_net_log_help())
+          os.proc.exit(2)
+          0
+        }
+      }
+      i = i + 2
+    } else if a == "--follow" || a == "-f" {
+      follow = true; i = i + 1
+    } else if a == "--json" {
+      as_json = true; i = i + 1
+    } else if a == "--root" && i + 1 < args.len() {
+      root_override = args[i + 1]; i = i + 2
+    } else if a == "-h" || a == "--help" {
+      os.stdio.print(sandbox_net_log_help())
+      return Ok(())
+    } else if name == "" && !a.starts_with("-") {
+      name = a; i = i + 1
+    } else {
+      os.stdio.eprintln("visor: unknown argument '${a}'")
+      os.stdio.eprint(sandbox_net_log_help())
+      os.proc.exit(2)
+    }
+  }
+  if name == "" {
+    os.stdio.eprint(sandbox_net_log_help())
+    os.proc.exit(2)
+  }
+  let root = vmm.sandbox_root_dir(os, root_override)
+  let (sname, inst_dir) = named_sandbox(os, root, name)
+  let cfg = match vmm.load_sandbox_config(os.fs, inst_dir) {
+    Ok(c) => c
+    Err(_) => return Err(vmm.VmErr.Io(msg: "no sandbox named '${sname}' in ${vmm.sandbox_instances_dir(root)} (see: visor sandbox list --all)"))
+  }
+  let path = "${inst_dir}/${vmm.NET_LOG_FILE}"
+  let lines = vmm.read_net_log(os.fs, path, denied, limit)
+  if lines.len() == 0 && !follow {
+    let net_off = cfg.net_mode == "none" && cfg.net_allow.len() == 0 && cfg.host_forwards.len() == 0
+    if net_off {
+      os.stdio.eprintln("visor: sandbox '${sname}' has no network (--net none), so nothing is logged")
+    } else {
+      os.stdio.eprintln("visor: no network requests logged for sandbox '${sname}' yet")
+    }
+    return Ok(())
+  }
+  var last_ts = 0
+  var printed_at_last: Set[Str] = #{}
+  for l in lines {
+    print_net_line(os, l, as_json)
+    if l.ts_ms > last_ts {
+      last_ts = l.ts_ms
+      printed_at_last = #{}
+    }
+    if l.ts_ms == last_ts { printed_at_last.add(json.encode(l).to_str_lossy()) }
+  }
+  while follow {
+    os.clock.sleep(500ms)
+    for l in vmm.read_net_log(os.fs, path, denied, 0) {
+      if l.ts_ms < last_ts { continue }
+      let key = json.encode(l).to_str_lossy()
+      if l.ts_ms == last_ts && printed_at_last.contains(key) { continue }
+      print_net_line(os, l, as_json)
+      if l.ts_ms > last_ts {
+        last_ts = l.ts_ms
+        printed_at_last = #{}
+      }
+      printed_at_last.add(key)
+    }
+  }
+  Ok(())
+}
+
+fn print_net_line(os: Os, l: vmm.NetLogLine, as_json: Bool) uses stdio {
+  if as_json {
+    os.stdio.println(json.encode(l).to_str_lossy())
+  } else {
+    os.stdio.println(vmm.format_net_log_line(l))
+  }
+}

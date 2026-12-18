@@ -48,3 +48,202 @@ test "SandboxConfig JSON defaults and init script invariants" {
   expect(init.contains("mount -t virtiofs"))
   expect(init.contains("/run/visor-sandboxd /dev/ttyAMA1"))
 }
+
+test "sandbox lease args round-trip through the _serve parser" {
+  let l = SandboxLease{owner_pid: 4242, idle_timeout_sec: 1800, remove_on_stop: true}
+  let args = sandbox_lease_args(l)
+  expect(args == ["--owner-pid", "4242", "--idle-timeout", "1800", "--remove-on-stop"])
+  var argv = ["sandbox", "_serve", "/x/inst", "--quiet"]
+  for a in args { argv.push(a) }
+  let back = parse_sandbox_lease_args(argv, 3)
+  expect(back.owner_pid == 4242)
+  expect(back.idle_timeout_sec == 1800)
+  expect(back.remove_on_stop)
+  // A persistent `sandbox start` passes nothing and gets no lease.
+  expect(sandbox_lease_args(SandboxLease{}).len() == 0)
+  let none = parse_sandbox_lease_args(["sandbox", "_serve", "/x", "--quiet"], 3)
+  expect(none.owner_pid == 0 && none.idle_timeout_sec == 0 && !none.remove_on_stop)
+}
+
+test "sandbox watchdog stops on a reparented owner or idle timeout only" {
+  let l = SandboxLease{owner_pid: 100, idle_timeout_sec: 60}
+  expect(sandbox_watchdog_reason(l, 100, Some(1000)) == "")
+  // Owner died: macOS reparents the child to launchd (pid 1).
+  expect(sandbox_watchdog_reason(l, 1, Some(0)) == "owner process 100 exited")
+  expect(sandbox_owner_gone(l, 1))
+  expect(!sandbox_owner_gone(l, 100))
+  expect(sandbox_watchdog_reason(l, 100, Some(59999)) == "")
+  expect(sandbox_watchdog_reason(l, 100, Some(60000)) == "idle for 60s")
+  // An unreachable bridge (still booting) never counts as idle.
+  expect(sandbox_watchdog_reason(l, 100, None) == "")
+  // No lease: never stops, whatever the parent or idle time.
+  expect(sandbox_watchdog_reason(SandboxLease{}, 1, Some(99999999)) == "")
+  // Idle-only lease (no owner) ignores the parent.
+  expect(sandbox_watchdog_reason(SandboxLease{idle_timeout_sec: 5}, 1, Some(1)) == "")
+}
+
+test "sandbox idle time is zero while a session is in flight" {
+  expect(sandbox_idle_ms(1, 1000, 999999) == 0)
+  expect(sandbox_idle_ms(0, 1000, 4000) == 3000)
+  expect(sandbox_idle_ms(0, 0, 4000) == 0)
+  expect(sandbox_idle_ms(0, 5000, 4000) == 0)
+}
+
+test "parse_duration_sec accepts plain seconds and s/m/h suffixes" {
+  expect(parse_duration_sec("90") == Some(90))
+  expect(parse_duration_sec("90s") == Some(90))
+  expect(parse_duration_sec("30m") == Some(1800))
+  expect(parse_duration_sec("2h") == Some(7200))
+  expect(parse_duration_sec("0") == Some(0))
+  expect(parse_duration_sec(" 5m ") == Some(300))
+  expect(parse_duration_sec("") == None)
+  expect(parse_duration_sec("m") == None)
+  expect(parse_duration_sec("-5") == None)
+  expect(parse_duration_sec("1.5h") == None)
+  expect(parse_duration_sec("10d") == None)
+}
+
+test "dotted MCP and one-shot sandbox names resolve as typed when they exist" {
+  expect(resolve_sandbox_name(".mcp-123", true) == ".mcp-123")
+  expect(resolve_sandbox_name(" .ephemeral-9-1 ", true) == ".ephemeral-9-1")
+  // Not on disk: fall back to the sanitized name as before.
+  expect(resolve_sandbox_name(".mcp-123", false) == "mcp-123")
+  // Never a path, even if something by that name exists.
+  expect(resolve_sandbox_name("../escape", true) == "..-escape" || !resolve_sandbox_name("../escape", true).contains("/"))
+  expect(resolve_sandbox_name("..", true) != "..")
+  expect(resolve_sandbox_name(".a/b", true) == "a-b")
+  expect(resolve_sandbox_name("dev", true) == "dev")
+}
+
+test "sandbox start on an existing sandbox accepts only --root" {
+  expect(!sandbox_start_args_change_config(["sandbox", "start", "dev"], 3))
+  expect(!sandbox_start_args_change_config(["sandbox", "start", "dev", "--root", "/r"], 3))
+  expect(sandbox_start_args_change_config(["sandbox", "start", "dev", "--root", "/r", "--image", "alpine"], 3))
+  expect(sandbox_start_args_change_config(["sandbox", "start", "dev", "--no-dir"], 3))
+}
+
+test "saved image names cannot shadow built-ins or look like paths" {
+  expect(saved_image_name_ok("py-dev"))
+  expect(saved_image_name_ok("node20.v2_x"))
+  expect(!saved_image_name_ok(""))
+  expect(!saved_image_name_ok("debian"))
+  expect(!saved_image_name_ok("alpine"))
+  expect(!saved_image_name_ok(".hidden"))
+  expect(!saved_image_name_ok("-x"))
+  expect(!saved_image_name_ok("a/b"))
+  expect(!saved_image_name_ok("../x"))
+  expect(!saved_image_name_ok("~/disk.raw"))
+  expect(!saved_image_name_ok("x y"))
+}
+
+test "network log lines parse, filter, dedupe and format" {
+  let raw = "{\"ts_ms\":3723000,\"kind\":\"dns\",\"host\":\"pypi.org\",\"verdict\":\"denied\",\"why\":\"not in --net-allow\"}\n" +
+    "not json\n\n" +
+    "{\"ts_ms\":3724000,\"kind\":\"tcp\",\"host\":\"github.com\",\"ip\":\"140.82.112.3\",\"port\":443,\"verdict\":\"allowed\"}\n"
+  let ls = parse_net_log(raw)
+  expect(ls.len() == 2)
+  expect(format_net_log_line(ls[0]) == "01:02:03Z  denied   dns  pypi.org  (not in --net-allow)")
+  expect(format_net_log_line(ls[1]) == "01:02:04Z  allowed  tcp  github.com (140.82.112.3):443")
+  let bare = NetLogLine{ts_ms: 0, kind: "tcp", ip: "1.2.3.4", port: 80, verdict: "denied", why: "not resolved from a --net-allow name"}
+  expect(format_net_log_line(bare) == "00:00:00Z  denied   tcp  1.2.3.4:80  (not resolved from a --net-allow name)")
+  var seen: Map[Str, Int] = {}
+  seen[net_log_dedup_key(ls[0])] = 3723000
+  let again = NetLogLine{ts_ms: 3726000, kind: "dns", host: "pypi.org", verdict: "denied", why: "not in --net-allow"}
+  expect(net_log_is_repeat(seen, again))
+  let later = NetLogLine{ts_ms: 3729000, kind: "dns", host: "pypi.org", verdict: "denied"}
+  expect(!net_log_is_repeat(seen, later))
+}
+
+test "sandbox job ids and outputs parse safely" {
+  expect(sandbox_job_id_ok("1797565140-123"))
+  expect(!sandbox_job_id_ok(""))
+  expect(!sandbox_job_id_ok("../x"))
+  expect(!sandbox_job_id_ok("1; rm -rf /"))
+  let st = parse_sandbox_job_status("state exited\nexit 3\nsize 12\n--\nhello\n--\nworld\n")
+  expect(st.state == "exited")
+  expect(st.exit_code == Some(3))
+  expect(st.output_bytes == 12)
+  expect(st.tail == "hello\n--\nworld\n")
+  let run = parse_sandbox_job_status("state running\nsize 0\n--\n")
+  expect(run.state == "running" && run.exit_code.is_none() && run.tail == "")
+  expect(parse_sandbox_job_status("state unknown\n").state == "unknown")
+  expect(count_running_jobs("1-1 running -\n1-2 exited 0\n1-3 running -\n") == 2)
+  expect(count_running_jobs("") == 0)
+  let (size, content) = parse_sandbox_read_file("size 10\n--\nabc")
+  expect(size == 10 && content == "abc")
+  let (s2, c2) = parse_sandbox_read_file("size 0\n--\n")
+  expect(s2 == 0 && c2 == "")
+}
+
+test "sandbox network labels count forwards and published ports" {
+  expect(sandbox_net_label(SandboxConfig{}) == "airgapped")
+  expect(sandbox_net_label(SandboxConfig{publish: ["8080:3000"]}) == "host-only+publish(1)")
+  expect(sandbox_net_label(SandboxConfig{host_forwards: ["5700:5700"]}) == "host-only+fwd(1)")
+  expect(sandbox_net_label(SandboxConfig{net_allow: ["a.com", "b.com"], publish: ["1", "2"]}) == "allow(2)+publish(2)")
+  expect(sandbox_net_label(SandboxConfig{net_mode: "nat"}) == "nat")
+}
+
+test "credential proxy specs: presets, custom, and refusals" {
+  match parse_cred_proxy_spec("anthropic") {
+    Ok(p) => expect(p.upstream == "https://api.anthropic.com" && p.header == "x-api-key" && p.url_env == ["ANTHROPIC_BASE_URL"])
+    Err(_) => expect(false)
+  }
+  match parse_cred_proxy_spec("openai") {
+    Ok(p) => expect(p.template == "Bearer $OPENAI_API_KEY" && p.url_suffix == "/v1")
+    Err(_) => expect(false)
+  }
+  match parse_cred_proxy_spec("my-api=https://api.example.com/,Authorization=Bearer \${TOKEN}") {
+    Ok(p) => {
+      expect(p.upstream == "https://api.example.com")
+      expect(p.header == "Authorization" && p.template == "Bearer \${TOKEN}")
+      expect(p.url_env == ["VISOR_PROXY_MY_API"])
+    }
+    Err(_) => expect(false)
+  }
+  expect(parse_cred_proxy_spec("local=http://127.0.0.1:11434,Authorization=Bearer $K").is_ok())
+  expect(parse_cred_proxy_spec("x=http://api.example.com,Authorization=$K").is_err())
+  expect(parse_cred_proxy_spec("x=http://127.0.0.1.evil.com,Authorization=$K").is_err())
+  expect(parse_cred_proxy_spec("Bad Name=https://a.com,H=$K").is_err())
+  expect(parse_cred_proxy_spec("x=https://a.com,Bad Header=$K").is_err())
+  expect(parse_cred_proxy_spec("x=https://a.com").is_err())
+  expect(parse_cred_proxy_spec("gemini").is_err())
+}
+
+test "credential templates expand host variables and never echo values in errors" uses env {
+  let vars: Map[Str, Str] = {"TOKEN": "s3cr3t", "EMPTY": ""}
+  let look = fn(k: Str) -> Str? { vars.get(k) }
+  expect((expand_cred_template("Bearer $TOKEN", look).ok() ?? "") == "Bearer s3cr3t")
+  expect((expand_cred_template("\${TOKEN}-x", look).ok() ?? "") == "s3cr3t-x")
+  expect((expand_cred_template("cost $ 5", look).ok() ?? "") == "cost $ 5")
+  match expand_cred_template("$MISSING", look) {
+    Ok(_) => expect(false)
+    Err(m) => expect(m.contains("MISSING is not set"))
+  }
+  match expand_cred_template("$EMPTY", look) {
+    Ok(_) => expect(false)
+    Err(m) => expect(m.contains("EMPTY is empty") && !m.contains("s3cr3t"))
+  }
+  expect(expand_cred_template("\${TOKEN", look).is_err())
+  let strip = cred_proxy_stripped_headers(CredProxySpec{header: "X-Custom-Key"})
+  expect(strip.contains("authorization") && strip.contains("x-api-key") && strip.contains("x-custom-key"))
+}
+
+test "commands run as a guest user through setpriv or su, with their flags kept as arguments" {
+  expect(sandbox_user_argv("", ["ls", "-la"]) == ["ls", "-la"])
+  expect(sandbox_user_argv("root", ["ls", "-la"]) == ["ls", "-la"])
+  expect(sandbox_user_argv("agent", ["ls", "-la"]) == ["/bin/sh", "-c", SANDBOX_AS_USER_SCRIPT, "visor-as-user", "agent", "ls", "-la"])
+  expect(sandbox_user_argv("agent", []) == [])
+  expect(sandbox_user_name_ok("agent") && sandbox_user_name_ok("dev_1"))
+  expect(!sandbox_user_name_ok("-c") && !sandbox_user_name_ok("Agent") && !sandbox_user_name_ok("a b") && !sandbox_user_name_ok(""))
+}
+
+test "a --worktree sandbox's branch is named after its instance" {
+  expect(sandbox_branch_for("/r/instances/feat-a") == "sandbox/feat-a")
+  expect(sandbox_branch_for("/r/instances/feat-a/") == "sandbox/feat-a")
+  expect(sandbox_branch_for("/r/instances/.mcp-4242") == "sandbox/mcp-4242")
+}
+
+test "an image recipe keeps network flags but never env, root or credential flags" {
+  expect(recipe_flags_of(["--net-allow", "deb.debian.org", "--env", "TOKEN", "--root", "/r", "--credential-proxy", "anthropic", "--env=X=1", "--net-deny", "x.com"]) ==
+    ["--net-allow", "deb.debian.org", "--net-deny", "x.com"])
+}

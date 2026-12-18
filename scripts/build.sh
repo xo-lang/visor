@@ -14,11 +14,11 @@ if [ -z "$have_xo" ] || [ "$(printf '%s\n%s\n' "$min_xo" "$have_xo" | sort -t. -
   exit 1
 fi
 
-clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fPIC -shared \
+clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Winfinite-recursion -fPIC -shared \
   -framework Hypervisor -framework IOSurface -framework CoreFoundation \
   -install_name "$root/hv/libvisorhv.dylib" \
   -o "$root/hv/libvisorhv.dylib.tmp" \
-  "$root/hv/visor_hv.c" "$root/hv/visor_virgl.c"
+  "$root/hv/visor_hv.c" "$root/hv/visor_virgl.c" "$root/hv/visor_cfs.c"
 mv -f "$root/hv/libvisorhv.dylib.tmp" "$root/hv/libvisorhv.dylib"
 
 clang -mmacosx-version-min=15.0 -O2 -Wall -Wextra -fobjc-arc -fPIC -shared \

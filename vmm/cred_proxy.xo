@@ -1,0 +1,226 @@
+// Credential proxies (ADR 0025): an API key stays on the Mac. The sandbox process runs a
+// small HTTP reverse proxy per configured upstream on 127.0.0.1, reachable from the guest
+// at http://10.0.2.2:PORT through a host forward, that replaces the guest's placeholder
+// credential header with the real one before the request leaves over HTTPS. The guest is
+// given only the proxy URL and a placeholder key in its environment.
+use std/http
+
+pub const CRED_PROXY_FIRST_GUEST_PORT: Int = 7701
+pub const CRED_PROXY_PLACEHOLDER: Str = "visor-credential-proxy"
+
+pub struct CredProxySpec {
+  pub name: Str = ""
+  pub upstream: Str = ""        // https://api.example.com
+  pub header: Str = ""          // header the proxy sets, e.g. x-api-key
+  pub template: Str = ""        // its value, with $VAR / ${VAR} from the host environment
+  pub url_env: List[Str] = []   // guest variables set to the proxy URL (plus url_suffix)
+  pub url_suffix: Str = ""      // appended to the URL in url_env, e.g. /v1
+  pub key_env: List[Str] = []   // guest variables set to the placeholder key
+}
+
+fn cred_proxy_preset(name: Str) -> CredProxySpec? {
+  if name == "anthropic" {
+    return Some(CredProxySpec{
+      name: "anthropic",
+      upstream: "https://api.anthropic.com",
+      header: "x-api-key",
+      template: "$ANTHROPIC_API_KEY",
+      url_env: ["ANTHROPIC_BASE_URL"],
+      key_env: ["ANTHROPIC_API_KEY"],
+    })
+  }
+  if name == "openai" {
+    return Some(CredProxySpec{
+      name: "openai",
+      upstream: "https://api.openai.com",
+      header: "Authorization",
+      template: "Bearer $OPENAI_API_KEY",
+      url_env: ["OPENAI_BASE_URL"],
+      url_suffix: "/v1",
+      key_env: ["OPENAI_API_KEY"],
+    })
+  }
+  None
+}
+
+fn name_ok(s: Str) -> Bool {
+  if s == "" || s.len() > 32 { return false }
+  for b in s.bytes() {
+    let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7a) || b == 0x2d || b == 0x5f
+    if !ok { return false }
+  }
+  true
+}
+
+fn header_ok(s: Str) -> Bool {
+  if s == "" { return false }
+  for b in s.bytes() {
+    let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x2d
+    if !ok { return false }
+  }
+  true
+}
+
+// https:// anywhere; plain http:// only to this Mac (a local model server), so the real
+// credential never crosses a network unencrypted.
+pub fn cred_upstream_ok(u: Str) -> Bool {
+  if u.starts_with("https://") { return u.len() > 8 }
+  for pre in ["http://127.0.0.1:", "http://localhost:", "http://127.0.0.1/", "http://localhost/"] {
+    if u.starts_with(pre) { return true }
+  }
+  u == "http://127.0.0.1" || u == "http://localhost"
+}
+
+// Checks every spec and that its variables are set, without starting anything, so the CLI
+// can refuse before booting.
+pub fn check_cred_proxies(os: Os, raw_specs: List[Str]) -> () ! VmErr uses env {
+  for raw in raw_specs {
+    let spec = parse_cred_proxy_spec(raw).map_err(fn(m) { VmErr.Io(msg: "--credential-proxy: ${m}") })?
+    let _ = expand_cred_template(spec.template, fn(k) { os.env.get(k) })
+      .map_err(fn(m) { VmErr.Io(msg: "--credential-proxy ${spec.name}: ${m}") })?
+  }
+  Ok(())
+}
+
+// `anthropic`, `openai`, or `NAME=https://HOST[/PATH],HEADER=VALUE` where VALUE may use
+// $VAR or ${VAR} from the host environment (`myapi=https://api.example.com,Authorization=Bearer $TOKEN`).
+// A custom proxy's URL reaches the guest as VISOR_PROXY_<NAME>.
+pub fn parse_cred_proxy_spec(raw: Str) -> CredProxySpec ! Str {
+  let s = raw.trim()
+  match cred_proxy_preset(s) {
+    Some(p) => return Ok(p)
+    None => {}
+  }
+  let eq = match s.find("=") {
+    Some(i) => i
+    None => return Err("unknown credential proxy '${s}' (use anthropic, openai, or NAME=https://HOST,HEADER=VALUE)")
+  }
+  let name = s[0..eq].trim()
+  let rest = s[(eq + 1)..s.len()]
+  let comma = match rest.find(",") {
+    Some(i) => i
+    None => return Err("credential proxy '${name}': expected NAME=https://HOST,HEADER=VALUE")
+  }
+  let upstream = rest[0..comma].trim().trim_suffix("/")
+  let hv = rest[(comma + 1)..rest.len()]
+  let heq = match hv.find("=") {
+    Some(i) => i
+    None => return Err("credential proxy '${name}': expected HEADER=VALUE after the URL")
+  }
+  let header = hv[0..heq].trim()
+  let template = hv[(heq + 1)..hv.len()].trim()
+  if !name_ok(name) { return Err("credential proxy name '${name}': use lowercase letters, digits, - and _") }
+  if !cred_upstream_ok(upstream) {
+    return Err("credential proxy '${name}': the upstream must be an https:// URL, or http:// on 127.0.0.1 / localhost (got '${upstream}')")
+  }
+  if !header_ok(header) { return Err("credential proxy '${name}': not a header name: '${header}'") }
+  if template == "" { return Err("credential proxy '${name}': empty header value") }
+  let env_name = "VISOR_PROXY_" + name.to_upper().replace("-", "_")
+  Ok(CredProxySpec{name: name, upstream: upstream, header: header, template: template, url_env: [env_name]})
+}
+
+// Expands $VAR and ${VAR} with lookup; an unset or empty variable is an error naming it
+// (never the value).
+pub fn expand_cred_template(tpl: Str, lookup: fn(Str) -> Str? uses env) -> Str ! Str uses env {
+  var out = ""
+  let b = tpl.bytes()
+  var i = 0
+  while i < b.len() {
+    if b[i] != 0x24 {
+      // Copy up to the next '$'.
+      var j = i
+      while j < b.len() && b[j] != 0x24 { j = j + 1 }
+      out = out + tpl[i..j]
+      i = j
+      continue
+    }
+    var j = i + 1
+    var braced = false
+    if j < b.len() && b[j] == 0x7b {
+      braced = true
+      j = j + 1
+    }
+    let start = j
+    while j < b.len() {
+      let c = b[j]
+      let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c == 0x5f
+      if !ok { break }
+      j = j + 1
+    }
+    let var_name = tpl[start..j]
+    if braced {
+      if j >= b.len() || b[j] != 0x7d { return Err("unclosed \${ in credential value") }
+      j = j + 1
+    }
+    if var_name == "" {
+      out = out + "$"
+      i = i + 1
+      continue
+    }
+    match lookup(var_name) {
+      Some(v) => {
+        if v == "" { return Err("${var_name} is empty on the host") }
+        out = out + v
+      }
+      None => return Err("${var_name} is not set on the host (the credential proxy reads it from the environment `visor` runs in)")
+    }
+    i = j
+  }
+  Ok(out)
+}
+
+// Headers a guest may use for its placeholder key; all are removed before the real one is
+// set, so neither the placeholder nor a guest-chosen credential reaches the upstream.
+pub fn cred_proxy_stripped_headers(spec: CredProxySpec) -> List[Str] {
+  var hs = ["authorization", "x-api-key", "proxy-authorization", "api-key"]
+  let h = spec.header.to_lower()
+  if !hs.contains(h) { hs.push(h) }
+  hs
+}
+
+pub struct CredProxySetup {
+  pub host_forwards: List[Str] = []  // GUEST_PORT:127.0.0.1:HOST_PORT
+  pub guest_env: List[Str] = []      // KEY=VALUE for every sandbox session
+  pub summary: List[Str] = []        // "anthropic: http://10.0.2.2:7701 -> https://api.anthropic.com"
+}
+
+// Starts one proxy per spec on 127.0.0.1 and returns the forwards and guest environment.
+// Values are expanded here, in the sandbox process, from its own environment.
+pub fn start_cred_proxies(os: Os, raw_specs: List[Str]) -> CredProxySetup ! VmErr uses (env, net, sync) {
+  var setup = CredProxySetup{}
+  var idx = 0
+  for raw in raw_specs {
+    let spec = parse_cred_proxy_spec(raw).map_err(fn(m) { VmErr.Io(msg: "--credential-proxy: ${m}") })?
+    let value = expand_cred_template(spec.template, fn(k) { os.env.get(k) })
+      .map_err(fn(m) { VmErr.Io(msg: "--credential-proxy ${spec.name}: ${m}") })?
+    let target = http.parse_url(spec.upstream)
+      .map_err(fn(e) { VmErr.Io(msg: "--credential-proxy ${spec.name}: bad URL ${spec.upstream}") })?
+    let strip = cred_proxy_stripped_headers(spec)
+    let header = spec.header
+    let client = http.client(os.net, 600s).with_redirects(0)
+    let proxy = http.reverse_proxy(client, target).with_rewrite(fn(_in: http.Request, out: http.Request) -> http.Request uses sync {
+      var r = out
+      for h in strip { r = r.without_header(h) }
+      r.with_header(header, value)
+    })
+    var router = http.router()
+    router.handle_stream("/", fn(req: http.Request, body: http.BodyReader) -> http.Response uses net.dial {
+      proxy.serve(req, body)
+    })
+    let ln = os.net.listen("127.0.0.1:0")
+      .map_err(fn(e) { VmErr.Io(msg: "--credential-proxy ${spec.name}: listen: ${e.display()}") })?
+    let host_addr = ln.addr()
+    let srv = http.server(ln, router)
+    let _ = os.tasks.spawn_background(fn() uses (net, sync) {
+      srv.serve().ignore_err("credential proxy server")
+    })
+    let gport = CRED_PROXY_FIRST_GUEST_PORT + idx
+    let url = "http://10.0.2.2:${gport}"
+    setup.host_forwards.push("${gport}:${host_addr}")
+    for k in spec.url_env { setup.guest_env.push("${k}=${url}${spec.url_suffix}") }
+    for k in spec.key_env { setup.guest_env.push("${k}=${CRED_PROXY_PLACEHOLDER}") }
+    setup.summary.push("${spec.name}: ${url}${spec.url_suffix} -> ${spec.upstream}")
+    idx = idx + 1
+  }
+  Ok(setup)
+}

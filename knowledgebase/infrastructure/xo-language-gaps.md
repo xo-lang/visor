@@ -118,3 +118,38 @@ For each item, record:
    - *Current Workaround:* Pass the individual capabilities (which is arguably better style anyway).
    - *Proposed Xo Addition:* Document the pattern in the testing guide, or let `TestOs` satisfy `Os` under `--real`.
 
+15. **`Signal` has no `Display` (Observed 2026-12-17, ADR 0018):**
+   - *Area:* Stdlib
+   - *Symptom:* `"received ${sig}"` for a `Signal` from `os.proc.notify` fails with XO0404.
+   - *Current Workaround:* A `match` mapping the variants to `"SIGINT"`, `"SIGTERM"`, `"SIGHUP"`.
+   - *Proposed Xo Addition:* `derive Display` on `std.Signal` with the conventional `SIGxxx` names.
+
+16. **`Fs.sub` does not confine symbolic links (Observed 2026-12-17, ADR 0020):**
+   - *Area:* Stdlib (security)
+   - *Symptom:* `os.fs.sub(dir)` rejects `..` in the text of a path but the OS follows links, so a link inside `dir` reads and writes outside it. Visor's guest shares were built on it and were escapable. There is also no `open` with `O_NOFOLLOW`, no `*at` call and no way to hold a directory descriptor.
+   - *Current Workaround:* A C shim (`hv/visor_cfs.c`) with `openat(root, parent, O_NOFOLLOW_ANY)` and `*at` calls on the last name; file contents reach std `File` by reopening `/dev/fd/N`.
+   - *Proposed Xo Addition:* Make `Fs.sub` a real root, like Go 1.24's `os.Root` (`openat2 RESOLVE_BENEATH` on Linux, `O_NOFOLLOW_ANY` on macOS), or add `Fs.root(dir)` with that guarantee, plus `Fs.lstat` and an `open_nofollow` option. Document clearly that the current `sub` is textual.
+
+17. **`FileInfo` has no mode, inode or device (Observed 2026-12-17, ADR 0019):**
+   - *Area:* Stdlib
+   - *Symptom:* Comparing trees needs `fs.mode(path)` as a second call per file, and there is no way to tell that an opened file is the one that was checked (no inode), which is part of why the share fix went to C.
+   - *Current Workaround:* A separate `fs.mode` call; C `fstat` for identity.
+   - *Proposed Xo Addition:* `FileInfo.mode`, `FileInfo.inode` and `FileInfo.device` (Go's `FileMode` and `Sys()`).
+
+18. **`walk_dir` reports cleaned paths, not paths built from its argument (Observed 2026-12-17):**
+   - *Area:* Stdlib (docs)
+   - *Symptom:* `walk_dir(fs, "$TMPDIR/x")` with `$TMPDIR` ending in `/` returned `.../T/x/...` while the argument held `T//x`, so stripping the argument as a prefix failed silently and every path came back absolute.
+   - *Current Workaround:* `ws_clean_path` on both sides before comparing.
+   - *Proposed Xo Addition:* Document it, and add `Fs.rel(base, path)` / `path.clean` helpers like Go's `filepath.Rel` and `filepath.Clean`.
+
+19. **`ServerConn` has no `close_write`, and `Conn`/`ServerConn` share no interface (Observed 2026-12-17, ADR 0024):**
+   - *Area:* Stdlib
+   - *Symptom:* A relay that handles dialed and accepted TCP connections needs a hand-written enum wrapper (`net.PeerConn`). Accepted connections cannot be half-closed, so a guest's FIN closes the Mac side fully.
+   - *Current Workaround:* `PeerConn { Dialed(Conn), Accepted(ServerConn) }`; `close_write` on an accepted connection closes it.
+   - *Proposed Xo Addition:* `ServerConn.close_write()`, and a common `TcpStream` interface (read, write, close_write, close, deadlines) implemented by both.
+
+20. **`Child` has no non-blocking wait (Observed 2026-12-17):**
+   - *Area:* Stdlib
+   - *Symptom:* A parent polling for a child's ready file cannot tell that the child has already exited, so failures surfaced only at the timeout.
+   - *Current Workaround:* The child writes `serve-error` and the parent polls for it.
+   - *Proposed Xo Addition:* `Child.try_wait() -> Int?`, or `wait` with a deadline.

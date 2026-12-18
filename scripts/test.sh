@@ -13,7 +13,7 @@ file ./bin/visor-sandboxd | grep -q "ELF 64-bit.*ARM aarch64"
 
 echo "==> Unit tests (board, vmm, mcp, virtio, tpm, usb, net, storage, guest/agent, guest/agent-linux, guest/agentops, guest/sandboxproto)"
 xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/agentops ./guest/sandboxproto
-xo test ./mcp
+xo test ./mcp ./cmd/visor
 
 echo "==> Effectful tests (real processes, files, clocks: guest exec/put/get, guest ops tracker, ephemeral clones)"
 xo test --real ./guest/agentops ./vmm

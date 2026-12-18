@@ -24,10 +24,14 @@ pub struct SandboxConfig {
   pub workspace_dir: Str = ""         // actual mounted host directory (live or CoW copy)
   pub workspace_ro: Bool = false
   pub workspace_copy: Bool = false
+  pub worktree: Bool = false            // copy + its own git branch sandbox/<NAME> (ADR 0026)
   pub net_mode: Str = "none"          // "none" (default airgapped) | "host-only" | "nat"
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
   pub host_forwards: List[Str] = []   // ["GUEST_PORT:HOST_ADDR:HOST_PORT", ...]
+  pub publish: List[Str] = []         // ["[HOST_IP:]HOST_PORT:GUEST_PORT", ...] (ADR 0024)
+  pub credential_proxies: List[Str] = [] // ["anthropic", "NAME=https://HOST,HEADER=VALUE", ...] (ADR 0025)
+  pub user: Str = ""                    // guest user for exec/shell/MCP ("" = root; "agent" built in, ADR 0026)
 } derive Json
 
 pub struct SandboxInfo {
@@ -37,6 +41,40 @@ pub struct SandboxInfo {
   pub pid: Int
   pub control_addr: Str
   pub rpc_addr: Str
+  pub stop_reason: Str = ""   // contents of <instance>/stop-reason, "" if none
+}
+
+// Maps a name typed on the command line to an instance folder name. MCP session sandboxes
+// (`.mcp-PID`) and one-shot ones (`.ephemeral-...`) start with a dot, which
+// sanitize_bundle_name strips, so `visor sandbox stop .mcp-123` used to address `mcp-123`
+// and report success on nothing. A dotted name that exists as typed is used as typed.
+pub fn resolve_sandbox_name(raw: Str, exists_as_typed: Bool) -> Str {
+  let t = raw.trim()
+  if t.starts_with(".") && exists_as_typed && is_plain_hidden_name(t) { return t }
+  sanitize_bundle_name(t)
+}
+
+fn is_plain_hidden_name(t: Str) -> Bool {
+  if t.len() < 2 || t.starts_with("..") { return false }
+  for b in t.bytes() {
+    if b == 0x2f || b == 0x5c || b == 0x3a || b < 0x20 || b == 0x7f { return false }
+  }
+  true
+}
+
+// True when `visor sandbox start NAME ...` was given anything besides --root DIR (and the
+// internal --quiet). Those flags would rebuild the saved config from defaults for every flag
+// not given, which silently switched an Alpine sandbox to Debian; an existing sandbox now
+// refuses them instead.
+pub fn sandbox_start_args_change_config(args: List[Str], start: Int) -> Bool {
+  var i = start
+  while i < args.len() {
+    let a = args[i]
+    if a == "--root" { i = i + 2; continue }
+    if a == "--quiet" { i = i + 1; continue }
+    return true
+  }
+  false
 }
 
 pub fn sandbox_root_dir(os: Os, override_dir: Str) -> Str uses env {
@@ -45,10 +83,29 @@ pub fn sandbox_root_dir(os: Os, override_dir: Str) -> Str uses env {
 }
 
 pub fn sandbox_images_dir(root: Str) -> Str { "${root}/images" }
+
+// Short network description for `sandbox list` / `start`: allow(N), nat, host-only or
+// airgapped, plus +fwd(N) for --host-forward and +publish(N) for --publish.
+pub fn sandbox_net_label(c: SandboxConfig) -> Str {
+  let fwd = c.host_forwards.len()
+  var s = if c.net_allow.len() > 0 {
+    "allow(${c.net_allow.len()})"
+  } else if c.net_mode == "nat" {
+    "nat"
+  } else if c.net_mode == "host-only" || fwd > 0 || c.publish.len() > 0 || c.credential_proxies.len() > 0 {
+    "host-only"
+  } else {
+    "airgapped"
+  }
+  if fwd > 0 { s = s + "+fwd(${fwd})" }
+  if c.publish.len() > 0 { s = s + "+publish(${c.publish.len()})" }
+  if c.credential_proxies.len() > 0 { s = s + "+proxy(${c.credential_proxies.len()})" }
+  s
+}
 pub fn sandbox_instances_dir(root: Str) -> Str { "${root}/instances" }
 
 fn resolve_sandboxd_binary(os: Os) -> Str ! VmErr uses (fs.read, env) {
-  let prog = os.env.program()
+  let prog = resolved_program_path(os)
   let visor_bin = if prog != "" { prog } else { "./bin/visor" }
   let sibling = resolve_sibling_binary(visor_bin, "visor-sandboxd")
   if os.fs.exists(sibling) ?? _ => false { return Ok(sibling) }
@@ -149,6 +206,7 @@ pub fn build_sandbox_init_script() -> Str {
   "      ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true\n" +
   "      ip link set eth0 up 2>/dev/null || true\n" +
   "      ip route add default via 10.0.2.2 2>/dev/null || true\n" +
+  "      for c in all eth0; do echo 1 > /proc/sys/net/ipv4/conf/$c/route_localnet 2>/dev/null || true; done\n" +
   "      break\n" +
   "    fi\n" +
   "    sleep 1\n" +
@@ -170,6 +228,13 @@ pub fn build_sandbox_init_script() -> Str {
   "mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n" +
   "hostname visor-sandbox 2>/dev/null || true\n" +
   "ip link set lo up 2>/dev/null || true\n" +
+  "# Non-root user for --user agent (ADR 0026); kept by disk images once made.\n" +
+  "if ! grep -q '^agent:' /etc/passwd 2>/dev/null; then\n" +
+  "  useradd -m -u 1000 -d /home/agent -s /bin/sh agent </dev/null >/dev/null 2>&1 || adduser -D -u 1000 -h /home/agent -s /bin/sh agent </dev/null >/dev/null 2>&1 || true\n" +
+  "fi\n" +
+  "mkdir -p /home/agent && chown agent:agent /home/agent 2>/dev/null || true\n" +
+  "# /workspace files are reported as root's; let git use them as any user.\n" +
+  "grep -qs 'directory = \\*' /etc/gitconfig || printf '[safe]\\n\\tdirectory = *\\n' >> /etc/gitconfig\n" +
   "if grep -q 'visor.shell=1' /proc/cmdline; then\n" +
   "  /run/visor-sandboxd /dev/ttyAMA1 &\n" +
   "  cd /workspace 2>/dev/null || cd /root\n" +
@@ -299,14 +364,49 @@ pub fn ensure_debian_image(os: Os, root: Str) -> (Str, Str, Str) ! VmErr uses (f
 fn clone_workspace_cow(os: Os, src: Str, dst: Str) -> () ! VmErr uses (fs, proc) {
   os.fs.create_dir_all(dst).map_err(fn(e) { VmErr.Io(msg: "mkdir ${dst}: ${e.display()}") })?
   // macOS `cp -cR` uses APFS clonefile CoW recursively (instant, zero extra disk blocks).
-  let rc = os.proc.cmd("/bin/cp", ["-cR", "${src}/.", dst]).run()
+  // -p keeps modification times, which `sandbox diff`/`apply` use to skip unchanged files.
+  let rc = os.proc.cmd("/bin/cp", ["-cpR", "${src}/.", dst]).run()
     .map_err(fn(e) { VmErr.Io(msg: "cp -cR workspace: ${e.display()}") })?
   if rc != 0 {
-    let rc2 = os.proc.cmd("/bin/cp", ["-R", "${src}/.", dst]).run()
+    let rc2 = os.proc.cmd("/bin/cp", ["-pR", "${src}/.", dst]).run()
       .map_err(fn(e) { VmErr.Io(msg: "cp -R workspace: ${e.display()}") })?
     if rc2 != 0 {
       return Err(VmErr.Io(msg: "failed to copy workspace ${src} -> ${dst}"))
     }
+  }
+  Ok(())
+}
+
+// The branch a --worktree sandbox works on: sandbox/<instance name>, the name
+// `sandbox apply NAME --branch` fetches back into by default. Leading dots are dropped:
+// the MCP session sandbox is ".mcp-PID", and git refuses a path part starting with ".".
+pub fn sandbox_branch_for(inst_dir: Str) -> Str {
+  let d = inst_dir.trim_suffix("/")
+  var name = match d.rfind("/") {
+    Some(k) => d[(k + 1)..d.len()]
+    None => d
+  }
+  while name.starts_with(".") { name = name[1..name.len()] }
+  "sandbox/${name}"
+}
+
+// Checks out a new branch in the sandbox's copy (host git, before the guest boots), so
+// parallel sandboxes of one repository each commit on their own branch (ADR 0026). The
+// copy must hold its own .git folder: a git worktree's .git file points outside the copy.
+fn start_sandbox_branch(os: Os, ws: Str, branch: Str) -> () ! VmErr uses (fs, proc) {
+  let gm = os.fs.stat("${ws}/.git").ok() ?? None
+  match gm {
+    Some(m) => {
+      if !m.is_dir {
+        return Err(VmErr.Io(msg: "--worktree: the folder is itself a git worktree (its .git is a file pointing elsewhere); use the main checkout"))
+      }
+    }
+    None => return Err(VmErr.Io(msg: "--worktree: the folder is not the top of a git repository (no .git folder)"))
+  }
+  let out = os.proc.cmd("/usr/bin/git", ["-C", ws, "checkout", "-q", "-B", branch]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "git checkout: ${e.display()}") })?
+  if out.code != 0 {
+    return Err(VmErr.Io(msg: "--worktree: git checkout -B ${branch} failed: ${out.stderr.to_str_lossy().trim()}"))
   }
   Ok(())
 }
@@ -354,7 +454,7 @@ pub fn load_sandbox_config(fs: Fs, inst_dir: Str) -> SandboxConfig ! VmErr uses 
   json.decode[SandboxConfig](raw).map_err(fn(e) { VmErr.Io(msg: "parse ${p}: ${e.display()}") })
 }
 
-pub fn list_sandboxes(fs: Fs, root: Str) -> List[SandboxInfo] uses fs {
+pub fn list_sandboxes(fs: Fs, root: Str, include_hidden: Bool = false) -> List[SandboxInfo] uses fs {
   var out: List[SandboxInfo] = []
   let insts = sandbox_instances_dir(root)
   let entries = match fs.read_dir(insts) {
@@ -362,11 +462,17 @@ pub fn list_sandboxes(fs: Fs, root: Str) -> List[SandboxInfo] uses fs {
     Err(_) => return out
   }
   for fi in entries {
-    if !fi.is_dir || fi.name.starts_with(".") { continue }
+    if !fi.is_dir || (fi.name.starts_with(".") && !include_hidden) { continue }
     let idir = "${insts}/${fi.name}"
     match load_sandbox_config(fs, idir) {
       Ok(cfg) => {
         let (running, pid, ctl, rpc) = probe_sandbox_running(fs, idir)
+        let reason = if running { "" } else {
+          match fs.read("${idir}/${SANDBOX_STOP_REASON_FILE}") {
+            Ok(raw) => raw.to_str_lossy().trim()
+            Err(_) => ""
+          }
+        }
         out.push(SandboxInfo{
           dir: idir,
           config: cfg,
@@ -374,6 +480,7 @@ pub fn list_sandboxes(fs: Fs, root: Str) -> List[SandboxInfo] uses fs {
           pid: pid,
           control_addr: ctl,
           rpc_addr: rpc,
+          stop_reason: reason,
         })
       }
       Err(_) => {}
@@ -405,6 +512,13 @@ pub fn prepare_sandbox_instance(
     if initrd == "" { initrd = ai }
     root_mode = "alpine"
     rootfs_src = aiso
+  } else if let Some(saved) = saved_image_disk(os.fs, root, cfg.image) {
+    // A saved image (ADR 0021): a Debian-style disk booted with the cached virt kernel.
+    let (ak, ai, _) = ensure_alpine_image(os, root)?
+    if kern == "" { kern = ak }
+    if initrd == "" { initrd = ai }
+    root_mode = "disk"
+    rootfs_src = saved
   } else if cfg.image == "debian" || cfg.image == "" {
     let (dk, di, droot) = ensure_debian_image(os, root)?
     if kern == "" { kern = dk }
@@ -445,9 +559,21 @@ pub fn prepare_sandbox_instance(
   // Workspace setup (live VirtIO-FS mount or disposable APFS CoW copy).
   if cfg.workspace_src != "" {
     if cfg.workspace_copy {
-      let ws_dst = "${inst_dir}/workspace"
+      let ws_dst = "${inst_dir}/${WS_COPY_DIR}"
       if !(os.fs.exists(ws_dst) ?? _ => false) {
         clone_workspace_cow(os, cfg.workspace_src, ws_dst)?
+        if cfg.worktree {
+          match start_sandbox_branch(os, ws_dst, sandbox_branch_for(inst_dir)) {
+            Ok(_) => {}
+            Err(e) => {
+              os.fs.remove_all(ws_dst).ignore_err("drop failed worktree copy")
+              return Err(e)
+            }
+          }
+        }
+        // The starting point for `sandbox diff`/`apply` (ADR 0019), cloned before the guest
+        // can touch ws and kept outside the shared folder so the guest never can.
+        clone_workspace_cow(os, ws_dst, "${inst_dir}/${WS_BASE_DIR}")?
       }
       cfg.workspace_dir = ws_dst
     } else {
@@ -459,6 +585,187 @@ pub fn prepare_sandbox_instance(
   Ok(cfg)
 }
 
+// Ties a background sandbox (`visor sandbox _serve`) to the process that spawned it, so a
+// sandbox started for an MCP session or a one-shot command cannot outlive it (ADR 0018).
+pub struct SandboxLease {
+  pub owner_pid: Int = 0          // spawning process; 0 = no owner (persistent `sandbox start`)
+  pub idle_timeout_sec: Int = 0   // stop after this long with no RPC session; 0 = never
+  pub remove_on_stop: Bool = false // delete the instance dir once the owner has exited
+}
+
+// Parses "90", "90s", "30m", "2h" into seconds; None for anything else. "0" means off.
+pub fn parse_duration_sec(raw: Str) -> Int? {
+  let t = raw.trim()
+  if t == "" { return None }
+  var mult = 1
+  var num = t
+  if t.ends_with("s") {
+    num = t[0..t.len() - 1]
+  } else if t.ends_with("m") {
+    num = t[0..t.len() - 1]; mult = 60
+  } else if t.ends_with("h") {
+    num = t[0..t.len() - 1]; mult = 3600
+  }
+  if num == "" { return None }
+  for b in num.bytes() {
+    if b < 48 || b > 57 { return None }
+  }
+  match Int.parse(num) {
+    Some(n) => Some(n * mult)
+    None => None
+  }
+}
+
+pub const SANDBOX_STOP_REASON_FILE: Str = "stop-reason"
+
+pub fn sandbox_lease_args(l: SandboxLease) -> List[Str] {
+  var out: List[Str] = []
+  if l.owner_pid > 0 { out.push("--owner-pid"); out.push("${l.owner_pid}") }
+  if l.idle_timeout_sec > 0 { out.push("--idle-timeout"); out.push("${l.idle_timeout_sec}") }
+  if l.remove_on_stop { out.push("--remove-on-stop") }
+  out
+}
+
+pub fn parse_sandbox_lease_args(args: List[Str], start: Int) -> SandboxLease {
+  var l = SandboxLease{}
+  var i = start
+  while i < args.len() {
+    let a = args[i]
+    if (a == "--owner-pid" || a == "--idle-timeout") && i + 1 < args.len() {
+      let v = Int.parse(args[i + 1]) ?? 0
+      if a == "--owner-pid" { l.owner_pid = v } else { l.idle_timeout_sec = v }
+      i = i + 2
+      continue
+    }
+    if a == "--remove-on-stop" { l.remove_on_stop = true }
+    i = i + 1
+  }
+  l
+}
+
+// Why the watchdog should stop the sandbox now, or "" to keep running. The owner check uses
+// the parent pid: when the owner dies the child is reparented (to launchd), so a changed
+// ppid is proof of death with no pid-reuse race. idle_ms is None when the bridge could not
+// be asked (not up yet), which never counts as idle.
+pub fn sandbox_owner_gone(l: SandboxLease, cur_ppid: Int) -> Bool {
+  l.owner_pid > 0 && cur_ppid != l.owner_pid
+}
+
+pub fn sandbox_watchdog_reason(l: SandboxLease, cur_ppid: Int, idle_ms: Int?) -> Str {
+  if sandbox_owner_gone(l, cur_ppid) {
+    return "owner process ${l.owner_pid} exited"
+  }
+  if l.idle_timeout_sec > 0 {
+    match idle_ms {
+      Some(ms) => {
+        if ms >= l.idle_timeout_sec * 1000 { return "idle for ${l.idle_timeout_sec}s" }
+      }
+      None => {}
+    }
+  }
+  ""
+}
+
+// Powers off this process's own sandbox: ask visor-sandboxd to shut down, then the VMM
+// control channel, then exit. Used by the lease watchdog and by SIGINT/SIGTERM.
+fn sandbox_self_stop(
+  os: Os,
+  inst_dir: Str,
+  name: Str,
+  reason: Str,
+  remove: Bool,
+  vm_done: Atomic[Bool],
+) uses (fs, net, clock, proc, stdio, sync) {
+  os.fs.write("${inst_dir}/${SANDBOX_STOP_REASON_FILE}", "${reason}\n".bytes())
+    .ignore_err("write stop reason")
+  os.stdio.eprintln("visor: stopping sandbox '${name}': ${reason}")
+  let (_, _, ctl, rpc) = probe_sandbox_running(os.fs, inst_dir)
+  sandbox_rpc_shutdown(os, rpc)
+  for _ in 0..50 {
+    if vm_done.get() { return }
+    os.clock.sleep(100ms)
+  }
+  if ctl != "" {
+    send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}").ignore_err("self-stop ctl shutdown")
+  }
+  for _ in 0..50 {
+    if vm_done.get() { return }
+    os.clock.sleep(100ms)
+  }
+  // The guest ignored both requests: exit; the OS releases vm.lock with the process.
+  if remove {
+    os.fs.remove_all(inst_dir).ignore_err("remove ephemeral sandbox after forced stop")
+  }
+  os.proc.exit(1)
+}
+
+// A background sandbox used to ignore SIGTERM: Xo's default only cancels main's scope after
+// a 30 s grace, which the pinned vCPU threads never observe. Take INT/TERM/HUP over and stop
+// the guest cleanly; a second signal exits at once.
+fn start_sandbox_signal_stop(os: Os, inst_dir: Str, name: Str, vm_done: Atomic[Bool])
+  uses (fs, net, clock, proc, stdio, sync) {
+  let sig_ch = os.proc.notify([Signal.Interrupt, Signal.Terminate, Signal.Hangup])
+  let _ = os.tasks.spawn_background(fn() uses (fs, net, clock, proc, stdio, sync) {
+    var n = 0
+    while let Some(sig) = sig_ch.recv() {
+      n = n + 1
+      if n > 1 { os.proc.exit(130) }
+      // std Signal has no Display (xo-language-gaps.md).
+      let sig_name = match sig {
+        Signal.Interrupt => "SIGINT"
+        Signal.Terminate => "SIGTERM"
+        Signal.Hangup => "SIGHUP"
+        _ => "a signal"
+      }
+      let _ = os.tasks.spawn_background(fn() uses (fs, net, clock, proc, stdio, sync) {
+        sandbox_self_stop(os, inst_dir, name, "received ${sig_name}", false, vm_done)
+      })
+    }
+  })
+}
+
+fn start_sandbox_watchdog(
+  os: Os,
+  inst_dir: Str,
+  name: Str,
+  l: SandboxLease,
+  vm_done: Atomic[Bool],
+  owner_gone: Atomic[Bool],
+) uses (fs, net, clock, proc, stdio, sync) {
+  if l.owner_pid <= 0 && l.idle_timeout_sec <= 0 { return }
+  let _ = os.tasks.spawn_background(fn() uses (fs, net, clock, proc, stdio, sync) {
+    var tick = 0
+    var idle: Int? = None
+    var jobs_hold_until = 0
+    while !vm_done.get() {
+      // Owner check every 250 ms; the idle query (a loopback dial) every 2 s.
+      if l.idle_timeout_sec > 0 && tick % 8 == 0 && tick >= jobs_hold_until {
+        let (_, _, _, rpc) = probe_sandbox_running(os.fs, inst_dir)
+        idle = sandbox_rpc_idle_ms(os, rpc)
+        // A background job (ADR 0023) is use even when nobody calls in: hold the idle
+        // stop while one runs, and look again in 15 s.
+        if sandbox_watchdog_reason(SandboxLease{idle_timeout_sec: l.idle_timeout_sec}, 0, idle) != "" &&
+          sandbox_rpc_running_jobs(os, rpc) > 0 {
+          idle = None
+          jobs_hold_until = tick + 60
+        }
+      }
+      tick = tick + 1
+      let ppid = os.proc.ppid()
+      let reason = sandbox_watchdog_reason(l, ppid, idle)
+      if reason != "" {
+        // An idle stop keeps the instance (rootfs, --copy workspace) so the owner can start
+        // it again; only a dead owner means nobody will come back for it.
+        let remove = l.remove_on_stop && sandbox_owner_gone(l, ppid)
+        owner_gone.set(sandbox_owner_gone(l, ppid))
+        sandbox_self_stop(os, inst_dir, name, reason, remove, vm_done)
+        return
+      }
+      os.clock.sleep(250ms)
+    }
+  })
+}
+
 // Runs a sandbox instance inside the current process (invoked by `visor sandbox _serve <dir>`
 // or directly in-process for interactive shell mode).
 pub fn serve_sandbox_instance(
@@ -466,6 +773,25 @@ pub fn serve_sandbox_instance(
   inst_dir: Str,
   interactive_shell: Bool,
   quiet: Bool,
+  lease: SandboxLease = SandboxLease{},
+) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
+  let res = serve_sandbox_inner(os, inst_dir, interactive_shell, quiet, lease)
+  match res {
+    // spawn_sandbox_daemon watches for this file, so any failure to start (a --publish
+    // port in use, a credential variable missing, a missing image) is reported at once
+    // instead of after its RPC timeout.
+    Err(e) => os.fs.write("${inst_dir}/${SANDBOX_SERVE_ERROR_FILE}", e.display().bytes()).ignore_err("write serve error")
+    Ok(_) => {}
+  }
+  res
+}
+
+fn serve_sandbox_inner(
+  os: Os,
+  inst_dir: Str,
+  interactive_shell: Bool,
+  quiet: Bool,
+  lease: SandboxLease,
 ) -> () ! VmErr uses (ffi, fs, clock, stdio, sync, net, env, proc, rand) {
   let cfg = load_sandbox_config(os.fs, inst_dir)?
   let lock_path = "${inst_dir}/vm.lock"
@@ -478,7 +804,8 @@ pub fn serve_sandbox_instance(
   defer { lk.unlock() }
 
   let overlay = build_sandbox_overlay(os)?
-  let has_fwd = cfg.host_forwards.len() > 0
+  let creds = start_cred_proxies(os, cfg.credential_proxies)?
+  let has_fwd = cfg.host_forwards.len() > 0 || cfg.publish.len() > 0 || creds.host_forwards.len() > 0
   let host_only = cfg.net_mode == "host-only" || (cfg.net_mode == "none" && cfg.net_allow.len() == 0 && has_fwd)
   let use_net = cfg.net_mode != "none" || cfg.net_allow.len() > 0 || has_fwd
   let net_flag = if use_net { " visor.net=1" } else { "" }
@@ -505,8 +832,14 @@ pub fn serve_sandbox_instance(
     net_mode: if use_net { "nat" } else { "none" },
     net_allow: cfg.net_allow,
     net_deny: cfg.net_deny,
-    host_forwards: cfg.host_forwards,
+    host_forwards: cfg.host_forwards + creds.host_forwards,
+    sandbox_env: creds.guest_env,
+    sandbox_user: cfg.user,
+    share_owner_uid: if cfg.user == "" || cfg.user == "root" { 0 } else { 1000 },
+    publish: cfg.publish,
+    publish_to_loopback: true,
     net_host_forwards_only: host_only,
+    net_log_path: "${inst_dir}/${NET_LOG_FILE}",
     disable_host_agent: true,
     balloon_auto: true,
     control_addr: "127.0.0.1:0",
@@ -522,15 +855,39 @@ pub fn serve_sandbox_instance(
     ucfg.cdrom_path = cfg.rootfs_path
   }
 
-  boot_vm(os, ucfg)
+  os.fs.remove("${inst_dir}/${SANDBOX_STOP_REASON_FILE}").ignore_err("clear stale stop reason")
+  let vm_done = Atomic.new(false)
+  let owner_gone = Atomic.new(false)
+  start_sandbox_watchdog(os, inst_dir, cfg.name, lease, vm_done, owner_gone)
+  if !interactive_shell {
+    start_sandbox_signal_stop(os, inst_dir, cfg.name, vm_done)
+  }
+  let res = boot_vm(os, ucfg)
+  vm_done.set(true)
+  if owner_gone.get() && lease.remove_on_stop {
+    // vm.lock is still held (released by the deferred unlock); unlinking a locked file is fine.
+    os.fs.remove_all(inst_dir).ignore_err("remove ephemeral sandbox after owner exit")
+  }
+  res
 }
 
 // Spawns `visor sandbox _serve <inst_dir>` in a background child process and waits until
 // `visor-sandboxd` inside Linux signals `ready` on UART1.
-pub fn spawn_sandbox_daemon(os: Os, inst_dir: Str, timeout_sec: Int) -> (Child, Str) ! VmErr uses (fs, proc, net, clock, env) {
-  let prog = os.env.program()
+pub const SANDBOX_SERVE_ERROR_FILE: Str = "serve-error"
+
+pub fn spawn_sandbox_daemon(
+  os: Os,
+  inst_dir: Str,
+  timeout_sec: Int,
+  lease: SandboxLease = SandboxLease{},
+) -> (Child, Str) ! VmErr uses (fs, proc, net, clock, env) {
+  let prog = resolved_program_path(os)
   let visor_bin = if prog != "" { prog } else { "./bin/visor" }
-  let child = os.proc.cmd(visor_bin, ["sandbox", "_serve", inst_dir, "--quiet"]).spawn()
+  var argv = ["sandbox", "_serve", inst_dir, "--quiet"]
+  for a in sandbox_lease_args(lease) { argv.push(a) }
+  let err_path = "${inst_dir}/${SANDBOX_SERVE_ERROR_FILE}"
+  os.fs.remove(err_path).ignore_err("clear serve error")
+  let child = os.proc.cmd(visor_bin, argv).spawn()
     .map_err(fn(e) { VmErr.Io(msg: "spawn sandbox child: ${e.display()}") })?
 
   // Wait for sandbox.run.json to publish the ephemeral loopback RPC port.
@@ -549,6 +906,14 @@ pub fn spawn_sandbox_daemon(os: Os, inst_dir: Str, timeout_sec: Int) -> (Child, 
           }
           Err(_) => {}
         }
+      }
+      Err(_) => {}
+    }
+    match os.fs.read(err_path) {
+      Ok(msg) => {
+        child.kill()
+        child.wait().ignore_err("reap failed sandbox")
+        return Err(VmErr.Io(msg: "sandbox failed to start: ${msg.to_str_lossy().trim()}"))
       }
       Err(_) => {}
     }

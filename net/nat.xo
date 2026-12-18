@@ -237,6 +237,32 @@ pub fn parse_host_forward_spec(spec: Str) -> (Int, Str)? {
   None
 }
 
+// --publish [HOST_IP:]HOST_PORT:GUEST_PORT, or one PORT for both (ADR 0024). Returns the
+// host address to listen on (127.0.0.1 unless HOST_IP is given) and the guest port.
+pub fn parse_publish_spec(spec: Str) -> (Str, Int)? {
+  let parts = spec.trim().split(":")
+  let ok = fn(p: Int) -> Bool { p >= 1 && p <= 65535 }
+  if parts.len() == 1 {
+    let p = Int.parse(parts[0].trim()) ?? return None
+    if !ok(p) { return None }
+    return Some(("127.0.0.1:${p}", p))
+  }
+  if parts.len() == 2 {
+    let hp = Int.parse(parts[0].trim()) ?? return None
+    let gp = Int.parse(parts[1].trim()) ?? return None
+    if !ok(hp) || !ok(gp) { return None }
+    return Some(("127.0.0.1:${hp}", gp))
+  }
+  if parts.len() == 3 {
+    let host = parts[0].trim()
+    let hp = Int.parse(parts[1].trim()) ?? return None
+    let gp = Int.parse(parts[2].trim()) ?? return None
+    if host == "" || !ok(hp) || !ok(gp) || parse_ipv4(host).is_none() { return None }
+    return Some(("${host}:${hp}", gp))
+  }
+  None
+}
+
 pub fn (p: NatPolicy) host_forward_target(guest_port: Int) -> Str? {
   match p.host_forward_addrs.get(guest_port) {
     Some(addr) => Some(addr)
@@ -307,6 +333,22 @@ pub fn (p: NatPolicy) permits_host(host: Str) -> Bool {
   true
 }
 
+// Why permits_host refused host, for the network log ("" when it is permitted).
+pub fn (p: NatPolicy) host_denial_reason(host: Str) -> Str {
+  if !p.enabled { return "networking is off" }
+  if p.host_forwards_only { return "only --host-forward ports are reachable" }
+  for d in p.deny_hosts {
+    if host_matches(d, host) { return "matches --net-deny ${d}" }
+  }
+  if p.allow_hosts.len() > 0 {
+    for a in p.allow_hosts {
+      if host_matches(a, host) { return "" }
+    }
+    return "not in --net-allow"
+  }
+  ""
+}
+
 pub fn (p: NatPolicy) is_ip_denied(ip: UInt32) -> Bool {
   if !p.enabled { return true }
   let ip_str = ipv4_str(ip)
@@ -320,8 +362,21 @@ pub fn (p: NatPolicy) permits_ip(ip: UInt32) -> Bool {
   p.permits_host(ipv4_str(ip))
 }
 
+// One line of the network log (ADR 0022). kind: dns | tcp | udp. verdict: allowed (a
+// connection was made or a name resolved), denied (policy), failed (allowed but the dial
+// or lookup failed). host is the name the guest looked up when known, else "".
+pub struct NetEvent {
+  pub kind: Str
+  pub host: Str = ""
+  pub ip: Str = ""
+  pub port: Int = 0
+  pub verdict: Str
+  pub why: Str = ""
+}
+
 pub enum NatAction {
   SendRx(frame: Bytes)
+  Log(ev: NetEvent)
   DnsQuery(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt32, src_port: Int, dst_ip: UInt32)
   UdpSend(guest_port: Int, dst_ip: UInt32, dst_port: Int, payload: Bytes)
   TcpDial(flow_id: Int, dst_ip: UInt32, dst_port: Int)
@@ -329,11 +384,13 @@ pub enum NatAction {
   TcpCloseWrite(flow_id: Int)
   TcpClose(flow_id: Int)
   TcpWindowUpdate(flow_id: Int)
+  TcpInboundReady(flow_id: Int) // a --publish connection was accepted by the guest
 }
 
 const TCP_SYN_SENT: Int = 1
 const TCP_ESTABLISHED: Int = 2
 const TCP_FIN_WAIT: Int = 3
+const TCP_INBOUND_SYN: Int = 4 // we sent SYN into the guest (--publish) and wait for SYN-ACK
 const TCP_MAX_IN_FLIGHT: Int = 262144 // 256 KiB per-flow in-flight cap (>1 GiB/s over virtual LAN)
 
 struct TcpUnackedSeg {
@@ -374,6 +431,7 @@ pub struct NatSwitch {
   tcp_flows: Map[Int, TcpFlow]
   tcp_by_key: Map[Str, Int]
   resolved_allowed_ips: Set[UInt32]
+  next_inbound_port: Int
 }
 
 pub fn nat_switch_new(
@@ -391,6 +449,72 @@ pub fn nat_switch_new(
     tcp_flows: {},
     tcp_by_key: {},
     resolved_allowed_ips: #{},
+    next_inbound_port: 49152,
+  }
+}
+
+// Opens a connection into the guest for --publish (ADR 0024): the NAT plays the client,
+// from the gateway address and an ephemeral port, to target_ip:guest_port. target_ip is
+// the guest's 127.0.0.1 (with route_localnet set by the sandbox init, so servers bound to
+// localhost are reachable too) or its LAN address. Returns the flow id and the SYN frame.
+pub fn (var n: NatSwitch) open_inbound(target_ip: UInt32, guest_port: Int) -> (Int, Bytes) {
+  var port = n.next_inbound_port
+  var key = tcp_flow_key(target_ip, guest_port, GW_IP, port)
+  var tries = 0
+  while n.tcp_by_key.contains(key) && tries < 16384 {
+    port = if port >= 65535 { 49152 } else { port + 1 }
+    key = tcp_flow_key(target_ip, guest_port, GW_IP, port)
+    tries = tries + 1
+  }
+  n.next_inbound_port = if port >= 65535 { 49152 } else { port + 1 }
+  let fid = n.next_flow_id
+  n.next_flow_id = n.next_flow_id + 1
+  let isn = u32_wrap_add(UInt32(0x61000001), (fid & 0x7fff) * 0x10000)
+  let flow = TcpFlow{
+    id: fid,
+    key: key,
+    src_ip: target_ip,
+    dst_ip: GW_IP,
+    src_port: guest_port,
+    dst_port: port,
+    guest_mac: n.guest_mac,
+    state: TCP_INBOUND_SYN,
+    guest_next_seq: UInt32(0),
+    host_seq: isn,
+    guest_ack: isn,
+    guest_win: 65535,
+    guest_wscale: 0,
+    host_fin_sent: false,
+    use_wscale: false,
+    unacked: [],
+    unacked_head: 0,
+    unacked_bytes: 0,
+    dup_ack_count: 0,
+    rto_ticks: 0,
+  }
+  n.tcp_flows[fid] = flow
+  n.tcp_by_key[key] = fid
+  let syn = build_tcp_segment(GW_IP, target_ip, port, guest_port, isn, UInt32(0), 0x0202, "".bytes())
+  (fid, n.wrap_ipv4(n.guest_mac, GW_IP, target_ip, IP_PROTO_TCP, syn))
+}
+
+// Drops a --publish flow the guest never answered; returns a RST for it, if it existed.
+pub fn (var n: NatSwitch) abort_inbound(flow_id: Int) -> Bytes? {
+  let flow = match n.tcp_flows.get(flow_id) {
+    Some(f) => f
+    None => return None
+  }
+  if flow.state != TCP_INBOUND_SYN { return None }
+  n.tcp_by_key.remove(flow.key)
+  n.tcp_flows.remove(flow_id)
+  let rst = build_tcp_segment(flow.dst_ip, flow.src_ip, flow.dst_port, flow.src_port, flow.host_seq, UInt32(0), 0x04, "".bytes())
+  Some(n.wrap_ipv4(flow.guest_mac, flow.dst_ip, flow.src_ip, IP_PROTO_TCP, rst))
+}
+
+pub fn (n: NatSwitch) inbound_pending(flow_id: Int) -> Bool {
+  match n.tcp_flows.get(flow_id) {
+    Some(f) => f.state == TCP_INBOUND_SYN
+    None => false
   }
 }
 
@@ -399,6 +523,15 @@ pub fn (var n: NatSwitch) record_allowed_ip(ip: UInt32) {
     n.resolved_allowed_ips = #{}
   }
   n.resolved_allowed_ips.add(ip)
+}
+
+// Why permits_dst_ip refused an address. With an allowlist, an address is reachable only
+// after the guest resolved an allowed name to it, so a bare IP is "not resolved from an
+// allowed name".
+pub fn (n: NatSwitch) ip_denial_reason(dst_ip: UInt32) -> Str {
+  let r = n.policy.host_denial_reason(ipv4_str(dst_ip))
+  if r == "not in --net-allow" { return "not resolved from a --net-allow name" }
+  r
 }
 
 pub fn (n: NatSwitch) permits_dst_ip(dst_ip: UInt32) -> Bool {
@@ -776,6 +909,7 @@ fn (var n: NatSwitch) handle_udp(src_mac: Bytes, src_ip: UInt32, dst_ip: UInt32,
           return actions
         }
         if !n.policy.permits_host(q.qname) {
+          actions.push(NatAction.Log(ev: NetEvent{kind: "dns", host: q.qname, verdict: "denied", why: n.policy.host_denial_reason(q.qname)}))
           actions.push(NatAction.SendRx(frame: n.build_dns_empty_reply(payload, src_ip, sport, dst_ip, 5))) // REFUSED
           return actions
         }
@@ -799,6 +933,8 @@ fn (var n: NatSwitch) handle_udp(src_mac: Bytes, src_ip: UInt32, dst_ip: UInt32,
   }
   if n.permits_dst_ip(dst_ip) {
     actions.push(NatAction.UdpSend(guest_port: sport, dst_ip: dst_ip, dst_port: dport, payload: payload))
+  } else {
+    actions.push(NatAction.Log(ev: NetEvent{kind: "udp", ip: ipv4_str(dst_ip), port: dport, verdict: "denied", why: n.ip_denial_reason(dst_ip)}))
   }
   actions
 }
@@ -836,6 +972,8 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
     }
     let is_gw_fwd = dst_ip == GW_IP && n.policy.host_forward_target(dport).is_some()
     if !is_gw_fwd && ((dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) || !n.permits_dst_ip(dst_ip)) {
+      let why = if (dst_ip & SUBNET_MASK) == (GW_IP & SUBNET_MASK) { "no --host-forward for this port" } else { n.ip_denial_reason(dst_ip) }
+      actions.push(NatAction.Log(ev: NetEvent{kind: "tcp", ip: ipv4_str(dst_ip), port: dport, verdict: "denied", why: why}))
       let rst = build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, 1), 0x14, "".bytes())
       actions.push(NatAction.SendRx(frame: n.wrap_ipv4(n.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rst)))
       return actions
@@ -897,6 +1035,27 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
   }
 
   if flow.state == TCP_SYN_SENT { return actions }
+
+  if flow.state == TCP_INBOUND_SYN {
+    // Only the guest's SYN-ACK for our SYN moves an inbound flow on.
+    if is_syn && is_ack && be32(seg, 8) == u32_wrap_add(flow.host_seq, 1) {
+      let ws = parse_syn_wscale(seg, hdr_len)
+      flow.guest_next_seq = u32_wrap_add(seq, 1)
+      flow.host_seq = u32_wrap_add(flow.host_seq, 1)
+      flow.guest_ack = flow.host_seq
+      flow.use_wscale = ws >= 0
+      flow.guest_wscale = if ws >= 0 { ws } else { 0 }
+      let w = be16(seg, 14)
+      flow.guest_win = if w > 0 { w } else { 65535 }
+      flow.state = TCP_ESTABLISHED
+      flow.guest_mac = n.guest_mac
+      n.tcp_flows[fid] = flow
+      let ack_seg = build_tcp_segment(dst_ip, src_ip, dport, sport, flow.host_seq, flow.guest_next_seq, 0x10, "".bytes())
+      actions.push(NatAction.SendRx(frame: n.wrap_ipv4(flow.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, ack_seg)))
+      actions.push(NatAction.TcpInboundReady(flow_id: fid))
+    }
+    return actions
+  }
 
   // Process guest ACK + advertised receive window (RFC 7323 scaled) + Fast Retransmit.
   var win_opened = false
@@ -1164,7 +1323,48 @@ struct NatRuntime {
   udp_conns: Map[Str, udp.UdpConn]
   dns_hosts: Map[UInt32, Str]
   dns_cache: Map[Str, UInt32]
-  conns: Map[Int, Conn]
+  conns: Map[Int, PeerConn]
+  inbound_ready: Map[Int, Bool]
+}
+
+// The host side of a relayed TCP flow: a connection the NAT dialed for the guest, or one
+// a --publish listener accepted.
+pub enum PeerConn {
+  Dialed(c: Conn)
+  Accepted(c: ServerConn)
+}
+
+fn (p: PeerConn) read(max: Int) -> Bytes? ! NetErr uses net {
+  match p {
+    Dialed(c) => c.read(max)
+    Accepted(c) => c.read(max)
+  }
+}
+
+fn (p: PeerConn) write(data: Bytes) -> () ! NetErr uses net {
+  match p {
+    Dialed(c) => c.write(data)
+    Accepted(c) => c.write(data)
+  }
+}
+
+// An accepted connection has no half-close in std, so the guest's FIN closes it fully;
+// a server that sent FIN has finished the exchange in practice.
+fn (p: PeerConn) close_write() -> () ! NetErr uses net {
+  match p {
+    Dialed(c) => c.close_write()
+    Accepted(c) => {
+      c.close()
+      Ok(())
+    }
+  }
+}
+
+fn (p: PeerConn) close() {
+  match p {
+    Dialed(c) => c.close()
+    Accepted(c) => c.close()
+  }
 }
 
 pub struct HostNat {
@@ -1174,6 +1374,7 @@ pub struct HostNat {
   closed: Atomic[Bool]
   host_net: Net
   grp: task.Group
+  events: Chan[NetEvent]
 }
 
 pub fn host_nat_new(
@@ -1198,12 +1399,27 @@ pub fn host_nat_new(
       dns_hosts: {},
       dns_cache: {},
       conns: {},
+      inbound_ready: {},
     }),
     rx_chan: Chan[Bytes].new(2048),
     closed: Atomic.new(false),
     host_net: effective_net,
     grp: grp,
+    events: Chan[NetEvent].new(1024),
   }
+}
+
+// Queues a network log event; dropped when nobody reads and the queue is full, so the
+// data path never waits on the log.
+pub fn (h: HostNat) log_event(ev: NetEvent) {
+  if !h.closed.get() {
+    let _ = h.events.try_send(ev)
+  }
+}
+
+// Blocks for the next log event; None once the NAT is closed.
+pub fn (h: HostNat) next_event() -> NetEvent? {
+  h.events.recv()
 }
 
 pub fn (h: HostNat) tick_rto() {
@@ -1268,6 +1484,7 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
       let reply = h.sw.with(fn(var sw) {
         sw.build_dns_a_reply(query_pkt, src_ip, src_port, dst_ip, Some(ip))
       })
+      h.log_event(NetEvent{kind: "dns", host: qname, ip: ipv4_str(ip), verdict: "allowed", why: "cached"})
       h.emit_rx(reply)
       return
     }
@@ -1278,9 +1495,11 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
   let rt_mu = h.rt
   let rx_ch = h.rx_chan
   let closed = h.closed
+  let events = h.events
   let _ = qtype
   h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
     var candidates: List[UInt32] = []
+    var lookup_err = ""
     match net_cap.lookup_host(qname) {
       Ok(addrs) => {
         for addr in addrs {
@@ -1290,7 +1509,7 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
           }
         }
       }
-      Err(_) => {}
+      Err(e) => { lookup_err = e.display() }
     }
     let (picked, reply) = sw_mu.with(fn(var sw) {
       var found: UInt32? = None
@@ -1305,6 +1524,19 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
       }
       (found, sw.build_dns_a_reply(query_pkt, src_ip, src_port, dst_ip, found))
     })
+    let ev = match picked {
+      Some(ip) => NetEvent{kind: "dns", host: qname, ip: ipv4_str(ip), verdict: "allowed"}
+      None => {
+        if candidates.len() > 0 {
+          NetEvent{kind: "dns", host: qname, verdict: "denied", why: "every address matches --net-deny"}
+        } else if lookup_err != "" {
+          NetEvent{kind: "dns", host: qname, verdict: "failed", why: lookup_err}
+        } else {
+          NetEvent{kind: "dns", host: qname, verdict: "failed", why: "no IPv4 address"}
+        }
+      }
+    }
+    if !closed.get() { let _ = events.try_send(ev) }
     match picked {
       Some(ip) => rt_mu.with(fn(var rt) {
         rt.dns_hosts[ip] = qname
@@ -1319,6 +1551,159 @@ fn (h: HostNat) spawn_dns(query_pkt: Bytes, qname: Str, qtype: Int, src_ip: UInt
       rx_ch.send(reply)
     }
   })
+}
+
+// Moves bytes between an established guest flow and its host connection until either
+// side ends, then releases both. Blocks; run it in a background task.
+fn (h: HostNat) pump_tcp(flow_id: Int, conn: PeerConn, tx_ch: Chan[Bytes], win_ch: Chan[Bool]) uses (net, sync) {
+  let sw_mu = h.sw
+  let rt_mu = h.rt
+  let rx_ch = h.rx_chan
+  let closed = h.closed
+  // Writer loop pushes guest TCP payloads cleanly without stalling VM exits.
+  h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
+    while {
+      match tx_ch.recv() {
+        Some(data) => {
+          match conn.write(data) {
+            Ok(_) => {}
+            Err(_) => break
+          }
+        }
+        None => {
+          conn.close_write().ignore_err("tcp close_write")
+          break
+        }
+      }
+    }
+  })
+  // Reader loop paces reads strictly within the guest's advertised TCP receive window
+  // so Windows never drops out-of-window segments during multi-MiB YouTube bursts.
+  while !closed.get() {
+    var want = 0
+    var flow_gone = false
+    while !closed.get() {
+      let (avail, in_flight) = sw_mu.with_read(fn(sw) { sw.tcp_send_window(flow_id) })
+      if avail < 0 {
+        flow_gone = true
+        break
+      }
+      if avail >= 1460 || (avail > 0 && in_flight == 0) {
+        want = if avail > 32768 { 32768 } else { avail }
+        break
+      }
+      match win_ch.recv() {
+        Some(_) => {}
+        None => {
+          flow_gone = true
+          break
+        }
+      }
+    }
+    if flow_gone || closed.get() { break }
+    match conn.read(want) {
+      Ok(Some(chunk)) => {
+        if chunk.len() > 0 {
+          let frames = sw_mu.with(fn(var sw) { sw.on_tcp_data(flow_id, chunk) })
+          for f in frames {
+            if closed.get() { break }
+            rx_ch.send(f)
+          }
+        }
+      }
+      Ok(None) => {
+        match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
+          Some(f) => {
+            if !closed.get() { rx_ch.send(f) }
+          }
+          None => {}
+        }
+        break
+      }
+      Err(_) => {
+        match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
+          Some(f) => {
+            if !closed.get() { rx_ch.send(f) }
+          }
+          None => {}
+        }
+        break
+      }
+    }
+  }
+  tx_ch.close()
+  win_ch.close()
+  conn.close()
+  rt_mu.with(fn(var rt) {
+    rt.conns.remove(flow_id)
+    rt.tx_chans.remove(flow_id)
+    rt.win_chans.remove(flow_id)
+  })
+}
+
+// Hands an accepted host connection to the guest for --publish (ADR 0024): sends a SYN to
+// target_ip:guest_port and, once the guest answers, relays like an outbound connection.
+// The connection is closed if the guest refuses (RST) or does not answer within 5 s.
+pub fn (h: HostNat) accept_inbound(conn: ServerConn, target_ip: UInt32, guest_port: Int, clock: Clock) uses (net, sync, clock) {
+  if h.closed.get() {
+    conn.close()
+    return
+  }
+  let tx_ch = Chan[Bytes].new(512)
+  let win_ch = Chan[Bool].new(1)
+  let (fid, syn) = h.sw.with(fn(var sw) { sw.open_inbound(target_ip, guest_port) })
+  h.rt.with(fn(var rt) {
+    rt.conns[fid] = PeerConn.Accepted(c: conn)
+    rt.tx_chans[fid] = tx_ch
+    rt.win_chans[fid] = win_ch
+    rt.inbound_ready[fid] = false
+  })
+  h.emit_rx(syn)
+  let sw_mu = h.sw
+  let rt_mu = h.rt
+  let rx_ch = h.rx_chan
+  let closed = h.closed
+  h.grp.spawn_background(fn() -> () ! Never uses (sync, clock) {
+    clock.sleep(5s)
+    // abort_inbound does nothing once the guest has answered.
+    match sw_mu.with(fn(var sw) { sw.abort_inbound(fid) }) {
+      Some(f) => { if !closed.get() { let _ = rx_ch.try_send(f) } }
+      None => return
+    }
+    rt_mu.with(fn(var rt) {
+      match rt.conns.get(fid) {
+        Some(c) => c.close()
+        None => {}
+      }
+      rt.conns.remove(fid)
+      rt.tx_chans.remove(fid)
+      rt.win_chans.remove(fid)
+      rt.inbound_ready.remove(fid)
+    })
+    tx_ch.close()
+    win_ch.close()
+  })
+}
+
+fn (h: HostNat) start_inbound(fid: Int) uses (net, sync) {
+  let found = h.rt.with(fn(var rt) {
+    match (rt.conns.get(fid), rt.tx_chans.get(fid), rt.win_chans.get(fid)) {
+      (Some(c), Some(t), Some(w)) => {
+        rt.inbound_ready.remove(fid)
+        Some((c, t, w))
+      }
+      _ => None
+    }
+  })
+  match found {
+    Some((c, t, w)) => {
+      // Host bytes that arrived before the handshake finished wait in the socket.
+      h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
+        h.pump_tcp(fid, c, t, w)
+      })
+    }
+    None => {}
+  }
 }
 
 fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net, sync) {
@@ -1342,6 +1727,11 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
       "${dial_host}:${dst_port}"
     }
   }
+  let log_host = match gw_fwd_addr {
+    Some(target) => "host-forward ${target}"
+    None => h.rt.with_read(fn(rt) { rt.dns_hosts.get(dst_ip) ?? "" })
+  }
+  let events = h.events
   let net_cap = h.host_net
   let sw_mu = h.sw
   let rt_mu = h.rt
@@ -1357,7 +1747,8 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
   h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
     match net_cap.dial_timeout(addr, 10s) {
       Ok(conn) => {
-        rt_mu.with(fn(var rt) { rt.conns[flow_id] = conn })
+        if !closed.get() { let _ = events.try_send(NetEvent{kind: "tcp", host: log_host, ip: ipv4_str(dst_ip), port: dst_port, verdict: "allowed"}) }
+        rt_mu.with(fn(var rt) { rt.conns[flow_id] = PeerConn.Dialed(c: conn) })
         match sw_mu.with(fn(var sw) { sw.on_tcp_connected(flow_id) }) {
           Some(f) => {
             if !closed.get() { rx_ch.send(f) }
@@ -1374,87 +1765,10 @@ fn (h: HostNat) spawn_tcp(flow_id: Int, dst_ip: UInt32, dst_port: Int) uses (net
             return
           }
         }
-        // Writer loop pushes guest TCP payloads cleanly without stalling VM exits.
-        h.grp.spawn_background(fn() -> () ! Never uses (net, sync) {
-          while {
-            match tx_ch.recv() {
-              Some(data) => {
-                match conn.write(data) {
-                  Ok(_) => {}
-                  Err(_) => break
-                }
-              }
-              None => {
-                conn.close_write().ignore_err("tcp close_write")
-                break
-              }
-            }
-          }
-        })
-        // Reader loop paces reads strictly within the guest's advertised TCP receive window
-        // so Windows never drops out-of-window segments during multi-MiB YouTube bursts.
-        while !closed.get() {
-          var want = 0
-          var flow_gone = false
-          while !closed.get() {
-            let (avail, in_flight) = sw_mu.with_read(fn(sw) { sw.tcp_send_window(flow_id) })
-            if avail < 0 {
-              flow_gone = true
-              break
-            }
-            if avail >= 1460 || (avail > 0 && in_flight == 0) {
-              want = if avail > 32768 { 32768 } else { avail }
-              break
-            }
-            match win_ch.recv() {
-              Some(_) => {}
-              None => {
-                flow_gone = true
-                break
-              }
-            }
-          }
-          if flow_gone || closed.get() { break }
-          match conn.read(want) {
-            Ok(Some(chunk)) => {
-              if chunk.len() > 0 {
-                let frames = sw_mu.with(fn(var sw) { sw.on_tcp_data(flow_id, chunk) })
-                for f in frames {
-                  if closed.get() { break }
-                  rx_ch.send(f)
-                }
-              }
-            }
-            Ok(None) => {
-              match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
-                Some(f) => {
-                  if !closed.get() { rx_ch.send(f) }
-                }
-                None => {}
-              }
-              break
-            }
-            Err(_) => {
-              match sw_mu.with(fn(var sw) { sw.on_tcp_eof(flow_id) }) {
-                Some(f) => {
-                  if !closed.get() { rx_ch.send(f) }
-                }
-                None => {}
-              }
-              break
-            }
-          }
-        }
-        tx_ch.close()
-        win_ch.close()
-        conn.close()
-        rt_mu.with(fn(var rt) {
-          rt.conns.remove(flow_id)
-          rt.tx_chans.remove(flow_id)
-          rt.win_chans.remove(flow_id)
-        })
+        h.pump_tcp(flow_id, PeerConn.Dialed(c: conn), tx_ch, win_ch)
       }
-      Err(_) => {
+      Err(e) => {
+        if !closed.get() { let _ = events.try_send(NetEvent{kind: "tcp", host: log_host, ip: ipv4_str(dst_ip), port: dst_port, verdict: "failed", why: e.display()}) }
         tx_ch.close()
         win_ch.close()
         rt_mu.with(fn(var rt) {
@@ -1486,6 +1800,8 @@ fn (h: HostNat) send_udp(guest_port: Int, dst_ip: UInt32, dst_port: Int, payload
   })
   let _ = uch.try_send(payload)
   if !is_new { return }
+  let uhost = h.rt.with_read(fn(rt) { rt.dns_hosts.get(dst_ip) ?? "" })
+  h.log_event(NetEvent{kind: "udp", host: uhost, ip: ipv4_str(dst_ip), port: dst_port, verdict: "allowed"})
 
   // Dial UDP asynchronously so vCPU exits / bus_mu are never blocked on new QUIC/UDP flows.
   let addr = "${ipv4_str(dst_ip)}:${dst_port}"
@@ -1544,6 +1860,18 @@ pub fn (h: HostNat) handle_tx(frame: Bytes) uses (net, sync) {
   for act in actions {
     match act {
       SendRx(f) => h.emit_rx(f)
+      Log(ev) => {
+        // Name a denied address after the allowed lookup that produced it, if any.
+        if ev.host == "" && ev.ip != "" {
+          let named = match parse_ipv4(ev.ip) {
+            Some(ip) => h.rt.with_read(fn(rt) { rt.dns_hosts.get(ip) ?? "" })
+            None => ""
+          }
+          h.log_event(NetEvent{kind: ev.kind, host: named, ip: ev.ip, port: ev.port, verdict: ev.verdict, why: ev.why})
+        } else {
+          h.log_event(ev)
+        }
+      }
       DnsQuery(qp, qn, qt, sip, sp, dip) => h.spawn_dns(qp, qn, qt, sip, sp, dip)
       UdpSend(gp, dip, dp, pl) => h.send_udp(gp, dip, dp, pl)
       TcpDial(fid, dip, dp) => h.spawn_tcp(fid, dip, dp)
@@ -1584,6 +1912,7 @@ pub fn (h: HostNat) handle_tx(frame: Bytes) uses (net, sync) {
           }
         })
       }
+      TcpInboundReady(fid) => h.start_inbound(fid)
       TcpWindowUpdate(fid) => {
         match h.rt.with_read(fn(rt) { rt.win_chans.get(fid) }) {
           Some(wch) => { let _ = wch.try_send(true) }
@@ -1596,6 +1925,7 @@ pub fn (h: HostNat) handle_tx(frame: Bytes) uses (net, sync) {
 
 pub fn (h: HostNat) close() {
   if h.closed.swap(true) { return }
+  h.events.close()
   h.rt.with(fn(var rt) {
     for ch in rt.tx_chans.values() {
       ch.close()

@@ -1,0 +1,185 @@
+// Tests for `sandbox diff`/`apply` (vmm/workspace_sync.xo, ADR 0019). They build real
+// base/ws/host trees in a scratch folder, so they need `xo test --real`.
+use std/testing
+
+fn wscratch(os: testing.TestOs, tag: Str) -> Str uses (env, fs, proc) {
+  let d = "${temp_dir(os.env)}/visor-wssync-${tag}-${os.proc.pid()}"
+  os.fs.remove_all(d).ignore_err("clear scratch")
+  os.fs.create_dir_all(d).ignore_err("mkdir scratch")
+  d
+}
+
+fn put(os: testing.TestOs, path: Str, text: Str) uses fs {
+  match path.rfind("/") {
+    Some(i) => os.fs.create_dir_all(path[0..i]).ignore_err("mkdir")
+    None => {}
+  }
+  os.fs.write(path, text.bytes()).ignore_err("write")
+}
+
+fn text(os: testing.TestOs, path: Str) -> Str uses fs {
+  match os.fs.read(path) {
+    Ok(b) => b.to_str_lossy()
+    Err(_) => "<missing>"
+  }
+}
+
+// base and ws start identical (as `cp -cpR` makes them); host is a third copy.
+fn three_trees(os: testing.TestOs, root: Str) uses fs {
+  for t in ["base", "ws", "host"] {
+    put(os, "${root}/${t}/keep.txt", "same\n")
+    put(os, "${root}/${t}/edit.txt", "old\n")
+    put(os, "${root}/${t}/gone/only.txt", "bye\n")
+    put(os, "${root}/${t}/.git/HEAD", "ref: refs/heads/main\n")
+    put(os, "${root}/${t}/node_modules/x/index.js", "1\n")
+  }
+}
+
+fn paths(cs: List[WsChange]) -> List[Str] {
+  var out: List[Str] = []
+  for c in cs { out.push(ws_change_line(c)) }
+  out
+}
+
+test "ws_excluded matches components and leading paths" {
+  expect(ws_excluded(".git/HEAD", [".git"]))
+  expect(ws_excluded("a/node_modules/b.js", ["node_modules"]))
+  expect(!ws_excluded("a/node_modules_x/b.js", ["node_modules"]))
+  expect(ws_excluded("build/out/a.o", ["build/out"]))
+  expect(ws_excluded("build/out", ["/build/out/"]))
+  expect(!ws_excluded("src/build/out/a.o", ["build/out"]))
+  expect(!ws_excluded("x.txt", ["", "  "]))
+}
+
+test "ws_changes lists adds, edits, deletes and exec-bit changes, never .git" uses (env, fs, proc) {
+  let r = wscratch(os, "changes")
+  defer { os.fs.remove_all(r).ignore_err("cleanup") }
+  three_trees(os, r)
+  put(os, "${r}/ws/edit.txt", "new\n")
+  put(os, "${r}/ws/src/new.txt", "hello\n")
+  os.fs.remove_all("${r}/ws/gone").ignore_err("rm")
+  os.fs.set_mode("${r}/ws/keep.txt", 0x1ed).ignore_err("chmod 755")
+  put(os, "${r}/ws/.git/HEAD", "ref: refs/heads/agent\n")
+  let cs = ws_changes(os.fs, "${r}/base", "${r}/ws", ws_default_excludes()) ?? _ => []
+  expect(paths(cs) == ["M edit.txt", "D gone/only.txt", "M keep.txt", "A src/new.txt"])
+  let cs2 = ws_changes(os.fs, "${r}/base", "${r}/ws", [".git", "src"]) ?? _ => []
+  expect(paths(cs2) == ["M edit.txt", "D gone/only.txt", "M keep.txt"])
+}
+
+test "same size and same mtime but different bytes is still a change once mtimes differ" uses (env, fs, proc) {
+  let r = wscratch(os, "bytes")
+  defer { os.fs.remove_all(r).ignore_err("cleanup") }
+  put(os, "${r}/base/a.txt", "aaaa")
+  put(os, "${r}/ws/a.txt", "bbbb")
+  let cs = ws_changes(os.fs, "${r}/base", "${r}/ws", []) ?? _ => []
+  expect(paths(cs) == ["M a.txt"])
+  put(os, "${r}/ws/a.txt", "aaaa")
+  let cs2 = ws_changes(os.fs, "${r}/base", "${r}/ws", []) ?? _ => []
+  expect(cs2.len() == 0)
+}
+
+test "apply writes untouched host files, records them in base, and the next diff is empty" uses (env, fs, proc) {
+  let r = wscratch(os, "apply")
+  defer { os.fs.remove_all(r).ignore_err("cleanup") }
+  three_trees(os, r)
+  put(os, "${r}/ws/edit.txt", "new\n")
+  put(os, "${r}/ws/src/new.txt", "hello\n")
+  os.fs.remove_all("${r}/ws/gone").ignore_err("rm")
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  let cs = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => []
+  let plan = ws_plan(os.fs, b, w, h, cs, false) ?? _ => WsApplyPlan{}
+  expect(plan.apply.len() == 3 && plan.conflicts.len() == 0)
+  let done = ws_apply(os.fs, b, w, h, plan.apply) ?? _ => []
+  expect(done.len() == 3)
+  expect(text(os, "${h}/edit.txt") == "new\n")
+  expect(text(os, "${h}/src/new.txt") == "hello\n")
+  expect(text(os, "${h}/gone/only.txt") == "<missing>")
+  expect(!(os.fs.exists("${h}/gone") ?? _ => true))
+  expect(text(os, "${h}/.git/HEAD") == "ref: refs/heads/main\n")
+  let again = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => [WsChange{path: "x", op: "add", kind: "file"}]
+  expect(again.len() == 0)
+  // A later edit in the sandbox applies on top of the first apply without a conflict.
+  put(os, "${w}/edit.txt", "newer\n")
+  let cs3 = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => []
+  let plan3 = ws_plan(os.fs, b, w, h, cs3, false) ?? _ => WsApplyPlan{}
+  expect(plan3.apply.len() == 1 && plan3.conflicts.len() == 0)
+}
+
+test "a host edit since the copy is a conflict; host already equal to ws is skipped" uses (env, fs, proc) {
+  let r = wscratch(os, "conflict")
+  defer { os.fs.remove_all(r).ignore_err("cleanup") }
+  three_trees(os, r)
+  put(os, "${r}/ws/edit.txt", "sandbox\n")
+  put(os, "${r}/host/edit.txt", "mine\n")
+  put(os, "${r}/ws/keep.txt", "both\n")
+  put(os, "${r}/host/keep.txt", "both\n")
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  let cs = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => []
+  let plan = ws_plan(os.fs, b, w, h, cs, false) ?? _ => WsApplyPlan{}
+  expect(paths(plan.conflicts) == ["M edit.txt"])
+  expect(plan.conflict_why[0].contains("changed on the host"))
+  expect(paths(plan.already) == ["M keep.txt"])
+  expect(plan.apply.len() == 0)
+  expect(text(os, "${h}/edit.txt") == "mine\n")
+}
+
+test "links are reported, not followed, and held back without --allow-symlinks" uses (env, fs, proc) {
+  let r = wscratch(os, "links")
+  defer { os.fs.remove_all(r).ignore_err("cleanup") }
+  three_trees(os, r)
+  put(os, "${r}/secret/id_rsa", "PRIVATE\n")
+  // The agent plants a link to a host file and a link to a host folder.
+  os.fs.symlink("${r}/secret/id_rsa", "${r}/ws/stolen").ignore_err("ln")
+  os.fs.symlink("${r}/secret", "${r}/ws/dir").ignore_err("ln")
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  let cs = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => []
+  expect(paths(cs) == ["A dir (symlink)", "A stolen (symlink)"])
+  let plan = ws_plan(os.fs, b, w, h, cs, false) ?? _ => WsApplyPlan{}
+  expect(plan.symlinks.len() == 2 && plan.apply.len() == 0)
+  let plan2 = ws_plan(os.fs, b, w, h, cs, true) ?? _ => WsApplyPlan{}
+  expect(plan2.apply.len() == 2)
+  let _ = ws_apply(os.fs, b, w, h, plan2.apply) ?? _ => []
+  // Applied as links, never as copies of what they point at.
+  match os.fs.read_link("${h}/stolen") {
+    Ok(Some(t)) => expect(t == "${r}/secret/id_rsa")
+    _ => expect(false)
+  }
+  expect(os.fs.read_dir("${b}").is_ok())
+}
+
+test "a host parent folder that is a link is a conflict, never written through" uses (env, fs, proc) {
+  let r = wscratch(os, "parentlink")
+  defer { os.fs.remove_all(r).ignore_err("cleanup") }
+  for t in ["base", "ws", "host"] { put(os, "${r}/${t}/a.txt", "a\n") }
+  os.fs.create_dir_all("${r}/outside").ignore_err("mkdir")
+  os.fs.symlink("${r}/outside", "${r}/host/docs").ignore_err("ln")
+  put(os, "${r}/ws/docs/new.md", "x\n")
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  let cs = ws_changes(os.fs, b, w, []) ?? _ => []
+  expect(paths(cs) == ["A docs/new.md"])
+  let plan = ws_plan(os.fs, b, w, h, cs, true) ?? _ => WsApplyPlan{}
+  expect(plan.conflicts.len() == 1 && plan.conflict_why[0].contains("symbolic link"))
+  expect(text(os, "${r}/outside/new.md") == "<missing>")
+}
+
+test "apply replaces a link at the destination instead of writing through it" uses (env, fs, proc) {
+  let r = wscratch(os, "dstlink")
+  defer { os.fs.remove_all(r).ignore_err("cleanup") }
+  put(os, "${r}/target.txt", "untouched\n")
+  for t in ["base", "host"] { os.fs.create_dir_all("${r}/${t}").ignore_err("mkdir"); os.fs.symlink("${r}/target.txt", "${r}/${t}/f").ignore_err("ln") }
+  put(os, "${r}/ws/f", "file now\n")
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  let cs = ws_changes(os.fs, b, w, []) ?? _ => []
+  expect(paths(cs) == ["M f"])
+  let plan = ws_plan(os.fs, b, w, h, cs, false) ?? _ => WsApplyPlan{}
+  expect(plan.apply.len() == 1)
+  let _ = ws_apply(os.fs, b, w, h, plan.apply) ?? _ => []
+  expect(text(os, "${r}/target.txt") == "untouched\n")
+  expect(text(os, "${h}/f") == "file now\n")
+}
+
+test "ws_clean_path collapses slashes so walk paths match the root" {
+  expect(ws_clean_path("/tmp//x/") == "/tmp/x")
+  expect(ws_clean_path("/") == "/")
+  expect(ws_clean_path("a///b") == "a/b")
+}

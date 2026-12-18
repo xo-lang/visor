@@ -1,0 +1,134 @@
+// `visor sandbox snapshot` and saved-image listing/removal (ADR 0021).
+use github.com/xo-lang/visor/vmm
+
+pub fn sandbox_snapshot_help() -> Str {
+  "usage: visor sandbox snapshot <NAME> --as IMAGE [--replace] [--root DIR]\n" +
+  "\n" +
+  "Saves sandbox NAME's root disk as image IMAGE (an APFS clone: instant, no extra space\n" +
+  "until either side changes). Start new sandboxes from it with --image IMAGE. A running\n" +
+  "sandbox is synced first and keeps running. /workspace is never part of the image.\n" +
+  "Disk-backed sandboxes only (debian, a disk path, or another saved image); Alpine runs\n" +
+  "from RAM and has nothing to save. Anything typed into the sandbox (tokens, shell\n" +
+  "history) is saved too: remove it first.\n" +
+  "\n" +
+  "  --as IMAGE    Name for the image: letters, digits, . _ - (not debian or alpine)\n" +
+  "  --replace     Overwrite an existing image of that name\n"
+}
+
+fn human_size(n: Int) -> Str {
+  if n >= 1024 * 1024 * 1024 { return "${n / (1024 * 1024 * 1024)}.${(n % (1024 * 1024 * 1024)) * 10 / (1024 * 1024 * 1024)} GiB" }
+  if n >= 1024 * 1024 { return "${n / (1024 * 1024)} MiB" }
+  "${n} B"
+}
+
+pub fn sandbox_snapshot_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, net, clock, sync, proc, env, stdio) {
+  var name = ""
+  var image = ""
+  var replace = false
+  var root_override = ""
+  var i = 2
+  while i < args.len() {
+    let a = args[i]
+    if a == "--as" && i + 1 < args.len() {
+      image = args[i + 1]; i = i + 2
+    } else if a == "--replace" {
+      replace = true; i = i + 1
+    } else if a == "--root" && i + 1 < args.len() {
+      root_override = args[i + 1]; i = i + 2
+    } else if a == "-h" || a == "--help" {
+      os.stdio.print(sandbox_snapshot_help())
+      return Ok(())
+    } else if name == "" && !a.starts_with("-") {
+      name = a; i = i + 1
+    } else {
+      os.stdio.eprint(sandbox_snapshot_help())
+      os.proc.exit(2)
+    }
+  }
+  if name == "" || image == "" {
+    os.stdio.eprint(sandbox_snapshot_help())
+    os.proc.exit(2)
+  }
+  let root = vmm.sandbox_root_dir(os, root_override)
+  let (sname, inst_dir) = named_sandbox(os, root, name)
+  if !(os.fs.exists("${inst_dir}/config.json") ?? _ => false) {
+    return Err(vmm.VmErr.Io(msg: "no sandbox named '${sname}' in ${vmm.sandbox_instances_dir(root)} (see: visor sandbox list --all)"))
+  }
+  let img = vmm.snapshot_sandbox_image(os, root, inst_dir, image, replace)?
+  let how = if img.meta.live { " (live, after sync)" } else { "" }
+  os.stdio.println("saved sandbox '${sname}' as image '${img.name}'${how}: ${img.dir}")
+  os.stdio.println("start from it with: visor sandbox start <NEW> --image ${img.name}")
+  Ok(())
+}
+
+pub fn print_saved_images(os: Os, root: Str) uses (fs.read, stdio) {
+  let imgs = vmm.list_saved_images(os.fs, root)
+  if imgs.len() == 0 {
+    os.stdio.println("Saved images: none (make one with: visor sandbox snapshot <NAME> --as <IMAGE>)")
+    return
+  }
+  os.stdio.println("Saved images (${vmm.saved_images_dir(root)}):")
+  for im in imgs {
+    let from = if im.meta.from_sandbox.starts_with(".build-") {
+      "built from ${im.meta.from_image}"
+    } else if im.meta.from_sandbox != "" {
+      "from sandbox '${im.meta.from_sandbox}' (${im.meta.from_image})"
+    } else { "" }
+    os.stdio.println("  ${im.name}\t${human_size(im.size)} disk\t${from}")
+  }
+}
+
+pub fn sandbox_images_build_help() -> Str {
+  "usage: visor sandbox images build IMAGE --from BASE (--run CMD | --run-file PATH)... [--replace]\n" +
+  "                                  [--net-allow HOSTS | --net nat] [--env VAR] [--root DIR]\n" +
+  "       visor sandbox images build IMAGE --replace       (rebuild from its saved recipe)\n" +
+  "\n" +
+  "Builds saved image IMAGE in one step: boots a throwaway sandbox from BASE (debian or a\n" +
+  "saved image) with no folder shared, runs each CMD in order as root with `sh -c`,\n" +
+  "powers it off and saves its disk. Stops at the first CMD that fails and saves nothing.\n" +
+  "Network is off unless given, e.g. --net-allow deb.debian.org for apt-get. A --run-file\n" +
+  "script runs with `sh -c` too. The steps, BASE and network flags are saved in the image\n" +
+  "(not --env, --root or --credential-proxy), so a rebuild needs only --replace.\n" +
+  "\n" +
+  "  visor sandbox images build dev --from debian --net-allow deb.debian.org \\\n" +
+  "    --run 'apt-get update && apt-get install -y git ripgrep'\n"
+}
+
+// Splits `images build` arguments into the build's own and the sandbox flags.
+pub struct ImagesBuildArgs {
+  image: Str
+  from: Str
+  steps: List[(Bool, Str)]   // (is a file path, text): --run CMD or --run-file PATH, in order
+  replace: Bool
+  rest: List[Str]            // sandbox flags (network, env, root)
+}
+
+// Splits `images build` arguments into the build's own and the sandbox flags. With no
+// --run/--run-file, --replace rebuilds from the recipe saved in the image (checked later).
+pub fn split_images_build_args(args: List[Str]) -> ImagesBuildArgs ! Str {
+  var b = ImagesBuildArgs{image: "", from: "", steps: [], replace: false, rest: []}
+  var i = 0
+  while i < args.len() {
+    let a = args[i]
+    if a == "--from" && i + 1 < args.len() {
+      b.from = args[i + 1]; i = i + 2
+    } else if a == "--run" && i + 1 < args.len() {
+      b.steps.push((false, args[i + 1])); i = i + 2
+    } else if a == "--run-file" && i + 1 < args.len() {
+      b.steps.push((true, args[i + 1])); i = i + 2
+    } else if a == "--replace" {
+      b.replace = true; i = i + 1
+    } else if b.image == "" && !a.starts_with("-") {
+      b.image = a; i = i + 1
+    } else if a == "--dir" || a == "--copy" || a == "--worktree" || a == "--ro" || a == "--user" || a == "--publish" || a == "-p" {
+      return Err("${a} does not apply to images build (no folder is shared; commands run as root)")
+    } else {
+      b.rest.push(a); i = i + 1
+    }
+  }
+  if b.image == "" { return Err("missing IMAGE") }
+  if b.from == "alpine" { return Err("--from alpine: Alpine runs from RAM and has no disk to save; use debian or a saved image") }
+  if b.steps.len() == 0 && !b.replace { return Err("give at least one --run CMD or --run-file PATH (or --replace to rebuild from the saved recipe)") }
+  if b.steps.len() > 0 && b.from == "" { return Err("missing --from BASE") }
+  Ok(b)
+}

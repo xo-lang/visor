@@ -1,0 +1,283 @@
+// `visor install-cli` (put visor on PATH) and `visor mcp install` (register the MCP server
+// with a client), ADR 0026.
+use std/json
+use github.com/xo-lang/visor/vmm
+
+pub fn install_cli_help() -> Str {
+  "usage: visor install-cli [--dir DIR] [--force]\n" +
+  "\n" +
+  "Links `visor` into a folder on your PATH, so `visor` works from any terminal. The link\n" +
+  "points at this visor (inside Visor.app when run from there), so app updates carry over.\n" +
+  "\n" +
+  "  --dir DIR   Where to put the link (default: /usr/local/bin if writable, else ~/.local/bin)\n" +
+  "  --force     Replace a regular file named visor there (a link is always replaced)\n"
+}
+
+fn dir_on_path(os: Os, dir: Str) -> Bool uses env {
+  for p in (os.env.get("PATH") ?? "").split(":") {
+    if p.trim_suffix("/") == dir.trim_suffix("/") { return true }
+  }
+  false
+}
+
+fn dir_writable(os: Os, dir: Str) -> Bool uses (fs, proc) {
+  if !(os.fs.exists(dir) ?? _ => false) { return false }
+  let probe = "${dir}/.visor-write-probe-${os.proc.pid()}"
+  match os.fs.write(probe, "".bytes()) {
+    Ok(_) => {
+      os.fs.remove(probe).ignore_err("remove probe")
+      true
+    }
+    Err(_) => false
+  }
+}
+
+pub fn install_cli_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, env, stdio, proc) {
+  var dir = ""
+  var force = false
+  var i = 1
+  while i < args.len() {
+    let a = args[i]
+    if a == "--dir" && i + 1 < args.len() {
+      dir = args[i + 1]; i = i + 2
+    } else if a == "--force" {
+      force = true; i = i + 1
+    } else if a == "-h" || a == "--help" {
+      os.stdio.print(install_cli_help())
+      return Ok(())
+    } else {
+      os.stdio.eprintln("visor: unknown argument '${a}'")
+      os.stdio.eprint(install_cli_help())
+      os.proc.exit(2)
+    }
+  }
+  let home = vmm.home_dir_or_empty(os)
+  if dir == "" {
+    dir = if dir_writable(os, "/usr/local/bin") { "/usr/local/bin" } else { "${home}/.local/bin" }
+  } else if dir.starts_with("~/") {
+    dir = "${home}/${dir[2..dir.len()]}"
+  }
+  let target = vmm.resolved_program_path(os)
+  if target == "" || !target.starts_with("/") {
+    return Err(vmm.VmErr.Io(msg: "cannot tell where this visor binary is; run it by its full path"))
+  }
+  os.fs.create_dir_all(dir).map_err(fn(e) { vmm.VmErr.Io(msg: "mkdir ${dir}: ${e.display()} (pick another folder with --dir)") })?
+  let link = "${dir}/visor"
+  if link == target {
+    return Err(vmm.VmErr.Io(msg: "${link} is this binary itself; nothing to link"))
+  }
+  let existing_link = match os.fs.read_link(link) {
+    Ok(Some(t)) => Some(t)
+    _ => None
+  }
+  let exists = os.fs.exists(link) ?? _ => false
+  if exists && existing_link.is_none() && !force {
+    return Err(vmm.VmErr.Io(msg: "${link} exists and is not a link; pass --force to replace it"))
+  }
+  if exists || existing_link.is_some() {
+    os.fs.remove(link).map_err(fn(e) { vmm.VmErr.Io(msg: "remove ${link}: ${e.display()}") })?
+  }
+  os.fs.symlink(target, link).map_err(fn(e) { vmm.VmErr.Io(msg: "link ${link}: ${e.display()} (try --dir ~/.local/bin, or sudo)") })?
+  os.stdio.println("linked ${link} -> ${target}")
+  if !dir_on_path(os, dir) {
+    os.stdio.println("${dir} is not on your PATH; add this line to ~/.zshrc (or your shell's profile) and open a new terminal:")
+    os.stdio.println("  export PATH=\"${dir}:$PATH\"")
+  }
+  Ok(())
+}
+
+pub fn mcp_install_help() -> Str {
+  "usage: visor mcp install [--client claude-code|claude-desktop|cursor] [--scope project|user]\n" +
+  "                         [--name NAME] [--keep-bash] [--dry-run] [-- VISOR_MCP_FLAGS...]\n" +
+  "\n" +
+  "Registers `visor mcp` with an MCP client. Flags after -- are passed to `visor mcp`\n" +
+  "(e.g. -- --image debian --copy --net-allow github.com --credential-proxy anthropic).\n" +
+  "An existing config file is merged, not replaced, and kept as FILE.bak.\n" +
+  "\n" +
+  "  --client claude-code    (default) project: .mcp.json, and .claude/settings.json denies the\n" +
+  "                          Bash tool so commands run in the sandbox; user: runs `claude mcp add -s user`\n" +
+  "  --client claude-desktop ~/Library/Application Support/Claude/claude_desktop_config.json\n" +
+  "                          (adds --dir with the current folder unless given)\n" +
+  "  --client cursor         project: .cursor/mcp.json; user: ~/.cursor/mcp.json\n" +
+  "  --name NAME             Server name in the client (default: visor)\n" +
+  "  --keep-bash             Claude Code: do not deny the Bash tool\n" +
+  "  --dry-run               Print what would be written\n"
+}
+
+// Sets key in a JSON object (replacing its value, keeping the order of the others); a
+// non-object becomes an object with only key.
+pub fn json_obj_set(v: json.Value, key: Str, val: json.Value) -> json.Value {
+  var fields: List[(Str, json.Value)] = []
+  var found = false
+  match v {
+    json.Value.Object(fs) => {
+      for (k, x) in fs {
+        if k == key {
+          fields.push((k, val))
+          found = true
+        } else {
+          fields.push((k, x))
+        }
+      }
+    }
+    _ => {}
+  }
+  if !found { fields.push((key, val)) }
+  json.Value.Object(fields: fields)
+}
+
+// The MCP server entry: {"command": visor, "args": ["mcp", ...flags]}.
+pub fn mcp_server_entry(visor: Str, flags: List[Str]) -> json.Value {
+  var items: List[json.Value] = [json.Value.Str(s: "mcp")]
+  for f in flags { items.push(json.Value.Str(s: f)) }
+  json.Value.Object(fields: [
+    ("command", json.Value.Str(s: visor)),
+    ("args", json.Value.List(items: items)),
+  ])
+}
+
+// doc with mcpServers.name set to entry.
+pub fn merge_mcp_servers(doc: json.Value, name: Str, entry: json.Value) -> json.Value {
+  let servers = doc.get("mcpServers") ?? json.Value.Object(fields: [])
+  json_obj_set(doc, "mcpServers", json_obj_set(servers, name, entry))
+}
+
+// doc with "Bash" added to permissions.deny (once).
+pub fn deny_bash_tool(doc: json.Value) -> json.Value {
+  let perms = doc.get("permissions") ?? json.Value.Object(fields: [])
+  var items: List[json.Value] = []
+  var has = false
+  match perms.get("deny") {
+    Some(json.Value.List(xs)) => {
+      for x in xs {
+        match x {
+          json.Value.Str(s) => { if s == "Bash" { has = true } }
+          _ => {}
+        }
+        items.push(x)
+      }
+    }
+    _ => {}
+  }
+  if !has { items.push(json.Value.Str(s: "Bash")) }
+  json_obj_set(doc, "permissions", json_obj_set(perms, "deny", json.Value.List(items: items)))
+}
+
+fn read_json_doc(os: Os, path: Str) -> json.Value ! vmm.VmErr uses fs.read {
+  match os.fs.read(path) {
+    Ok(raw) => {
+      let text = raw.to_str_lossy()
+      if text.trim() == "" { return Ok(json.Value.Object(fields: [])) }
+      json.parse_value(text).map_err(fn(e) { vmm.VmErr.Io(msg: "${path} is not valid JSON (${e.display()}); fix or move it first") })
+    }
+    Err(_) => Ok(json.Value.Object(fields: []))
+  }
+}
+
+fn write_json_doc(os: Os, path: Str, doc: json.Value, dry_run: Bool) -> () ! vmm.VmErr uses (fs, stdio) {
+  let text = (json.indent(doc.encode()) ?? _ => doc.encode()) + "\n"
+  if dry_run {
+    os.stdio.println("--- would write ${path}:")
+    os.stdio.print(text)
+    return Ok(())
+  }
+  if os.fs.exists(path) ?? _ => false {
+    os.fs.copy(path, "${path}.bak").map_err(fn(e) { vmm.VmErr.Io(msg: "back up ${path}: ${e.display()}") })?
+  }
+  let parent = match path.rfind("/") {
+    Some(k) => path[0..k]
+    None => "."
+  }
+  if parent != "" { os.fs.create_dir_all(parent).ignore_err("mkdir config dir") }
+  os.fs.write(path, text.bytes()).map_err(fn(e) { vmm.VmErr.Io(msg: "write ${path}: ${e.display()}") })?
+  os.stdio.println("wrote ${path}")
+  Ok(())
+}
+
+pub fn mcp_install_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, env, stdio, proc) {
+  var client = "claude-code"
+  var scope = "project"
+  var name = "visor"
+  var keep_bash = false
+  var dry_run = false
+  var flags: List[Str] = []
+  var i = 2
+  while i < args.len() {
+    let a = args[i]
+    if a == "--" {
+      for k in (i + 1)..args.len() { flags.push(args[k]) }
+      break
+    } else if a == "--client" && i + 1 < args.len() {
+      client = args[i + 1]; i = i + 2
+    } else if a == "--scope" && i + 1 < args.len() {
+      scope = args[i + 1]; i = i + 2
+    } else if a == "--name" && i + 1 < args.len() {
+      name = args[i + 1]; i = i + 2
+    } else if a == "--keep-bash" {
+      keep_bash = true; i = i + 1
+    } else if a == "--dry-run" || a == "-n" {
+      dry_run = true; i = i + 1
+    } else if a == "-h" || a == "--help" {
+      os.stdio.print(mcp_install_help())
+      return Ok(())
+    } else {
+      os.stdio.eprintln("visor: unknown argument '${a}' (visor mcp flags go after --)")
+      os.stdio.eprint(mcp_install_help())
+      os.proc.exit(2)
+    }
+  }
+  if scope != "project" && scope != "user" {
+    return Err(vmm.VmErr.Io(msg: "--scope must be project or user"))
+  }
+  let visor = vmm.resolved_program_path(os)
+  if visor == "" || !visor.starts_with("/") {
+    return Err(vmm.VmErr.Io(msg: "cannot tell where this visor binary is; run it by its full path"))
+  }
+  let cwd = os.fs.cwd_path() ?? _ => "."
+  let home = vmm.home_dir_or_empty(os)
+
+  if client == "claude-code" {
+    if scope == "user" {
+      var argv = ["mcp", "add", "--scope", "user", name, "--", visor, "mcp"]
+      for f in flags { argv.push(f) }
+      os.stdio.println("running: claude ${argv.join(" ")}")
+      if dry_run { return Ok(()) }
+      let rc = os.proc.cmd("claude", argv).inherit().run()
+        .map_err(fn(e) { vmm.VmErr.Io(msg: "run claude (is Claude Code installed and on PATH?): ${e.display()}") })?
+      if rc != 0 { return Err(vmm.VmErr.Io(msg: "claude mcp add exited with ${rc}")) }
+      if !keep_bash {
+        os.stdio.println("note: to stop Claude Code running commands on your Mac, add \"Bash\" to permissions.deny in ~/.claude/settings.json (or run this with --scope project in a repository)")
+      }
+      return Ok(())
+    }
+    let mcp_path = "${cwd}/.mcp.json"
+    let doc = merge_mcp_servers(read_json_doc(os, mcp_path)?, name, mcp_server_entry(visor, flags))
+    write_json_doc(os, mcp_path, doc, dry_run)?
+    if !keep_bash {
+      let settings = "${cwd}/.claude/settings.json"
+      write_json_doc(os, settings, deny_bash_tool(read_json_doc(os, settings)?), dry_run)?
+      os.stdio.println("Claude Code's Bash tool is denied in this project; it runs commands through the visor sandbox_exec tool")
+    }
+    os.stdio.println("restart Claude Code in ${cwd} and approve the '${name}' server when asked")
+    return Ok(())
+  }
+  if client == "claude-desktop" {
+    var f = flags
+    if !f.contains("--dir") && !f.contains("--no-dir") {
+      f = ["--dir", cwd] + f
+    }
+    let path = "${home}/Library/Application Support/Claude/claude_desktop_config.json"
+    let doc = merge_mcp_servers(read_json_doc(os, path)?, name, mcp_server_entry(visor, f))
+    write_json_doc(os, path, doc, dry_run)?
+    os.stdio.println("quit and reopen Claude Desktop to load the '${name}' server")
+    return Ok(())
+  }
+  if client == "cursor" {
+    let path = if scope == "user" { "${home}/.cursor/mcp.json" } else { "${cwd}/.cursor/mcp.json" }
+    let doc = merge_mcp_servers(read_json_doc(os, path)?, name, mcp_server_entry(visor, flags))
+    write_json_doc(os, path, doc, dry_run)?
+    os.stdio.println("enable the '${name}' server in Cursor's MCP settings")
+    return Ok(())
+  }
+  Err(vmm.VmErr.Io(msg: "unknown --client '${client}' (claude-code, claude-desktop or cursor)"))
+}

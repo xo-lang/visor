@@ -4,7 +4,7 @@ Planned package layout for `github.com/xo-lang/visor`:
 
 | Path | Language | Stage | Responsibility |
 | --- | --- | --- | --- |
-| `cmd/visor/` | Xo | 1–3 | CLI (`visor`, `visor ui`, `visor run`, `visor vm`, `visor linux`, `visor uefi`, `visor create-disk`, `visor clone-disk`, probes) and macOS app entry point. |
+| `cmd/visor/` | Xo | 1–3 | CLI (`visor`, `visor ui`, `visor run`, `visor vm`, `visor linux`, `visor uefi`, `visor create-disk`, `visor clone-disk`, `visor sandbox`, `visor mcp`, `visor install-cli`, `visor mcp install`, probes) and macOS app entry point. Its unit tests (`*_test.xo`) run in `scripts/test.sh` with `./mcp`. |
 | `hv/` | C shim + Xo bindings (`use c`) | 1 | Minimal flat C wrapper around macOS `Hypervisor.framework` (`hv_vm_*`, `hv_vcpu_*`, `hv_gic_*`). |
 | `vmm/` | Xo | 1–3 | VM lifecycle, vCPU run loops, VM-exit decoding, direct ARM64 Linux kernel loader (`linux.xo`), `.visorvm` bundle config/lifecycle (`vmconfig.xo`), Manager UI controller (`manager.xo`), memory manager, balloon policy, auto-freeze. |
 | `board/` | Xo | 1–2 | ARM64 virtual board GPA map, EDK2 UEFI flash loader, FDT builder (including Linux `/chosen`), ACPI table generator, PCIe ECAM, PL011 UART, PL031 RTC. |

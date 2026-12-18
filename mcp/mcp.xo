@@ -18,8 +18,12 @@ pub struct McpConfig {
   pub env_vars: List[Str] = []
   pub allow_multi: Bool = false
   pub enable_vm_tools: Bool = false
+  // Host flag --allow-apply-branch: the sandbox_apply_branch tool may fetch a --copy
+  // sandbox's commits into branch sandbox/<name> of the host repository (ADR 0026).
+  pub allow_apply_branch: Bool = false
   pub vm_dir: Str = ""
   pub keep_alive: Bool = false
+  pub idle_timeout_sec: Int = 1800 // stop a sandbox after this long without a tool call; 0 = never
 }
 
 // --- JSON Value helpers ---
@@ -281,6 +285,85 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
     [],
   ))
 
+  // Files and background jobs (ADR 0023): plain exec underneath, so they work on any image.
+  var name_prop: List[(Str, json.Value)] = []
+  if cfg.allow_multi {
+    name_prop.push(("name", schema_prop("string", "Optional named sandbox target (default: session sandbox).")))
+  }
+  tools.push(tool_def(
+    "sandbox_write_file",
+    "Write a file inside the sandbox from the given content, creating parent folders. Avoids shell quoting for source files and binary data. Paths under /workspace land in the shared (or --copy) workspace.",
+    [
+      ("path", schema_prop("string", "Absolute path inside the sandbox.")),
+      ("content", schema_prop("string", "File content: UTF-8 text, or base64 when encoding is 'base64'.")),
+      ("encoding", schema_prop("string", "'utf8' (default) or 'base64' for binary data.")),
+      ("mode", schema_prop("string", "Optional octal mode such as '755'.")),
+    ] + name_prop,
+    ["path", "content"],
+  ))
+  tools.push(tool_def(
+    "sandbox_read_file",
+    "Read a file inside the sandbox. Returns size (the whole file) and up to max_bytes of content starting at offset, so large files can be read in pieces.",
+    [
+      ("path", schema_prop("string", "Absolute path inside the sandbox.")),
+      ("offset", schema_prop("integer", "Byte offset to start at (default: 0).")),
+      ("max_bytes", schema_prop("integer", "Most bytes to return (default: 262144, max: 524288).")),
+      ("encoding", schema_prop("string", "'utf8' (default; invalid bytes are replaced) or 'base64'.")),
+    ] + name_prop,
+    ["path"],
+  ))
+  tools.push(tool_def(
+    "sandbox_job_start",
+    "Start a long-running shell command (build, test suite, dev server) in the background and return a job id at once. Poll it with sandbox_job_status. Running jobs keep the sandbox from stopping for idleness.",
+    [
+      ("command", schema_prop("string", "Shell command (bash when available, else sh).")),
+      ("cwd", schema_prop("string", "Working directory (default: /workspace).")),
+    ] + name_prop,
+    ["command"],
+  ))
+  tools.push(tool_def(
+    "sandbox_job_status",
+    "Report a background job's state (running / exited), exit code, total output size and the tail of its combined stdout+stderr. Without job_id, lists every job.",
+    [
+      ("job_id", schema_prop("string", "Id from sandbox_job_start; omit to list all jobs.")),
+      ("tail_bytes", schema_prop("integer", "Output tail to return (default: 8192, max: 262144).")),
+    ] + name_prop,
+    [],
+  ))
+  tools.push(tool_def(
+    "sandbox_job_stop",
+    "Stop a background job: SIGTERM to its whole process group, SIGKILL after 2 s.",
+    [("job_id", schema_prop("string", "Id from sandbox_job_start."))] + name_prop,
+    ["job_id"],
+  ))
+
+  var netlog_props: List[(Str, json.Value)] = [
+    ("denied_only", schema_prop("boolean", "Only requests the network policy refused (default: false).")),
+    ("limit", schema_prop("integer", "Most recent entries to return (default: 100, max: 1000).")),
+  ]
+  if cfg.allow_multi {
+    netlog_props.push(("name", schema_prop("string", "Optional named sandbox target (default: session sandbox).")))
+  }
+  tools.push(tool_def(
+    "sandbox_net_log",
+    "List the sandbox's recent network requests (DNS lookups, outbound TCP connections, new UDP flows) with verdict allowed, denied or failed, and for denied ones the rule that refused them (e.g. 'not in --net-allow'). Use it when a download or API call fails, to tell a policy block from a real network error. The policy is set by the user on the host and cannot be changed from here.",
+    netlog_props,
+    [],
+  ))
+
+  if cfg.allow_apply_branch {
+    var ab_props: List[(Str, json.Value)] = []
+    if cfg.allow_multi {
+      ab_props.push(("name", schema_prop("string", "Optional named sandbox target (default: session sandbox).")))
+    }
+    tools.push(tool_def(
+      "sandbox_apply_branch",
+      "Hand your finished work to the user: fetches the sandbox's committed HEAD (git commit first; uncommitted edits are not included) into branch sandbox/<name> of the user's repository on the host, for them to review and merge. Only that branch is written; the user's checkout and other branches are not touched. Needs a --copy or --worktree workspace that is a git repository.",
+      ab_props,
+      [],
+    ))
+  }
+
   var reset_props: List[(Str, json.Value)] = []
   if cfg.allow_multi {
     reset_props.push(("name", schema_prop("string", "Optional named sandbox target (default: session sandbox).")))
@@ -300,6 +383,8 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
       [
         ("name", schema_prop("string", "Sandbox name (alphanumeric/hyphens).")),
         ("subdir", schema_prop("string", "Optional relative subdirectory inside the host-pinned workspace root.")),
+        ("worktree", schema_prop("boolean", "Work on a private copy of the workspace (a git repository) on its own branch sandbox/<name>, so parallel sandboxes never collide; the host folder is not changed.")),
+        ("user", schema_prop("string", "Guest user for this sandbox's commands: 'agent' (uid 1000) or 'root'. Cannot leave a non-root user the host pinned.")),
       ],
       ["name"],
     ))
@@ -465,17 +550,56 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
 
 // --- Live sandbox & VM tool execution ---
 
+// Sandboxes an MCP session starts are leased to this server process: when the client goes
+// away (even by SIGKILL, which skips run_mcp_server's deferred cleanup) they power off on
+// their own. --keep-alive opts out. The per-session default sandbox is also deleted then.
+pub fn mcp_sandbox_lease(os: Os, cfg: McpConfig, name: Str) -> vmm.SandboxLease uses proc {
+  if cfg.keep_alive { return vmm.SandboxLease{} }
+  vmm.SandboxLease{
+    owner_pid: os.proc.pid(),
+    idle_timeout_sec: cfg.idle_timeout_sec,
+    remove_on_stop: name.starts_with(".mcp-"),
+  }
+}
+
 fn ensure_mcp_sandbox_running(
   os: Os,
   cfg: McpConfig,
   name: Str,
   subdir: Str,
-) -> (Str, Str) ! vmm.VmErr uses (ffi, fs, proc, stdio, net, clock, env) {
+  worktree: Bool = false,
+  user: Str = "",
+) -> (Str, Str, Bool) ! vmm.VmErr uses (ffi, fs, proc, stdio, net, clock, env) {
   let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
   let inst_dir = "${vmm.sandbox_instances_dir(root)}/${name}"
   let (running, _, _, rpc_addr) = vmm.probe_sandbox_running(os.fs, inst_dir)
   if running && rpc_addr != "" {
-    return Ok((inst_dir, rpc_addr))
+    return Ok((inst_dir, rpc_addr, false))
+  }
+
+  // A sandbox made earlier keeps the workspace and user it was made with, also when it
+  // boots again after the idle stop (the tool call that restarts it names neither).
+  // It is reused only while it stays inside the host's current pins (same workspace root or a
+  // folder in it, a user the host allows); otherwise the host's flags win, as before.
+  match vmm.load_sandbox_config(os.fs, inst_dir) {
+    Ok(saved) if mcp_saved_within_pins(cfg.base_cfg, saved) => {
+      if worktree && !saved.worktree {
+        return Err(vmm.VmErr.Io(msg: "sandbox '${name}' already exists without worktree; remove it with sandbox_rm first"))
+      }
+      if user != "" && mcp_user_label(user) != mcp_user_label(saved.user) {
+        return Err(vmm.VmErr.Io(msg: "sandbox '${name}' already exists with another user; remove it with sandbox_rm first"))
+      }
+      var scfg = cfg.base_cfg
+      scfg.name = name
+      scfg.workspace_src = saved.workspace_src
+      scfg.workspace_copy = saved.workspace_copy
+      scfg.worktree = saved.worktree
+      scfg.user = saved.user
+      let _ = vmm.prepare_sandbox_instance(os, root, inst_dir, scfg)?
+      let (_, new_rpc) = vmm.spawn_sandbox_daemon(os, inst_dir, 45, mcp_sandbox_lease(os, cfg, name))?
+      return Ok((inst_dir, new_rpc, true))
+    }
+    _ => {}
   }
 
   let ws_src = match mcp_validate_subdir(cfg.base_cfg.workspace_src, subdir) {
@@ -485,9 +609,49 @@ fn ensure_mcp_sandbox_running(
   var scfg = cfg.base_cfg
   scfg.name = name
   scfg.workspace_src = ws_src
+  if worktree {
+    if ws_src == "" {
+      return Err(vmm.VmErr.Io(msg: "worktree needs a workspace; this MCP server was started with --no-dir"))
+    }
+    scfg.workspace_copy = true
+    scfg.worktree = true
+  }
+  if user != "" {
+    match mcp_pick_user(cfg.base_cfg.user, user) {
+      Ok(u) => scfg.user = u
+      Err(msg) => return Err(vmm.VmErr.Io(msg: msg))
+    }
+  }
   let _ = vmm.prepare_sandbox_instance(os, root, inst_dir, scfg)?
-  let (_, new_rpc) = vmm.spawn_sandbox_daemon(os, inst_dir, 45)?
-  Ok((inst_dir, new_rpc))
+  let (_, new_rpc) = vmm.spawn_sandbox_daemon(os, inst_dir, 45, mcp_sandbox_lease(os, cfg, name))?
+  Ok((inst_dir, new_rpc, true))
+}
+
+// sandbox/<name> for a sandbox; the per-session one (".mcp-PID") becomes sandbox/mcp-PID.
+pub fn mcp_apply_branch_name(sandbox: Str) -> Str { vmm.sandbox_branch_for(sandbox) }
+
+fn mcp_user_label(u: Str) -> Str { if u == "" { "root" } else { u } }
+
+// Whether a saved sandbox's workspace and user are still inside the host's pins.
+pub fn mcp_saved_within_pins(base: vmm.SandboxConfig, saved: vmm.SandboxConfig) -> Bool {
+  let root = base.workspace_src.trim_suffix("/")
+  let ws_ok = if root == "" {
+    saved.workspace_src == ""
+  } else {
+    saved.workspace_src == root || saved.workspace_src.starts_with("${root}/")
+  }
+  let copy_ok = saved.workspace_copy || !base.workspace_copy
+  let user_ok = saved.user == base.user || (mcp_pick_user(base.user, mcp_user_label(saved.user)).ok().is_some())
+  ws_ok && copy_ok && user_ok && saved.workspace_ro == base.workspace_ro
+}
+
+// The guest user a tool caller asks for, within the host's pin: with no pin (root) it may
+// pick any valid user; a pinned non-root user cannot be changed (ADR 0026).
+pub fn mcp_pick_user(pinned: Str, asked: Str) -> Str ! Str {
+  if !vmm.sandbox_user_name_ok(asked) { return Err("not a guest user name: '${asked}'") }
+  let pin_root = pinned == "" || pinned == "root"
+  if pin_root || asked == pinned { return Ok(asked) }
+  Err("this MCP server runs sandboxes as '${pinned}' (host flag --user); a tool cannot change that")
 }
 
 fn sandbox_status_json(os: Os, cfg: McpConfig, name: Str) -> json.Value uses (fs, env) {
@@ -560,10 +724,10 @@ fn dispatch_mcp_tool(
     if timeout_ms <= 0 { timeout_ms = 120000 }
     if timeout_ms > 600000 { timeout_ms = 600000 }
 
-    let (_, rpc_addr) = match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
-      Ok(pair) => {
-        started_sandboxes.add(target_name)
-        pair
+    let rpc_addr = match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
+      Ok((_, rpc, spawned)) => {
+        if spawned { started_sandboxes.add(target_name) }
+        rpc
       }
       Err(e) => return mcp_text_result("failed to start sandbox '${target_name}': ${e.display()}", true)
     }
@@ -594,6 +758,78 @@ fn dispatch_mcp_tool(
     return mcp_text_result(sandbox_status_json(os, cfg, target_name).encode(), false)
   }
 
+  if tool_name == "sandbox_write_file" || tool_name == "sandbox_read_file" || tool_name.starts_with("sandbox_job_") {
+    let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
+      Ok(n) => n
+      Err(msg) => return mcp_text_result(msg, true)
+    }
+    return mcp_file_or_job_tool(os, cfg, tool_name, target_name, args, started_sandboxes)
+  }
+
+  if tool_name == "sandbox_apply_branch" {
+    if !cfg.allow_apply_branch {
+      return mcp_text_result("tool 'sandbox_apply_branch' requires starting visor mcp with --allow-apply-branch", true)
+    }
+    let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
+      Ok(n) => n
+      Err(msg) => return mcp_text_result(msg, true)
+    }
+    let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
+    let inst_dir = "${vmm.sandbox_instances_dir(root)}/${target_name}"
+    let scfg = match vmm.load_sandbox_config(os.fs, inst_dir) {
+      Ok(c) => c
+      Err(_) => return mcp_text_result("sandbox '${target_name}' does not exist yet; run a command in it first", true)
+    }
+    if !scfg.workspace_copy || scfg.workspace_src == "" {
+      return mcp_text_result("sandbox_apply_branch needs a --copy or --worktree workspace; this sandbox's /workspace is the user's folder itself (or none), so there is nothing to hand back", true)
+    }
+    let branch = mcp_apply_branch_name(target_name)
+    match vmm.ws_fetch_branch(os, scfg.workspace_src, "${inst_dir}/${vmm.WS_COPY_DIR}", branch) {
+      Ok(log) => {
+        var commits: List[json.Value] = []
+        for l in log.split("\n") { if l.trim() != "" { commits.push(j_str(l.trim())) } }
+        return mcp_text_result(j_obj([
+          ("sandbox", j_str(target_name)),
+          ("branch", j_str(branch)),
+          ("new_commits", j_list(commits)),
+          ("note", j_str("fetched the sandbox's HEAD; uncommitted edits are not included")),
+        ]).encode(), false)
+      }
+      Err(e) => return mcp_text_result("sandbox_apply_branch failed: ${e.display()}", true)
+    }
+  }
+
+  if tool_name == "sandbox_net_log" {
+    let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
+      Ok(n) => n
+      Err(msg) => return mcp_text_result(msg, true)
+    }
+    var limit = arg_int(args, "limit", 100)
+    if limit <= 0 { limit = 100 }
+    if limit > 1000 { limit = 1000 }
+    let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
+    let path = "${vmm.sandbox_instances_dir(root)}/${target_name}/${vmm.NET_LOG_FILE}"
+    let lines = vmm.read_net_log(os.fs, path, arg_bool(args, "denied_only", false), limit)
+    var entries: List[json.Value] = []
+    for l in lines {
+      entries.push(j_obj([
+        ("time", j_str(vmm.net_log_time(l.ts_ms))),
+        ("kind", j_str(l.kind)),
+        ("host", j_str(l.host)),
+        ("ip", j_str(l.ip)),
+        ("port", j_int(l.port)),
+        ("verdict", j_str(l.verdict)),
+        ("why", j_str(l.why)),
+      ]))
+    }
+    let payload = j_obj([
+      ("sandbox", j_str(target_name)),
+      ("net_allow", j_str_list(cfg.base_cfg.net_allow)),
+      ("entries", j_list(entries)),
+    ]).encode()
+    return mcp_text_result(payload, false)
+  }
+
   if tool_name == "sandbox_reset" {
     let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
       Ok(n) => n
@@ -604,7 +840,8 @@ fn dispatch_mcp_tool(
     vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop before reset")
     os.fs.remove_all(inst_dir).ignore_err("remove before reset")
     match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
-      Ok(_) => {
+      Ok((_, _, spawned)) => {
+        if spawned { started_sandboxes.add(target_name) }
         let payload = j_obj([
           ("status", j_str("reset_ok")),
           ("sandbox", j_str(target_name)),
@@ -634,6 +871,8 @@ fn dispatch_mcp_tool(
           ("net_mode", j_str(s.config.net_mode)),
           ("workspace_copy", j_bool(s.config.workspace_copy)),
           ("workspace_ro", j_bool(s.config.workspace_ro)),
+          ("worktree", j_bool(s.config.worktree)),
+          ("user", j_str(if s.config.user == "" { "root" } else { s.config.user })),
         ]))
       }
       return mcp_text_result(j_obj([("sandboxes", j_list(arr))]).encode(), false)
@@ -648,9 +887,9 @@ fn dispatch_mcp_tool(
 
     if tool_name == "sandbox_start" {
       let subdir = arg_str(args, "subdir", "")
-      match ensure_mcp_sandbox_running(os, cfg, safe, subdir) {
-        Ok(_) => {
-          started_sandboxes.add(safe)
+      match ensure_mcp_sandbox_running(os, cfg, safe, subdir, arg_bool(args, "worktree", false), arg_str(args, "user", "").trim()) {
+        Ok((_, _, spawned)) => {
+          if spawned { started_sandboxes.add(safe) }
           return mcp_text_result(sandbox_status_json(os, cfg, safe).encode(), false)
         }
         Err(e) => return mcp_text_result("sandbox_start failed: ${e.display()}", true)
@@ -999,4 +1238,140 @@ pub fn run_mcp_server(os: Os, cfg_in: McpConfig) -> () ! vmm.VmErr uses (ffi, fs
     }
   }
   Ok(())
+}
+
+fn mcp_exec_in(
+  os: Os,
+  cfg: McpConfig,
+  target_name: Str,
+  argv: List[Str],
+  cwd: Str,
+  stdin_bytes: Bytes,
+  timeout_ms: Int,
+  var started_sandboxes: Set[Str],
+) -> vmm.SandboxExecResult ! Str uses (ffi, fs, proc, stdio, net, clock, env, sync) {
+  let rpc = match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
+    Ok((_, r, spawned)) => {
+      if spawned { started_sandboxes.add(target_name) }
+      r
+    }
+    Err(e) => return Err("failed to start sandbox '${target_name}': ${e.display()}")
+  }
+  vmm.sandbox_rpc_exec_capture(os, rpc, argv, cwd, cfg.env_vars, stdin_bytes, timeout_ms)
+    .map_err(fn(e) { e.display() })
+}
+
+fn mcp_file_or_job_tool(
+  os: Os,
+  cfg: McpConfig,
+  tool_name: Str,
+  target: Str,
+  args: json.Value,
+  var started_sandboxes: Set[Str],
+) -> json.Value uses (ffi, fs, proc, stdio, net, clock, env, sync) {
+  let b64 = arg_str(args, "encoding", "utf8") == "base64"
+  if tool_name == "sandbox_write_file" {
+    let path = arg_str(args, "path", "")
+    if !path.starts_with("/") { return mcp_text_result("path must be absolute", true) }
+    let mode = arg_str(args, "mode", "")
+    for b in mode.bytes() {
+      if b < 0x30 || b > 0x37 { return mcp_text_result("mode must be octal digits such as 644", true) }
+    }
+    let r = match mcp_exec_in(os, cfg, target, vmm.sandbox_write_file_argv(path, b64, mode), "/", arg_str(args, "content", "").bytes(), 120000, started_sandboxes) {
+      Ok(x) => x
+      Err(m) => return mcp_text_result(m, true)
+    }
+    if r.exit_code != 0 { return mcp_text_result("write ${path} failed (exit ${r.exit_code}): ${r.stderr.trim()}", true) }
+    return mcp_text_result(j_obj([("sandbox", j_str(target)), ("path", j_str(path)), ("bytes", j_int(Int.parse(r.stdout.trim()) ?? -1))]).encode(), false)
+  }
+  if tool_name == "sandbox_read_file" {
+    let path = arg_str(args, "path", "")
+    if !path.starts_with("/") { return mcp_text_result("path must be absolute", true) }
+    var max = arg_int(args, "max_bytes", 262144)
+    if max <= 0 || max > 524288 { max = if max <= 0 { 262144 } else { 524288 } }
+    var off = arg_int(args, "offset", 0)
+    if off < 0 { off = 0 }
+    let r = match mcp_exec_in(os, cfg, target, vmm.sandbox_read_file_argv(path, off, max, b64), "/", "".bytes(), 120000, started_sandboxes) {
+      Ok(x) => x
+      Err(m) => return mcp_text_result(m, true)
+    }
+    if r.exit_code != 0 { return mcp_text_result("read ${path} failed (exit ${r.exit_code}): ${r.stderr.trim()}", true) }
+    let (size, content) = vmm.parse_sandbox_read_file(r.stdout)
+    return mcp_text_result(j_obj([
+      ("sandbox", j_str(target)),
+      ("path", j_str(path)),
+      ("size", j_int(size)),
+      ("offset", j_int(off)),
+      ("encoding", j_str(if b64 { "base64" } else { "utf8" })),
+      ("content", j_str(content)),
+    ]).encode(), false)
+  }
+  if tool_name == "sandbox_job_start" {
+    let command = arg_str(args, "command", "")
+    if command == "" { return mcp_text_result("sandbox_job_start requires 'command'", true) }
+    let cwd = arg_str(args, "cwd", "/workspace")
+    let r = match mcp_exec_in(os, cfg, target, vmm.sandbox_job_start_argv(command, cwd), "/", "".bytes(), 30000, started_sandboxes) {
+      Ok(x) => x
+      Err(m) => return mcp_text_result(m, true)
+    }
+    let id = r.stdout.trim()
+    if r.exit_code != 0 || !vmm.sandbox_job_id_ok(id) {
+      return mcp_text_result("job start failed (exit ${r.exit_code}): ${r.stderr.trim()}", true)
+    }
+    return mcp_text_result(j_obj([("sandbox", j_str(target)), ("job_id", j_str(id)), ("state", j_str("running"))]).encode(), false)
+  }
+  if tool_name == "sandbox_job_status" {
+    let id = arg_str(args, "job_id", "")
+    if id == "" {
+      let r = match mcp_exec_in(os, cfg, target, vmm.sandbox_job_list_argv(), "/", "".bytes(), 30000, started_sandboxes) {
+        Ok(x) => x
+        Err(m) => return mcp_text_result(m, true)
+      }
+      var jobs: List[json.Value] = []
+      for ln in r.stdout.split("\n") {
+        let p = ln.trim().split(" ")
+        if p.len() < 3 { continue }
+        var fields: List[(Str, json.Value)] = [("job_id", j_str(p[0])), ("state", j_str(p[1]))]
+        match Int.parse(p[2]) {
+          Some(c) => fields.push(("exit_code", j_int(c)))
+          None => {}
+        }
+        jobs.push(j_obj(fields))
+      }
+      return mcp_text_result(j_obj([("sandbox", j_str(target)), ("jobs", j_list(jobs))]).encode(), false)
+    }
+    if !vmm.sandbox_job_id_ok(id) { return mcp_text_result("not a job id: '${id}'", true) }
+    var tail = arg_int(args, "tail_bytes", 8192)
+    if tail <= 0 { tail = 8192 }
+    if tail > 262144 { tail = 262144 }
+    let r = match mcp_exec_in(os, cfg, target, vmm.sandbox_job_status_argv(id, tail), "/", "".bytes(), 30000, started_sandboxes) {
+      Ok(x) => x
+      Err(m) => return mcp_text_result(m, true)
+    }
+    let st = vmm.parse_sandbox_job_status(r.stdout)
+    if st.state == "unknown" { return mcp_text_result("no job '${id}' in sandbox '${target}' (a restart clears jobs)", true) }
+    var fields: List[(Str, json.Value)] = [
+      ("sandbox", j_str(target)),
+      ("job_id", j_str(id)),
+      ("state", j_str(st.state)),
+      ("output_bytes", j_int(st.output_bytes)),
+      ("output_tail", j_str(st.tail)),
+    ]
+    match st.exit_code {
+      Some(c) => fields.push(("exit_code", j_int(c)))
+      None => {}
+    }
+    return mcp_text_result(j_obj(fields).encode(), false)
+  }
+  if tool_name == "sandbox_job_stop" {
+    let id = arg_str(args, "job_id", "")
+    if !vmm.sandbox_job_id_ok(id) { return mcp_text_result("not a job id: '${id}'", true) }
+    let r = match mcp_exec_in(os, cfg, target, vmm.sandbox_job_stop_argv(id), "/", "".bytes(), 30000, started_sandboxes) {
+      Ok(x) => x
+      Err(m) => return mcp_text_result(m, true)
+    }
+    if r.exit_code != 0 { return mcp_text_result("stop job ${id} failed: ${r.stderr.trim()}", true) }
+    return mcp_text_result(j_obj([("sandbox", j_str(target)), ("job_id", j_str(id)), ("state", j_str("stopped"))]).encode(), false)
+  }
+  mcp_text_result("unknown tool ${tool_name}", true)
 }

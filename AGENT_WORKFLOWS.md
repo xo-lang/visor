@@ -50,7 +50,15 @@ Running `visor mcp` turns Pattern 1 from prompt discipline into an architectural
 
 ### 1. Configure your AI client
 
-Add `visor` as a stdio MCP server in Claude Code (`.mcp.json`), Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), or Antigravity:
+Fastest: in your repository, run
+
+```sh
+visor mcp install -- --image debian --copy --user agent --net-allow github.com,registry.npmjs.org
+```
+
+It writes `.mcp.json` and adds `Bash` to `permissions.deny` in `.claude/settings.json` (keep the Bash tool with `--keep-bash`; Claude Code for all projects: `--scope user`). `--client claude-desktop` and `--client cursor` write those clients' files. Existing files are merged and backed up as `FILE.bak`; `--dry-run` prints instead.
+
+Or add `visor` by hand as a stdio MCP server in Claude Code (`.mcp.json`), Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), or Antigravity:
 
 ```json
 {
@@ -85,6 +93,20 @@ claude --disallowedTools Bash
 | **Disk-persistent across restarts** | `--name dev` | Reuses `~/Visor/sandboxes/instances/dev/rootfs.raw` (all installed packages and toolchains persist). | Stops the VM (0% CPU / 0 MB RAM) but keeps its disk for the next session. |
 | **Always-warm across restarts** | `--name dev --keep-alive` | Reuses the already-running `dev` VM immediately (`~10 ms`, zero cold boot). | Leaves the VM running in the background until stopped with `visor sandbox stop dev` or `sandbox_reset`. |
 
+Do not pass API keys with `--env`: start the server with `--credential-proxy anthropic` (or `openai`, or a custom `NAME=https://HOST,HEADER=VALUE`) so the agent gets a proxy URL and a placeholder, and the real key never enters the sandbox.
+
+To look at something the agent serves (a dev server, docs preview, API), start `visor mcp` or the sandbox with `-p HOST_PORT:GUEST_PORT`, have the agent run the server as a background job, and open `http://localhost:HOST_PORT`.
+
+For files, prefer `sandbox_write_file` / `sandbox_read_file` over shell heredocs (they take base64 for binary and read large files in pieces). For builds, test suites and dev servers, use `sandbox_job_start` and poll `sandbox_job_status` instead of one long `sandbox_exec`; a running job keeps the sandbox from stopping for idleness.
+
+When a download or API call fails under `--net-allow`, the agent can call the `sandbox_net_log` tool (or you can run `visor sandbox net-log NAME --denied`) to see whether the policy refused it and which host to add.
+
+To skip repeated setup, prepare one sandbox and save it with `visor sandbox snapshot NAME --as IMAGE`, then start every session with `--image IMAGE` (`visor mcp --image IMAGE ...`).
+
+With `--copy`, review and bring back the agent's work from your own terminal with `visor sandbox diff NAME` and `visor sandbox apply NAME` (or `apply NAME --branch` for its git commits); these are deliberately not MCP tools, so the agent cannot apply its own changes. The MCP session sandbox is named `.mcp-<pid>` (see `visor sandbox list --all`); give the server `--name` to have a stable name to diff against.
+
+"MCP client exits" includes the client crashing or killing `visor mcp`: each sandbox watches its parent process and powers itself off within about a second ([ADR 0018](knowledgebase/decisions/0018-sandbox-owner-lease-and-idle-timeout.md)). Without `--keep-alive`, a sandbox that gets no tool call for `--idle-timeout` (default `30m`, `0` = never) also powers off; the next call boots it again with its disk kept (Debian), or from a fresh root filesystem (`--image alpine`, which keeps its root in RAM).
+
 Example persistent configuration that survives Claude Code / Cursor / Claude Desktop restarts:
 
 ```json
@@ -107,7 +129,7 @@ Example persistent configuration that survives Claude Code / Cursor / Claude Des
 
 ### 3. Optional flags for multi-sandbox and GUI VM automation
 
-- **`--allow-multi`:** Enables `sandbox_start`, `sandbox_list`, `sandbox_stop`, and `sandbox_rm` so the agent can manage multiple parallel sandboxes. All sandboxes still inherit the host-pinned image, network allowlist, and workspace bounds (optional `subdir` arguments are validated to prevent `..` or absolute path escapes).
+- **`--allow-multi`:** Enables `sandbox_start`, `sandbox_list`, `sandbox_stop`, and `sandbox_rm` so the agent can manage multiple parallel sandboxes. All sandboxes still inherit the host-pinned image, network allowlist, and workspace bounds (optional `subdir` arguments are validated to prevent `..` or absolute path escapes). `sandbox_start` also takes `worktree: true` (a private copy on branch `sandbox/<name>`, for parallel agents on one repository) and `user: "agent"`; a non-root user pinned with the host's `--user` cannot be changed by a tool.
 - **`--enable-vm-tools`:** Enables autonomous GUI VM automation (`vm_list`, `vm_status`, `vm_screenshot`, `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click`, `vm_wait_ready`, `vm_exec`, `vm_put_file`, `vm_get_file`, `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore`) against running `.visorvm` bundles in `~/Visor/` (or `--vm-dir DIR`). `vm_screenshot` returns the live Windows 11 or Linux display directly as a native MCP `image/png` content block. `vm_snapshot_save` / `vm_snapshot_restore` capture and restore the full VM (RAM, vCPUs, devices, disk) under `<bundle>/snapshots/`; VMs using 3D GPU acceleration, virtio-fs or virtio-snd are refused with a reason.
 
 Example enabling both multi-sandbox and GUI VM automation:
@@ -137,7 +159,11 @@ Example enabling both multi-sandbox and GUI VM automation:
 | **Core** *(always on)* | `sandbox_exec` | Run `command` (`/bin/sh -c`) or `argv` inside the policy-pinned sandbox; auto-starts on first call and returns `{exit_code, stdout, stderr, timed_out, duration_ms}`. |
 | **Core** *(always on)* | `sandbox_status` | Inspect live running state, PID, image, workspace mode, network policy, and host forwards. |
 | **Core** *(always on)* | `sandbox_reset` | Destroy and recreate the sandbox cleanly (fresh rootfs and fresh `--copy` APFS CoW workspace). |
+| **Core** *(always on)* | `sandbox_write_file`, `sandbox_read_file` | Write a file from text or base64 (parents created, optional octal `mode`); read a file in pieces (`offset`, `max_bytes` up to 512 KiB) as text or base64 ([ADR 0023](knowledgebase/decisions/0023-mcp-file-tools-and-background-jobs.md)). |
+| **Core** *(always on)* | `sandbox_job_start`, `sandbox_job_status`, `sandbox_job_stop` | Run a build, test suite or server in the background and get a `job_id` at once; poll state, exit code and output tail; stop its whole process group. Running jobs hold the idle stop. |
+| **Core** *(always on)* | `sandbox_net_log` | Recent DNS lookups and connections with allowed / denied / failed and the refusing rule ([ADR 0022](knowledgebase/decisions/0022-network-request-log.md)); read-only. |
 | **Multi-sandbox** *(`--allow-multi`)* | `sandbox_start`, `sandbox_list`, `sandbox_stop`, `sandbox_rm` | Manage named sandboxes strictly bounded by the host-pinned workspace root and network policy. |
+| **Hand back** *(`--allow-apply-branch`)* | `sandbox_apply_branch` | Fetch a `--copy`/`--worktree` sandbox's committed HEAD into branch `sandbox/<name>` of the host repository for the user to review and merge; nothing else on the host is written. |
 | **GUI VM** *(`--enable-vm-tools`)* | `vm_list`, `vm_status`, `vm_screenshot` | List `.visorvm` bundles, query status, and capture live PNG screenshots as native MCP `image/png` blocks. |
 | **GUI VM** *(`--enable-vm-tools`)* | `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click` | Drive the virtual HID keyboard and pointer. Mouse coordinates are **screenshot pixels** by default (pass `units: "abs"` for the `0..32767` scale used before ADR 0017); `vm_type_text` waits until the keys reach the guest. |
 | **GUI VM** *(`--enable-vm-tools`)* | `vm_wait_ready`, `vm_exec`, `vm_put_file`, `vm_get_file` | Wait for the guest agent, run a command (`command` through PowerShell or `/bin/sh`, or `argv`), and move files up to 8 MiB inline. Needs the VM started with `--allow-guest-exec` (or `"guest_exec": true`). See ADR 0017. |
@@ -329,7 +355,15 @@ Every named sandbox is an independent process with its own `Hypervisor.framework
 ./bin/visor sandbox list
 ```
 
-Inspect diffs or copy verified changes back from a `--copy` sandbox's workspace directory (`~/Visor/sandboxes/instances/<name>/workspace`), then stop and delete the sandbox when done.
+Review changes with `visor sandbox diff <name>` and bring them back with `visor sandbox apply <name>`, then stop and delete the sandbox when done.
+
+For agents that commit, use `--worktree` instead of `--copy`: each sandbox's copy gets its own branch `sandbox/<name>`, and `visor sandbox apply <name> --branch` fetches its commits into that branch of your repository for review and merge:
+
+```sh
+./bin/visor sandbox start agent-frontend --image debian --dir ./my-repo --worktree --user agent
+./bin/visor sandbox start agent-backend  --image debian --dir ./my-repo --worktree --user agent
+./bin/visor sandbox apply agent-frontend --branch && git -C ./my-repo log main..sandbox/agent-frontend
+```
 
 ---
 
@@ -337,6 +371,8 @@ Inspect diffs or copy verified changes back from a `--copy` sandbox's workspace 
 
 - **Never mount `$HOME`:** Always scope `--dir` to a single project directory (or `--no-dir` when no host files are needed).
 - **Prefer `--copy` or `--ro`:** Use `--copy` when an agent writes files so your host working tree stays untouched until you review the result; use `--ro` for code-review or audit agents.
+- **Run the agent as `--user agent`:** it then cannot change system files or root's home inside the VM, while still owning `/workspace`. The VM is the security boundary; this limits what a misbehaving agent can do to its own sandbox.
+- **Prefer `--credential-proxy` over `--env` for API keys:** the key stays on the Mac.
 - **Avoid secrets in workspace files:** Keep API keys out of `.env` files inside `--dir`. Pass them at invocation time via `--env KEY` so they live only in guest process memory.
 - **Keep host-forwarded services narrow:** Only forward dedicated loopback ports (such as a scoped messaging/MCP bridge or local LLM endpoint). Never forward privileged host services (Docker socket proxies, SSH daemons, or arbitrary admin APIs).
 - **Understand the `--net-allow` CDN caveat:** Visor enforces `--net-allow` by answering DNS itself and permitting TCP/UDP only to IPs resolved from allowed domains (while checking `--net-deny`). If an allowed domain shares a multi-tenant CDN or cloud IP, other domains hosted on that same IP are reachable during the session. When you need strict zero-exfiltration guarantees, use `--net none` or `host-only` (`--host-forward` without `--net-allow`).

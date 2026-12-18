@@ -1,0 +1,179 @@
+// Saved sandbox images (ADR 0021): `visor sandbox snapshot NAME --as IMAGE` keeps an APFS
+// clone of a set-up sandbox's root disk under images/saved/IMAGE/, and `--image IMAGE`
+// starts new sandboxes from it. Only the disk is kept: a sandbox boots in about a second,
+// so there is nothing to gain from a RAM snapshot, and the shared /workspace is never part
+// of it (it is virtio-fs, not the disk).
+use std/json
+use github.com/xo-lang/visor/storage
+
+pub struct SavedImageMeta {
+  pub name: Str = ""
+  pub from_sandbox: Str = ""
+  pub from_image: Str = ""      // the image the source sandbox was started from
+  pub created_unix: Int = 0
+  pub live: Bool = false        // taken while the sandbox ran (after a guest `sync`)
+  // `images build` recipe, so `images build IMAGE --replace` can rebuild it: the shell text of
+  // each step (a --run-file's contents inlined) and the sandbox flags it was built with
+  // (network flags only: never --env, --root or --credential-proxy).
+  pub recipe: List[Str] = []
+  pub recipe_flags: List[Str] = []
+} derive Json
+
+// The image's saved metadata, if it exists.
+pub fn load_saved_image_meta(fs: Fs, root: Str, image: Str) -> SavedImageMeta? uses fs.read {
+  match fs.read("${saved_images_dir(root)}/${image}/image.json") {
+    Ok(raw) => json.decode[SavedImageMeta](raw).ok()
+    Err(_) => None
+  }
+}
+
+// The flags of an `images build` worth replaying: everything but --env/-e, --root and
+// --credential-proxy (and their values), which carry secrets' names or machine paths.
+pub fn recipe_flags_of(flags: List[Str]) -> List[Str] {
+  var out: List[Str] = []
+  var i = 0
+  while i < flags.len() {
+    let a = flags[i]
+    let takes = a == "--env" || a == "-e" || a == "--root" || a == "--credential-proxy"
+    if takes {
+      i = i + 2
+    } else if a.starts_with("--env=") || a.starts_with("--root=") || a.starts_with("--credential-proxy=") {
+      i = i + 1
+    } else {
+      out.push(a); i = i + 1
+    }
+  }
+  out
+}
+
+pub struct SavedImage {
+  pub name: Str
+  pub dir: Str
+  pub meta: SavedImageMeta
+  pub size: Int
+}
+
+pub fn saved_images_dir(root: Str) -> Str { "${sandbox_images_dir(root)}/saved" }
+
+// A saved image name: letters, digits, '.', '_' and '-', not starting with '.', and not a
+// built-in name or anything that looks like a path, so `--image NAME` is never ambiguous.
+pub fn saved_image_name_ok(name: Str) -> Bool {
+  if name == "" || name.len() > 64 || name.starts_with(".") || name.starts_with("-") { return false }
+  if name == "debian" || name == "alpine" { return false }
+  for b in name.bytes() {
+    let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) ||
+      b == 0x2e || b == 0x5f || b == 0x2d
+    if !ok { return false }
+  }
+  true
+}
+
+// The saved image's disk when `image` names one, else None (a built-in or a path).
+pub fn saved_image_disk(fs: Fs, root: Str, image: Str) -> Str? uses fs.read {
+  if !saved_image_name_ok(image) { return None }
+  let disk = "${saved_images_dir(root)}/${image}/rootfs.raw"
+  if fs.exists(disk) ?? _ => false { Some(disk) } else { None }
+}
+
+pub fn list_saved_images(fs: Fs, root: Str) -> List[SavedImage] uses fs.read {
+  var out: List[SavedImage] = []
+  let dir = saved_images_dir(root)
+  let entries = match fs.read_dir(dir) {
+    Ok(xs) => xs
+    Err(_) => return out
+  }
+  for e in entries {
+    if !e.is_dir || !saved_image_name_ok(e.name) { continue }
+    let d = "${dir}/${e.name}"
+    let size = match fs.stat("${d}/rootfs.raw") {
+      Ok(Some(fi)) => fi.size
+      _ => continue
+    }
+    let meta = match fs.read("${d}/image.json") {
+      Ok(raw) => json.decode[SavedImageMeta](raw) ?? _ => SavedImageMeta{name: e.name}
+      Err(_) => SavedImageMeta{name: e.name}
+    }
+    out.push(SavedImage{name: e.name, dir: d, meta: meta, size: size})
+  }
+  out
+}
+
+// Clones the sandbox's root disk into images/saved/IMAGE. A running sandbox is asked to
+// `sync` first, so the copy is what a power cut right after the sync would leave: ext4's
+// journal replays it at the next boot. Replacing an existing image needs `replace`.
+pub fn snapshot_sandbox_image(
+  os: Os,
+  root: Str,
+  inst_dir: Str,
+  image: Str,
+  replace: Bool,
+  recipe: List[Str] = [],
+  recipe_flags: List[Str] = [],
+) -> SavedImage ! VmErr uses (ffi, fs, net, clock, sync, proc) {
+  if !saved_image_name_ok(image) {
+    return Err(VmErr.Io(msg: "not a usable image name: '${image}' (letters, digits, . _ -; not debian or alpine)"))
+  }
+  let cfg = load_sandbox_config(os.fs, inst_dir)?
+  if cfg.root_mode != "disk" {
+    return Err(VmErr.Io(msg: "sandbox '${cfg.name}' runs from the Alpine ISO with its root filesystem in RAM, so there is no disk to save; start it with --image debian (or a saved image) instead"))
+  }
+  let disk = "${inst_dir}/rootfs.raw"
+  if !(os.fs.exists(disk) ?? _ => false) {
+    return Err(VmErr.Io(msg: "sandbox '${cfg.name}' has no root disk at ${disk}"))
+  }
+  let dest = "${saved_images_dir(root)}/${image}"
+  if (os.fs.exists(dest) ?? _ => false) && !replace {
+    return Err(VmErr.Io(msg: "image '${image}' already exists (pass --replace to overwrite it)"))
+  }
+  let (running, _, _, rpc) = probe_sandbox_running(os.fs, inst_dir)
+  if running {
+    if rpc == "" { return Err(VmErr.Io(msg: "sandbox '${cfg.name}' is starting; try again in a moment")) }
+    let res = sandbox_rpc_exec_capture(os, rpc, ["/bin/sync"], "/", [], "".bytes(), 60000)?
+    if res.exit_code != 0 {
+      return Err(VmErr.Io(msg: "sync inside the sandbox failed (exit ${res.exit_code}): ${res.stderr.trim()}"))
+    }
+  }
+  // Build next to the destination and swap in, so a failure never leaves half an image.
+  let tmp = "${dest}.tmp-${os.proc.pid()}"
+  os.fs.remove_all(tmp).ignore_err("clear temp image")
+  os.fs.create_dir_all(tmp).map_err(fn(e) { VmErr.Io(msg: "mkdir ${tmp}: ${e.display()}") })?
+  match storage.clone_disk_cow(os.fs, disk, "${tmp}/rootfs.raw") {
+    Ok(_) => {}
+    Err(e) => {
+      os.fs.remove_all(tmp).ignore_err("remove temp image")
+      return Err(VmErr.Io(msg: "clone ${disk}: ${e.display()}"))
+    }
+  }
+  let meta = SavedImageMeta{
+    name: image,
+    from_sandbox: cfg.name,
+    from_image: cfg.image,
+    created_unix: os.clock.now().unix_millis() / 1000,
+    live: running,
+    recipe: recipe,
+    recipe_flags: recipe_flags,
+  }
+  os.fs.write("${tmp}/image.json", json.encode(meta))
+    .map_err(fn(e) { VmErr.Io(msg: "write image.json: ${e.display()}") })?
+  if os.fs.exists(dest) ?? _ => false {
+    os.fs.remove_all(dest).map_err(fn(e) { VmErr.Io(msg: "remove old image ${dest}: ${e.display()}") })?
+  }
+  os.fs.rename(tmp, dest).map_err(fn(e) { VmErr.Io(msg: "move image into place: ${e.display()}") })?
+  let size = match os.fs.stat("${dest}/rootfs.raw") {
+    Ok(Some(fi)) => fi.size
+    _ => 0
+  }
+  Ok(SavedImage{name: image, dir: dest, meta: meta, size: size})
+}
+
+pub fn remove_saved_image(fs: Fs, root: Str, image: Str) -> () ! VmErr uses fs {
+  if !saved_image_name_ok(image) {
+    return Err(VmErr.Io(msg: "not a saved image name: '${image}'"))
+  }
+  let dest = "${saved_images_dir(root)}/${image}"
+  if !(fs.exists(dest) ?? _ => false) {
+    return Err(VmErr.Io(msg: "no saved image named '${image}' (see: visor sandbox images)"))
+  }
+  fs.remove_all(dest).map_err(fn(e) { VmErr.Io(msg: "remove ${dest}: ${e.display()}") })?
+  Ok(())
+}

@@ -100,8 +100,28 @@ test "nat policy allow/deny supports wildcard domains and CIDR ranges" {
 fn expect_send_rx(act: NatAction) -> Bytes {
   match act {
     SendRx(f) => f
-    DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => "".bytes()
+    DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) | Log(_) | TcpInboundReady(_) => "".bytes()
   }
+}
+
+fn without_logs(acts: List[NatAction]) -> List[NatAction] {
+  acts.filter(fn(a) {
+    match a {
+      Log(_) => false
+      _ => true
+    }
+  })
+}
+
+fn logs_of(acts: List[NatAction]) -> List[NetEvent] {
+  var out: List[NetEvent] = []
+  for a in acts {
+    match a {
+      Log(ev) => out.push(ev)
+      _ => {}
+    }
+  }
+  out
 }
 
 test "nat switch handles ARP, DHCP, ICMP echo, DNS, and TCP state machine" {
@@ -212,7 +232,11 @@ test "nat switch handles ARP, DHCP, ICMP echo, DNS, and TCP state machine" {
     IP_PROTO_UDP,
     make_udp_pkt(GUEST_IP, DNS_IP, 55001, 53, make_dns_query(0xbbbb, "blocked.bad", 1)),
   )
-  let db_f = expect_send_rx(sw.handle_tx(d_blocked)[0])
+  let db_acts = sw.handle_tx(d_blocked)
+  let db_logs = logs_of(db_acts)
+  expect(db_logs.len() == 1 && db_logs[0].kind == "dns" && db_logs[0].host == "blocked.bad")
+  expect(db_logs[0].verdict == "denied" && db_logs[0].why == "matches --net-deny blocked.bad")
+  let db_f = expect_send_rx(without_logs(db_acts)[0])
   expect((be16(db_f, dns_off + 2) & 0x0f) == 5) // REFUSED
 
   // 5. TCP state machine: denied LAN IP returns RST+ACK; permitted IP emits TcpDial -> SYN-ACK -> PSH+ACK -> FIN.
@@ -226,7 +250,11 @@ test "nat switch handles ARP, DHCP, ICMP echo, DNS, and TCP state machine" {
   syn_denied.write_be(65535, 2)
   syn_denied.write_be(0, 4)
   let denied_ip: UInt32 = 0xc0a80101 // 192.168.1.1 (denied by CIDR)
-  let rst_f = expect_send_rx(sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, denied_ip, IP_PROTO_TCP, syn_denied.freeze()))[0])
+  let den_acts = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, denied_ip, IP_PROTO_TCP, syn_denied.freeze()))
+  let den_logs = logs_of(den_acts)
+  expect(den_logs.len() == 1 && den_logs[0].ip == "192.168.1.1" && den_logs[0].port == 80)
+  expect(den_logs[0].why == "matches --net-deny 192.168.0.0/16")
+  let rst_f = expect_send_rx(without_logs(den_acts)[0])
   expect((rst_f[14 + 20 + 13] & 0x04) != 0) // RST!
 
   let ext_ip: UInt32 = 0x5db8d822 // 93.184.216.34
@@ -246,7 +274,7 @@ test "nat switch handles ARP, DHCP, ICMP echo, DNS, and TCP state machine" {
       expect(dip == ext_ip)
       expect(dp == 443)
     }
-    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) | Log(_) | TcpInboundReady(_) => expect(false)
   }
   match sw.on_tcp_connected(dial_fid) {
     Some(sa) => expect(sa[14 + 20 + 13] == 0x12) // SYN+ACK
@@ -282,7 +310,7 @@ test "nat RFC 7323 window scale, coalesced PSH batching, and HostNat 4 MiB strea
   var fid = 0
   match sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, syn.freeze()))[0] {
     TcpDial(id, _, _) => { fid = id }
-    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) | Log(_) | TcpInboundReady(_) => expect(false)
   }
   var host_isn: UInt32 = 0
   match sw.on_tcp_connected(fid) {
@@ -370,7 +398,7 @@ test "nat tcp handles HOST_TSO4 super-frame with IPv4 tot_len == 0 and 4 KiB pay
   var fid = 0
   match sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, ext_ip, IP_PROTO_TCP, syn.freeze()))[0] {
     TcpDial(id, _, _) => { fid = id }
-    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) | Log(_) | TcpInboundReady(_) => expect(false)
   }
   let _ = sw.on_tcp_connected(fid)
 
@@ -403,7 +431,7 @@ test "nat tcp handles HOST_TSO4 super-frame with IPv4 tot_len == 0 and 4 KiB pay
         expect(be32(f, 14 + 20 + 8) == 9097)
         got_ack = true
       }
-      DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => {}
+      DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpDial(_, _, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) | Log(_) | TcpInboundReady(_) => {}
     }
   }
   expect(wrote_len == 4096)
@@ -472,7 +500,7 @@ test "parse_host_forward_spec and host_forwards_only isolation policy" {
       expect(dip == GW_IP)
       expect(dport == 5700)
     }
-    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) => expect(false)
+    SendRx(_) | DnsQuery(_, _, _, _, _, _) | UdpSend(_, _, _, _) | TcpWrite(_, _) | TcpCloseWrite(_) | TcpClose(_) | TcpWindowUpdate(_) | Log(_) | TcpInboundReady(_) => expect(false)
   }
 
   // TCP SYN to 10.0.2.2:5500 (unforwarded) -> RST
@@ -485,7 +513,10 @@ test "parse_host_forward_spec and host_forwards_only isolation policy" {
   syn_blk.write_byte(0x02)
   syn_blk.write_be(65535, 2)
   syn_blk.write_be(0, 4)
-  let acts_blk = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, GW_IP, IP_PROTO_TCP, syn_blk.freeze()))
+  let acts_all = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, GW_IP, IP_PROTO_TCP, syn_blk.freeze()))
+  let blk_logs = logs_of(acts_all)
+  expect(blk_logs.len() == 1 && blk_logs[0].kind == "tcp" && blk_logs[0].verdict == "denied" && blk_logs[0].port == 5500 && blk_logs[0].why == "no --host-forward for this port")
+  let acts_blk = without_logs(acts_all)
   expect(acts_blk.len() == 1)
   let rst_frame = expect_send_rx(acts_blk[0])
   expect(rst_frame.len() >= 14 + 20 + 20)
@@ -607,4 +638,126 @@ test "normalize_peer_frames segments HOST_TSO4 TCP super-frame and fixes checksu
     let tcp_seg = s[34..s.len()].clone()
     expect(l4_pseudo_checksum(ip1, ip2, IP_PROTO_TCP, tcp_seg) == 0)
   }
+}
+
+test "denial reasons name the rule that refused a host or address" {
+  let allow = NatPolicy{enabled: true, allow_hosts: ["github.com", "*.npmjs.org"], deny_hosts: ["evil.github.com"]}
+  expect(allow.host_denial_reason("github.com") == "")
+  expect(allow.host_denial_reason("registry.npmjs.org") == "")
+  expect(allow.host_denial_reason("evil.github.com") == "matches --net-deny evil.github.com")
+  expect(allow.host_denial_reason("pypi.org") == "not in --net-allow")
+  let sw = nat_switch_new(allow)
+  expect(sw.ip_denial_reason(0x01020304) == "not resolved from a --net-allow name")
+  let fwd = NatPolicy{enabled: true, allow_hosts: [], deny_hosts: [], host_forwards_only: true}
+  expect(fwd.host_denial_reason("x.com") == "only --host-forward ports are reachable")
+  let open = NatPolicy{enabled: true, allow_hosts: [], deny_hosts: ["10.0.0.0/8"]}
+  expect(open.host_denial_reason("x.com") == "")
+  expect(open.host_denial_reason("10.1.2.3") == "matches --net-deny 10.0.0.0/8")
+}
+
+fn guest_tcp(sport: Int, dport: Int, seq: UInt32, ack: UInt32, flags: Int, opts_wscale: Bool, payload: Bytes) -> Bytes {
+  var b = BytesBuilder.with_capacity(28 + payload.len())
+  b.write_be(sport, 2)
+  b.write_be(dport, 2)
+  b.write_be(Int(seq), 4)
+  b.write_be(Int(ack), 4)
+  b.write_byte(if opts_wscale { UInt8(0x70) } else { UInt8(0x50) })
+  b.write_byte(UInt8(flags))
+  b.write_be(64240, 2)
+  b.write_be(0, 4)
+  if opts_wscale {
+    b.write_byte(2)
+    b.write_byte(4)
+    b.write_be(1460, 2)
+    b.write_byte(1)
+    b.write_byte(3)
+    b.write_byte(3)
+    b.write_byte(7)
+  }
+  b.write(payload)
+  b.freeze()
+}
+
+test "publish: the NAT opens a connection into the guest and relays once it answers" {
+  let gmac = default_guest_mac()
+  let gwmac = default_gateway_mac()
+  var sw = nat_switch_new(NatPolicy{enabled: true, allow_hosts: [], deny_hosts: [], host_forwards_only: true}, gmac)
+  let lo: UInt32 = 0x7f000001
+  let (fid, syn) = sw.open_inbound(lo, 3000)
+  // SYN from the gateway to 127.0.0.1:3000 with MSS + window scale options.
+  let tcp_off = 14 + 20
+  expect(be32(syn, 14 + 12) == GW_IP && be32(syn, 14 + 16) == lo)
+  expect(be16(syn, tcp_off + 2) == 3000)
+  expect(Int(syn[tcp_off + 13]) == 0x02)
+  let eph = be16(syn, tcp_off)
+  let isn = be32(syn, tcp_off + 4)
+  expect(sw.inbound_pending(fid))
+  // A stray ACK does nothing while the SYN is outstanding.
+  let stray = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, lo, GW_IP, IP_PROTO_TCP, guest_tcp(3000, eph, UInt32(5), UInt32(9), 0x10, false, "".bytes())))
+  expect(stray.len() == 0 && sw.inbound_pending(fid))
+  // The guest's SYN-ACK completes the handshake: we ACK and report the flow ready.
+  let synack = guest_tcp(3000, eph, UInt32(1000), u32_wrap_add(isn, 1), 0x12, true, "".bytes())
+  let acts = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, lo, GW_IP, IP_PROTO_TCP, synack))
+  expect(acts.len() == 2)
+  let ack_f = expect_send_rx(acts[0])
+  expect(Int(ack_f[tcp_off + 13]) == 0x10)
+  expect(be32(ack_f, tcp_off + 8) == UInt32(1001))
+  match acts[1] {
+    TcpInboundReady(id) => expect(id == fid)
+    _ => expect(false)
+  }
+  expect(!sw.inbound_pending(fid))
+  expect(sw.abort_inbound(fid).is_none())
+  // Data from the guest is relayed to the host connection.
+  let data = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, lo, GW_IP, IP_PROTO_TCP, guest_tcp(3000, eph, UInt32(1001), u32_wrap_add(isn, 1), 0x18, false, "hi".bytes())))
+  var wrote = false
+  for a in data {
+    match a {
+      TcpWrite(id, d) => { wrote = id == fid && d.to_str_lossy() == "hi" }
+      _ => {}
+    }
+  }
+  expect(wrote)
+  // Host data goes to the guest within its window.
+  let (avail, _) = sw.tcp_send_window(fid)
+  expect(avail > 0)
+  let out = sw.on_tcp_data(fid, "hello".bytes())
+  expect(out.len() == 1 && be32(out[0], 14 + 12) == GW_IP && be32(out[0], 14 + 16) == lo)
+}
+
+test "publish: a guest RST or no answer closes the pending flow" {
+  let gmac = default_guest_mac()
+  let gwmac = default_gateway_mac()
+  var sw = nat_switch_new(NatPolicy{enabled: true, allow_hosts: [], deny_hosts: []}, gmac)
+  let (fid, syn) = sw.open_inbound(GUEST_IP, 8080)
+  let eph = be16(syn, 14 + 20)
+  let rst = sw.handle_tx(make_guest_eth_ipv4(gwmac, gmac, GUEST_IP, GW_IP, IP_PROTO_TCP, guest_tcp(8080, eph, UInt32(0), u32_wrap_add(be32(syn, 14 + 24), 1), 0x14, false, "".bytes())))
+  var closed = false
+  for a in rst {
+    match a {
+      TcpClose(id) => { closed = id == fid }
+      _ => {}
+    }
+  }
+  expect(closed && !sw.inbound_pending(fid))
+  let (fid2, syn2) = sw.open_inbound(GUEST_IP, 8080)
+  expect(be16(syn2, 14 + 20) != eph || fid2 != fid)
+  let abort = sw.abort_inbound(fid2)
+  expect(abort.is_some())
+  match abort {
+    Some(f) => expect((Int(f[14 + 20 + 13]) & 0x04) != 0)
+    None => {}
+  }
+  expect(!sw.inbound_pending(fid2))
+}
+
+test "publish specs: one port, host:guest, or ip:host:guest; loopback by default" {
+  expect(parse_publish_spec("3000") == Some(("127.0.0.1:3000", 3000)))
+  expect(parse_publish_spec("8080:3000") == Some(("127.0.0.1:8080", 3000)))
+  expect(parse_publish_spec("0.0.0.0:8080:3000") == Some(("0.0.0.0:8080", 3000)))
+  expect(parse_publish_spec("").is_none())
+  expect(parse_publish_spec("0").is_none())
+  expect(parse_publish_spec("70000:1").is_none())
+  expect(parse_publish_spec("localhost:1:2").is_none())
+  expect(parse_publish_spec("a:b").is_none())
 }

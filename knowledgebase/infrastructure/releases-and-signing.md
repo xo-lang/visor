@@ -19,7 +19,7 @@ Before cutting a `vX.Y.Z` release:
 
 ## 2. Relocatable Packaging Architecture
 
-`scripts/build.sh` links local dev builds against absolute `$root/hv/libvisorhv.dylib` and `$root/ui/libvisorui.dylib` paths for fast iteration.
+`scripts/build.sh` compiles `hv/visor_hv.c`, `hv/visor_virgl.c` and `hv/visor_cfs.c` (confined share file access, ADR 0020) into `libvisorhv.dylib`, and links local dev builds against absolute `$root/hv/libvisorhv.dylib` and `$root/ui/libvisorui.dylib` paths for fast iteration.
 
 For distribution, `scripts/package-app.sh` builds a self-contained `Visor.app` bundle:
 
@@ -42,6 +42,7 @@ Visor.app/
 - `scripts/build.sh` sets `MACOSX_DEPLOYMENT_TARGET=15.0` (`-mmacosx-version-min=15.0`) so all Mach-O binaries target **macOS 15.0+** (Sequoia, Tahoe, Golden Gate, etc.) regardless of the build host's macOS version, and `package-app.sh` aborts if any binary has `minos != 15.0`.
 - `install_name_tool` rewrites `visor`'s dylib references to `@executable_path/../Frameworks/libvisorhv.dylib` and `@executable_path/../Frameworks/libvisorui.dylib`, and `package-app.sh` verifies that `otool -L` contains zero references to the build workspace.
 - `scripts/release.sh` also emits `visor-<tag>-darwin-arm64.tar.gz` with `bin/visor`, `bin/visor-ui`, `bin/visor-agent.exe`, and `Frameworks/libvisor*.dylib`. Because `bin/visor` resolves `@executable_path/../Frameworks/` identically to `Visor.app/Contents/MacOS/visor`, the same signed `visor-ui` and dylibs work in both archives. `bin/visor` is the exception: as the app's main executable its signature binds Visor.app's Info.plist, so `release.sh` re-signs the tarball copy on its own, notarizes the CLI binaries in a second submission, and refuses to continue unless `bin/visor version` runs from the staging folder (see gotcha `cli-tarball-visor-killed-outside-bundle.md`).
+- Before building, `release.sh` checks that `VISOR_VERSION` in `vmm/version.xo` equals the tag (without the `v`) and stops otherwise. That constant is what a dev build or an install without Info.plist/VERSION reports, MCP `serverInfo` included; bump it in the commit you release (see gotcha `symlinked-visor-reports-stale-version.md`).
 
 ## 3. Signing Order & Entitlements (`scripts/sign-macos.sh`)
 

@@ -3024,3 +3024,16 @@ test "virtio-console keeps a partial agent frame in device state until it is com
   expect(c.take_tx_frames(1024).len() == bad.len())
   expect(c.tx_in.len() == 0)
 }
+
+fn attr_mode_of(b: Bytes) -> Int { Int(b[76]) | (Int(b[77]) << 8) | (Int(b[78]) << 16) | (Int(b[79]) << 24) }
+
+test "fuse attrs carry the link type and the host execute bits (ADR 0020)" {
+  let link = encode_attr_out(5, FsNodeStat{is_dir: false, size: 4, mtime_sec: 1, is_link: true}, false)
+  expect(attr_mode_of(link) == 0xa1ff)
+  let exe = encode_attr_out(5, FsNodeStat{is_dir: false, size: 4, mtime_sec: 1, mode: 0x1ed}, false)
+  expect(attr_mode_of(exe) == 0x81ff)
+  let plain = encode_attr_out(5, FsNodeStat{is_dir: false, size: 4, mtime_sec: 1, mode: 0x1a4}, false)
+  expect(attr_mode_of(plain) == 0x81b6)
+  let ro_exe = encode_attr_out(5, FsNodeStat{is_dir: false, size: 4, mtime_sec: 1, mode: 0x1ed}, true)
+  expect(attr_mode_of(ro_exe) == 0x816d)
+}

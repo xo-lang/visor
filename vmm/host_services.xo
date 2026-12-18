@@ -3,6 +3,7 @@
 //   - 10.0.2.2:5500 -> Agent TCP Bridge (`guest/proto` frames: clipboard sync, OpenURL, Ping/Exec)
 //   - 10.0.2.2:5501 -> Shared Mac Folder WebDAV/HTTP server (mounts in Explorer or browser)
 use github.com/xo-lang/visor/guest/proto
+use github.com/xo-lang/visor/virtio
 
 pub const AGENT_TCP_GUEST_PORT: Int = 5500
 pub const SHARE_HTTP_GUEST_PORT: Int = 5501
@@ -328,7 +329,9 @@ fn build_http_resp(status: Str, content_type: Str, body: Bytes, extra_hdrs: Str 
   b.freeze()
 }
 
-fn handle_share_http_request(sub_fs: Fs, ro: Bool, method: Str, target: Str, depth: Str, body: Bytes) -> Bytes uses fs {
+// Served through the confined backend (ADR 0020): no symbolic link is followed, and links
+// are left out of listings and answered 404, since WebDAV has no way to show one.
+fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target: Str, depth: Str, body: Bytes) -> Bytes uses (fs, ffi) {
   let rel = match sanitize_share_relpath(target) {
     Some(r) => r
     None => return build_http_resp("403 Forbidden", "text/plain", "invalid path\n".bytes())
@@ -337,10 +340,14 @@ fn handle_share_http_request(sub_fs: Fs, ro: Bool, method: Str, target: Str, dep
     let allow = if ro { "OPTIONS, GET, HEAD, PROPFIND" } else { "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND" }
     return build_http_resp("200 OK", "text/plain", "".bytes(), "DAV: 1,2\r\nAllow: ${allow}\r\nMS-Author-Via: DAV\r\n")
   }
+  let st_opt: virtio.FsNodeStat? = match c.stat_path(rel) {
+    Ok(st) => if st.is_link { None } else { Some(st) }
+    Err(_) => None
+  }
   if method == "PROPFIND" {
-    let st = match sub_fs.stat(rel) {
-      Ok(Some(fi)) => fi
-      _ => return build_http_resp("404 Not Found", "text/plain", "not found\n".bytes())
+    let st = match st_opt {
+      Some(x) => x
+      None => return build_http_resp("404 Not Found", "text/plain", "not found\n".bytes())
     }
     var xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">"
     let base_href = if rel == "." { "/" } else { "/${rel}" }
@@ -348,17 +355,14 @@ fn handle_share_http_request(sub_fs: Fs, ro: Bool, method: Str, target: Str, dep
     let self_rt = if st.is_dir { "<D:collection/>" } else { "" }
     xml = "${xml}<D:response><D:href>${xml_escape(self_href)}</D:href><D:propstat><D:prop><D:resourcetype>${self_rt}</D:resourcetype><D:getcontentlength>${st.size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
     if st.is_dir && depth != "0" {
-      match sub_fs.read_dir(rel) {
+      match c.read_dir_items(rel) {
         Ok(entries) => {
           for ent in entries {
+            if ent.is_link { continue }
             let child_rel = if rel == "." { ent.name } else { "${rel}/${ent.name}" }
             let child_href = if ent.is_dir { "/${child_rel}/" } else { "/${child_rel}" }
             let child_rt = if ent.is_dir { "<D:collection/>" } else { "" }
-            let csz = match sub_fs.stat(child_rel) {
-              Ok(Some(cfi)) => cfi.size
-              _ => 0
-            }
-            xml = "${xml}<D:response><D:href>${xml_escape(child_href)}</D:href><D:propstat><D:prop><D:resourcetype>${child_rt}</D:resourcetype><D:getcontentlength>${csz}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            xml = "${xml}<D:response><D:href>${xml_escape(child_href)}</D:href><D:propstat><D:prop><D:resourcetype>${child_rt}</D:resourcetype><D:getcontentlength>${ent.size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
           }
         }
         Err(_) => {}
@@ -368,18 +372,19 @@ fn handle_share_http_request(sub_fs: Fs, ro: Bool, method: Str, target: Str, dep
     return build_http_resp("207 Multi-Status", "application/xml; charset=utf-8", xml.bytes())
   }
   if method == "GET" || method == "HEAD" {
-    let st = match sub_fs.stat(rel) {
-      Ok(Some(fi)) => fi
-      _ => return build_http_resp("404 Not Found", "text/plain", "not found\n".bytes())
+    let st = match st_opt {
+      Some(x) => x
+      None => return build_http_resp("404 Not Found", "text/plain", "not found\n".bytes())
     }
     if st.is_dir {
       var html = "<!doctype html><html><head><title>Visor Shared Folder</title></head><body><h2>Visor Mac Share (/${xml_escape(if rel == "." { "" } else { rel })})</h2><ul>"
       if rel != "." {
         html = "${html}<li><a href=\"../\">../</a></li>"
       }
-      match sub_fs.read_dir(rel) {
+      match c.read_dir_items(rel) {
         Ok(entries) => {
           for ent in entries {
+            if ent.is_link { continue }
             let child_rel = if rel == "." { ent.name } else { "${rel}/${ent.name}" }
             let href = if ent.is_dir { "/${child_rel}/" } else { "/${child_rel}" }
             let lbl = if ent.is_dir { "${ent.name}/" } else { ent.name }
@@ -392,7 +397,7 @@ fn handle_share_http_request(sub_fs: Fs, ro: Bool, method: Str, target: Str, dep
       let out_b = if method == "HEAD" { "".bytes() } else { html.bytes() }
       return build_http_resp("200 OK", "text/html; charset=utf-8", out_b)
     }
-    match sub_fs.read(rel) {
+    match c.read_all(rel) {
       Ok(data) => {
         if method == "HEAD" {
           return build_http_resp("200 OK", "application/octet-stream", "".bytes(), "Content-Length: ${data.len()}\r\n")
@@ -404,21 +409,28 @@ fn handle_share_http_request(sub_fs: Fs, ro: Bool, method: Str, target: Str, dep
   }
   if method == "PUT" {
     if ro { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
-    match sub_fs.write(rel, body) {
+    let parent = match rel.rfind("/") {
+      Some(i) => rel[0..i]
+      None => "."
+    }
+    if parent != "." {
+      c.create_dir_all(parent).ignore_err("put parent")
+    }
+    match c.write_all(rel, body) {
       Ok(_) => return build_http_resp("201 Created", "text/plain", "".bytes())
       Err(_) => return build_http_resp("500 Internal Server Error", "text/plain", "write failed\n".bytes())
     }
   }
   if method == "MKCOL" {
     if ro { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
-    match sub_fs.create_dir_all(rel) {
+    match c.create_dir_all(rel) {
       Ok(_) => return build_http_resp("201 Created", "text/plain", "".bytes())
       Err(_) => return build_http_resp("405 Method Not Allowed", "text/plain", "mkdir failed\n".bytes())
     }
   }
   if method == "DELETE" {
     if ro { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
-    match sub_fs.remove(rel) {
+    match c.remove_entry(rel) {
       Ok(_) => return build_http_resp("204 No Content", "text/plain", "".bytes())
       Err(_) => return build_http_resp("404 Not Found", "text/plain", "remove failed\n".bytes())
     }
@@ -437,19 +449,20 @@ fn find_header_end(buf: Bytes) -> Int {
   -1
 }
 
-pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os) -> ShareHttpServer ! VmErr uses (fs, net.listen, sync) {
+pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os) -> ShareHttpServer ! VmErr uses (fs, net.listen, sync, ffi) {
   let listener = os.net.listen("127.0.0.1:0")
     .map_err(fn(e) { VmErr.Io(msg: "share http listen: ${e.display()}") })?
   let host_port = parse_bound_port(listener.addr())
-  let sub_fs = os.fs.sub(share_dir)
+  let share = confined_fs_backend_new(os.fs, share_dir, ro)
+    .map_err(fn(e) { VmErr.Io(msg: "open share ${share_dir}: ${e.display()}") })?
   let closed = Atomic.new(false)
 
-  let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync) {
+  let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync, ffi) {
     while !closed.get() {
       match listener.accept() {
         Err(_) => break
         Ok(conn) => {
-          let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync) {
+          let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync, ffi) {
             defer { conn.close() }
             var acc = BytesBuilder.new()
             var hdr_end = -1
@@ -505,7 +518,7 @@ pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os) -> ShareHttpSer
                 Ok(None) | Err(_) => break
               }
             }
-            let resp = handle_share_http_request(sub_fs, ro, method, target, depth, body)
+            let resp = handle_share_http_request(share, ro, method, target, depth, body)
             conn.write(resp).ignore_err("share http write")
           })
         }

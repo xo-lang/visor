@@ -1,0 +1,224 @@
+// `visor sandbox diff|apply` for `--copy` sandboxes (ADR 0019).
+use github.com/xo-lang/visor/vmm
+
+pub fn sandbox_diff_help() -> Str {
+  "usage: visor sandbox diff <NAME> [--stat] [--exclude PATTERN]... [--root DIR]\n" +
+  "\n" +
+  "Shows what a --copy sandbox changed in its copy of the folder, as a unified diff\n" +
+  "against the copy's starting point. Nothing on the host is read except to compare.\n" +
+  "\n" +
+  "  --stat               One line per changed path (A added, M modified, D deleted)\n" +
+  "  --exclude PATTERN    Leave out a path component (node_modules) or a leading path\n" +
+  "                       (build/out); repeatable. .git is always left out.\n"
+}
+
+pub fn sandbox_apply_help() -> Str {
+  "usage: visor sandbox apply <NAME> [--dry-run] [--allow-symlinks] [--exclude PATTERN]... [--root DIR]\n" +
+  "       visor sandbox apply <NAME> --branch [BRANCH] [--root DIR]\n" +
+  "\n" +
+  "Copies a --copy sandbox's changes to the real folder. A file is written only if the\n" +
+  "host copy is still what the sandbox started from; if you changed it meanwhile, that is\n" +
+  "a conflict and nothing at all is written. Symbolic links are never followed.\n" +
+  "\n" +
+  "  --dry-run            Show what would be written, conflicts included, and stop\n" +
+  "  --allow-symlinks     Also create or change symbolic links (held back by default)\n" +
+  "  --exclude PATTERN    As for diff; .git is always left out\n" +
+  "  --branch [BRANCH]    Instead of files, fetch the commits made in the sandbox's copy of\n" +
+  "                       a git repository into BRANCH (default sandbox/NAME) of the real\n" +
+  "                       repository. Uncommitted edits are not included. Git is run only\n" +
+  "                       in the real repository; the copy is read as a fetch source.\n"
+}
+
+struct SyncArgs {
+  name: Str = ""
+  root: Str = ""
+  stat: Bool = false
+  dry_run: Bool = false
+  allow_symlinks: Bool = false
+  branch_mode: Bool = false
+  branch: Str = ""
+  excludes: List[Str] = []
+  help: Bool = false
+  bad: Str = ""
+}
+
+fn parse_sync_args(args: List[Str]) -> SyncArgs {
+  var a = SyncArgs{excludes: vmm.ws_default_excludes()}
+  var i = 2
+  while i < args.len() {
+    let x = args[i]
+    if x == "-h" || x == "--help" {
+      a.help = true
+    } else if x == "--stat" {
+      a.stat = true
+    } else if x == "--dry-run" || x == "-n" {
+      a.dry_run = true
+    } else if x == "--allow-symlinks" {
+      a.allow_symlinks = true
+    } else if x == "--root" && i + 1 < args.len() {
+      a.root = args[i + 1]; i = i + 1
+    } else if x == "--exclude" && i + 1 < args.len() {
+      a.excludes.push(args[i + 1]); i = i + 1
+    } else if x == "--branch" {
+      a.branch_mode = true
+      if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+        a.branch = args[i + 1]; i = i + 1
+      }
+    } else if x.starts_with("-") {
+      a.bad = x
+    } else if a.name == "" {
+      a.name = x
+    } else {
+      a.bad = x
+    }
+    i = i + 1
+  }
+  a
+}
+
+// Loads a --copy sandbox and returns (name, inst_dir, host, ws, base, has_base).
+fn load_copy_sandbox(os: Os, a: SyncArgs) -> (Str, Str, Str, Str, Str, Bool) ! vmm.VmErr uses (fs.read, env) {
+  let root = vmm.sandbox_root_dir(os, a.root)
+  let (name, inst_dir) = named_sandbox(os, root, a.name)
+  let cfg = match vmm.load_sandbox_config(os.fs, inst_dir) {
+    Ok(c) => c
+    Err(_) => return Err(vmm.VmErr.Io(msg: "no sandbox named '${name}' in ${vmm.sandbox_instances_dir(root)} (see: visor sandbox list --all)"))
+  }
+  if !cfg.workspace_copy || cfg.workspace_src == "" {
+    let where = if cfg.workspace_src == "" { "has no workspace" } else { "works on ${cfg.workspace_src} directly (no --copy), so its changes are already there" }
+    return Err(vmm.VmErr.Io(msg: "sandbox '${name}' ${where}"))
+  }
+  let ws = "${inst_dir}/${vmm.WS_COPY_DIR}"
+  let base = "${inst_dir}/${vmm.WS_BASE_DIR}"
+  let has_base = os.fs.exists(base) ?? _ => false
+  Ok((name, inst_dir, cfg.workspace_src, ws, base, has_base))
+}
+
+fn link_target(os: Os, p: Str) -> Str uses fs.read {
+  match os.fs.read_link(p) {
+    Ok(Some(t)) => t
+    _ => ""
+  }
+}
+
+fn print_unified(os: Os, left_root: Str, right_root: Str, c: vmm.WsChange) uses (proc, fs.read, stdio) {
+  let left = if c.op == "add" { "/dev/null" } else { "${left_root}/${c.path}" }
+  let right = if c.op == "delete" { "/dev/null" } else { "${right_root}/${c.path}" }
+  if c.kind == "link" {
+    os.stdio.println("--- a/${c.path}")
+    os.stdio.println("+++ b/${c.path}")
+    let old_t = if c.op == "add" { "" } else { link_target(os, left) }
+    let new_t = if c.op == "delete" { "" } else { link_target(os, right) }
+    if old_t != "" { os.stdio.println("-symlink -> ${old_t}") }
+    if new_t != "" { os.stdio.println("+symlink -> ${new_t}") }
+    return
+  }
+  // A link on either side is never handed to diff(1), which would follow it.
+  let out = os.proc.cmd("/usr/bin/diff", ["-u", "--label", "a/${c.path}", "--label", "b/${c.path}", left, right]).output()
+  match out {
+    Ok(o) => os.stdio.write(o.stdout).ignore_err("write diff")
+    Err(e) => os.stdio.eprintln("visor: diff ${c.path}: ${e.display()}")
+  }
+}
+
+pub fn sandbox_diff_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, env, proc, stdio) {
+  let a = parse_sync_args(args)
+  if a.help || a.name == "" {
+    os.stdio.print(sandbox_diff_help())
+    if a.name == "" && !a.help { os.proc.exit(2) }
+    return Ok(())
+  }
+  if a.bad != "" { return Err(vmm.VmErr.Io(msg: "sandbox diff: unexpected argument '${a.bad}' (see visor sandbox diff --help)")) }
+  let (name, _, host, ws, base, has_base) = load_copy_sandbox(os, a)?
+  let left = if has_base { base } else { host }
+  if !has_base {
+    os.stdio.eprintln("visor: sandbox '${name}' predates diff/apply and has no recorded starting point; comparing with the current host folder ${host} instead")
+  }
+  let changes = vmm.ws_changes(os.fs, left, ws, a.excludes)
+    .map_err(fn(e) { vmm.VmErr.Io(msg: "compare ${left} with ${ws}: ${e.display()}") })?
+  if changes.len() == 0 {
+    os.stdio.eprintln("visor: no changes in sandbox '${name}'")
+    return Ok(())
+  }
+  for c in changes {
+    if a.stat {
+      os.stdio.println(vmm.ws_change_line(c))
+    } else {
+      print_unified(os, left, ws, c)
+    }
+  }
+  if a.stat { os.stdio.eprintln("visor: ${changes.len()} changed path(s)") }
+  Ok(())
+}
+
+fn print_plan(os: Os, p: vmm.WsApplyPlan, dry: Bool) uses stdio {
+  let verb = if dry { "would write" } else { "writing" }
+  for c in p.apply { os.stdio.println("${vmm.ws_change_line(c)}") }
+  if p.apply.len() > 0 { os.stdio.eprintln("visor: ${verb} ${p.apply.len()} path(s)") }
+  if p.already.len() > 0 { os.stdio.eprintln("visor: ${p.already.len()} path(s) already match the host") }
+  if p.symlinks.len() > 0 {
+    os.stdio.eprintln("visor: held back ${p.symlinks.len()} symbolic link(s) (pass --allow-symlinks to apply them):")
+    for c in p.symlinks { os.stdio.eprintln("  ${vmm.ws_change_line(c)}") }
+  }
+  if p.conflicts.len() > 0 {
+    os.stdio.eprintln("visor: ${p.conflicts.len()} conflict(s):")
+    for i in 0..p.conflicts.len() {
+      os.stdio.eprintln("  ${vmm.ws_change_line(p.conflicts[i])}: ${p.conflict_why[i]}")
+    }
+  }
+}
+
+pub fn sandbox_apply_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, env, proc, stdio) {
+  let a = parse_sync_args(args)
+  if a.help || a.name == "" {
+    os.stdio.print(sandbox_apply_help())
+    if a.name == "" && !a.help { os.proc.exit(2) }
+    return Ok(())
+  }
+  if a.bad != "" { return Err(vmm.VmErr.Io(msg: "sandbox apply: unexpected argument '${a.bad}' (see visor sandbox apply --help)")) }
+  let (name, _, host, ws, base, has_base) = load_copy_sandbox(os, a)?
+  if a.branch_mode {
+    return sandbox_apply_branch(os, name, host, ws, if a.branch != "" { a.branch } else { "sandbox/${name}" }, a.dry_run)
+  }
+  if !has_base {
+    return Err(vmm.VmErr.Io(msg: "sandbox '${name}' predates diff/apply and has no recorded starting point, so host edits cannot be told apart from the sandbox's; review `visor sandbox diff ${name}` and copy by hand, use --branch for a git repository, or recreate the sandbox"))
+  }
+  let changes = vmm.ws_changes(os.fs, base, ws, a.excludes)
+    .map_err(fn(e) { vmm.VmErr.Io(msg: "compare ${base} with ${ws}: ${e.display()}") })?
+  if changes.len() == 0 {
+    os.stdio.eprintln("visor: no changes in sandbox '${name}'")
+    return Ok(())
+  }
+  let plan = vmm.ws_plan(os.fs, base, ws, host, changes, a.allow_symlinks)
+    .map_err(fn(e) { vmm.VmErr.Io(msg: "plan apply: ${e.display()}") })?
+  print_plan(os, plan, a.dry_run || plan.conflicts.len() > 0)
+  if plan.conflicts.len() > 0 {
+    return Err(vmm.VmErr.Io(msg: "nothing written: resolve the conflicts on the host (or in the sandbox) and run apply again; `visor sandbox diff ${name}` shows the sandbox side"))
+  }
+  if a.dry_run { return Ok(()) }
+  let done = vmm.ws_apply(os.fs, base, ws, host, plan.apply)
+    .map_err(fn(e) { vmm.VmErr.Io(msg: "apply stopped partway (paths before the error were written and recorded): ${e.display()}") })?
+  os.stdio.eprintln("visor: applied ${done.len()} path(s) to ${host}")
+  Ok(())
+}
+
+
+// Fetches the copy's HEAD into a branch of the real repository (vmm.ws_fetch_branch).
+fn sandbox_apply_branch(os: Os, name: Str, host: Str, ws: Str, branch: Str, dry: Bool) -> () ! vmm.VmErr uses (fs.read, proc, stdio) {
+  if dry {
+    if !vmm.sandbox_branch_name_ok(branch) {
+      return Err(vmm.VmErr.Io(msg: "not a usable branch name: '${branch}'"))
+    }
+    os.stdio.println("would run: git -C ${host} fetch --no-tags --no-recurse-submodules ${ws} +HEAD:refs/heads/${branch}")
+    return Ok(())
+  }
+  let txt = vmm.ws_fetch_branch(os, host, ws, branch)?
+  if txt == "" {
+    os.stdio.eprintln("visor: branch ${branch} has no commits that are not already on your current branch")
+  } else {
+    os.stdio.eprintln("visor: commits on ${branch} not on your current branch (newest first, up to 20):")
+    os.stdio.println(txt)
+  }
+  os.stdio.eprintln("visor: fetched the sandbox's HEAD into ${branch}; uncommitted edits in the sandbox are not included (see `visor sandbox diff ${name}`)")
+  Ok(())
+}

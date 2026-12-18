@@ -1,0 +1,308 @@
+// Host backend for guest folder shares (virtio-fs, ADR 0020). Every path is resolved by
+// hv's confined calls under a root descriptor opened once, with no symbolic link followed
+// anywhere on the way; links in the share reach the guest as links, which the guest
+// kernel resolves inside the guest. File contents go through std `File`: the descriptor
+// the confined open returns is reopened as /dev/fd/N, which on macOS is dup(N), so the
+// File is bound to the file that was checked, not to a path that could be swapped.
+use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/virtio
+
+struct CfsOpenFile {
+  file: File
+  writable: Bool
+}
+
+struct CfsHandleTable {
+  next_id: UInt64
+  open: Map[UInt64, CfsOpenFile]
+}
+
+pub struct ConfinedFsBackend {
+  dir: hv.ConfinedDir
+  fs: Fs                      // only for reopening /dev/fd/N and statfs
+  read_only: Bool
+  handles: Mutex[CfsHandleTable]
+}
+
+pub fn confined_fs_backend_new(fs: Fs, share_dir: Str, read_only: Bool) -> ConfinedFsBackend ! FsErr uses ffi {
+  let d = hv.cfs_open_root(share_dir)?
+  Ok(ConfinedFsBackend{
+    dir: d,
+    fs: fs,
+    read_only: read_only,
+    handles: Mutex.new(CfsHandleTable{next_id: 1, open: {}}),
+  })
+}
+
+// The same path rules as the guest side applies (no empty, ".", ".." or absolute parts).
+pub fn confined_rel(rel: Str) -> Str? {
+  if rel == "" || rel == "." { return Some(".") }
+  if rel.starts_with("/") || rel.contains("\\") { return None }
+  for p in rel.split("/") {
+    if p == "" || p == "." || p == ".." { return None }
+  }
+  Some(rel)
+}
+
+fn crel(rel: Str) -> Str ! FsErr {
+  match confined_rel(rel) {
+    Some(p) => Ok(p)
+    None => Err(FsErr.Denied(path: rel))
+  }
+}
+
+// Opens rel through the confined call and returns a std File on the same open file.
+fn (c: ConfinedFsBackend) open_ro(rel: Str) -> File ! FsErr uses (fs.read, ffi) {
+  let fd = c.dir.open_fd(crel(rel)?, 0)?
+  let res = c.fs.open("/dev/fd/${fd}")
+  hv.cfs_close_fd(fd)
+  res
+}
+
+fn (c: ConfinedFsBackend) open_rw(rel: Str) -> File ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel)) }
+  let fd = c.dir.open_fd(crel(rel)?, hv.CFS_OPEN_RW)?
+  let res = c.fs.open_rw("/dev/fd/${fd}")
+  hv.cfs_close_fd(fd)
+  res
+}
+
+pub fn (c: ConfinedFsBackend) is_read_only() -> Bool { c.read_only }
+
+pub fn (c: ConfinedFsBackend) stat_path(rel_path: Str) -> virtio.FsNodeStat ! FsErr uses (fs.read, ffi) {
+  let st = c.dir.stat(crel(rel_path)?)?
+  Ok(virtio.FsNodeStat{
+    is_dir: st.kind == hv.CFS_KIND_DIR,
+    size: st.size,
+    mtime_sec: st.mtime_sec,
+    is_link: st.kind == hv.CFS_KIND_LINK,
+    mode: st.mode,
+  })
+}
+
+pub fn (c: ConfinedFsBackend) read_dir_items(rel_path: Str) -> List[virtio.FsDirItem] ! FsErr uses (fs.read, ffi) {
+  let xs = c.dir.read_dir(crel(rel_path)?)?
+  var out: List[virtio.FsDirItem] = []
+  for e in xs {
+    out.push(virtio.FsDirItem{
+      name: e.name,
+      is_dir: e.kind == hv.CFS_KIND_DIR,
+      size: e.size,
+      mtime_sec: e.mtime_sec,
+      is_link: e.kind == hv.CFS_KIND_LINK,
+      mode: e.mode,
+    })
+  }
+  Ok(out)
+}
+
+pub fn (c: ConfinedFsBackend) open_handle(rel_path: Str, writable: Bool) -> UInt64 ! FsErr uses (fs, ffi) {
+  // Writable handles are O_RDWR so FUSE_WRITEBACK_CACHE can read for partial pages.
+  let f = if writable { c.open_rw(rel_path)? } else { c.open_ro(rel_path)? }
+  let id = c.handles.with(fn(var t) {
+    let hid = t.next_id
+    t.next_id = t.next_id + 1
+    t.open[hid] = CfsOpenFile{file: f, writable: writable}
+    hid
+  })
+  Ok(id)
+}
+
+pub fn (c: ConfinedFsBackend) close_handle(handle: UInt64) uses (fs, ffi) {
+  if handle == 0 { return }
+  let removed: CfsOpenFile? = c.handles.with(fn(var t) {
+    let cur = t.open.get(handle)
+    if let Some(_) = cur { t.open.remove(handle) }
+    cur
+  })
+  if let Some(entry) = removed {
+    entry.file.close().ignore_err("close")
+  }
+}
+
+pub fn (c: ConfinedFsBackend) close_all_handles() uses (fs, ffi) {
+  let to_close: List[File] = c.handles.with(fn(var t) {
+    var xs: List[File] = []
+    for (_, entry) in t.open { xs.push(entry.file) }
+    t.open = {}
+    xs
+  })
+  for f in to_close { f.close().ignore_err("close") }
+}
+
+pub fn (c: ConfinedFsBackend) read_handle(handle: UInt64, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses (fs.read, ffi) {
+  if offset < 0 || max <= 0 { return Ok("".bytes()) }
+  if handle != 0 {
+    let cached: CfsOpenFile? = c.handles.with_read(fn(t) { t.open.get(handle) })
+    if let Some(entry) = cached {
+      return match entry.file.read_at(offset, max) {
+        Ok(Some(b)) => Ok(b)
+        Ok(None) => Ok("".bytes())
+        Err(e) => Err(e)
+      }
+    }
+  }
+  c.read_range(rel_path, offset, max)
+}
+
+pub fn (c: ConfinedFsBackend) write_handle(handle: UInt64, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  if offset < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative offset")) }
+  if handle != 0 {
+    let cached: CfsOpenFile? = c.handles.with_read(fn(t) { t.open.get(handle) })
+    if let Some(entry) = cached {
+      if entry.writable {
+        entry.file.write_at(offset, data)?
+        return Ok(data.len())
+      }
+    }
+  }
+  c.write_range(rel_path, offset, data)
+}
+
+pub fn (c: ConfinedFsBackend) sync_handle(handle: UInt64, rel_path: Str) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Ok(()) }
+  if handle != 0 {
+    let cached: CfsOpenFile? = c.handles.with_read(fn(t) { t.open.get(handle) })
+    if let Some(entry) = cached { return entry.file.sync() }
+  }
+  let f = c.open_rw(rel_path)?
+  let res = f.sync()
+  f.close().ignore_err("close")
+  res
+}
+
+pub fn (c: ConfinedFsBackend) read_range(rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses (fs.read, ffi) {
+  if offset < 0 || max <= 0 { return Ok("".bytes()) }
+  let f = c.open_ro(rel_path)?
+  let res = match f.read_at(offset, max) {
+    Ok(Some(b)) => Ok(b)
+    Ok(None) => Ok("".bytes())
+    Err(e) => Err(e)
+  }
+  f.close().ignore_err("close")
+  res
+}
+
+pub fn (c: ConfinedFsBackend) write_range(rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  if offset < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative offset")) }
+  let f = c.open_rw(rel_path)?
+  let res = f.write_at(offset, data)
+  f.close().ignore_err("close")
+  res?
+  Ok(data.len())
+}
+
+pub fn (c: ConfinedFsBackend) truncate_file(rel_path: Str, size: Int) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  if size < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative truncate size")) }
+  let f = c.open_rw(rel_path)?
+  let res = f.truncate(size)
+  f.close().ignore_err("close")
+  res
+}
+
+pub fn (c: ConfinedFsBackend) create_file(rel_path: Str) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let fd = c.dir.open_fd(crel(rel_path)?, hv.CFS_OPEN_RW | hv.CFS_OPEN_CREATE | hv.CFS_OPEN_EXCL)?
+  hv.cfs_close_fd(fd)
+  Ok(())
+}
+
+pub fn (c: ConfinedFsBackend) create_dir(rel_path: Str) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  c.dir.mkdir(crel(rel_path)?, 0x1ed)
+}
+
+pub fn (c: ConfinedFsBackend) remove_entry(rel_path: Str) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  c.dir.remove(crel(rel_path)?)
+}
+
+pub fn (c: ConfinedFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: old_rel)) }
+  c.dir.rename(crel(old_rel)?, crel(new_rel)?)
+}
+
+pub fn (c: ConfinedFsBackend) stat_fs() -> DiskUsage ! FsErr uses (fs.read, ffi) {
+  c.fs.disk_usage(c.dir.root_path)
+}
+
+pub fn (c: ConfinedFsBackend) read_link(rel_path: Str) -> Str ! FsErr uses (fs.read, ffi) {
+  c.dir.read_link(crel(rel_path)?)
+}
+
+pub fn (c: ConfinedFsBackend) make_symlink(target: Str, rel_path: Str) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  c.dir.symlink(target, crel(rel_path)?)
+}
+
+// The guest sees every file as 0666 plus the host's execute bits (virtio/fs.xo), so its
+// chmod carries meaning only in those bits: `chmod +x` on a 0644 file arrives as 0777.
+// Take the execute bits from the guest and keep the host's other bits.
+pub fn confined_mode_merge(host_mode: Int, guest_mode: Int) -> Int {
+  (host_mode & 0xfb6) | (guest_mode & 0x49)
+}
+
+pub fn (c: ConfinedFsBackend) set_mode(rel_path: Str, mode: Int) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = crel(rel_path)?
+  let st = c.dir.stat(sp)?
+  if st.kind != hv.CFS_KIND_FILE { return Ok(()) }
+  c.dir.chmod(sp, confined_mode_merge(st.mode, mode))
+}
+
+// Whole-file helpers for the WebDAV share (vmm/host_services.xo), same confinement.
+pub fn (c: ConfinedFsBackend) read_all(rel_path: Str) -> Bytes ! FsErr uses (fs.read, ffi) {
+  let f = c.open_ro(rel_path)?
+  var b = BytesBuilder.new()
+  var off = 0
+  while true {
+    match f.read_at(off, 1048576) {
+      Ok(Some(chunk)) => {
+        b.write(chunk)
+        off = off + chunk.len()
+      }
+      Ok(None) => break
+      Err(e) => {
+        f.close().ignore_err("close")
+        return Err(e)
+      }
+    }
+  }
+  f.close().ignore_err("close")
+  Ok(b.freeze())
+}
+
+pub fn (c: ConfinedFsBackend) write_all(rel_path: Str, data: Bytes) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let fd = c.dir.open_fd(crel(rel_path)?, hv.CFS_OPEN_RW | hv.CFS_OPEN_CREATE | hv.CFS_OPEN_TRUNC)?
+  let path = "/dev/fd/${fd}"
+  let fres = c.fs.open_rw(path)
+  hv.cfs_close_fd(fd)
+  let f = fres?
+  let res = f.write_at(0, data)
+  f.close().ignore_err("close")
+  res
+}
+
+// mkdir -p, each level through the confined call.
+pub fn (c: ConfinedFsBackend) create_dir_all(rel_path: Str) -> () ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
+  let sp = crel(rel_path)?
+  if sp == "." { return Ok(()) }
+  var cur = ""
+  for part in sp.split("/") {
+    cur = if cur == "" { part } else { "${cur}/${part}" }
+    match c.dir.mkdir(cur, 0x1ed) {
+      Ok(_) => {}
+      Err(FsErr.Exists(..)) => {
+        let st = c.dir.stat(cur)?
+        if st.kind != hv.CFS_KIND_DIR { return Err(FsErr.NotDir(path: cur)) }
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(())
+}

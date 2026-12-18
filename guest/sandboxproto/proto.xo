@@ -8,7 +8,7 @@ pub const RPC_PREFIX: Str = "VSRPC:"
 
 pub struct SandboxReq {
   pub id: Int = 0
-  pub op: Str = ""             // "ping" | "exec" | "stdin" | "resize" | "kill" | "shutdown"
+  pub op: Str = ""             // "ping" | "exec" | "stdin" | "resize" | "kill" | "shutdown" (host-only: "wait_ready" | "idle")
   pub cmd: List[Str] = []      // argv: [prog, arg1, ...]
   pub cwd: Str = "/workspace"
   pub env: List[Str] = []      // "KEY=VALUE" pairs
@@ -16,6 +16,7 @@ pub struct SandboxReq {
   pub tty: Bool = false        // allocate real Linux PTY (/dev/pts/N)
   pub cols: Int = 0            // terminal columns (initial or resize)
   pub rows: Int = 0            // terminal rows (initial or resize)
+  pub user: Str = ""           // host-only: run exec as this guest user ("" = sandbox default, ADR 0026)
 } derive Json
 
 pub struct SandboxEvent {

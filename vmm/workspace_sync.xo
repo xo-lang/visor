@@ -1,0 +1,373 @@
+// Bringing a `--copy` sandbox's work back to the host (ADR 0019).
+//
+// A `--copy` sandbox works on an APFS clone of the host folder at <instance>/workspace. At
+// creation a second clone, <instance>/workspace.base, records the starting point; it lives
+// outside the folder shared with the guest, so the agent cannot change it. Three trees:
+//
+//   base: what the sandbox started from (and, after each apply, what was last applied)
+//   ws:   the sandbox's copy, written by the agent
+//   host: the real folder, which the user may have edited meanwhile
+//
+// `diff` lists base -> ws. `apply` copies each such change to host only where host still
+// equals base (or already equals ws); anything else is a conflict and nothing is written.
+// Symbolic links are never followed: a link the agent planted is reported as a link, and a
+// new or changed link is applied only with --allow-symlinks.
+
+pub const WS_BASE_DIR: Str = "workspace.base"
+pub const WS_COPY_DIR: Str = "workspace"
+
+// One path in one tree: a regular file, a symbolic link, a directory or nothing.
+pub struct WsEntry {
+  pub kind: Str = "none"   // "file" | "link" | "dir" | "none"
+  pub size: Int = 0
+  pub mtime_ns: Int = 0
+  pub exec: Bool = false   // owner execute bit (the only mode bit compared)
+  pub link: Str = ""       // target, for kind "link"
+}
+
+pub struct WsChange {
+  pub path: Str            // relative, '/' separated
+  pub op: Str              // "add" | "modify" | "delete"
+  pub kind: Str            // the new kind ("file" | "link"), or the old one for "delete"
+}
+
+pub struct WsApplyPlan {
+  pub apply: List[WsChange] = []
+  pub already: List[WsChange] = []      // host already equals ws
+  pub conflicts: List[WsChange] = []    // host changed since base, or unsafe to write
+  pub conflict_why: List[Str] = []      // parallel to conflicts
+  pub symlinks: List[WsChange] = []     // new or changed links held back (no --allow-symlinks)
+}
+
+// True when rel (or one of its parent folders) is excluded. A pattern without '/' matches
+// any path component ("node_modules"); one with '/' matches a leading path ("build/out").
+pub fn ws_excluded(rel: Str, excludes: List[Str]) -> Bool {
+  for raw in excludes {
+    let pat = raw.trim().trim_chars("/")
+    if pat == "" { continue }
+    if pat.contains("/") {
+      if rel == pat || rel.starts_with("${pat}/") { return true }
+    } else {
+      for comp in rel.split("/") {
+        if comp == pat { return true }
+      }
+    }
+  }
+  false
+}
+
+pub fn ws_default_excludes() -> List[Str] { [".git"] }
+
+// Collapses repeated '/' and drops a trailing one: walk_dir reports cleaned paths, so a
+// root such as "$TMPDIR/x" with $TMPDIR ending in '/' would otherwise never prefix them.
+pub fn ws_clean_path(p: Str) -> Str {
+  var b = BytesBuilder.with_capacity(p.len())
+  var prev_slash = false
+  for ch in p.bytes() {
+    if ch == 0x2f {
+      if !prev_slash { b.write_byte(ch) }
+      prev_slash = true
+    } else {
+      b.write_byte(ch)
+      prev_slash = false
+    }
+  }
+  let s = b.freeze().to_str_lossy()
+  if s.len() > 1 && s.ends_with("/") { s[0..s.len() - 1] } else { s }
+}
+
+fn rel_of(root: Str, path: Str) -> Str {
+  let r = ws_clean_path(root)
+  let p = ws_clean_path(path)
+  if p.starts_with("${r}/") { p[(r.len() + 1)..p.len()] } else { p }
+}
+
+// Every file and link under root (directories are implied by their contents), by relative
+// path. Links are not followed and excluded folders are not entered.
+pub fn ws_scan(fs: Fs, root: Str, excludes: List[Str]) -> Map[Str, WsEntry] ! FsErr uses fs.read {
+  var out: Map[Str, WsEntry] = {}
+  if !(fs.exists(root) ?? _ => false) { return Ok(out) }
+  let visited = walk_dir(fs, root, fn(fi: FileInfo) -> WalkStep {
+    let rel = rel_of(root, fi.path)
+    if ws_excluded(rel, excludes) {
+      if fi.is_dir && !fi.is_symlink { WalkStep.SkipDir } else { WalkStep.Continue }
+    } else {
+      WalkStep.Continue
+    }
+  })?
+  for fi in visited {
+    let rel = rel_of(root, fi.path)
+    if rel == "" || ws_excluded(rel, excludes) { continue }
+    if fi.is_symlink {
+      let target = fs.read_link(fi.path)? ?? ""
+      out.put(rel, WsEntry{kind: "link", link: target})
+    } else if !fi.is_dir {
+      let mode = fs.mode(fi.path)?
+      out.put(rel, WsEntry{
+        kind: "file",
+        size: fi.size,
+        mtime_ns: fi.modified.unix_nanos(),
+        exec: (mode & 0x40) != 0,
+      })
+    }
+  }
+  Ok(out)
+}
+
+// The entry at root/rel without following a link at rel itself.
+pub fn ws_entry(fs: Fs, root: Str, rel: Str) -> WsEntry ! FsErr uses fs.read {
+  let p = "${root}/${rel}"
+  match fs.read_link(p) {
+    Ok(Some(t)) => return Ok(WsEntry{kind: "link", link: t})
+    _ => {}
+  }
+  match fs.stat(p)? {
+    None => Ok(WsEntry{})
+    Some(fi) => {
+      if fi.is_dir { return Ok(WsEntry{kind: "dir"}) }
+      let mode = fs.mode(p)?
+      Ok(WsEntry{kind: "file", size: fi.size, mtime_ns: fi.modified.unix_nanos(), exec: (mode & 0x40) != 0})
+    }
+  }
+}
+
+fn files_equal(fs: Fs, a: Str, b: Str) -> Bool ! FsErr uses fs.read {
+  let fa = fs.open(a)?
+  defer { fa.close().ignore_err("close a") }
+  let fb = fs.open(b)?
+  defer { fb.close().ignore_err("close b") }
+  var off = 0
+  while true {
+    let ca = fa.read_at(off, 1048576)?
+    let cb = fb.read_at(off, 1048576)?
+    match (ca, cb) {
+      (None, None) => return Ok(true)
+      (Some(x), Some(y)) => {
+        if x.len() != y.len() || x != y { return Ok(false) }
+        off = off + x.len()
+      }
+      _ => return Ok(false)
+    }
+  }
+  Ok(true)
+}
+
+// Same kind and content. Files: same size and exec bit, then either the same mtime (the
+// trees are `cp -p` clones, so an untouched file keeps its mtime) or the same bytes.
+pub fn ws_same(fs: Fs, root_a: Str, a: WsEntry, root_b: Str, b: WsEntry, rel: Str) -> Bool ! FsErr uses fs.read {
+  if a.kind != b.kind { return Ok(false) }
+  if a.kind == "none" || a.kind == "dir" { return Ok(true) }
+  if a.kind == "link" { return Ok(a.link == b.link) }
+  if a.size != b.size || a.exec != b.exec { return Ok(false) }
+  if a.mtime_ns == b.mtime_ns && a.mtime_ns != 0 { return Ok(true) }
+  files_equal(fs, "${root_a}/${rel}", "${root_b}/${rel}")
+}
+
+// What the sandbox changed: base -> ws, sorted by path.
+pub fn ws_changes(fs: Fs, base: Str, ws: Str, excludes: List[Str]) -> List[WsChange] ! FsErr uses fs.read {
+  let mb = ws_scan(fs, base, excludes)?
+  let mw = ws_scan(fs, ws, excludes)?
+  var paths: List[Str] = []
+  for k in mb.keys() { paths.push(k) }
+  for k in mw.keys() {
+    if mb.get(k).is_none() { paths.push(k) }
+  }
+  var out: List[WsChange] = []
+  for rel in paths.sort() {
+    let eb = mb.get(rel) ?? WsEntry{}
+    let ew = mw.get(rel) ?? WsEntry{}
+    if ws_same(fs, base, eb, ws, ew, rel)? { continue }
+    if ew.kind == "none" {
+      out.push(WsChange{path: rel, op: "delete", kind: eb.kind})
+    } else if eb.kind == "none" {
+      out.push(WsChange{path: rel, op: "add", kind: ew.kind})
+    } else {
+      out.push(WsChange{path: rel, op: "modify", kind: ew.kind})
+    }
+  }
+  Ok(out)
+}
+
+// The first parent folder of rel under host that is a symbolic link, or "". Writing through
+// one would land outside the host folder.
+pub fn ws_host_parent_link(fs: Fs, host: Str, rel: Str) -> Str ! FsErr uses fs.read {
+  let parts = rel.split("/")
+  var cur = host
+  var i = 0
+  while i + 1 < parts.len() {
+    cur = "${cur}/${parts[i]}"
+    match fs.read_link(cur) {
+      Ok(Some(_)) => return Ok(cur)
+      _ => {}
+    }
+    i = i + 1
+  }
+  Ok("")
+}
+
+// Sorts each change into apply / already / conflict / held-back link (see the file comment).
+pub fn ws_plan(
+  fs: Fs,
+  base: Str,
+  ws: Str,
+  host: Str,
+  changes: List[WsChange],
+  allow_symlinks: Bool,
+) -> WsApplyPlan ! FsErr uses fs.read {
+  var plan = WsApplyPlan{}
+  for c in changes {
+    let eb = ws_entry(fs, base, c.path)?
+    let ew = ws_entry(fs, ws, c.path)?
+    let eh = ws_entry(fs, host, c.path)?
+    if ws_same(fs, host, eh, ws, ew, c.path)? {
+      plan.already.push(c)
+      continue
+    }
+    let parent_link = ws_host_parent_link(fs, host, c.path)?
+    if parent_link != "" {
+      plan.conflicts.push(c)
+      plan.conflict_why.push("a parent folder on the host is a symbolic link (${rel_of(host, parent_link)})")
+      continue
+    }
+    if !ws_same(fs, host, eh, base, eb, c.path)? {
+      plan.conflicts.push(c)
+      plan.conflict_why.push(if eh.kind == "dir" { "the host has a folder there" } else { "changed on the host since the sandbox copied it" })
+      continue
+    }
+    if ew.kind == "link" && !allow_symlinks {
+      plan.symlinks.push(c)
+      continue
+    }
+    plan.apply.push(c)
+  }
+  Ok(plan)
+}
+
+fn parent_of(rel: Str) -> Str {
+  match rel.rfind("/") {
+    Some(i) => rel[0..i]
+    None => ""
+  }
+}
+
+// Copies one path from `from` to `to` (or deletes it at `to` when it is absent in `from`).
+// Files go through a temporary file and a rename, so a reader never sees half a file.
+fn ws_copy_path(fs: Fs, from: Str, to: Str, rel: Str) -> () ! FsErr uses fs {
+  let src = ws_entry(fs, from, rel)?
+  let dst = "${to}/${rel}"
+  let par = parent_of(rel)
+  if src.kind == "none" {
+    match fs.read_link(dst) {
+      Ok(Some(_)) => fs.remove(dst)?
+      _ => {
+        if fs.exists(dst) ?? _ => false { fs.remove(dst)? }
+      }
+    }
+    return Ok(())
+  }
+  fs.create_dir_all(if par == "" { to } else { "${to}/${par}" })?
+  if src.kind == "link" {
+    match fs.read_link(dst) {
+      Ok(Some(_)) => fs.remove(dst)?
+      _ => {
+        if fs.exists(dst) ?? _ => false { fs.remove(dst)? }
+      }
+    }
+    fs.symlink(src.link, dst)?
+    return Ok(())
+  }
+  // A link at the destination is replaced, never written through.
+  match fs.read_link(dst) {
+    Ok(Some(_)) => fs.remove(dst)?
+    _ => {}
+  }
+  let tmp = "${dst}.visor-apply-tmp"
+  fs.copy("${from}/${rel}", tmp)?
+  match fs.rename(tmp, dst) {
+    Ok(_) => Ok(())
+    Err(e) => {
+      fs.remove(tmp).ignore_err("remove apply temp")
+      Err(e)
+    }
+  }
+}
+
+// Removes folders left empty by deletions, deepest first, stopping at root.
+fn prune_empty_parents(fs: Fs, root: Str, rel: Str) uses fs {
+  var par = parent_of(rel)
+  while par != "" {
+    let dir = "${root}/${par}"
+    let empty = match fs.read_dir(dir) {
+      Ok(xs) => xs.len() == 0
+      Err(_) => false
+    }
+    if !empty { return }
+    fs.remove(dir).ignore_err("prune empty folder")
+    par = parent_of(par)
+  }
+}
+
+// Writes the planned changes to host and records them in base, so the next diff starts from
+// what was applied. Returns the paths written.
+pub fn ws_apply(fs: Fs, base: Str, ws: Str, host: Str, changes: List[WsChange]) -> List[Str] ! FsErr uses fs {
+  var done: List[Str] = []
+  for c in changes {
+    ws_copy_path(fs, ws, host, c.path)?
+    if c.op == "delete" { prune_empty_parents(fs, host, c.path) }
+    ws_copy_path(fs, ws, base, c.path)?
+    if c.op == "delete" { prune_empty_parents(fs, base, c.path) }
+    done.push(c.path)
+  }
+  Ok(done)
+}
+
+pub fn ws_change_line(c: WsChange) -> Str {
+  let tag = if c.op == "add" { "A" } else if c.op == "delete" { "D" } else { "M" }
+  let suffix = if c.kind == "link" { " (symlink)" } else { "" }
+  "${tag} ${c.path}${suffix}"
+}
+
+pub fn sandbox_branch_name_ok(b: Str) -> Bool {
+  if b == "" || b.starts_with("-") || b.starts_with("/") || b.ends_with("/") || b.ends_with(".lock") { return false }
+  if b.contains("..") || b.contains("//") || b.contains("@{") { return false }
+  for ch in b.bytes() {
+    if ch <= 0x20 || ch == 0x7f || ch == 0x7e || ch == 0x5e || ch == 0x3a || ch == 0x3f || ch == 0x2a || ch == 0x5b || ch == 0x5c {
+      return false
+    }
+  }
+  true
+}
+
+// Fetches the copy's HEAD into refs/heads/BRANCH of the host repository and returns the
+// commits on it that the host's HEAD lacks (oneline, newest first, up to 20). Git runs only
+// in the host repository: running it inside the agent-written copy would read that copy's
+// config (core.fsmonitor and similar run programs). As a fetch source the copy is read by
+// git-upload-pack, which git documents as safe against untrusted repositories.
+pub fn ws_fetch_branch(os: Os, host: Str, ws: Str, branch: Str) -> Str ! VmErr uses (fs.read, proc) {
+  if !sandbox_branch_name_ok(branch) {
+    return Err(VmErr.Io(msg: "not a usable branch name: '${branch}'"))
+  }
+  let ws_git = os.fs.stat("${ws}/.git") ?? _ => None
+  match ws_git {
+    Some(fi) => {
+      if !fi.is_dir {
+        return Err(VmErr.Io(msg: "the sandbox's copy has a .git file, not a folder (a git worktree); its history lives outside the copy, so it cannot be fetched; apply files instead"))
+      }
+    }
+    None => return Err(VmErr.Io(msg: "the sandbox's copy of ${host} is not a git repository; apply files instead"))
+  }
+  let probe = os.proc.cmd("/usr/bin/git", ["-C", host, "rev-parse", "--git-dir"]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "run git: ${e.display()} (install the Xcode command line tools)") })?
+  if probe.code != 0 {
+    return Err(VmErr.Io(msg: "${host} is not a git repository: ${probe.stderr.to_str_lossy().trim()}"))
+  }
+  let out = os.proc.cmd("/usr/bin/git", ["-C", host, "fetch", "--no-tags", "--no-recurse-submodules", "--", ws, "+HEAD:refs/heads/${branch}"]).output()
+    .map_err(fn(e) { VmErr.Io(msg: "run git fetch: ${e.display()}") })?
+  if out.code != 0 {
+    return Err(VmErr.Io(msg: "git fetch from the sandbox copy failed: ${out.stderr.to_str_lossy().trim()}"))
+  }
+  match os.proc.cmd("/usr/bin/git", ["-C", host, "log", "--oneline", "--no-decorate", "-n", "20", "HEAD..${branch}"]).output() {
+    Ok(o) => Ok(o.stdout.to_str_lossy().trim())
+    Err(_) => Ok("")
+  }
+}

@@ -135,3 +135,28 @@ test "mcp VM tool requests decode as vmm.ControlCmd on the control server" {
     _ => expect(false)
   }
 }
+
+test "a tool caller can narrow the guest user but never leave a pinned one" {
+  expect((mcp_pick_user("", "agent").ok() ?? "") == "agent")
+  expect((mcp_pick_user("", "root").ok() ?? "") == "root")
+  expect((mcp_pick_user("agent", "agent").ok() ?? "") == "agent")
+  expect(mcp_pick_user("agent", "root").ok().is_none())
+  expect(mcp_pick_user("", "-c").ok().is_none())
+}
+
+test "a saved sandbox is reused only inside the host's current pins" {
+  let base = vmm.SandboxConfig{workspace_src: "/r/repo"}
+  expect(mcp_saved_within_pins(base, vmm.SandboxConfig{workspace_src: "/r/repo/web", workspace_copy: true, worktree: true, user: "agent"}))
+  expect(!mcp_saved_within_pins(base, vmm.SandboxConfig{workspace_src: "/r/other"}))
+  expect(!mcp_saved_within_pins(base, vmm.SandboxConfig{workspace_src: "/r/repo-old"}))
+  let pinned = vmm.SandboxConfig{workspace_src: "/r/repo", user: "agent", workspace_copy: true}
+  expect(!mcp_saved_within_pins(pinned, vmm.SandboxConfig{workspace_src: "/r/repo", workspace_copy: true}))
+  expect(!mcp_saved_within_pins(pinned, vmm.SandboxConfig{workspace_src: "/r/repo", user: "agent"}))
+  expect(!mcp_saved_within_pins(vmm.SandboxConfig{workspace_src: "/r/repo", workspace_ro: true}, vmm.SandboxConfig{workspace_src: "/r/repo"}))
+}
+
+test "sandbox_apply_branch writes only sandbox/<name>" {
+  expect(mcp_apply_branch_name("feat-a") == "sandbox/feat-a")
+  expect(mcp_apply_branch_name(".mcp-4242") == "sandbox/mcp-4242")
+  expect(vmm.sandbox_branch_name_ok(mcp_apply_branch_name(".mcp-4242")))
+}

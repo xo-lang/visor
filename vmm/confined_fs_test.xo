@@ -1,0 +1,209 @@
+// Regression tests for the confined share backend (ADR 0020): a symbolic link in or
+// swapped into a shared folder must never let the guest read or write outside it.
+// Real files and the hv shim, so `xo test --real`.
+use std/testing
+use github.com/xo-lang/visor/virtio
+
+fn cscratch(os: testing.TestOs, tag: Str) -> Str uses (env, fs, proc) {
+  let d = "${temp_dir(os.env)}/visor-cfs-${tag}-${os.proc.pid()}"
+  os.fs.remove_all(d).ignore_err("clear scratch")
+  os.fs.create_dir_all("${d}/share/sub").ignore_err("mkdir")
+  os.fs.create_dir_all("${d}/outside").ignore_err("mkdir")
+  os.fs.write("${d}/outside/secret.txt", "SECRET\n".bytes()).ignore_err("write")
+  os.fs.write("${d}/share/sub/real.txt", "inner\n".bytes()).ignore_err("write")
+  os.fs.symlink("${d}/outside/secret.txt", "${d}/share/abs-link").ignore_err("ln")
+  os.fs.symlink("../outside", "${d}/share/rel-dir").ignore_err("ln")
+  d
+}
+
+fn backend(os: testing.TestOs, d: Str, ro: Bool) -> ConfinedFsBackend? uses (ffi) {
+  match confined_fs_backend_new(os.fs, "${d}/share", ro) {
+    Ok(b) => Some(b)
+    Err(_) => None
+  }
+}
+
+fn secret(os: testing.TestOs, d: Str) -> Str uses fs {
+  match os.fs.read("${d}/outside/secret.txt") {
+    Ok(b) => b.to_str_lossy()
+    Err(_) => "<missing>"
+  }
+}
+
+test "a link to a file outside the share is a link, and is never opened" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "abs")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, false) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  let st = b.stat_path("abs-link") ?? _ => virtio.FsNodeStat{is_dir: false, size: 0, mtime_sec: 0}
+  expect(st.is_link)
+  let target = b.read_link("abs-link") ?? _ => ""
+  expect(target.ends_with("/outside/secret.txt"))
+  expect(b.read_range("abs-link", 0, 100).is_err())
+  expect(b.open_handle("abs-link", false).is_err())
+  expect(b.write_range("abs-link", 0, "PWNED".bytes()).is_err())
+  expect(b.truncate_file("abs-link", 0).is_err())
+  expect(b.read_all("abs-link").is_err())
+  expect(b.write_all("abs-link", "PWNED".bytes()).is_err())
+  expect(secret(os, d) == "SECRET\n")
+}
+
+test "a path through a link to a folder outside the share is refused" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "dir")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, false) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  expect(b.stat_path("rel-dir/secret.txt").is_err())
+  expect(b.read_dir_items("rel-dir").is_err())
+  expect(b.read_range("rel-dir/secret.txt", 0, 100).is_err())
+  expect(b.create_file("rel-dir/new.txt").is_err())
+  expect(b.create_dir("rel-dir/newdir").is_err())
+  expect(b.make_symlink("x", "rel-dir/l").is_err())
+  expect(b.rename_entry("sub/real.txt", "rel-dir/moved.txt").is_err())
+  expect(!(os.fs.exists("${d}/outside/new.txt") ?? _ => true))
+  expect(!(os.fs.exists("${d}/outside/moved.txt") ?? _ => true))
+}
+
+test "renaming a link over a checked file cannot redirect a later open" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "race")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, false) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  expect(b.create_file("f.txt").is_ok())
+  expect(b.rename_entry("abs-link", "f.txt").is_ok())
+  // f.txt is now the planted link; every open refuses it.
+  expect(b.read_range("f.txt", 0, 100).is_err())
+  expect(b.write_range("f.txt", 0, "PWNED".bytes()).is_err())
+  expect(secret(os, d) == "SECRET\n")
+}
+
+test "listings show links as links and the share stays usable" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "list")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, false) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  let items = b.read_dir_items(".") ?? _ => []
+  var links = 0
+  var dirs = 0
+  for it in items {
+    if it.is_link { links = links + 1 }
+    if it.is_dir { dirs = dirs + 1 }
+  }
+  expect(links == 2 && dirs == 1)
+  expect(b.create_dir("a").is_ok())
+  expect(b.create_file("a/b.txt").is_ok())
+  let n = b.write_range("a/b.txt", 0, "hello".bytes()) ?? _ => 0
+  expect(n == 5)
+  expect((b.read_range("a/b.txt", 0, 100) ?? _ => "".bytes()).to_str_lossy() == "hello")
+  expect(b.make_symlink("b.txt", "a/l").is_ok())
+  expect((b.stat_path("a/l") ?? _ => virtio.FsNodeStat{is_dir: false, size: 0, mtime_sec: 0}).is_link)
+  expect(b.rename_entry("a/b.txt", "a/c.txt").is_ok())
+  expect(b.remove_entry("a/l").is_ok())
+  expect(b.remove_entry("a/c.txt").is_ok())
+  expect(b.remove_entry("a").is_ok())
+  expect(b.stat_path("..").is_err())
+  expect(b.stat_path("sub/../../outside").is_err())
+}
+
+test "chmod from the guest changes only the execute bits on the host" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "mode")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, false) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  os.fs.set_mode("${d}/share/sub/real.txt", 0x1a4).ignore_err("chmod 644")
+  expect(b.set_mode("sub/real.txt", 0x1ff).is_ok())     // guest's chmod +x on "0666"
+  expect((os.fs.mode("${d}/share/sub/real.txt") ?? _ => 0) == 0x1ed) // 0755, not 0777
+  expect(b.set_mode("sub/real.txt", 0x1b6).is_ok())     // chmod -x
+  expect((os.fs.mode("${d}/share/sub/real.txt") ?? _ => 0) == 0x1a4)
+  expect(confined_mode_merge(0x180, 0x1ff) == 0x1c9)    // 0600 + x -> 0711, as chmod +x on the Mac
+}
+
+test "a read-only share refuses every change" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "ro")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, true) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  expect(b.read_range("sub/real.txt", 0, 100).is_ok())
+  expect(b.write_range("sub/real.txt", 0, "x".bytes()).is_err())
+  expect(b.create_file("n.txt").is_err())
+  expect(b.make_symlink("x", "l").is_err())
+  expect(b.set_mode("sub/real.txt", 0x1ff).is_err())
+  expect(b.open_handle("sub/real.txt", true).is_err())
+}
+
+test "the WebDAV share neither lists nor serves links, and cannot write through them" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "dav")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, false) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  let get = handle_share_http_request(b, false, "GET", "/abs-link", "", "".bytes()).to_str_lossy()
+  expect(get.starts_with("HTTP/1.1 404"))
+  expect(!get.contains("SECRET"))
+  let trav = handle_share_http_request(b, false, "GET", "/rel-dir/secret.txt", "", "".bytes()).to_str_lossy()
+  expect(trav.starts_with("HTTP/1.1 404"))
+  let put = handle_share_http_request(b, false, "PUT", "/abs-link", "", "PWNED".bytes()).to_str_lossy()
+  expect(!put.starts_with("HTTP/1.1 201"))
+  let put2 = handle_share_http_request(b, false, "PUT", "/rel-dir/new.txt", "", "PWNED".bytes()).to_str_lossy()
+  expect(!put2.starts_with("HTTP/1.1 201"))
+  expect(secret(os, d) == "SECRET\n")
+  expect(!(os.fs.exists("${d}/outside/new.txt") ?? _ => true))
+  let listing = handle_share_http_request(b, false, "PROPFIND", "/", "1", "".bytes()).to_str_lossy()
+  expect(listing.contains("/sub/") && !listing.contains("abs-link") && !listing.contains("rel-dir"))
+  let ok = handle_share_http_request(b, false, "PUT", "/new/dir/f.txt", "", "hi".bytes()).to_str_lossy()
+  expect(ok.starts_with("HTTP/1.1 201"))
+  let back = handle_share_http_request(b, false, "GET", "/new/dir/f.txt", "", "".bytes()).to_str_lossy()
+  expect(back.ends_with("\r\n\r\nhi"))
+}
+
+test "saved images are found by name only, listed and removed" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "imgs")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let dir = "${saved_images_dir(d)}/py"
+  os.fs.create_dir_all(dir).ignore_err("mk")
+  os.fs.write("${dir}/rootfs.raw", "disk".bytes()).ignore_err("w")
+  os.fs.create_dir_all("${saved_images_dir(d)}/empty").ignore_err("mk")
+  let found = saved_image_disk(os.fs, d, "py") ?? ""
+  expect(found == "${dir}/rootfs.raw")
+  expect(saved_image_disk(os.fs, d, "empty").is_none())
+  expect(saved_image_disk(os.fs, d, "../saved/py").is_none())
+  let names = list_saved_images(os.fs, d).map(fn(i) { i.name })
+  expect(names.len() == 1 && names[0] == "py")
+  expect(remove_saved_image(os.fs, d, "py").is_ok())
+  expect(remove_saved_image(os.fs, d, "py").is_err())
+  expect(remove_saved_image(os.fs, d, "..").is_err())
+}

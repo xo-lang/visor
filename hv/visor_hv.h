@@ -239,4 +239,18 @@ const char *vhv_virgl_renderer_name(void);
 // Live host 3D resource table counts: 0=blobs, 1=iovs, 2=proxy_ctxs, 3=ctx_fences, 4=shm_maps.
 int64_t vhv_virgl_diag_count(int64_t which);
 
+// Confined share file access (hv/visor_cfs.c, ADR 0020).
+int64_t vhv_cfs_errno(void);
+int64_t vhv_cfs_open_root(const char *path);
+int64_t vhv_cfs_close(int64_t fd);
+int64_t vhv_cfs_open(int64_t root, const char *rel, int64_t flags);
+vhv_bytes vhv_cfs_stat(int64_t root, const char *rel);
+vhv_bytes vhv_cfs_readdir(int64_t root, const char *rel);
+int64_t vhv_cfs_mkdir(int64_t root, const char *rel, int64_t mode);
+int64_t vhv_cfs_remove(int64_t root, const char *rel);
+int64_t vhv_cfs_rename(int64_t root, const char *old_rel, const char *new_rel);
+vhv_bytes vhv_cfs_readlink(int64_t root, const char *rel);
+int64_t vhv_cfs_symlink(int64_t root, const char *target, const char *rel);
+int64_t vhv_cfs_chmod(int64_t root, const char *rel, int64_t mode);
+
 #endif

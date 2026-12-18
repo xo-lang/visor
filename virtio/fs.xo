@@ -57,14 +57,21 @@ const LINUX_ENOTEMPTY: Int = 39
 
 const FATTR_SIZE: UInt32 = 8
 const S_IFDIR: Int = 0x4000
+const S_IFLNK: Int = 0xa000
 const S_IFREG: Int = 0x8000
 const DT_DIR: Int = 4
 const DT_REG: Int = 8
+const DT_LNK: Int = 10
+const FUSE_READLINK: UInt32 = 5
+const FUSE_SYMLINK: UInt32 = 6
+const FATTR_MODE: UInt32 = 1
 
 pub struct FsNodeStat {
   pub is_dir: Bool
   pub size: Int
   pub mtime_sec: Int
+  pub is_link: Bool = false   // a symbolic link, shown to the guest as one (ADR 0020)
+  pub mode: Int = 0           // host permission bits; only the execute bits are passed on
 }
 
 pub struct FsDirItem {
@@ -72,29 +79,37 @@ pub struct FsDirItem {
   pub is_dir: Bool
   pub size: Int
   pub mtime_sec: Int
+  pub is_link: Bool = false
+  pub mode: Int = 0
 }
 
-// Capability-confined filesystem backend interface for VirtIO-FS.
+// Filesystem backend interface for VirtIO-FS. The host implementation is
+// vmm.ConfinedFsBackend (ADR 0020): it resolves every path under a held root descriptor and
+// never follows a symbolic link. The old HostFsBackend used std's Fs.sub, which only
+// rejects `..`, so a link in the shared folder let the guest read and write outside it.
 // Non-var interface params avoid Xo's var-interface SSA issue; interior mutability
 // is held inside OS Fs handles or Mutex (HostFsBackend / MemFsBackend).
 pub interface FsBackend {
   fn is_read_only(self) -> Bool
-  fn stat_path(self, rel_path: Str) -> FsNodeStat ! FsErr uses fs.read
-  fn read_dir_items(self, rel_path: Str) -> List[FsDirItem] ! FsErr uses fs.read
-  fn open_handle(self, rel_path: Str, writable: Bool) -> UInt64 ! FsErr uses fs
-  fn close_handle(self, handle: UInt64) uses fs
-  fn close_all_handles(self) uses fs
-  fn read_handle(self, handle: UInt64, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read
-  fn write_handle(self, handle: UInt64, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write
-  fn sync_handle(self, handle: UInt64, rel_path: Str) -> () ! FsErr uses fs.write
-  fn read_range(self, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read
-  fn write_range(self, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write
-  fn truncate_file(self, rel_path: Str, size: Int) -> () ! FsErr uses fs.write
-  fn create_file(self, rel_path: Str) -> () ! FsErr uses fs.write
-  fn create_dir(self, rel_path: Str) -> () ! FsErr uses fs.write
-  fn remove_entry(self, rel_path: Str) -> () ! FsErr uses fs.write
-  fn rename_entry(self, old_rel: Str, new_rel: Str) -> () ! FsErr uses fs.write
-  fn stat_fs(self) -> DiskUsage ! FsErr uses fs.read
+  fn stat_path(self, rel_path: Str) -> FsNodeStat ! FsErr uses (fs.read, ffi)
+  fn read_dir_items(self, rel_path: Str) -> List[FsDirItem] ! FsErr uses (fs.read, ffi)
+  fn open_handle(self, rel_path: Str, writable: Bool) -> UInt64 ! FsErr uses (fs, ffi)
+  fn close_handle(self, handle: UInt64) uses (fs, ffi)
+  fn close_all_handles(self) uses (fs, ffi)
+  fn read_handle(self, handle: UInt64, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses (fs.read, ffi)
+  fn write_handle(self, handle: UInt64, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses (fs.write, ffi)
+  fn sync_handle(self, handle: UInt64, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
+  fn read_range(self, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses (fs.read, ffi)
+  fn write_range(self, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses (fs.write, ffi)
+  fn truncate_file(self, rel_path: Str, size: Int) -> () ! FsErr uses (fs.write, ffi)
+  fn create_file(self, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
+  fn create_dir(self, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
+  fn remove_entry(self, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
+  fn rename_entry(self, old_rel: Str, new_rel: Str) -> () ! FsErr uses (fs.write, ffi)
+  fn stat_fs(self) -> DiskUsage ! FsErr uses (fs.read, ffi)
+  fn read_link(self, rel_path: Str) -> Str ! FsErr uses (fs.read, ffi)
+  fn make_symlink(self, target: Str, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
+  fn set_mode(self, rel_path: Str, mode: Int) -> () ! FsErr uses (fs.write, ffi)
 }
 
 fn sanitize_rel_path(rel: Str) -> Str? {
@@ -105,264 +120,6 @@ fn sanitize_rel_path(rel: Str) -> Str? {
     if p == "" || p == "." || p == ".." { return None }
   }
   Some(rel)
-}
-
-struct HostFsOpenFile {
-  file: File
-  writable: Bool
-}
-
-struct HostFsHandleTable {
-  next_id: UInt64
-  open: Map[UInt64, HostFsOpenFile]
-}
-
-// Host directory backend backed by capability-confined `os.fs.sub(dir)`.
-// Caches open host `File` handles across FUSE_OPEN/FUSE_CREATE .. FUSE_RELEASE
-// so streaming reads and writes avoid per-request APFS open/close syscalls.
-pub struct HostFsBackend {
-  root: Fs
-  read_only: Bool
-  handles: Mutex[HostFsHandleTable]
-}
-
-pub fn host_fs_backend_new(root_sub: Fs, read_only: Bool) -> HostFsBackend {
-  let effective = if read_only { root_sub.read_only() } else { root_sub }
-  HostFsBackend{
-    root: effective,
-    read_only: read_only,
-    handles: Mutex.new(HostFsHandleTable{next_id: 1, open: {}}),
-  }
-}
-
-pub fn (h: HostFsBackend) is_read_only() -> Bool {
-  h.read_only
-}
-
-pub fn (h: HostFsBackend) stat_path(rel_path: Str) -> FsNodeStat ! FsErr uses fs.read {
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  match h.root.stat(sp)? {
-    Some(fi) => Ok(FsNodeStat{is_dir: fi.is_dir, size: fi.size, mtime_sec: fi.modified.unix()})
-    None => Err(FsErr.NotFound(path: rel_path))
-  }
-}
-
-pub fn (h: HostFsBackend) read_dir_items(rel_path: Str) -> List[FsDirItem] ! FsErr uses fs.read {
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  let entries = h.root.read_dir(sp)?
-  var out: List[FsDirItem] = []
-  for e in entries {
-    out.push(FsDirItem{
-      name: e.name,
-      is_dir: e.is_dir,
-      size: e.size,
-      mtime_sec: e.modified.unix(),
-    })
-  }
-  Ok(out)
-}
-
-pub fn (h: HostFsBackend) open_handle(rel_path: Str, writable: Bool) -> UInt64 ! FsErr uses fs {
-  if writable && h.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  // Open writable handles with open_rw (O_RDWR) so FUSE_WRITEBACK_CACHE can still
-  // issue FUSE_READ on O_WRONLY guest handles for partial-page read-modify-write.
-  let f = if writable { h.root.open_rw(sp)? } else { h.root.open(sp)? }
-  let id = h.handles.with(fn(var t) {
-    let hid = t.next_id
-    t.next_id = t.next_id + 1
-    t.open[hid] = HostFsOpenFile{file: f, writable: writable}
-    hid
-  })
-  Ok(id)
-}
-
-pub fn (h: HostFsBackend) close_handle(handle: UInt64) uses fs {
-  if handle == 0 { return }
-  let removed: HostFsOpenFile? = h.handles.with(fn(var t) {
-    let cur = t.open.get(handle)
-    if let Some(_) = cur { t.open.remove(handle) }
-    cur
-  })
-  if let Some(entry) = removed {
-    entry.file.close().ignore_err("close")
-  }
-}
-
-pub fn (h: HostFsBackend) close_all_handles() uses fs {
-  let to_close: List[File] = h.handles.with(fn(var t) {
-    var xs: List[File] = []
-    for (_, entry) in t.open {
-      xs.push(entry.file)
-    }
-    t.open = {}
-    xs
-  })
-  for f in to_close {
-    f.close().ignore_err("close")
-  }
-}
-
-pub fn (h: HostFsBackend) read_handle(handle: UInt64, rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
-  if offset < 0 || max <= 0 { return Ok("".bytes()) }
-  if handle != 0 {
-    let cached: HostFsOpenFile? = h.handles.with_read(fn(t) { t.open.get(handle) })
-    if let Some(entry) = cached {
-      return match entry.file.read_at(offset, max) {
-        Ok(Some(b)) => Ok(b)
-        Ok(None) => Ok("".bytes())
-        Err(e) => Err(e)
-      }
-    }
-  }
-  h.read_range(rel_path, offset, max)
-}
-
-pub fn (h: HostFsBackend) write_handle(handle: UInt64, rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write {
-  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  if offset < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative offset")) }
-  if handle != 0 {
-    let cached: HostFsOpenFile? = h.handles.with_read(fn(t) { t.open.get(handle) })
-    if let Some(entry) = cached {
-      if entry.writable {
-        entry.file.write_at(offset, data)?
-        return Ok(data.len())
-      }
-    }
-  }
-  h.write_range(rel_path, offset, data)
-}
-
-pub fn (h: HostFsBackend) sync_handle(handle: UInt64, rel_path: Str) -> () ! FsErr uses fs.write {
-  if h.read_only { return Ok(()) }
-  if handle != 0 {
-    let cached: HostFsOpenFile? = h.handles.with_read(fn(t) { t.open.get(handle) })
-    if let Some(entry) = cached {
-      return entry.file.sync()
-    }
-  }
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  let f = h.root.open_rw(sp)?
-  let res = f.sync()
-  f.close().ignore_err("close")
-  res
-}
-
-pub fn (h: HostFsBackend) read_range(rel_path: Str, offset: Int, max: Int) -> Bytes ! FsErr uses fs.read {
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  if offset < 0 || max <= 0 { return Ok("".bytes()) }
-  let f = h.root.open(sp)?
-  let chunk = match f.read_at(offset, max) {
-    Ok(Some(b)) => b
-    Ok(None) => "".bytes()
-    Err(e) => {
-      f.close().ignore_err("close")
-      return Err(e)
-    }
-  }
-  f.close().ignore_err("close")
-  Ok(chunk)
-}
-
-pub fn (h: HostFsBackend) write_range(rel_path: Str, offset: Int, data: Bytes) -> Int ! FsErr uses fs.write {
-  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  if offset < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative offset")) }
-  let f = h.root.open_rw(sp)?
-  match f.write_at(offset, data) {
-    Ok(_) => {
-      f.close().ignore_err("close")
-      Ok(data.len())
-    }
-    Err(e) => {
-      f.close().ignore_err("close")
-      Err(e)
-    }
-  }
-}
-
-pub fn (h: HostFsBackend) truncate_file(rel_path: Str, size: Int) -> () ! FsErr uses fs.write {
-  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  if size < 0 { return Err(FsErr.Io(path: rel_path, msg: "negative truncate size")) }
-  let f = h.root.open_rw(sp)?
-  match f.truncate(size) {
-    Ok(_) => {
-      f.close().ignore_err("close")
-      Ok(())
-    }
-    Err(e) => {
-      f.close().ignore_err("close")
-      Err(e)
-    }
-  }
-}
-
-pub fn (h: HostFsBackend) create_file(rel_path: Str) -> () ! FsErr uses fs.write {
-  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  let f = h.root.create_new(sp)?
-  f.close().ignore_err("close")
-  Ok(())
-}
-
-pub fn (h: HostFsBackend) create_dir(rel_path: Str) -> () ! FsErr uses fs.write {
-  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  h.root.create_dir_all(sp)
-}
-
-pub fn (h: HostFsBackend) remove_entry(rel_path: Str) -> () ! FsErr uses fs.write {
-  if h.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  let sp = match sanitize_rel_path(rel_path) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: rel_path))
-  }
-  h.root.remove(sp)
-}
-
-pub fn (h: HostFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr uses fs.write {
-  if h.read_only { return Err(FsErr.Denied(path: old_rel)) }
-  let so = match sanitize_rel_path(old_rel) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: old_rel))
-  }
-  let sn = match sanitize_rel_path(new_rel) {
-    Some(p) => p
-    None => return Err(FsErr.Denied(path: new_rel))
-  }
-  h.root.rename(so, sn)
-}
-
-pub fn (h: HostFsBackend) stat_fs() -> DiskUsage ! FsErr uses fs.read {
-  h.root.disk_usage(".")
 }
 
 // Pure-Xo in-memory filesystem backend for deterministic unit tests.
@@ -619,6 +376,19 @@ pub fn (m: MemFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr 
   })
 }
 
+// The in-memory test backend has no links and keeps no modes.
+pub fn (m: MemFsBackend) read_link(rel_path: Str) -> Str ! FsErr uses fs.read {
+  Err(FsErr.Io(path: rel_path, msg: "not a link"))
+}
+
+pub fn (m: MemFsBackend) make_symlink(target: Str, rel_path: Str) -> () ! FsErr uses fs.write {
+  Err(FsErr.Denied(path: rel_path))
+}
+
+pub fn (m: MemFsBackend) set_mode(rel_path: Str, mode: Int) -> () ! FsErr uses fs.write {
+  Ok(())
+}
+
 pub fn (m: MemFsBackend) stat_fs() -> DiskUsage ! FsErr uses fs.read {
   Ok(DiskUsage{total: 1048576 * 1024, free: 512 * 1024 * 1024, available: 512 * 1024 * 1024, files: 100000, files_free: 90000})
 }
@@ -637,6 +407,9 @@ pub struct VirtioFs {
   next_fh: UInt64
   pub request_count: Int
   pub last_debug: Str
+  // uid/gid every file is reported with: the sandbox's non-root user, so it can chmod and
+  // own what it writes (ADR 0026); 0 (root) otherwise.
+  pub owner_uid: Int
 }
 
 pub fn virtio_fs_new(pci_slot: Int, tag: Str) -> VirtioFs {
@@ -669,6 +442,7 @@ pub fn virtio_fs_new(pci_slot: Int, tag: Str) -> VirtioFs {
     next_fh: 1,
     request_count: 0,
     last_debug: "",
+    owner_uid: 0,
   }
 }
 
@@ -767,16 +541,19 @@ fn fuse_ok_reply(unique: UInt64, payload: Bytes) -> Bytes {
   b.freeze()
 }
 
-fn write_fuse_attr(var b: BytesBuilder, ino: UInt64, st: FsNodeStat, read_only: Bool) {
+fn write_fuse_attr(var b: BytesBuilder, ino: UInt64, st: FsNodeStat, read_only: Bool, owner: Int = 0) {
   let size64 = UInt64(if st.size > 0 { st.size } else { 0 })
   let blocks64 = (size64 + 511) / 512
   let mtime64 = UInt64(if st.mtime_sec > 0 { st.mtime_sec } else { 0 })
-  let perms = if st.is_dir {
+  let exec_bits = st.mode & 0x49 // the host file's 0111 bits, so chmod +x shows in the guest
+  let perms = if st.is_link {
+    0x1ff
+  } else if st.is_dir {
     if read_only { 0x16d } else { 0x1ff } // 0555 vs 0777 (writable by any guest UID)
   } else {
-    if read_only { 0x124 } else { 0x1b6 } // 0444 vs 0666 (writable by any guest UID)
+    (if read_only { 0x124 } else { 0x1b6 }) | exec_bits // 0444 vs 0666, plus host x bits
   }
-  let mode = (if st.is_dir { S_IFDIR } else { S_IFREG }) | perms
+  let mode = (if st.is_link { S_IFLNK } else if st.is_dir { S_IFDIR } else { S_IFREG }) | perms
   let nlink = if st.is_dir { 2 } else { 1 }
 
   write_u64_le(b, ino)
@@ -790,14 +567,14 @@ fn write_fuse_attr(var b: BytesBuilder, ino: UInt64, st: FsNodeStat, read_only: 
   b.write_le(0, 4)         // ctimensec
   b.write_le(mode, 4)      // mode
   b.write_le(nlink, 4)     // nlink
-  b.write_le(0, 4)         // uid
-  b.write_le(0, 4)         // gid
+  b.write_le(owner, 4)     // uid
+  b.write_le(owner, 4)     // gid
   b.write_le(0, 4)         // rdev
   b.write_le(4096, 4)      // blksize
   b.write_le(0, 4)         // flags
 }
 
-fn encode_entry_out(ino: UInt64, st: FsNodeStat, read_only: Bool) -> Bytes {
+fn encode_entry_out(ino: UInt64, st: FsNodeStat, read_only: Bool, owner: Int = 0) -> Bytes {
   var b = BytesBuilder.with_capacity(128)
   write_u64_le(b, ino) // nodeid
   write_u64_le(b, 1)   // generation
@@ -805,16 +582,16 @@ fn encode_entry_out(ino: UInt64, st: FsNodeStat, read_only: Bool) -> Bytes {
   write_u64_le(b, 1)   // attr_valid
   b.write_le(0, 4)     // entry_valid_nsec
   b.write_le(0, 4)     // attr_valid_nsec
-  write_fuse_attr(b, ino, st, read_only)
+  write_fuse_attr(b, ino, st, read_only, owner)
   b.freeze()
 }
 
-fn encode_attr_out(ino: UInt64, st: FsNodeStat, read_only: Bool) -> Bytes {
+fn encode_attr_out(ino: UInt64, st: FsNodeStat, read_only: Bool, owner: Int = 0) -> Bytes {
   var b = BytesBuilder.with_capacity(104)
   write_u64_le(b, 1) // attr_valid
   b.write_le(0, 4)   // attr_valid_nsec
   b.write_le(0, 4)   // dummy
-  write_fuse_attr(b, ino, st, read_only)
+  write_fuse_attr(b, ino, st, read_only, owner)
   b.freeze()
 }
 
@@ -925,7 +702,7 @@ fn (var v: VirtioFs) process_hiprio(mem: GuestMem) -> Bool uses ffi {
   completed
 }
 
-fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? uses fs {
+fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? uses (fs, ffi) {
   if req.len() < 40 { return None }
   let opcode = fs_u32(req, 4)
   let unique = fs_u64(req, 8)
@@ -973,6 +750,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     None => return Some(fuse_error_reply(unique, LINUX_ENOENT))
   }
   let ro = backend.is_read_only()
+  let own = v.owner_uid
 
   if opcode == FUSE_LOOKUP {
     let (name, _) = read_cstr(req, 40)
@@ -983,7 +761,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     match backend.stat_path(child_rel) {
       Ok(st) => {
         let ino = v.intern_path(child_rel)
-        return Some(fuse_ok_reply(unique, encode_entry_out(ino, st, ro)))
+        return Some(fuse_ok_reply(unique, encode_entry_out(ino, st, ro, own)))
       }
       Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
@@ -991,7 +769,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
 
   if opcode == FUSE_GETATTR {
     match backend.stat_path(dir_or_path) {
-      Ok(st) => return Some(fuse_ok_reply(unique, encode_attr_out(nodeid, st, ro)))
+      Ok(st) => return Some(fuse_ok_reply(unique, encode_attr_out(nodeid, st, ro, own)))
       Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
   }
@@ -1006,8 +784,44 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
         return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
       }
     }
+    if (valid & FATTR_MODE) != 0 {
+      // fuse_setattr_in.mode sits at byte 108 of the request (40-byte header + 68).
+      let new_mode = Int(fs_u32(req, 108)) & 0xfff
+      if let Err(e) = backend.set_mode(dir_or_path, new_mode) {
+        return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+      }
+    }
     match backend.stat_path(dir_or_path) {
-      Ok(st) => return Some(fuse_ok_reply(unique, encode_attr_out(nodeid, st, ro)))
+      Ok(st) => return Some(fuse_ok_reply(unique, encode_attr_out(nodeid, st, ro, own)))
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_READLINK {
+    match backend.read_link(dir_or_path) {
+      Ok(t) => return Some(fuse_ok_reply(unique, t.bytes()))
+      Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+  }
+
+  if opcode == FUSE_SYMLINK {
+    if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
+    // Body: the new entry's name, then the link target, each NUL-terminated.
+    let (name, next_off) = read_cstr(req, 40)
+    let (target, _) = read_cstr(req, next_off)
+    if target == "" { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    let child_rel = match child_join(dir_or_path, name) {
+      Some(cp) => cp
+      None => return Some(fuse_error_reply(unique, LINUX_EACCES))
+    }
+    if let Err(e) = backend.make_symlink(target, child_rel) {
+      return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
+    }
+    match backend.stat_path(child_rel) {
+      Ok(st) => {
+        let ino = v.intern_path(child_rel)
+        return Some(fuse_ok_reply(unique, encode_entry_out(ino, st, ro, own)))
+      }
       Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
   }
@@ -1132,7 +946,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
           v.fh_backend[fh] = bfh
         }
         var p = BytesBuilder.with_capacity(144)
-        p.write(encode_entry_out(ino, st, ro))
+        p.write(encode_entry_out(ino, st, ro, own))
         write_u64_le(p, fh)
         p.write_le(0, 4)
         p.write_le(0, 4)
@@ -1159,7 +973,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     match backend.stat_path(child_rel) {
       Ok(st) => {
         let ino = v.intern_path(child_rel)
-        return Some(fuse_ok_reply(unique, encode_entry_out(ino, st, ro)))
+        return Some(fuse_ok_reply(unique, encode_entry_out(ino, st, ro, own)))
       }
       Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
@@ -1235,13 +1049,13 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
       if out.len() + need > max_size { break }
 
       if plus {
-        let st = FsNodeStat{is_dir: it.is_dir, size: it.size, mtime_sec: it.mtime_sec}
-        out.write(encode_entry_out(ino, st, ro))
+        let st = FsNodeStat{is_dir: it.is_dir, size: it.size, mtime_sec: it.mtime_sec, is_link: it.is_link, mode: it.mode}
+        out.write(encode_entry_out(ino, st, ro, own))
       }
       write_u64_le(out, ino)
       write_u64_le(out, UInt64(idx + 1))
       out.write_le(nbytes.len(), 4)
-      out.write_le(if it.is_dir { DT_DIR } else { DT_REG }, 4)
+      out.write_le(if it.is_link { DT_LNK } else if it.is_dir { DT_DIR } else { DT_REG }, 4)
       out.write(nbytes)
       for _ in nbytes.len()..(padded - 24) { out.write_byte(0) }
     }
