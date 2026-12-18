@@ -37,8 +37,12 @@ pub enum ControlCmd {
   // WaitScreen; leave out to not need a change) and then stayed still for settle_ms, or at
   // timeout_ms. With path, writes a PNG of the screen (crop: only the region that changed
   // while waiting, found by comparing pixels with the frame of the last WaitScreen; a
-  // redraw with no visible change, or one under min_area pixels, does not count). ADR 0027.
-  WaitScreen(since: Int?, settle_ms: Int?, timeout_ms: Int?, path: Str?, crop: Bool?, min_area: Int?)
+  // redraw with no visible change, or one under min_area pixels, does not count). With
+  // settle_area, only a frame-to-frame change of at least that many pixels (counted, not a
+  // bounding box) is the change and restarts the settle clock: a button's press animation,
+  // a blinking caret or the pointer do not hold the wait open (the first frame is the last
+  // Screenshot's or WaitScreen's when it is from before `since`). ADR 0027.
+  WaitScreen(since: Int?, settle_ms: Int?, timeout_ms: Int?, path: Str?, crop: Bool?, min_area: Int?, settle_area: Int?)
 } derive Json(tag: "cmd")
 
 pub const DEFAULT_WAIT_READY_MS: Int = 300000

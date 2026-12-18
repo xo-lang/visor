@@ -52,3 +52,60 @@ test "the pixel diff finds the changed box, also when flushes cover the whole sc
   let r2 = screen_diff_rect(a, c, w, h) ?? ScreenRect{}
   expect(r2.x == 99 && r2.y == 39 && r2.w == 1 && r2.h == 1)
 }
+
+test "screen_big_change: only changes of at least `area` pixels, counted not boxed" {
+  // 8x8 opaque black frames; `small` has a 2x2 white square (4 pixels)
+  let a = sbc_frame(false)
+  let small = sbc_frame(true)
+  expect(screen_big_change(a, small, 8, 8, 4)) == true
+  expect(screen_big_change(a, small, 8, 8, 5)) == false
+  expect(screen_big_change(a, a, 8, 8, 1)) == false
+  // a different frame size is a big change
+  expect(screen_big_change(a, Bytes.zeroed(4 * 4 * 4), 8, 8, 1000)) == true
+  // two single pixels in opposite corners: their box is the whole 8x8, but 2 pixels changed
+  let corners = sbc_set(sbc_set(a, 0, 0), 7, 7)
+  expect(screen_changed_pixels(a, corners, 8, 8, 100)) == 2
+  expect(screen_big_change(a, corners, 8, 8, 3)) == false
+  // the count stops at the limit
+  expect(screen_changed_pixels(a, small, 8, 8, 2)) == 2
+}
+
+// frame f with pixel (x, y) of an 8-wide frame set to white
+fn sbc_set(f: Bytes, x: Int, y: Int) -> Bytes {
+  let o = (y * 8 + x) * 4
+  var bb = BytesBuilder.with_capacity(f.len())
+  bb.write(f[0..o])
+  bb.write_byte(UInt8(255))
+  bb.write_byte(UInt8(255))
+  bb.write_byte(UInt8(255))
+  bb.write_byte(UInt8(255))
+  bb.write(f[(o + 4)..f.len()])
+  bb.freeze()
+}
+
+fn sbc_frame(square: Bool) -> Bytes {
+  var bb = BytesBuilder.with_capacity(8 * 8 * 4)
+  for y in 0..8 {
+    for x in 0..8 {
+      let v = if square && x >= 2 && x < 4 && y >= 2 && y < 4 { UInt8(255) } else { UInt8(0) }
+      bb.write_byte(v)
+      bb.write_byte(v)
+      bb.write_byte(v)
+      bb.write_byte(UInt8(255))
+    }
+  }
+  bb.freeze()
+}
+
+test "screen_area_wait_step: settles after the last big change only" {
+  // no big change yet: wait, then time out unchanged
+  expect(screen_area_wait_step(5, -1, 1000, 80, 6000, 1500)) == None
+  expect(screen_area_wait_step(5, -1, 1000, 80, 6000, 6000)) == Some((false, false))
+  // a big change at 1125: settled 80 ms later, not before
+  expect(screen_area_wait_step(5, 1125, 1000, 80, 6000, 1190)) == None
+  expect(screen_area_wait_step(5, 1125, 1000, 80, 6000, 1205)) == Some((true, true))
+  // at the deadline, changed but not settled
+  expect(screen_area_wait_step(5, 5990, 1000, 80, 6000, 6000)) == Some((true, false))
+  // without since: the clock runs from the request
+  expect(screen_area_wait_step(-1, -1, 1000, 80, 6000, 1085)) == Some((true, true))
+}

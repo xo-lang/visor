@@ -83,7 +83,7 @@ pub fn mcp_snapshot_restore_json(dir: Str) -> Str {
   j_obj([("cmd", j_str("RestoreSnapshot")), ("dir", j_str(dir))]).encode()
 }
 
-pub fn mcp_wait_screen_json(since: Int, settle_ms: Int, timeout_ms: Int, path: Str, crop: Bool, min_area: Int = 0) -> Str {
+pub fn mcp_wait_screen_json(since: Int, settle_ms: Int, timeout_ms: Int, path: Str, crop: Bool, min_area: Int = 0, settle_area: Int = 0) -> Str {
   var f: List[(Str, json.Value)] = [("cmd", j_str("WaitScreen"))]
   if since >= 0 { f.push(("since", j_int(since))) }
   f.push(("settle_ms", j_int(settle_ms)))
@@ -91,6 +91,7 @@ pub fn mcp_wait_screen_json(since: Int, settle_ms: Int, timeout_ms: Int, path: S
   if path != "" { f.push(("path", j_str(path))) }
   f.push(("crop", j_bool(crop)))
   if min_area > 0 { f.push(("min_area", j_int(min_area))) }
+  if settle_area > 0 { f.push(("settle_area", j_int(settle_area))) }
   j_obj(f).encode()
 }
 
@@ -473,6 +474,7 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("since", schema_prop("integer", "display_seq from an earlier result; changes after it are returned.")),
         ("timeout_ms", schema_prop("integer", "Longest wait for a change (default 30000).")),
         ("settle_ms", schema_prop("integer", "How long the screen must be still before returning (default 100).")),
+        ("settle_area", schema_prop("integer", "Only changes of at least this many pixels count toward settling (e.g. 4096), so a button's press animation, a blinking caret or the pointer do not hold the wait open; off by default.")),
         ("crop", schema_prop("boolean", "Return only the changed region (default true); false for the whole screen.")),
         ("min_area", schema_prop("integer", "Ignore changes smaller than this many pixels, such as a blinking text cursor (default 100).")),
         ("format", schema_prop("string", "\"jpeg\" (default) or \"png\".")),
@@ -487,6 +489,7 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("text", schema_prop("string", "Text to type (supports \\n for Enter).")),
         ("wait", schema_prop("boolean", "Return only after every key has been delivered (default true).")),
         ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("settle_area", schema_prop("integer", "Only changes of at least this many pixels count toward settling (e.g. 4096), so a button's press animation, a blinking caret or the pointer do not hold the wait open; off by default.")),
         ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "text"],
@@ -499,6 +502,7 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("keycode", schema_prop("integer", "macOS virtual keycode (e.g. 36=Return, 53=Escape, 48=Tab).")),
         ("down", schema_prop("boolean", "true for key down, false for key up.")),
         ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("settle_area", schema_prop("integer", "Only changes of at least this many pixels count toward settling (e.g. 4096), so a button's press animation, a blinking caret or the pointer do not hold the wait open; off by default.")),
         ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "keycode", "down"],
@@ -512,6 +516,7 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("y", schema_prop("integer", "Y coordinate, in screenshot pixels by default.")),
         ("units", schema_prop("string", "\"px\" (default): pixels of vm_screenshot's image; \"abs\": normalized 0..32767.")),
         ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("settle_area", schema_prop("integer", "Only changes of at least this many pixels count toward settling (e.g. 4096), so a button's press animation, a blinking caret or the pointer do not hold the wait open; off by default.")),
         ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "x", "y"],
@@ -526,6 +531,7 @@ pub fn mcp_tools_list(cfg: McpConfig) -> json.Value {
         ("button", schema_prop("integer", "Mouse button: 0=left (default), 1=right.")),
         ("units", schema_prop("string", "\"px\" (default): pixels of vm_screenshot's image; \"abs\": normalized 0..32767.")),
         ("settle_ms", schema_prop("integer", "If set, wait for the screen to react and then be still this long (e.g. 300), and return a screenshot of the result in the same call.")),
+        ("settle_area", schema_prop("integer", "Only changes of at least this many pixels count toward settling (e.g. 4096), so a button's press animation, a blinking caret or the pointer do not hold the wait open; off by default.")),
         ("max_wait_ms", schema_prop("integer", "With settle_ms: longest wait (default 5000).")),
       ],
       ["vm", "x", "y"],
@@ -758,14 +764,14 @@ fn resolve_running_vm(os: Os, cfg: McpConfig, target: Str) -> (Str, vmm.VmConfig
 
 // Waits on the VM's screen (WaitScreen) and returns the image it wrote with the reply as
 // the caption; a text result when no image was written (ADR 0027).
-fn mcp_wait_screen_result(os: Os, ctl: Str, bdir: Str, since: Int, settle_ms: Int, timeout_ms: Int, crop: Bool, fmt_raw: Str, caption: Str, min_area: Int = 0) -> json.Value uses (fs, net.dial, clock) {
+fn mcp_wait_screen_result(os: Os, ctl: Str, bdir: Str, since: Int, settle_ms: Int, timeout_ms: Int, crop: Bool, fmt_raw: Str, caption: Str, min_area: Int = 0, settle_area: Int = 0) -> json.Value uses (fs, net.dial, clock) {
   let (ext, mime) = match mcp_screen_format(fmt_raw) {
     Ok(t) => t
     Err(msg) => return mcp_text_result(msg, true)
   }
   let tmp = "${bdir}/.mcp-screen-${os.clock.now().unix_millis()}.${ext}"
   defer { os.fs.remove(tmp).ignore_err("cleanup mcp screen image") }
-  let req = mcp_wait_screen_json(since, settle_ms, timeout_ms, tmp, crop, min_area)
+  let req = mcp_wait_screen_json(since, settle_ms, timeout_ms, tmp, crop, min_area, settle_area)
   let reply = match vmm.send_vm_control_cmd(os, ctl, req, Duration.from_millis(timeout_ms + 15000)) {
     Ok(r) => r
     Err(e) => return mcp_text_result("${caption} wait for screen failed: ${e.display()}", true)
@@ -797,7 +803,7 @@ fn mcp_vm_input(os: Os, ctl: Str, bdir: Str, tool_name: Str, req_json: Str, wait
   if settle < 0 || resp.contains("\"ok\":false") {
     return mcp_text_result(resp, resp.contains("\"ok\":false"))
   }
-  mcp_wait_screen_result(os, ctl, bdir, seq, settle, arg_int(args, "max_wait_ms", vmm.DEFAULT_SCREEN_WAIT_MS), false, arg_str(args, "format", ""), "${tool_name}: ${resp}")
+  mcp_wait_screen_result(os, ctl, bdir, seq, settle, arg_int(args, "max_wait_ms", vmm.DEFAULT_SCREEN_WAIT_MS), false, arg_str(args, "format", ""), "${tool_name}: ${resp}", 0, arg_int(args, "settle_area", 0))
 }
 
 fn dispatch_mcp_tool(
@@ -1064,7 +1070,7 @@ fn dispatch_mcp_tool(
         }
         since = seq
       }
-      return mcp_wait_screen_result(os, ctl, bdir, since, arg_int(args, "settle_ms", 100), arg_int(args, "timeout_ms", 30000), arg_bool(args, "crop", true), arg_str(args, "format", ""), "", arg_int(args, "min_area", 100))
+      return mcp_wait_screen_result(os, ctl, bdir, since, arg_int(args, "settle_ms", 100), arg_int(args, "timeout_ms", 30000), arg_bool(args, "crop", true), arg_str(args, "format", ""), "", arg_int(args, "min_area", 100), arg_int(args, "settle_area", 0))
     }
     if tool_name == "vm_screenshot" {
       let (ext, mime) = match mcp_screen_format(arg_str(args, "format", "")) {

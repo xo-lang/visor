@@ -61,6 +61,55 @@ pub struct ScreenWaiter {
   pub base_w: Int = 0
   pub base_h: Int = 0
   pub min_area: Int = 0    // with crop: smaller pixel changes (a blinking caret) are ignored
+  // settle_area > 0: only a frame-to-frame change of at least this many pixels counts;
+  // prev is the last frame compared, big_ms when the last such change was seen (-1: none)
+  pub settle_area: Int = 0
+  pub prev: Bytes = b""
+  pub prev_w: Int = 0
+  pub prev_h: Int = 0
+  pub big_ms: Int = -1
+}
+
+// Whether at least `area` pixels differ between frames a and b (both w x h RGBA): a
+// settle_area waiter's test for a change that matters. Pixels are counted, not a bounding
+// box: the pointer leaving one corner and a button's press state in another are two small
+// changes, though their box spans most of the screen (observed 2026-12-18).
+pub fn screen_big_change(a: Bytes, b: Bytes, w: Int, h: Int, area: Int) -> Bool {
+  if a.len() != w * h * 4 || b.len() != w * h * 4 { return true }
+  screen_changed_pixels(a, b, w, h, area) >= area
+}
+
+// The count of pixels that differ between two w x h RGBA frames, counting stops at `limit`.
+// Equal rows and equal 32-pixel runs are skipped whole.
+pub fn screen_changed_pixels(a: Bytes, b: Bytes, w: Int, h: Int, limit: Int) -> Int {
+  let row = w * 4
+  var n = 0
+  for y in 0..h {
+    let o = y * row
+    if a[o..(o + row)] == b[o..(o + row)] { continue }
+    var x = 0
+    while x < w {
+      let k = if x + 32 > w { w - x } else { 32 }
+      if a[(o + x * 4)..(o + (x + k) * 4)] != b[(o + x * 4)..(o + (x + k) * 4)] {
+        for px in x..(x + k) {
+          if a[(o + px * 4)..(o + px * 4 + 4)] != b[(o + px * 4)..(o + px * 4 + 4)] { n = n + 1 }
+        }
+        if n >= limit { return n }
+      }
+      x = x + k
+    }
+  }
+  n
+}
+
+// screen_wait_step for a settle_area waiter: changed once a big change was seen, settled
+// settle_ms after the last one. Without `since` (-1) no change is needed, and the clock runs
+// from the request (start_ms) until a big change restarts it.
+pub fn screen_area_wait_step(since: Int, big_ms: Int, start_ms: Int, settle_ms: Int, deadline_ms: Int, now_ms: Int) -> (Bool, Bool)? {
+  if since < 0 {
+    return screen_wait_step(-1, settle_ms, deadline_ms, now_ms, 0, if big_ms >= 0 { big_ms } else { start_ms })
+  }
+  screen_wait_step(0, settle_ms, deadline_ms, now_ms, if big_ms >= 0 { 1 } else { 0 }, big_ms)
 }
 
 // None: keep waiting. Some((changed, settled)): finish now.

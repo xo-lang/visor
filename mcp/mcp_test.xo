@@ -167,6 +167,7 @@ test "vm screen helpers: formats, WaitScreen JSON and Stats fields" {
   expect(mcp_screen_format("gif").ok().is_none())
   expect(mcp_wait_screen_json(7, 300, 5000, "/b/x.jpg", false) == "{\"cmd\":\"WaitScreen\",\"since\":7,\"settle_ms\":300,\"timeout_ms\":5000,\"path\":\"/b/x.jpg\",\"crop\":false}")
   expect(mcp_wait_screen_json(-1, 100, 30000, "", true) == "{\"cmd\":\"WaitScreen\",\"settle_ms\":100,\"timeout_ms\":30000,\"crop\":true}")
+  expect(mcp_wait_screen_json(4, 80, 5000, "", false, 0, 4096) == "{\"cmd\":\"WaitScreen\",\"since\":4,\"settle_ms\":80,\"timeout_ms\":5000,\"crop\":false,\"settle_area\":4096}")
   expect(mcp_screen_state("{\"ok\":true,\"display_seq\":42,\"user_idle_ms\":900}") == (42, 900))
   expect(mcp_screen_state("{\"ok\":true}") == (-1, -1))
 }

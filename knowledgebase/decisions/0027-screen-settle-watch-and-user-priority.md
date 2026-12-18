@@ -79,6 +79,36 @@ active in the last 1500 ms (`USER_PRIORITY_MS`), with a message to wait and retr
   because the takeover signal comes from the VM window.
 - Measured on the 2D virtio-gpu path only; 3D (virgl) VMs are not yet measured.
 
+## Revision 2026-12-18: `settle_area`
+
+**Context.** A local vision loop (llm repo, `bin/metal vm-drive`) clicked Start and waited with
+`settle_ms` 80. With Windows animations off the menu appeared in one frame 125 ms after the
+click, yet the wait ended at ~600-700 ms: the 24x24 Start icon's press animation kept the
+screen "busy" until ~520 ms, then the search box caret blinked. Any flush restarted the
+settle clock.
+
+**Decision.** `WaitScreen` takes `settle_area` (pixels). With it, the VM compares each new
+frame with the waiter's previous one and only a change of at least that many differing
+pixels is "the change" and restarts the clock. Pixels are counted, not boxed: the pointer
+leaving its corner and the icon's press state are two small changes whose bounding box
+spans most of the screen, and a box test settled one trial 38 ms after the click, before
+the menu. The first frame compared is the caller's last look (`Screenshot` now records its
+frame like `WaitScreen` does) when it is from before `since`, so a change that lands
+before the request still counts. Replies add `change_ms`, when the last such change was
+seen. MCP input tools and `vm_watch` take `settle_area` too (off by default).
+
+**Consequences.** Start menu, cursor parked, cached target, `settle_ms` 80, trials after the
+first (warm cache):
+
+| Windows animations | `settle_area` | wait after click | whole loop (screenshot to confirmed) |
+| --- | --- | --- | --- |
+| on | none | 689-851 ms | 1141-1270 ms |
+| off | none | 705-721 ms | 1081-1191 ms |
+| on | 4096 | 343-408 ms | 809-907 ms |
+| off | 4096 | 178-226 ms | 589-678 ms (10/10 first try) |
+
+A waiter with `settle_area` costs a frame capture and a row compare per flush while it waits.
+
 ## Alternatives
 
 - **Use flush rectangles for `changed_rect`:** useless on Windows, where every flush is full
@@ -88,5 +118,8 @@ active in the last 1500 ms (`USER_PRIORITY_MS`), with a message to wait and retr
 - **Stream frames continuously to the client:** MCP has no streaming tool results; a
   blocking `vm_watch` with a timeout gives the same latency without a protocol extension.
   A JSON-lines CLI stream for local engines remains possible later.
+- **`min_area` for the settle clock too:** `min_area` compares against the caller's last
+  frame, so once the big change happened every later frame still differs from it; it cannot
+  tell when the screen stopped changing. Frame-to-frame comparison can.
 - **Diff in the MCP server:** that would need the full frame sent over the control socket for
   every check. The VM already holds the frame.

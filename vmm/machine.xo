@@ -960,7 +960,11 @@ fn encode_screen_image(img: image.Image, path: Str) -> Bytes ! Str {
 }
 
 fn save_gpu_png_json(bus_mu: Mutex[MachineBus], deps: MachineDeps, os: Os, path: Str) -> Str uses (fs, sync, ffi) {
-  let snap = capture_active_rgba(bus_mu, deps)
+  save_snap_json(os, path, capture_active_rgba(bus_mu, deps))
+}
+
+// save_gpu_png_json for a frame already captured.
+fn save_snap_json(os: Os, path: Str, snap: (Int, Int, Bytes)?) -> Str uses fs {
   match snap {
     Some((sw, sh, rgba)) => {
       let img = image.Image{width: sw, height: sh, model: image.Model.NRGBA, pix: rgba, stride: sw * 4}
@@ -3370,7 +3374,17 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
           Some(req) => {
             match req.cmd {
               ControlCmd.Screenshot(path) => {
-                req.reply_ch.send(save_gpu_png_json(bus_mu, deps, os, path))
+                // the frame the caller now sees: a later WaitScreen's settle_area and crop
+                // compare against it
+                let snap = capture_active_rgba(bus_mu, deps)
+                match snap {
+                  Some(s) => {
+                    screen_ref = Some(s)
+                    screen_ref_seq = screen_seq
+                  }
+                  None => {}
+                }
+                req.reply_ch.send(save_snap_json(os, path, snap))
               }
               ControlCmd.Key(code, down) => {
                 inject_mac_key(bus_mu, deps, code, down)
@@ -3509,7 +3523,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                   }
                 }
               }
-              ControlCmd.WaitScreen(since, settle_ms, timeout_ms, path, crop, min_area) => {
+              ControlCmd.WaitScreen(since, settle_ms, timeout_ms, path, crop, min_area, settle_area) => {
                 let now_w = os.clock.now().unix_millis()
                 var t = timeout_ms ?? DEFAULT_SCREEN_WAIT_MS
                 if t > MAX_SCREEN_WAIT_MS { t = MAX_SCREEN_WAIT_MS }
@@ -3531,6 +3545,43 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     None => {}
                   }
                 }
+                // settle_area: the first frame to compare is the caller's last look when it is
+                // from before `since`, else now; a big change already past `since` counts
+                let sa = settle_area ?? 0
+                var pv = b""
+                var pw = 0
+                var ph = 0
+                var big = -1
+                if sa > 0 {
+                  let from_ref = match screen_ref {
+                    Some((rw, rh, rpix)) => if screen_ref_seq >= 0 && screen_ref_seq <= (since ?? -1) { Some((rw, rh, rpix)) } else { None }
+                    None => None
+                  }
+                  let now_f = capture_active_rgba(bus_mu, deps)
+                  match from_ref {
+                    Some((rw, rh, rpix)) => {
+                      match now_f {
+                        Some((nw, nh, npix)) => {
+                          if screen_seq > (since ?? -1) && (rw != nw || rh != nh || screen_big_change(rpix, npix, nw, nh, sa)) { big = now_w }
+                          pv = npix
+                          pw = nw
+                          ph = nh
+                        }
+                        None => {}
+                      }
+                    }
+                    None => {
+                      match now_f {
+                        Some((nw, nh, npix)) => {
+                          pv = npix
+                          pw = nw
+                          ph = nh
+                        }
+                        None => {}
+                      }
+                    }
+                  }
+                }
                 screen_waiters.push(ScreenWaiter{
                   reply_ch: req.reply_ch,
                   start_ms: now_w,
@@ -3544,6 +3595,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                   base_w: bw,
                   base_h: bh,
                   min_area: min_area ?? 0,
+                  settle_area: sa,
+                  prev: pv,
+                  prev_w: pw,
+                  prev_h: ph,
+                  big_ms: big,
                 })
                 // An idle-frozen guest must run to finish what the last input started.
                 wake_vcpus(frozen, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait-screen", os)
@@ -4223,6 +4279,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     if deps.has_gpu {
       let (fc, dirty) = deps.gpu_mu.with(fn(var g) { (g.flush_count, g.take_dirty_rect()) })
       let now_sc = os.clock.now().unix_millis()
+      let new_frame = fc != screen_seq
       if fc != screen_seq {
         screen_seq = fc
         screen_last_change_ms = now_sc
@@ -4240,10 +4297,39 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         }
         None => {}
       }
+      // settle_area waiters: compare the new frame with each one's last (one capture for all)
+      if new_frame && screen_waiters.len() > 0 {
+        var need = false
+        for w in screen_waiters {
+          if w.settle_area > 0 { need = true }
+        }
+        if need {
+          match capture_active_rgba(bus_mu, deps) {
+            Some((nw, nh, npix)) => {
+              var upd2: List[ScreenWaiter] = []
+              for w in screen_waiters {
+                var w2 = w
+                if w.settle_area > 0 {
+                  if w.prev_w != nw || w.prev_h != nh || screen_big_change(w.prev, npix, nw, nh, w.settle_area) {
+                    w2.big_ms = now_sc
+                  }
+                  w2.prev = npix
+                  w2.prev_w = nw
+                  w2.prev_h = nh
+                }
+                upd2.push(w2)
+              }
+              screen_waiters = upd2
+            }
+            None => {}
+          }
+        }
+      }
       if screen_waiters.len() > 0 {
         var keep: List[ScreenWaiter] = []
         for w in screen_waiters {
-          match screen_wait_step(w.since, w.settle_ms, w.deadline_ms, now_sc, screen_seq, screen_last_change_ms) {
+          let step = if w.settle_area > 0 { screen_area_wait_step(w.since, w.big_ms, w.start_ms, w.settle_ms, w.deadline_ms, now_sc) } else { screen_wait_step(w.since, w.settle_ms, w.deadline_ms, now_sc, screen_seq, screen_last_change_ms) }
+          match step {
             None => keep.push(w)
             Some((changed, settled)) => {
               // With crop, what changed is the pixel diff against the caller's last frame
@@ -4278,6 +4364,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
               let user_idle = if lui == 0 { -1 } else { now_sc - lui }
               let shown = changed && pixels_changed
               var reply = "{\"ok\":true,\"changed\":${shown},\"settled\":${settled},\"waited_ms\":${now_sc - w.start_ms},\"display_seq\":${screen_seq},\"user_idle_ms\":${user_idle}"
+              if w.settle_area > 0 && w.big_ms >= 0 {
+                // when the last big change was seen, from the request
+                reply = reply + ",\"change_ms\":${w.big_ms - w.start_ms}"
+              }
               match crop_r {
                 Some(d) => { reply = reply + ",\"changed_rect\":{\"x\":${d.x},\"y\":${d.y},\"w\":${d.w},\"h\":${d.h}}" }
                 None => {}

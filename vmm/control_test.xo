@@ -113,13 +113,20 @@ test "count_untypable counts non-ASCII bytes but not the CR of CRLF" {
   expect(count_untypable("caf\u{e9}") == 2)
 }
 
+test "WaitScreen decodes settle_area" {
+  match decode_control_cmd("{\"cmd\":\"WaitScreen\",\"since\":9,\"settle_ms\":80,\"settle_area\":4096}") {
+    Ok(ControlCmd.WaitScreen(since, settle, _, _, _, _, area)) => expect(since == Some(9) && settle == Some(80) && area == Some(4096))
+    _ => expect(false)
+  }
+}
+
 test "WaitScreen decodes with every field optional" {
   match decode_control_cmd("{\"cmd\":\"WaitScreen\"}") {
-    Ok(ControlCmd.WaitScreen(since, settle, t, path, crop, min_area)) => expect(since == None && settle == None && t == None && path == None && crop == None && min_area == None)
+    Ok(ControlCmd.WaitScreen(since, settle, t, path, crop, min_area, settle_area)) => expect(since == None && settle == None && t == None && path == None && crop == None && min_area == None && settle_area == None)
     _ => expect(false)
   }
   match decode_control_cmd("{\"cmd\":\"WaitScreen\",\"since\":3,\"settle_ms\":250,\"path\":\"a.jpg\",\"crop\":true}") {
-    Ok(ControlCmd.WaitScreen(since, settle, _, path, crop, _)) => expect(since == Some(3) && settle == Some(250) && path == Some("a.jpg") && crop == Some(true))
+    Ok(ControlCmd.WaitScreen(since, settle, _, path, crop, _, _)) => expect(since == Some(3) && settle == Some(250) && path == Some("a.jpg") && crop == Some(true))
     _ => expect(false)
   }
 }

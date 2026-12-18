@@ -32,4 +32,11 @@ driven by a local Gemma 4 E4B loop through `visor vm ctl`, see ADR 0027).
   wait for a longer quiet spell (300 ms) and look again before calling the click a miss.
   With that recheck, `settle_ms` 20 went from 1/6 to 6/6 trials.
 
+- Most of the wait after a click is not the result: with animations off the Start menu is
+  drawn 125 ms after the click, and the Start icon's own press animation (24x24 px) plus the
+  search caret kept any quiet spell from starting until ~520 ms. `WaitScreen`'s
+  `settle_area` (ADR 0027 revision) counts only changes of that many pixels; 4096 ended the
+  wait ~200 ms after the click. Count changed pixels, not a bounding box: the pointer moving
+  from its parked corner plus the icon's press state made one box over half the screen.
+
 Implemented in the llm repo's `engine/metal/vm_drive.xo` (`bin/metal vm-drive`).
