@@ -73,6 +73,39 @@ fi
 cp -p "$root/LICENSE" "$root/README.md" "$root/MANUAL.md" "$root/WHY_VISOR.md" "$root/AGENT_WORKFLOWS.md" "$cli_stage/"
 printf '%s\n' "$version" > "$cli_stage/VERSION"
 
+# Contents/MacOS/visor is the app's main executable, so its signature binds Visor.app's
+# Info.plist; copied out of the bundle it fails verification and macOS kills it at launch
+# (exit 137, every CLI tarball through v0.3.72). Sign the CLI copy on its own, with the
+# hypervisor entitlement, and notarize it (the app's notarization covers other cdhashes).
+if [ "$do_sign" -eq 1 ]; then
+  codesign --force --sign "$XO_SIGN_IDENTITY" --options runtime --timestamp \
+    --entitlements "$root/entitlements.plist" "$cli_stage/bin/visor"
+  codesign --verify --strict --verbose=2 "$cli_stage/bin/visor"
+  if [ "$do_notarize" -eq 1 ]; then
+    cli_submit="$dist/visor-cli-notarize.zip"
+    rm -f "$cli_submit"
+    ditto -c -k --keepParent "$cli_stage/bin" "$cli_submit"
+    if [ -n "${XO_NOTARY_PROFILE:-}" ]; then
+      cli_auth=(--keychain-profile "$XO_NOTARY_PROFILE")
+    else
+      cli_auth=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+    fi
+    xcrun notarytool submit "$cli_submit" "${cli_auth[@]}" --wait --output-format json > "$dist/cli-notary.json"
+    cli_status=$(plutil -extract status raw "$dist/cli-notary.json")
+    echo "notarytool (CLI binaries): $cli_status"
+    if [ "$cli_status" != "Accepted" ]; then
+      xcrun notarytool log "$(plutil -extract id raw "$dist/cli-notary.json")" "${cli_auth[@]}"
+      exit 1
+    fi
+    rm -f "$cli_submit"
+  fi
+else
+  codesign --force --sign - --entitlements "$root/entitlements.plist" "$cli_stage/bin/visor"
+fi
+# Regression guard: the tarball's CLI must start outside the bundle.
+cli_ver=$("$cli_stage/bin/visor" version 2>&1) || { echo "release.sh: CLI tarball visor does not run: $cli_ver" >&2; exit 1; }
+echo "CLI tarball check: $cli_ver"
+
 cli_tar="$dist/visor-${tag}-darwin-arm64.tar.gz"
 tar -C "$dist" -czf "$cli_tar" "visor-${tag}-darwin-arm64"
 

@@ -41,7 +41,7 @@ Visor.app/
 
 - `scripts/build.sh` sets `MACOSX_DEPLOYMENT_TARGET=15.0` (`-mmacosx-version-min=15.0`) so all Mach-O binaries target **macOS 15.0+** (Sequoia, Tahoe, Golden Gate, etc.) regardless of the build host's macOS version, and `package-app.sh` aborts if any binary has `minos != 15.0`.
 - `install_name_tool` rewrites `visor`'s dylib references to `@executable_path/../Frameworks/libvisorhv.dylib` and `@executable_path/../Frameworks/libvisorui.dylib`, and `package-app.sh` verifies that `otool -L` contains zero references to the build workspace.
-- `scripts/release.sh` also emits `visor-<tag>-darwin-arm64.tar.gz` with `bin/visor`, `bin/visor-ui`, `bin/visor-agent.exe`, and `Frameworks/libvisor*.dylib`. Because `bin/visor` resolves `@executable_path/../Frameworks/` identically to `Visor.app/Contents/MacOS/visor`, **the exact same Developer ID signed binaries work in both archives without re-signing**.
+- `scripts/release.sh` also emits `visor-<tag>-darwin-arm64.tar.gz` with `bin/visor`, `bin/visor-ui`, `bin/visor-agent.exe`, and `Frameworks/libvisor*.dylib`. Because `bin/visor` resolves `@executable_path/../Frameworks/` identically to `Visor.app/Contents/MacOS/visor`, the same signed `visor-ui` and dylibs work in both archives. `bin/visor` is the exception: as the app's main executable its signature binds Visor.app's Info.plist, so `release.sh` re-signs the tarball copy on its own, notarizes the CLI binaries in a second submission, and refuses to continue unless `bin/visor version` runs from the staging folder (see gotcha `cli-tarball-visor-killed-outside-bundle.md`).
 
 ## 3. Signing Order & Entitlements (`scripts/sign-macos.sh`)
 
