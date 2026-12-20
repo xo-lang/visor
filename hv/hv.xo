@@ -1123,3 +1123,7 @@ pub fn (d: ConfinedDir) chmod(rel: Str, mode: Int) -> () ! FsErr uses ffi {
   if raw.vhv_cfs_chmod(d.fd, rel, mode) != 0 { return Err(cfs_err(rel)) }
   Ok(())
 }
+
+pub fn detach_session() -> Bool uses ffi {
+  raw.vhv_detach_session() == 0
+}

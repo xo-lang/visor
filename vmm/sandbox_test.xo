@@ -297,4 +297,16 @@ test "SandboxConfig persists disk_gb and data_disk fields and init script suppor
   expect(init.contains("visor.data_mount="))
   expect(init.contains("resize2fs"))
   expect(init.contains("mkfs.ext4"))
+  expect(init.contains("ln -sfn /proc/self/fd /dev/fd"))
+  expect(init.contains("ln -sfn /proc/self/fd/0 /dev/stdin"))
+  expect(init.contains("ln -sfn /proc/self/fd/1 /dev/stdout"))
+  expect(init.contains("ln -sfn /proc/self/fd/2 /dev/stderr"))
+}
+
+test "persistent sandboxes ignore SIGHUP while keeping SIGTERM and SIGINT shutdown" {
+  expect(!sandbox_signal_should_stop("SIGHUP", true))
+  expect(sandbox_signal_should_stop("SIGTERM", true))
+  expect(sandbox_signal_should_stop("SIGINT", true))
+  expect(sandbox_signal_should_stop("SIGHUP", false))
+  expect(sandbox_signal_should_stop("SIGTERM", false))
 }

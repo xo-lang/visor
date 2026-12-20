@@ -631,6 +631,10 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) 
   return 0;
 }
 
+int64_t vhv_detach_session(void) {
+  return setsid() == (pid_t)-1 ? -1 : 0;
+}
+
 int64_t vhv_mem_is_zero(int64_t handle, uint64_t offset, uint64_t len) {
   mem_region *r = get_mem(handle);
   if (!r || offset > r->size || len > r->size - offset) return 0;

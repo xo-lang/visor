@@ -255,4 +255,7 @@ vhv_bytes vhv_cfs_readlink(int64_t root, const char *rel);
 int64_t vhv_cfs_symlink(int64_t root, const char *target, const char *rel);
 int64_t vhv_cfs_chmod(int64_t root, const char *rel, int64_t mode);
 
+// Detaches a persistent background daemon from its controlling terminal (setsid).
+int64_t vhv_detach_session(void);
+
 #endif

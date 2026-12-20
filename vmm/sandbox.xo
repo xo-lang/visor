@@ -272,6 +272,10 @@ pub fn build_sandbox_init_script() -> Str {
   "mount -t proc proc /proc 2>/dev/null || true\n" +
   "mount -t sysfs sysfs /sys 2>/dev/null || true\n" +
   "mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n" +
+  "ln -sfn /proc/self/fd /dev/fd 2>/dev/null || true\n" +
+  "ln -sfn /proc/self/fd/0 /dev/stdin 2>/dev/null || true\n" +
+  "ln -sfn /proc/self/fd/1 /dev/stdout 2>/dev/null || true\n" +
+  "ln -sfn /proc/self/fd/2 /dev/stderr 2>/dev/null || true\n" +
   "mkdir -p /dev/pts /dev/shm\n" +
   "mount -t devpts devpts /dev/pts 2>/dev/null || true\n" +
   "mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true\n" +
@@ -833,15 +837,19 @@ fn sandbox_self_stop(
 
 // A background sandbox used to ignore SIGTERM: Xo's default only cancels main's scope after
 // a 30 s grace, which the pinned vCPU threads never observe. Take INT/TERM/HUP over and stop
-// the guest cleanly; a second signal exits at once.
-fn start_sandbox_signal_stop(os: Os, inst_dir: Str, name: Str, vm_done: Atomic[Bool])
+// the guest cleanly; a second signal exits at once. Persistent sandboxes (owner_pid == 0)
+// ignore SIGHUP so closing the launching terminal/PTY never kills them.
+pub fn sandbox_signal_should_stop(sig_name: Str, ignore_hup: Bool) -> Bool {
+  if ignore_hup && sig_name == "SIGHUP" { return false }
+  true
+}
+
+fn start_sandbox_signal_stop(os: Os, inst_dir: Str, name: Str, ignore_hup: Bool, vm_done: Atomic[Bool])
   uses (fs, net, clock, proc, stdio, sync) {
   let sig_ch = os.proc.notify([Signal.Interrupt, Signal.Terminate, Signal.Hangup])
   let _ = os.tasks.spawn_background(fn() uses (fs, net, clock, proc, stdio, sync) {
     var n = 0
     while let Some(sig) = sig_ch.recv() {
-      n = n + 1
-      if n > 1 { os.proc.exit(130) }
       // std Signal has no Display (xo-language-gaps.md).
       let sig_name = match sig {
         Signal.Interrupt => "SIGINT"
@@ -849,6 +857,9 @@ fn start_sandbox_signal_stop(os: Os, inst_dir: Str, name: Str, vm_done: Atomic[B
         Signal.Hangup => "SIGHUP"
         _ => "a signal"
       }
+      if !sandbox_signal_should_stop(sig_name, ignore_hup) { continue }
+      n = n + 1
+      if n > 1 { os.proc.exit(130) }
       let _ = os.tasks.spawn_background(fn() uses (fs, net, clock, proc, stdio, sync) {
         sandbox_self_stop(os, inst_dir, name, "received ${sig_name}", false, vm_done)
       })
@@ -1004,7 +1015,11 @@ fn serve_sandbox_inner(
   let owner_gone = Atomic.new(false)
   start_sandbox_watchdog(os, inst_dir, cfg.name, lease, vm_done, owner_gone)
   if !interactive_shell {
-    start_sandbox_signal_stop(os, inst_dir, cfg.name, vm_done)
+    let persistent = lease.owner_pid <= 0
+    if persistent {
+      let _ = hv.detach_session()
+    }
+    start_sandbox_signal_stop(os, inst_dir, cfg.name, persistent, vm_done)
   }
   let res = boot_vm(os, ucfg)
   vm_done.set(true)
