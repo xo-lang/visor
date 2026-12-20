@@ -1,16 +1,16 @@
 # <img src="assets/visor-logo.png" height="36" align="absmiddle" alt="Visor logo"> Visor
 
-An ARM64 virtual machine manager and AI-agent sandbox for Apple Silicon Macs, written in [Xo](https://github.com/xo-lang/xo) on top of `Hypervisor.framework`. It runs Windows 11 ARM64, Linux ARM64, and airgapped Linux microVM sandboxes (`visor sandbox`).
+An ARM64 virtual machine manager and AI-agent sandbox for Apple Silicon Macs, written in [Xo](https://github.com/xo-lang/xo) on top of `Hypervisor.framework`. It runs Windows 11 ARM64, Linux ARM64, and airgapped Linux and headless Windows 11 sandboxes (`visor sandbox`).
 
 Download signed builds from [Releases](https://github.com/xo-lang/visor/releases). The full guide is [MANUAL.md](MANUAL.md).
 
 ## Features
 
 - **Guests:** Windows 11 Pro ARM64 (Secure Boot, vTPM 2.0, no hardware-check bypasses) and Linux ARM64 (UEFI or direct kernel boot).
-- **Agent sandboxes:** `visor sandbox` runs commands in airgapped Linux microVMs with a scoped `/workspace`, optional egress allowlist, and interactive TTYs. `visor mcp` exposes them as an MCP server. See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md).
-- **Desktop:** native macOS VM library and Metal display, clipboard and file drag and drop between Mac and guest, shared folders, audio.
+- **Agent sandboxes:** `visor sandbox` runs commands and interactive terminals in airgapped Linux microVMs (`debian`, `alpine`, saved images, `--disk-gb` sparse sizing, persistent `--data-disk`) and **headless Windows 11 ARM64 sandboxes** (`--image "Windows 11 ARM64"`, instant APFS CoW clones, interactive ConPTY `cmd.exe`/`powershell.exe` via `visor sandbox shell`, optional `--snapshot` warm resume). `visor mcp` exposes sandboxes as an MCP server. See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md).
+- **Desktop:** native macOS VM library (`Visor.app` with **Install Command Line Tool (`visor`)…** menu item) and Metal display, clipboard and file drag and drop between Mac and guest, shared folders, audio.
 - **3D graphics:** OpenGL and Vulkan for Linux guests; DirectX 11/12 and Vulkan for Windows guests (experimental).
-- **Efficiency:** sparse disks, instant copy-on-write VM clones, memory snapshots, balloon memory reclaim, idle CPU freeze, several VMs at once.
+- **Efficiency:** APFS-sparse disks with automatic `DISCARD`/`F_PUNCHHOLE` disk reclamation, proactive Linux RAM reclamation (`VIRTIO_BALLOON_F_FREE_PAGE_REPORTING` with immediate macOS RSS drop), instant copy-on-write clones, memory snapshots, idle CPU freeze, several VMs at once.
 
 ## Requirements
 
@@ -19,8 +19,10 @@ Download signed builds from [Releases](https://github.com/xo-lang/visor/releases
 
 ```sh
 ./scripts/build.sh                     # builds bin/visor and the guest agents
+./bin/visor install-cli                # links `visor` onto your PATH (or use Visor.app's app menu)
 ./bin/visor                            # VM library UI (VMs live in ~/Visor/)
 ./bin/visor sandbox --dir . -- uname -a
+./bin/visor sandbox --image "Windows 11 ARM64" --no-dir   # interactive headless Windows ConPTY shell
 ```
 
 ## Limitations
@@ -45,7 +47,7 @@ Download signed builds from [Releases](https://github.com/xo-lang/visor/releases
 | Firmware | EDK2 / AAVMF (Debian `qemu-efi-aarch64`) | UEFI and Secure Boot, fetched by `visor firmware pull` |
 | Windows guest | [virtio-win](https://github.com/virtio-win/kvm-guest-drivers-windows) (Microsoft-signed) | Storage, network, input, balloon, 2D display |
 | Windows guest | [viogpu3d](https://github.com/utmapp/viogpu-wddm) + Mesa Venus | 3D display driver (opt-in) |
-| Windows guest | `visor-agent.exe` (Xo) | Clipboard, file transfer, display resize |
+| Windows guest | `visor-agent.exe` (Xo) | Headless `GuestExec`, interactive ConPTY shell (`std/pty`), clipboard, file transfer, display resize |
 | Linux guest | Kernel VirtIO drivers + Mesa (VirGL, Venus, Zink) | Devices and 3D |
 
 Everything else (VMM, VirtIO devices, NAT networking, vTPM, snapshots, guest agents) is written in Xo, with thin C and Objective-C shims only where Apple's APIs require them.
