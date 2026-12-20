@@ -200,7 +200,7 @@ pub fn build_sandbox_init_script() -> Str {
   "  for attempt in 1 2 3 4 5 6 7 8 9 10; do\n" +
   "    for dev in /dev/vda1 /dev/vda2 /dev/vda3 /dev/vda; do\n" +
   "      if [ -b \"$dev\" ]; then\n" +
-  "        if mount -t ext4 -o rw \"$dev\" /newroot 2>/dev/null; then\n" +
+  "        if mount -t ext4 -o rw,discard \"$dev\" /newroot 2>/dev/null || mount -t ext4 -o rw \"$dev\" /newroot 2>/dev/null; then\n" +
   "          ROOT_DEV=\"$dev\"; MOUNTED=1; break\n" +
   "        fi\n" +
   "      fi\n" +
@@ -309,11 +309,11 @@ pub fn build_sandbox_init_script() -> Str {
   "  if [ -b \"$DATA_DEV\" ]; then\n" +
   "    mkdir -p \"$DATA_MOUNT\"\n" +
   "    FORMATTED=0\n" +
-  "    if ! mount -t ext4 -o rw \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then\n" +
+  "    if ! mount -t ext4 -o rw,discard \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then\n" +
   "      FS_TYPE=$(blkid -o value -s TYPE \"$DATA_DEV\" 2>/dev/null || true)\n" +
   "      if [ -z \"$FS_TYPE\" ] && command -v mkfs.ext4 >/dev/null 2>&1; then\n" +
   "        mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1,nodiscard \"$DATA_DEV\" >/dev/null 2>&1 || true\n" +
-  "        if mount -t ext4 -o rw \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then FORMATTED=1; fi\n" +
+  "        if mount -t ext4 -o rw,discard \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then FORMATTED=1; fi\n" +
   "      fi\n" +
   "    fi\n" +
   "    if [ \"$FORMATTED\" = \"1\" ] && [ \"$DATA_CHOWN\" = \"1\" ]; then\n" +

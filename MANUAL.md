@@ -666,6 +666,7 @@ The cached Debian base image starts at ~3 GiB, which is too small for large tool
 
 - **Host-side GPT + online ext4 growth:** `--disk-gb N` extends `rootfs.raw` with `ftruncate` (zero extra APFS blocks), expands the GPT last partition and relocates the backup GPT header in pure Xo on the host, and runs online `resize2fs` during guest boot.
 - **Persistent `/work` across rebuilds:** `--data-disk PATH[:MOUNT]` attaches a second multi-queue VirtIO-BLK device at PCI `00:0e.0`. If `PATH` does not exist, Visor creates a 250 GiB (or `--data-disk-gb N`) sparse file and the guest auto-formats it with `mkfs.ext4 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard` (~8 MiB physical APFS usage for a 250 GiB disk). Existing ext4 images mount directly without reformatting and survive `sandbox rm` and image rebuilds.
+- **Automatic disk & RAM reclamation:** Both `/` and `/work` mount with `-o rw,discard` over `VIRTIO_BLK_F_DISCARD` backed by APFS `F_PUNCHHOLE` ([ADR 0030](knowledgebase/decisions/0030-virtio-blk-discard-apfs-punchhole.md)), so deleting files inside the sandbox (`rm` or `fstrim`) automatically shrinks the host `.raw` file on APFS. Freed guest RAM is simultaneously returned to macOS when idle via `VIRTIO_BALLOON_F_FREE_PAGE_REPORTING` ([ADR 0029](knowledgebase/decisions/0029-virtio-balloon-free-page-reporting.md)).
 - **Persisted in `config.json`:** `disk_gb`, `data_disk_path`, `data_disk_mount`, and `data_disk_gb` are saved in the sandbox's `config.json`.
 
 ### Persistent Named Sandboxes (~15 ms `exec` & Interactive PTY)

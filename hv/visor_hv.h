@@ -108,6 +108,7 @@ uint64_t vhv_disk_size(int64_t handle);
 vhv_bytes vhv_disk_read(int64_t handle, uint64_t offset, int64_t n);
 int64_t vhv_disk_write(int64_t handle, uint64_t offset, const unsigned char *data, int64_t n);
 int64_t vhv_disk_flush(int64_t handle);
+int64_t vhv_disk_discard(int64_t handle, uint64_t offset, uint64_t len);
 int64_t vhv_disk_create_sparse(uint64_t size_bytes, const char *path);
 int64_t vhv_disk_resize_sparse(uint64_t size_bytes, const char *path);
 

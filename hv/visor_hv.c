@@ -978,6 +978,32 @@ int64_t vhv_disk_flush(int64_t handle) {
   return rc == 0 ? 0 : -1;
 }
 
+int64_t vhv_disk_discard(int64_t handle, uint64_t offset, uint64_t len) {
+  pthread_rwlock_rdlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
+  if (!d || d->read_only) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
+    return -1;
+  }
+  // APFS F_PUNCHHOLE requires volume-block alignment (4 KiB); align inward so we never
+  // punch outside the guest-discarded range.
+  uint64_t start = (offset + 4095ULL) & ~4095ULL;
+  uint64_t end = (offset + len) & ~4095ULL;
+  if (end <= start) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
+    return 0;
+  }
+  struct fpunchhole fp;
+  memset(&fp, 0, sizeof(fp));
+  fp.fp_offset = (off_t)start;
+  fp.fp_length = (off_t)(end - start);
+  int rc = fcntl(d->fd, F_PUNCHHOLE, &fp);
+  pthread_rwlock_unlock(&g_disks_rwlock);
+  // Discard is advisory; ignore ENOTSUP/EINVAL on non-APFS filesystems.
+  (void)rc;
+  return 0;
+}
+
 int64_t vhv_disk_create_sparse(uint64_t size_bytes, const char *path) {
   int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
   if (fd < 0) {

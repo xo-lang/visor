@@ -181,6 +181,69 @@ test "virtio-blk read and write sector via split virtqueue" {
   expect(!blk.transport.irq_level())
 }
 
+test "virtio-blk discard advertises VIRTIO_BLK_F_DISCARD and punches discarded sectors" {
+  let mem = fake_mem_new(0x10000)
+  var raw = BytesBuilder.with_capacity(16384)
+  for _ in 0..16384 { raw.write_byte(0xab) }
+  let disk = mem_disk_new(raw.freeze(), false)
+  var blk = virtio_blk_new(1, 16384, false)
+  expect((blk.transport.device_features & VIRTIO_BLK_F_DISCARD) != 0)
+  // Config space: max_discard_sectors @ 0x3024, max_discard_seg @ 0x3028, discard_sector_alignment @ 0x302c
+  expect(blk.mmio_read(0x3024, 4) == 0x00200000)
+  expect(blk.mmio_read(0x3028, 4) == 128)
+  expect(blk.mmio_read(0x302c, 4) == 8)
+
+  // Read-only disk must not advertise VIRTIO_BLK_F_DISCARD
+  let ro_blk = virtio_blk_new(1, 16384, true)
+  expect((ro_blk.transport.device_features & VIRTIO_BLK_F_DISCARD) == 0)
+
+  // Configure queue 0
+  let _ = blk.mmio_write(0x16, 0, mem, disk)
+  let _ = blk.mmio_write(0x18, 16, mem, disk)
+  let _ = blk.mmio_write(0x20, 0x1000, mem, disk)
+  let _ = blk.mmio_write(0x28, 0x2000, mem, disk)
+  let _ = blk.mmio_write(0x30, 0x3000, mem, disk)
+  let _ = blk.mmio_write(0x1c, 1, mem, disk)
+
+  // Request header @ 0x4000: type=VIRTIO_BLK_T_DISCARD(11), sector=0
+  let _ = mem.write_u32(0x4000, VIRTIO_BLK_T_DISCARD)
+  let _ = mem.write_u32(0x4004, 0)
+  let _ = mem.write_u32(0x4008, 0)
+  let _ = mem.write_u32(0x400c, 0)
+  // Discard segment @ 0x4040: sector=8 (4 KiB), num_sectors=8 (4 KiB), flags=0
+  let _ = mem.write_u32(0x4040, 8)
+  let _ = mem.write_u32(0x4044, 0)
+  let _ = mem.write_u32(0x4048, 8)
+  let _ = mem.write_u32(0x404c, 0)
+
+  // Desc 0: hdr (16 B) -> Desc 1: segment (16 B) -> Desc 2: status (1 B, WRITE)
+  let _ = mem.write_u32(0x1000, 0x4000)
+  let _ = mem.write_u32(0x1008, 16)
+  let _ = mem.write_u16(0x100c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x100e, 1)
+
+  let _ = mem.write_u32(0x1010, 0x4040)
+  let _ = mem.write_u32(0x1018, 16)
+  let _ = mem.write_u16(0x101c, VRING_DESC_F_NEXT)
+  let _ = mem.write_u16(0x101e, 2)
+
+  let _ = mem.write_u32(0x1020, 0x4100)
+  let _ = mem.write_u32(0x1028, 1)
+  let _ = mem.write_u16(0x102c, VRING_DESC_F_WRITE)
+
+  let _ = mem.write_u16(0x2004, 0)
+  let _ = mem.write_u16(0x2002, 1)
+  expect(blk.mmio_write(0x1000, 0, mem, disk))
+  expect(mem.read_bytes(0x4100, 1)[0] == 0)
+
+  // Sectors 0..7 untouched (0xab), sectors 8..15 zeroed (0x00), sectors 16..31 untouched (0xab).
+  expect(disk.read_at(0, 1)[0] == 0xab)
+  expect(disk.read_at(4095, 1)[0] == 0xab)
+  expect(disk.read_at(4096, 1)[0] == 0x00)
+  expect(disk.read_at(8191, 1)[0] == 0x00)
+  expect(disk.read_at(8192, 1)[0] == 0xab)
+}
+
 test "virtio-gpu 2d display info resource transfer and flush" {
   let mem = fake_mem_new(0x20000)
   var gpu = virtio_gpu_new(2, 640, 480)
