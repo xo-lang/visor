@@ -2493,7 +2493,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   let uart1_mu = Mutex.new(board.pl011_new())
   let uart1_irq_high = Atomic.new(false)
   let ged_mu = Mutex.new(0)
-  let sandbox_bridge = if ucfg.sandbox_rpc_addr != "" {
+  let sandbox_bridge = if ucfg.sandbox_rpc_addr != "" && ucfg.guest_os != "windows" {
     let sb = sandbox_bridge_start(os, ucfg.sandbox_rpc_addr, ucfg.sandbox_env, ucfg.sandbox_user, fn(raw: Bytes) uses (ffi, sync) {
       uart1_mu.with(fn(var u) {
         for i in 0..raw.len() {
@@ -2647,8 +2647,18 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     control_server_none()
   }
   defer { ctl_srv.close() }
+  let win_sandbox_addr = if ucfg.sandbox_rpc_addr != "" && ucfg.guest_os == "windows" && ctl_srv.addr != "" {
+    let wsb = sandbox_windows_bridge_start(os, ucfg.sandbox_rpc_addr, ctl_srv.addr, ucfg.sandbox_env)?
+    if !ucfg.quiet_serial {
+      os.stdio.eprintln("visor: windows sandbox RPC listening on ${wsb.addr}")
+    }
+    wsb.addr
+  } else {
+    ""
+  }
+  let rpc_pub_addr = if win_sandbox_addr != "" { win_sandbox_addr } else { sandbox_bridge.addr }
   if ucfg.run_state_path != "" {
-    let state_json = "{\"pid\":${ucfg.host_pid},\"control_addr\":\"${ctl_srv.addr}\",\"sandbox_rpc_addr\":\"${sandbox_bridge.addr}\"}\n"
+    let state_json = "{\"pid\":${ucfg.host_pid},\"control_addr\":\"${ctl_srv.addr}\",\"sandbox_rpc_addr\":\"${rpc_pub_addr}\"}\n"
     os.fs.write(ucfg.run_state_path, state_json.bytes()).ignore_err("write run state")
   }
   if ucfg.interactive_serial {

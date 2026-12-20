@@ -1,5 +1,7 @@
+use std/base64
 use std/compress
 use std/json
+use github.com/xo-lang/visor/guest/sandboxproto
 
 test "build_cpio_newc and build_initramfs_overlay emit valid SVR4 newc archive" {
   let entries = [
@@ -309,4 +311,54 @@ test "persistent sandboxes ignore SIGHUP while keeping SIGTERM and SIGINT shutdo
   expect(sandbox_signal_should_stop("SIGINT", true))
   expect(sandbox_signal_should_stop("SIGHUP", false))
   expect(sandbox_signal_should_stop("SIGTERM", false))
+}
+
+test "build_windows_guest_exec_json translates SandboxReq and strips Linux default cwd" {
+  let req = sandboxproto.SandboxReq{
+    op: "exec",
+    cmd: ["cmd.exe", "/c", "echo hi"],
+    cwd: "/workspace",
+    env: ["FOO=bar"],
+    data_b64: base64.encode("hello\n".bytes()),
+  }
+  match build_windows_guest_exec_json(req, ["BASE=1"]) {
+    Ok(j) => {
+      expect(j.contains("\"cmd\":\"GuestExec\""))
+      expect(j.contains("\"program\":\"cmd.exe\""))
+      expect(j.contains("\"/c\""))
+      expect(!j.contains("\"cwd\""))
+      expect(j.contains("\"BASE=1\""))
+      expect(j.contains("\"FOO=bar\""))
+      expect(j.contains("\"stdin\":\"hello\\n\""))
+    }
+    Err(_) => expect(false)
+  }
+  let req_win_cwd = sandboxproto.SandboxReq{op: "exec", cmd: ["whoami"], cwd: "C:\\work"}
+  match build_windows_guest_exec_json(req_win_cwd, []) {
+    Ok(j) => expect(j.contains("\"cwd\":\"C:\\\\work\""))
+    Err(_) => expect(false)
+  }
+  expect(build_windows_guest_exec_json(sandboxproto.SandboxReq{op: "exec"}, []).is_err())
+}
+
+test "SandboxConfig persists Windows sandbox firmware, vars, and snapshot fields" {
+  let cfg = SandboxConfig{
+    name: "win-dev",
+    image: "Windows 11 ARM64",
+    root_mode: "windows",
+    fw_path: "/tmp/AAVMF_CODE.ms.fd",
+    vars_path: "/tmp/vars.fd",
+    snapshot_dir: "/tmp/ready.snap",
+    ram_mb: 4096,
+  }
+  match json.decode_str[SandboxConfig](json.encode_str(cfg)) {
+    Ok(dec) => {
+      expect(dec.root_mode == "windows")
+      expect(dec.fw_path == "/tmp/AAVMF_CODE.ms.fd")
+      expect(dec.vars_path == "/tmp/vars.fd")
+      expect(dec.snapshot_dir == "/tmp/ready.snap")
+      expect(dec.ram_mb == 4096)
+    }
+    Err(_) => expect(false)
+  }
 }

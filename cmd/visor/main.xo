@@ -771,7 +771,8 @@ fn print_sandbox_usage(os: Os) uses stdio {
   os.stdio.println("  visor sandbox pull <debian|alpine>         Pre-download a built-in base image")
   os.stdio.println("")
   os.stdio.println("Flags:")
-  os.stdio.println("  --image debian|alpine|IMAGE|PATH  Base image: built-in, saved (see snapshot), or a disk path")
+  os.stdio.println("  --image debian|alpine|IMAGE|PATH  Base image: built-in, saved, disk path, or Windows 11 .visorvm bundle")
+  os.stdio.println("  --snapshot PATH             Warm VM snapshot directory for fast Windows 11 sandbox resume")
   os.stdio.println("  --kernel PATH --initrd PATH Optional custom ARM64 Linux kernel / initrd")
   os.stdio.println("  --dir PATH | --no-dir       Host workspace mounted at /workspace (default: current dir)")
   os.stdio.println("  --ro                        Mount /workspace read-only")
@@ -836,6 +837,16 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int, extra: List[Str]
       break
     } else if a == "--image" && i + 1 < args.len() {
       cfg.image = args[i + 1]; i = i + 2
+    } else if a == "--snapshot" && i + 1 < args.len() {
+      let home = vmm.home_dir_or_empty(os)
+      let res = vmm.resolve_bundle_path("", home, args[i + 1])
+      if !res.starts_with("/") {
+        let cur = os.fs.cwd_path() ?? _ => ""
+        cfg.snapshot_dir = if cur != "" { "${cur}/${res}" } else { res }
+      } else {
+        cfg.snapshot_dir = res
+      }
+      i = i + 2
     } else if a == "--kernel" && i + 1 < args.len() {
       cfg.kernel_path = args[i + 1]; i = i + 2
     } else if a == "--initrd" && i + 1 < args.len() {

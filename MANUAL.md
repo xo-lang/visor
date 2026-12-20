@@ -669,6 +669,29 @@ The cached Debian base image starts at ~3 GiB, which is too small for large tool
 - **Automatic disk & RAM reclamation:** Both `/` and `/work` mount with `-o rw,discard` over `VIRTIO_BLK_F_DISCARD` backed by APFS `F_PUNCHHOLE` ([ADR 0030](knowledgebase/decisions/0030-virtio-blk-discard-apfs-punchhole.md)), so deleting files inside the sandbox (`rm` or `fstrim`) automatically shrinks the host `.raw` file on APFS. Freed guest RAM is simultaneously returned to macOS when idle via `VIRTIO_BALLOON_F_FREE_PAGE_REPORTING` ([ADR 0029](knowledgebase/decisions/0029-virtio-balloon-free-page-reporting.md)).
 - **Persisted in `config.json`:** `disk_gb`, `data_disk_path`, `data_disk_mount`, and `data_disk_gb` are saved in the sandbox's `config.json`.
 
+### Headless Windows 11 ARM64 Sandboxes (`--image "<Bundle>"`)
+
+You can run headless Windows 11 ARM64 sandboxes using the same `visor sandbox` CLI by passing any installed Windows 11 `.visorvm` bundle (by name in `~/Visor/` or by path) with `visor-agent.exe --allow-exec` installed ([ADR 0031](knowledgebase/decisions/0031-windows-11-headless-sandboxes.md)):
+
+```sh
+# Start a persistent headless Windows 11 sandbox (instant APFS CoW clone, airgapped from internet)
+./bin/visor sandbox start win-dev --image "Windows 11 ARM64" --no-dir
+
+# Execute cmd.exe or PowerShell commands directly from your macOS terminal
+./bin/visor sandbox exec win-dev -- cmd.exe /c "ver && whoami"
+./bin/visor sandbox exec win-dev -- powershell.exe -NoProfile -Command "Get-Date"
+
+# Or run a throwaway one-shot command (clones, runs, powers off, deletes clone)
+./bin/visor sandbox --image "Windows 11 ARM64" --no-dir -- cmd.exe /c "echo hello from windows"
+
+# Optional: resume from a saved warm VM snapshot for ~1-2s startup
+./bin/visor sandbox start win-fast --image "Windows 11 ARM64" --snapshot ~/Visor/win-ready.snap --no-dir
+```
+
+- **APFS CoW clone:** `disk.img` and `vars.fd` are cloned with `clonefile(2)` (instant, zero extra disk until written); the source `.visorvm` template is never modified.
+- **Airgapped by default:** Blocks all DNS and outbound internet (`host-only` NAT, allowing only the guest-local `10.0.2.2:5500` agent compat channel when `viosocklib.dll` isn't registered); pass `--net-allow` or `--net nat` to enable outbound access.
+- **Warm snapshots:** Place a snapshot at `<template>.visorvm/sandbox-ready.snap` (or pass `--snapshot PATH`) to skip cold Windows boot.
+
 ### Persistent Named Sandboxes (~15 ms `exec` & Interactive PTY)
 
 ```sh

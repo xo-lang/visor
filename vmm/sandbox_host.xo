@@ -244,6 +244,209 @@ pub fn sandbox_bridge_start(
   })
 }
 
+// Builds a ControlCmd.GuestExec JSON payload from a SandboxReq for Windows sandboxes.
+// Drops the Linux-default "/workspace" cwd so Windows runs in its own working directory
+// unless the caller explicitly passed a Windows path (e.g. "C:\\work").
+pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: List[Str]) -> Str ! Str {
+  if req.cmd.len() == 0 {
+    return Err("windows sandbox exec requires a command (e.g. cmd.exe /c ...)")
+  }
+  let program = req.cmd[0]
+  var prog_args: List[Str] = []
+  for i in 1..req.cmd.len() {
+    prog_args.push(req.cmd[i])
+  }
+  var parts: List[Str] = [
+    "\"cmd\":\"GuestExec\"",
+    "\"program\":${json.encode_str(program)}",
+    "\"args\":${json.encode_str(prog_args)}",
+  ]
+  if req.cwd != "" && req.cwd != "/workspace" && req.cwd != "/" {
+    parts.push("\"cwd\":${json.encode_str(req.cwd)}")
+  }
+  let merged_env = base_env + req.env
+  if merged_env.len() > 0 {
+    parts.push("\"env\":${json.encode_str(merged_env)}")
+  }
+  if req.data_b64 != "" {
+    let raw_in = base64.decode(req.data_b64) ?? _ => "".bytes()
+    if raw_in.len() > 0 {
+      parts.push("\"stdin\":${json.encode_str(raw_in.to_str_lossy())}")
+    }
+  }
+  var out = "{"
+  for i in 0..parts.len() {
+    if i > 0 { out = out + "," }
+    out = out + parts[i]
+  }
+  Ok(out + "}")
+}
+
+// Host-side Sandbox RPC bridge for headless Windows 11 ARM64 sandboxes (ADR 0031).
+// Speaks the exact same SandboxReq/SandboxEvent TCP protocol as Linux sandboxes, routing
+// wait_ready/exec/shutdown to the VM's control API -> visor-agent.exe over virtio-vsock.
+pub fn sandbox_windows_bridge_start(
+  os: Os,
+  bind_addr: Str,
+  ctl_addr: Str,
+  base_env: List[Str],
+) -> SandboxHostBridge ! VmErr uses (net, sync, clock) {
+  let listener = os.net.listen(bind_addr)
+    .map_err(fn(e) { VmErr.Io(msg: "windows sandbox rpc listen ${bind_addr}: ${e.display()}") })?
+  let bound = listener.addr()
+  let ready_flag = Atomic.new(false)
+  let state_mu = Mutex.new(SandboxBridgeState{
+    next_id: 1,
+    line_buf: BytesBuilder.new(),
+    waiters: {},
+    ready_waiters: [],
+    sessions: 0,
+    last_activity_ms: os.clock.now().unix_millis(),
+  })
+
+  let _ = os.tasks.spawn_background(fn() uses (net, sync, clock) {
+    while true {
+      match listener.accept() {
+        Ok(conn) => {
+          let _ = os.tasks.spawn_background(fn() uses (net, sync, clock) {
+            defer { conn.close() }
+            match read_server_line(conn) {
+              Some(line) => {
+                let trimmed = line.trim()
+                if trimmed == "" { return }
+                match json.decode_str[sandboxproto.SandboxReq](trimmed) {
+                  Err(e) => {
+                    let ev = sandboxproto.SandboxEvent{id: 0, kind: "err", msg: "invalid request: ${e.display()}"}
+                    conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                  }
+                  Ok(req_in) => {
+                    if req_in.op == "idle" {
+                      let now = os.clock.now().unix_millis()
+                      let (n, idle) = state_mu.with(fn(s) -> (Int, Int) {
+                        (s.sessions, sandbox_idle_ms(s.sessions, s.last_activity_ms, now))
+                      })
+                      let ev = sandboxproto.SandboxEvent{id: 0, kind: "idle", code: idle, msg: "${n}"}
+                      conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write idle")
+                      return
+                    }
+                    let start_ms = os.clock.now().unix_millis()
+                    state_mu.with(fn(var s) {
+                      s.sessions = s.sessions + 1
+                      s.last_activity_ms = start_ms
+                    })
+                    defer {
+                      let end_ms = os.clock.now().unix_millis()
+                      state_mu.with(fn(var s) {
+                        s.sessions = if s.sessions > 0 { s.sessions - 1 } else { 0 }
+                        s.last_activity_ms = end_ms
+                      })
+                    }
+
+                    if req_in.op == "ping" {
+                      let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "pong", msg: "pong"}
+                      conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write pong")
+                      return
+                    }
+                    if req_in.op == "shutdown" {
+                      send_vm_control_cmd(os, ctl_addr, "{\"cmd\":\"Shutdown\"}", 5s).ignore_err("win sandbox shutdown")
+                      let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "exit", code: 0}
+                      conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write exit")
+                      return
+                    }
+                    if req_in.op == "wait_ready" {
+                      let wait_ms = 120000
+                      let res = send_vm_control_cmd(
+                        os,
+                        ctl_addr,
+                        "{\"cmd\":\"WaitReady\",\"timeout_ms\":${wait_ms}}",
+                        Duration.from_millis(wait_ms + 15000),
+                      )
+                      match res {
+                        Ok(reply) => {
+                          if reply.contains("\"ok\":true") {
+                            ready_flag.set(true)
+                            let ev = sandboxproto.SandboxEvent{id: 0, kind: "ready", msg: "ready"}
+                            conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write ready")
+                          } else {
+                            let ev = sandboxproto.SandboxEvent{id: 0, kind: "err", msg: "windows guest agent not ready: ${reply}"}
+                            conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                          }
+                        }
+                        Err(e) => {
+                          let ev = sandboxproto.SandboxEvent{id: 0, kind: "err", msg: "windows WaitReady failed: ${e.display()}"}
+                          conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                        }
+                      }
+                      return
+                    }
+                    if req_in.op == "exec" {
+                      let ctl_req = match build_windows_guest_exec_json(req_in, base_env) {
+                        Ok(s) => s
+                        Err(msg) => {
+                          let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: msg}
+                          conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                          return
+                        }
+                      }
+                      let t_ms = DEFAULT_GUEST_EXEC_MS
+                      let res = send_vm_control_cmd(os, ctl_addr, ctl_req, Duration.from_millis(t_ms + 30000))
+                      match res {
+                        Err(e) => {
+                          let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "windows GuestExec failed: ${e.display()}"}
+                          conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                        }
+                        Ok(reply) => {
+                          match json.decode[GuestExecReply](reply.bytes()) {
+                            Err(_) => {
+                              let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "bad GuestExec reply: ${reply}"}
+                              conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                            }
+                            Ok(gr) => {
+                              if !gr.ok {
+                                let emsg = if gr.stderr != "" { gr.stderr } else { reply }
+                                let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: emsg}
+                                conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                                return
+                              }
+                              if gr.stdout != "" {
+                                let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stdout", data_b64: base64.encode(gr.stdout.bytes())}
+                                conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write stdout")
+                              }
+                              if gr.stderr != "" {
+                                let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stderr", data_b64: base64.encode(gr.stderr.bytes())}
+                                conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write stderr")
+                              }
+                              let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "exit", code: gr.exit_code}
+                              conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write exit")
+                            }
+                          }
+                        }
+                      }
+                      return
+                    }
+                    let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "unsupported op '${req_in.op}' on windows sandbox"}
+                    conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                  }
+                }
+              }
+              None => {}
+            }
+          })
+        }
+        Err(_) => break
+      }
+    }
+  })
+
+  Ok(SandboxHostBridge{
+    active: true,
+    addr: bound,
+    ready: ready_flag,
+    uart1_tx_req: Chan.new(1),
+    state_mu: state_mu,
+  })
+}
+
 // Called whenever guest writes TX bytes to UART1 (`/dev/ttyAMA1`).
 pub fn (b: SandboxHostBridge) on_guest_uart1_tx(chunk: Bytes) uses sync {
   if !b.active || chunk.len() == 0 { return }
@@ -307,7 +510,18 @@ pub fn sandbox_rpc_wait_ready(os: Os, rpc_addr: Str, timeout_sec: Int) -> () ! V
         if conn.write("${json.encode_str(req)}\n".bytes()).is_ok() {
           match conn.read(4096) {
             Ok(Some(b)) => {
-              if b.len() > 0 { return Ok(()) }
+              if b.len() > 0 {
+                let s = b.to_str_lossy().trim()
+                match json.decode_str[sandboxproto.SandboxEvent](s) {
+                  Ok(ev) => {
+                    if ev.kind == "err" {
+                      return Err(VmErr.Io(msg: ev.msg))
+                    }
+                    return Ok(())
+                  }
+                  Err(_) => return Ok(())
+                }
+              }
             }
             _ => {}
           }

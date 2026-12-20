@@ -37,6 +37,9 @@ pub struct SandboxConfig {
   pub data_disk_path: Str = ""          // optional persistent sparse VirtIO-BLK data disk path on host
   pub data_disk_mount: Str = ""         // guest mount point (default "/work" when data_disk_path != "")
   pub data_disk_gb: Int = 0             // >0: sparse size in GiB when creating/growing data_disk_path
+  pub fw_path: Str = ""                 // UEFI firmware path (Windows 11 headless sandbox, ADR 0031)
+  pub vars_path: Str = ""               // bundle-local CoW UEFI NVRAM vars.fd (Windows 11 sandbox)
+  pub snapshot_dir: Str = ""            // optional warm snapshot directory for fast Windows resume
 } derive Json
 
 pub const DEFAULT_DATA_DISK_MOUNT: Str = "/work"
@@ -584,6 +587,42 @@ pub fn list_sandboxes(fs: Fs, root: Str, include_hidden: Bool = false) -> List[S
   out
 }
 
+// Resolves `--image` to a Windows 11 `.visorvm` template bundle when `image` is either a
+// path to a `.visorvm` bundle directory or the name of a Windows bundle in `~/Visor/`.
+pub fn resolve_windows_template_bundle(os: Os, image: Str) -> (Str, VmConfig)? uses (fs.read, env) {
+  let raw = image.trim()
+  if raw == "" || raw == "debian" || raw == "alpine" { return None }
+  let home = home_dir_or_empty(os)
+  var candidates: List[Str] = []
+  let resolved = resolve_bundle_path("", home, raw)
+  candidates.push(resolved)
+  if !raw.contains("/") {
+    let lib = default_library_dir(os)
+    candidates.push("${lib}/${raw}")
+    if !raw.ends_with(".visorvm") {
+      candidates.push("${lib}/${raw}.visorvm")
+    }
+  }
+  for dir in candidates {
+    let cfg_path = "${dir}/config.json"
+    if !(os.fs.exists(cfg_path) ?? _ => false) { continue }
+    match os.fs.read(cfg_path) {
+      Ok(raw_cfg) => {
+        match json.decode[VmConfig](raw_cfg) {
+          Ok(vc) => {
+            if vc.os_preset == "windows11" || vc.boot_mode == "uefi" {
+              return Some((dir, vc))
+            }
+          }
+          Err(_) => {}
+        }
+      }
+      Err(_) => {}
+    }
+  }
+  None
+}
+
 // Prepares a sandbox instance directory (caching base image, CoW-cloning rootfs if disk-backed,
 // and optionally CoW-cloning workspace if `--copy` is set).
 pub fn prepare_sandbox_instance(
@@ -600,6 +639,7 @@ pub fn prepare_sandbox_instance(
   var initrd = cfg.initrd_path
   var root_mode = "disk"
   var rootfs_src = ""
+  var win_vars_src = ""
 
   if cfg.image == "alpine" {
     let (ak, ai, aiso) = ensure_alpine_image(os, root)?
@@ -620,6 +660,31 @@ pub fn prepare_sandbox_instance(
     if initrd == "" { initrd = di }
     root_mode = "disk"
     rootfs_src = droot
+  } else if let Some((bundle_dir, vm_cfg)) = resolve_windows_template_bundle(os, cfg.image) {
+    // Headless Windows 11 ARM64 sandbox cloned from a `.visorvm` template bundle (ADR 0031).
+    let home = home_dir_or_empty(os)
+    let fw = resolve_bundle_path(bundle_dir, home, vm_cfg.fw_path)
+    let vars = resolve_bundle_path(bundle_dir, home, vm_cfg.vars_path)
+    let disk = resolve_bundle_path(bundle_dir, home, vm_cfg.disk_path)
+    if fw == "" || !(os.fs.exists(fw) ?? _ => false) {
+      return Err(VmErr.Io(msg: "windows sandbox firmware not found: ${fw}"))
+    }
+    if disk == "" || !(os.fs.exists(disk) ?? _ => false) {
+      return Err(VmErr.Io(msg: "windows sandbox disk not found: ${disk}"))
+    }
+    root_mode = "windows"
+    cfg.fw_path = fw
+    win_vars_src = vars
+    rootfs_src = disk
+    if cfg.ram_mb < 4096 {
+      cfg.ram_mb = if vm_cfg.ram_mb >= 4096 { vm_cfg.ram_mb } else { 4096 }
+    }
+    if cfg.snapshot_dir == "" {
+      let auto_snap = "${bundle_dir}/sandbox-ready.snap"
+      if os.fs.exists(auto_snap) ?? _ => false {
+        cfg.snapshot_dir = auto_snap
+      }
+    }
   } else {
     // Any custom Linux ARM64 ext4 disk image path
     let home = home_dir_or_empty(os)
@@ -640,7 +705,27 @@ pub fn prepare_sandbox_instance(
   cfg.initrd_path = initrd
   cfg.root_mode = root_mode
 
-  if root_mode == "disk" {
+  if root_mode == "windows" {
+    let local_disk = "${inst_dir}/disk.img"
+    if !(os.fs.exists(local_disk) ?? _ => false) {
+      let _ = storage.clone_disk_cow(os.fs, rootfs_src, local_disk)
+        .map_err(fn(e) { VmErr.Io(msg: "CoW clone windows disk: ${e.display()}") })?
+    }
+    if cfg.disk_gb > 0 {
+      let target_bytes = UInt64(cfg.disk_gb) * 1024 * 1024 * 1024
+      let _ = storage.grow_disk_sparse(local_disk, target_bytes)
+        .map_err(fn(e) { VmErr.Io(msg: "grow windows disk to ${cfg.disk_gb} GiB: ${e.display()}") })?
+    }
+    cfg.rootfs_path = local_disk
+    if win_vars_src != "" && (os.fs.exists(win_vars_src) ?? _ => false) {
+      let local_vars = "${inst_dir}/vars.fd"
+      if !(os.fs.exists(local_vars) ?? _ => false) {
+        let _ = storage.clone_disk_cow(os.fs, win_vars_src, local_vars)
+          .map_err(fn(e) { VmErr.Io(msg: "CoW clone windows vars.fd: ${e.display()}") })?
+      }
+      cfg.vars_path = local_vars
+    }
+  } else if root_mode == "disk" {
     let local_disk = "${inst_dir}/rootfs.raw"
     if !(os.fs.exists(local_disk) ?? _ => false) {
       let _ = storage.clone_disk_cow(os.fs, rootfs_src, local_disk)
@@ -946,68 +1031,112 @@ fn serve_sandbox_inner(
   }
   defer { lk.unlock() }
 
-  let overlay = build_sandbox_overlay(os)?
   let creds = start_cred_proxies(os, cfg.credential_proxies)?
   let has_fwd = cfg.host_forwards.len() > 0 || cfg.publish.len() > 0 || creds.host_forwards.len() > 0
-  let host_only = cfg.net_mode == "host-only" || (cfg.net_mode == "none" && cfg.net_allow.len() == 0 && has_fwd)
-  let use_net = cfg.net_mode != "none" || cfg.net_allow.len() > 0 || has_fwd
-  let net_flag = if use_net { " visor.net=1" } else { "" }
-  let share_flag = if cfg.workspace_dir != "" { " visor.share=1" } else { "" }
-  let share_ro_flag = if cfg.workspace_ro { " visor.share_ro=1" } else { "" }
-  let shell_flag = if interactive_shell { " visor.shell=1" } else { "" }
-  let grow_root_flag = if cfg.disk_gb > 0 { " visor.grow_root=1" } else { "" }
-  var data_flags = ""
-  if cfg.data_disk_path != "" {
-    let data_dev = if cfg.root_mode == "disk" { "vdb" } else { "vda" }
-    let data_mount = if cfg.data_disk_mount != "" { cfg.data_disk_mount } else { DEFAULT_DATA_DISK_MOUNT }
-    data_flags = " visor.data_dev=${data_dev} visor.data_mount=${data_mount}"
-    if cfg.data_disk_gb > 0 { data_flags = data_flags + " visor.grow_data=1" }
-    if cfg.user != "" && cfg.user != "root" { data_flags = data_flags + " visor.data_chown=1" }
-  }
-  let quiet_k = if quiet || interactive_shell { " quiet loglevel=1" } else { "" }
-  let cmdline = "console=ttyAMA0 rdinit=/visor-sandbox-init visor.root=${cfg.root_mode}${net_flag}${share_flag}${share_ro_flag}${shell_flag}${grow_root_flag}${data_flags}${quiet_k}"
+  let is_win = cfg.root_mode == "windows"
+  // Windows sandboxes default to host-only (zero DNS/internet) when --net none so
+  // visor-agent.exe can always reach the guest-local 10.0.2.2:5500 compat bridge when
+  // viosocklib.dll is not registered (gotchas/windows-agent-viosock-and-tcp-compat.md).
+  let host_only = cfg.net_mode == "host-only" || (cfg.net_mode == "none" && cfg.net_allow.len() == 0 && (has_fwd || is_win))
+  let use_net = cfg.net_mode != "none" || cfg.net_allow.len() > 0 || has_fwd || is_win
 
-  var ucfg = UefiConfig{
-    vm_name: "sandbox:${cfg.name}",
-    kernel_path: cfg.kernel_path,
-    initrd_path: cfg.initrd_path,
-    initrd_overlay: overlay,
-    cmdline: cmdline,
-    num_vcpus: if cfg.cpus > 0 { cfg.cpus } else { 4 },
-    ram_mb: if cfg.ram_mb >= 256 { cfg.ram_mb } else { 2048 },
-    enable_gpu: false,
-    disable_gpu: true,
-    gui: false,
-    share_dir: cfg.workspace_dir,
-    share_tag: "visor",
-    share_ro: cfg.workspace_ro,
-    net_mode: if use_net { "nat" } else { "none" },
-    net_allow: cfg.net_allow,
-    net_deny: cfg.net_deny,
-    host_forwards: cfg.host_forwards + creds.host_forwards,
-    sandbox_env: creds.guest_env,
-    sandbox_user: cfg.user,
-    share_owner_uid: if cfg.user == "" || cfg.user == "root" { 0 } else { 1000 },
-    publish: cfg.publish,
-    publish_to_loopback: true,
-    net_host_forwards_only: host_only,
-    net_log_path: "${inst_dir}/${NET_LOG_FILE}",
-    disable_host_agent: true,
-    balloon_auto: true,
-    control_addr: "127.0.0.1:0",
-    sandbox_rpc_addr: "127.0.0.1:0",
-    run_state_path: "${inst_dir}/sandbox.run.json",
-    host_pid: os.proc.pid(),
-    quiet_serial: quiet,
-    interactive_serial: interactive_shell,
-  }
-  if cfg.root_mode == "disk" {
-    ucfg.disk_path = cfg.rootfs_path
+  var ucfg = if cfg.root_mode == "windows" {
+    UefiConfig{
+      vm_name: "sandbox:${cfg.name}",
+      guest_os: "windows",
+      fw_path: cfg.fw_path,
+      vars_path: cfg.vars_path,
+      disk_path: cfg.rootfs_path,
+      data_disk_path: cfg.data_disk_path,
+      num_vcpus: if cfg.cpus > 0 { cfg.cpus } else { 4 },
+      ram_mb: if cfg.ram_mb >= 1024 { cfg.ram_mb } else { 4096 },
+      enable_gpu: true,
+      enable_ramfb: true,
+      disable_gpu: false,
+      gui: false,
+      enable_audio: false,
+      share_dir: cfg.workspace_dir,
+      share_tag: "visor",
+      share_ro: cfg.workspace_ro,
+      net_mode: if use_net { "nat" } else { "none" },
+      net_allow: cfg.net_allow,
+      net_deny: cfg.net_deny,
+      host_forwards: cfg.host_forwards + creds.host_forwards,
+      sandbox_env: creds.guest_env,
+      publish: cfg.publish,
+      publish_to_loopback: true,
+      net_host_forwards_only: host_only,
+      net_log_path: "${inst_dir}/${NET_LOG_FILE}",
+      disable_host_agent: false,
+      guest_exec: true,
+      restore_snapshot_dir: cfg.snapshot_dir,
+      balloon_auto: true,
+      control_addr: "127.0.0.1:0",
+      sandbox_rpc_addr: "127.0.0.1:0",
+      run_state_path: "${inst_dir}/sandbox.run.json",
+      host_pid: os.proc.pid(),
+      quiet_serial: quiet,
+    }
   } else {
-    ucfg.cdrom_path = cfg.rootfs_path
-  }
-  if cfg.data_disk_path != "" {
-    ucfg.data_disk_path = cfg.data_disk_path
+    let overlay = build_sandbox_overlay(os)?
+    let net_flag = if use_net { " visor.net=1" } else { "" }
+    let share_flag = if cfg.workspace_dir != "" { " visor.share=1" } else { "" }
+    let share_ro_flag = if cfg.workspace_ro { " visor.share_ro=1" } else { "" }
+    let shell_flag = if interactive_shell { " visor.shell=1" } else { "" }
+    let grow_root_flag = if cfg.disk_gb > 0 { " visor.grow_root=1" } else { "" }
+    var data_flags = ""
+    if cfg.data_disk_path != "" {
+      let data_dev = if cfg.root_mode == "disk" { "vdb" } else { "vda" }
+      let data_mount = if cfg.data_disk_mount != "" { cfg.data_disk_mount } else { DEFAULT_DATA_DISK_MOUNT }
+      data_flags = " visor.data_dev=${data_dev} visor.data_mount=${data_mount}"
+      if cfg.data_disk_gb > 0 { data_flags = data_flags + " visor.grow_data=1" }
+      if cfg.user != "" && cfg.user != "root" { data_flags = data_flags + " visor.data_chown=1" }
+    }
+    let quiet_k = if quiet || interactive_shell { " quiet loglevel=1" } else { "" }
+    let cmdline = "console=ttyAMA0 rdinit=/visor-sandbox-init visor.root=${cfg.root_mode}${net_flag}${share_flag}${share_ro_flag}${shell_flag}${grow_root_flag}${data_flags}${quiet_k}"
+    var lcfg = UefiConfig{
+      vm_name: "sandbox:${cfg.name}",
+      kernel_path: cfg.kernel_path,
+      initrd_path: cfg.initrd_path,
+      initrd_overlay: overlay,
+      cmdline: cmdline,
+      num_vcpus: if cfg.cpus > 0 { cfg.cpus } else { 4 },
+      ram_mb: if cfg.ram_mb >= 256 { cfg.ram_mb } else { 2048 },
+      enable_gpu: false,
+      disable_gpu: true,
+      gui: false,
+      share_dir: cfg.workspace_dir,
+      share_tag: "visor",
+      share_ro: cfg.workspace_ro,
+      net_mode: if use_net { "nat" } else { "none" },
+      net_allow: cfg.net_allow,
+      net_deny: cfg.net_deny,
+      host_forwards: cfg.host_forwards + creds.host_forwards,
+      sandbox_env: creds.guest_env,
+      sandbox_user: cfg.user,
+      share_owner_uid: if cfg.user == "" || cfg.user == "root" { 0 } else { 1000 },
+      publish: cfg.publish,
+      publish_to_loopback: true,
+      net_host_forwards_only: host_only,
+      net_log_path: "${inst_dir}/${NET_LOG_FILE}",
+      disable_host_agent: true,
+      balloon_auto: true,
+      control_addr: "127.0.0.1:0",
+      sandbox_rpc_addr: "127.0.0.1:0",
+      run_state_path: "${inst_dir}/sandbox.run.json",
+      host_pid: os.proc.pid(),
+      quiet_serial: quiet,
+      interactive_serial: interactive_shell,
+    }
+    if cfg.root_mode == "disk" {
+      lcfg.disk_path = cfg.rootfs_path
+    } else {
+      lcfg.cdrom_path = cfg.rootfs_path
+    }
+    if cfg.data_disk_path != "" {
+      lcfg.data_disk_path = cfg.data_disk_path
+    }
+    lcfg
   }
 
   os.fs.remove("${inst_dir}/${SANDBOX_STOP_REASON_FILE}").ignore_err("clear stale stop reason")
@@ -1084,7 +1213,11 @@ pub fn spawn_sandbox_daemon(
     return Err(VmErr.Io(msg: "sandbox did not publish RPC endpoint within ${timeout_sec}s"))
   }
 
-  match sandbox_rpc_wait_ready(os, rpc_addr, timeout_sec) {
+  let wait_sec = match load_sandbox_config(os.fs, inst_dir) {
+    Ok(c) => if c.root_mode == "windows" && timeout_sec < 120 { 120 } else { timeout_sec }
+    Err(_) => timeout_sec
+  }
+  match sandbox_rpc_wait_ready(os, rpc_addr, wait_sec) {
     Ok(_) => Ok((child, rpc_addr))
     Err(e) => {
       child.kill()
