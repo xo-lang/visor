@@ -963,6 +963,35 @@ int64_t vhv_disk_create_sparse(uint64_t size_bytes, const char *path) {
   return 0;
 }
 
+int64_t vhv_disk_resize_sparse(uint64_t size_bytes, const char *path) {
+  int fd = open(path, O_RDWR);
+  if (fd < 0) {
+    set_errno_err("vhv_disk_resize_sparse open", errno);
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    set_errno_err("vhv_disk_resize_sparse fstat", errno);
+    close(fd);
+    return -1;
+  }
+  if ((uint64_t)st.st_size > size_bytes) {
+    snprintf(g_err, sizeof(g_err), "vhv_disk_resize_sparse: refusing to shrink disk (%llu -> %llu)",
+             (unsigned long long)st.st_size, (unsigned long long)size_bytes);
+    close(fd);
+    return -1;
+  }
+  if ((uint64_t)st.st_size < size_bytes) {
+    if (ftruncate(fd, (off_t)size_bytes) != 0) {
+      set_errno_err("vhv_disk_resize_sparse ftruncate", errno);
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  return 0;
+}
+
 static vcpu_slot *get_vcpu(int64_t handle) {
   if (handle < 1 || handle > MAX_VCPUS) return NULL;
   vcpu_slot *s = &g_vcpu[handle - 1];

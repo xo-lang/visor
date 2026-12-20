@@ -643,7 +643,30 @@ Or build one in a single step. Each `--run` runs as root in order in a throwaway
 ./bin/visor sandbox images build dev --replace                           # rebuild from its saved recipe
 ```
 
-The steps, the base image and the network flags are saved in the image's `image.json`, so `--replace` alone rebuilds it (for fresh packages). `--env`, `--root` and `--credential-proxy` are never saved.
+The steps, the base image, `--disk-gb`, and the network flags are saved in the image's `image.json`, so `--replace` alone rebuilds it (for fresh packages). `--env`, `--root`, `--credential-proxy`, and `--data-disk` are never saved.
+
+### Sparse Root Disk Sizing (`--disk-gb`) & Persistent Data Disk (`--data-disk`)
+
+The cached Debian base image starts at ~3 GiB, which is too small for large toolchains such as `/opt/llvm` (~12 GiB) or build caches. Visor supports APFS-sparse rootfs sizing and an independent persistent VirtIO-BLK data disk ([ADR 0028](knowledgebase/decisions/0028-sandbox-disk-sizing-and-persistent-data-disk.md)):
+
+```sh
+# Grow the sandbox rootfs sparsely to 250 GiB (APFS allocates blocks only as written)
+./bin/visor sandbox start build --image debian --no-dir --disk-gb 250
+
+# Attach a persistent sparse 250 GiB VirtIO-BLK data disk at /work (auto-created and ext4-formatted if empty)
+./bin/visor sandbox start build --image debian --no-dir --disk-gb 250 --data-disk ~/Visor/work.raw:/work
+
+# Or use a custom size when creating/growing the data disk (default mount is /work if :MOUNT is omitted)
+./bin/visor sandbox start build --no-dir --data-disk ~/Visor/work.raw --data-disk-gb 100
+
+# Build a larger saved image directly (keeps --disk-gb in the saved recipe)
+./bin/visor sandbox images build llvm-dev --from debian --disk-gb 250 --net-allow deb.debian.org \
+  --run 'apt-get update && apt-get install -y build-essential cmake ninja-build'
+```
+
+- **Host-side GPT + online ext4 growth:** `--disk-gb N` extends `rootfs.raw` with `ftruncate` (zero extra APFS blocks), expands the GPT last partition and relocates the backup GPT header in pure Xo on the host, and runs online `resize2fs` during guest boot.
+- **Persistent `/work` across rebuilds:** `--data-disk PATH[:MOUNT]` attaches a second multi-queue VirtIO-BLK device at PCI `00:0e.0`. If `PATH` does not exist, Visor creates a 250 GiB (or `--data-disk-gb N`) sparse file and the guest auto-formats it with `mkfs.ext4 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard` (~8 MiB physical APFS usage for a 250 GiB disk). Existing ext4 images mount directly without reformatting and survive `sandbox rm` and image rebuilds.
+- **Persisted in `config.json`:** `disk_gb`, `data_disk_path`, `data_disk_mount`, and `data_disk_gb` are saved in the sandbox's `config.json`.
 
 ### Persistent Named Sandboxes (~15 ms `exec` & Interactive PTY)
 

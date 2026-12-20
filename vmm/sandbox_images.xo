@@ -34,10 +34,12 @@ pub fn recipe_flags_of(flags: List[Str]) -> List[Str] {
   var i = 0
   while i < flags.len() {
     let a = flags[i]
-    let takes = a == "--env" || a == "-e" || a == "--root" || a == "--credential-proxy"
+    let takes = a == "--env" || a == "-e" || a == "--root" || a == "--credential-proxy" ||
+      a == "--data-disk" || a == "--data-disk-gb"
     if takes {
       i = i + 2
-    } else if a.starts_with("--env=") || a.starts_with("--root=") || a.starts_with("--credential-proxy=") {
+    } else if a.starts_with("--env=") || a.starts_with("--root=") || a.starts_with("--credential-proxy=") ||
+      a.starts_with("--data-disk=") || a.starts_with("--data-disk-gb=") {
       i = i + 1
     } else {
       out.push(a); i = i + 1

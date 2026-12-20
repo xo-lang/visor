@@ -335,6 +335,8 @@ pub struct UefiConfig {
   pub prompt_match: Str = "Shell>"
   pub disk_path: Str = ""
   pub disk_ro: Bool = false
+  pub data_disk_path: Str = ""
+  pub data_disk_ro: Bool = false
   pub cdrom_path: Str = ""
   pub virtio_iso_path: Str = ""
   pub num_vcpus: Int = 1
@@ -541,8 +543,11 @@ struct MachineDeps {
   reclaimer: HvPageReclaimer
   blk_disk: hv.FileDisk?
   blk_direct: File?
+  data_blk_disk: hv.FileDisk?
+  data_blk_direct: File?
   tpm_backend: tpm.SoftTpm2
   has_blk: Bool
+  has_data_blk: Bool
   has_scsi: Bool
   has_gpu: Bool
   has_fs: Bool
@@ -560,6 +565,7 @@ struct MachineDeps {
   gpu_mu: Mutex[virtio.VirtioGpu]
   gpu_io_mu: Mutex[virtio.VirtioGpuIo]
   blk_mu: Mutex[virtio.VirtioBlk]
+  data_blk_mu: Mutex[virtio.VirtioBlk]
   net_mu: Mutex[virtio.VirtioNet]
   xhci_mu: Mutex[usb.XhciController]
   spi_high: List[Atomic[Bool]]
@@ -568,6 +574,7 @@ struct MachineDeps {
   cdrom2_mu: Mutex[hv.FileDisk?]
   blk_kick_chs: List[Chan[Int]]
   blk_num_queues: Int
+  data_blk_kick_chs: List[Chan[Int]]
   gpu_ctrl_kick_ch: Chan[Int]
   fence_kick_ch: Chan[Int]
   ramfb_active: Atomic[Bool]
@@ -907,6 +914,13 @@ fn complete_blk_batch_q(deps: MachineDeps, qidx: Int, results: List[(UInt16, UIn
   })
 }
 
+fn complete_data_blk_batch_q(deps: MachineDeps, qidx: Int, results: List[(UInt16, UInt64, UInt8, UInt32, Bool)]) uses (ffi, sync) {
+  deps.data_blk_mu.with(fn(var b) {
+    let _ = b.complete_reqs_q(qidx, deps.gmem, results)
+    deliver_virtio_irq(deps, 14, b.transport)
+  })
+}
+
 fn poll_ramfb_present(bus_mu: Mutex[MachineBus]) uses (ffi, sync) {
   let rfb = bus_mu.with_read(fn(st) { st.fwcfg.ramfb })
   if rfb.active {
@@ -1123,6 +1137,19 @@ fn dispatch_mmio_write(
           if let Some(qidx) = kicked_q {
             if qidx >= 0 && qidx < deps.blk_kick_chs.len() {
               let _ = deps.blk_kick_chs[qidx].try_send(1)
+            }
+          }
+          return (false, "".bytes())
+        }
+        if deps.has_data_blk && hit.slot == 14 {
+          let kicked_q = deps.data_blk_mu.with(fn(var b) {
+            let k = b.write_notify_queue(hit.offset, wval)
+            deliver_virtio_irq(deps, 14, b.transport)
+            k
+          })
+          if let Some(qidx) = kicked_q {
+            if qidx >= 0 && qidx < deps.data_blk_kick_chs.len() {
+              let _ = deps.data_blk_kick_chs[qidx].try_send(1)
             }
           }
           return (false, "".bytes())
@@ -1417,6 +1444,13 @@ fn dispatch_mmio_read(
           return deps.blk_mu.with(fn(var b) {
             let r = b.mmio_read(hit.offset, size)
             deliver_virtio_irq(deps, 1, b.transport)
+            r
+          })
+        }
+        if deps.has_data_blk && hit.slot == 14 {
+          return deps.data_blk_mu.with(fn(var b) {
+            let r = b.mmio_read(hit.offset, size)
+            deliver_virtio_irq(deps, 14, b.transport)
             r
           })
         }
@@ -2066,6 +2100,31 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     }
   }
 
+  var has_data_blk = false
+  var data_blk = virtio.virtio_blk_new_mq(14, 0, true, 1)
+  var data_blk_disk_opt: hv.FileDisk? = None
+  var data_blk_direct_opt: File? = None
+  if ucfg.data_disk_path != "" {
+    let fd = hv.disk_open(ucfg.data_disk_path, ucfg.data_disk_ro)
+      .map_err(fn(e) { VmErr.Hv(err: e) })?
+    pcie.add_virtio_pci(14, virtio.VIRTIO_ID_BLK, 0x010000)
+    data_blk = virtio.virtio_blk_new_mq(14, fd.size_bytes(), ucfg.data_disk_ro, blk_num_queues)
+    data_blk_disk_opt = Some(fd)
+    data_blk_direct_opt = open_direct(os.fs, ucfg.data_disk_path).ok()
+    has_data_blk = true
+    os.stdio.eprintln("visor: attached virtio-blk data disk at PCI 00:0e.0 (${ucfg.data_disk_path}, ${fd.size_bytes()} B, ${blk_num_queues} queues)")
+  }
+  defer {
+    match data_blk_direct_opt {
+      Some(df) => df.close().ignore_err("teardown data disk")
+      None => {}
+    }
+    match data_blk_disk_opt {
+      Some(fd) => fd.close().ignore_err("teardown data disk")
+      None => {}
+    }
+  }
+
   let has_media = ucfg.cdrom_path != "" || ucfg.virtio_iso_path != ""
   let has_scsi = ucfg.enable_virtio_scsi && has_media
   var scsi = virtio.virtio_scsi_new(3)
@@ -2408,6 +2467,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     }
   }
   let blk_mu = Mutex.new(blk)
+  let data_blk_mu = Mutex.new(data_blk)
   let net_mu = Mutex.new(net_dev)
   let xhci_mu = Mutex.new(xhci)
   var slot_bar0: List[Atomic[Int]] = []
@@ -2422,8 +2482,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   let cdrom_mu = Mutex.new(cdrom_opt)
   let cdrom2_mu = Mutex.new(viso_opt)
   var blk_kick_chs: List[Chan[Int]] = []
+  var data_blk_kick_chs: List[Chan[Int]] = []
   for _ in 0..blk_num_queues {
     blk_kick_chs.push(Chan.new(16))
+    data_blk_kick_chs.push(Chan.new(16))
   }
   let ramfb_active = Atomic.new(false)
   let os_display_active = Atomic.new(false)
@@ -2509,8 +2571,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     reclaimer: reclaimer,
     blk_disk: blk_disk_opt,
     blk_direct: blk_direct_opt,
+    data_blk_disk: data_blk_disk_opt,
+    data_blk_direct: data_blk_direct_opt,
     tpm_backend: tpm_backend,
     has_blk: has_blk,
+    has_data_blk: has_data_blk,
     has_scsi: has_scsi,
     has_gpu: has_gpu,
     has_fs: has_fs,
@@ -2528,6 +2593,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     gpu_mu: gpu_mu,
     gpu_io_mu: gpu_io_mu,
     blk_mu: blk_mu,
+    data_blk_mu: data_blk_mu,
     net_mu: net_mu,
     xhci_mu: xhci_mu,
     spi_high: spi_high,
@@ -2536,6 +2602,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     cdrom2_mu: cdrom2_mu,
     blk_kick_chs: blk_kick_chs,
     blk_num_queues: blk_num_queues,
+    data_blk_kick_chs: data_blk_kick_chs,
     gpu_ctrl_kick_ch: Chan.new(1),
     fence_kick_ch: Chan.new(1),
     ramfb_active: ramfb_active,
@@ -2801,6 +2868,39 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
     })
     blk_tasks.push(bt)
+  }
+
+  var data_blk_tasks: List[Task[(), Never]] = []
+  for qidx_i in 0..blk_num_queues {
+    let qidx = qidx_i
+    let dbt = vm_scope.spawn_pinned(fn() -> () uses (ffi, fs, sync, clock, stdio) {
+      if !has_data_blk { return }
+      hv.set_thread_qos_interactive()
+      match deps.data_blk_disk {
+        None => return
+        Some(fd) => {
+          let ro = deps.data_blk_mu.with_read(fn(b) { b.read_only })
+          while !stopped.get() {
+            match deps.data_blk_kick_chs[qidx].recv() {
+              None => break
+              Some(_) => {
+                while !stopped.get() {
+                  let reqs = deps.data_blk_mu.with(fn(var b) { b.pop_pending_reqs_q(qidx, deps.gmem) })
+                  if reqs.len() == 0 { break }
+                  var results: List[(UInt16, UInt64, UInt8, UInt32, Bool)] = []
+                  for req in reqs {
+                    results.push(virtio.execute_blk_req(req, ro, deps.gmem, deps.gmem, deps.data_blk_direct, fd))
+                  }
+                  complete_data_blk_batch_q(deps, qidx, results)
+                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "data-blk", os)
+                }
+              }
+            }
+          }
+        }
+      }
+    })
+    data_blk_tasks.push(dbt)
   }
 
   // Event-driven VirtIO-NET RX delivery pinned thread: wakes in <10 us whenever host TCP/UDP/DNS
@@ -4415,11 +4515,13 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
 
   guest_ops.fail_everything("vm stopped", os.fs)
   for bch in deps.blk_kick_chs { bch.close() }
+  for dbch in deps.data_blk_kick_chs { dbch.close() }
   deps.gpu_ctrl_kick_ch.close()
   deps.fence_kick_ch.close()
   gpu_kick_ch.close()
   nat_router.close()
   for bt in blk_tasks { bt.await }
+  for dbt in data_blk_tasks { dbt.await }
   net_rx_task.await
   audio_task.await
   input_task.await

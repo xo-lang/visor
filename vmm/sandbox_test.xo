@@ -243,7 +243,58 @@ test "a --worktree sandbox's branch is named after its instance" {
   expect(sandbox_branch_for("/r/instances/.mcp-4242") == "sandbox/mcp-4242")
 }
 
-test "an image recipe keeps network flags but never env, root or credential flags" {
-  expect(recipe_flags_of(["--net-allow", "deb.debian.org", "--env", "TOKEN", "--root", "/r", "--credential-proxy", "anthropic", "--env=X=1", "--net-deny", "x.com"]) ==
-    ["--net-allow", "deb.debian.org", "--net-deny", "x.com"])
+test "an image recipe keeps network and disk-gb flags but never env, root, credential or data-disk flags" {
+  expect(recipe_flags_of(["--net-allow", "deb.debian.org", "--disk-gb", "250", "--data-disk", "/tmp/w.raw:/work", "--data-disk-gb", "100", "--env", "TOKEN", "--root", "/r", "--credential-proxy", "anthropic", "--env=X=1", "--net-deny", "x.com"]) ==
+    ["--net-allow", "deb.debian.org", "--disk-gb", "250", "--net-deny", "x.com"])
+}
+
+test "parse_data_disk_spec and sandbox_mount_path_ok validate paths and default to /work" {
+  match parse_data_disk_spec("/tmp/work.raw") {
+    Ok((p, m)) => expect(p == "/tmp/work.raw" && m == "/work")
+    Err(_) => expect(false)
+  }
+  match parse_data_disk_spec("~/Visor/data.raw:/mnt/cache") {
+    Ok((p, m)) => expect(p == "~/Visor/data.raw" && m == "/mnt/cache")
+    Err(_) => expect(false)
+  }
+  match parse_data_disk_spec("/tmp/a:b/disk.raw:/work") {
+    Ok((p, m)) => expect(p == "/tmp/a:b/disk.raw" && m == "/work")
+    Err(_) => expect(false)
+  }
+  expect(parse_data_disk_spec("").is_err())
+  expect(parse_data_disk_spec("/tmp/d.raw:/").is_err())
+  expect(parse_data_disk_spec("/tmp/d.raw:/proc").is_err())
+  expect(parse_data_disk_spec("/tmp/d.raw:/workspace").is_err())
+  expect(parse_data_disk_spec("/tmp/d.raw:/work/../etc").is_err())
+  expect(parse_data_disk_spec("/tmp/d.raw:/work;rm").is_err())
+  expect(sandbox_mount_path_ok("/work"))
+  expect(sandbox_mount_path_ok("/var/lib/build-cache"))
+  expect(!sandbox_mount_path_ok("work"))
+  expect(!sandbox_mount_path_ok("/work/"))
+}
+
+test "SandboxConfig persists disk_gb and data_disk fields and init script supports grow/mount" {
+  var cfg = SandboxConfig{
+    name: "offload",
+    disk_gb: 250,
+    data_disk_path: "/tmp/work.raw",
+    data_disk_mount: "/work",
+    data_disk_gb: 250,
+  }
+  let enc = json.encode_str(cfg)
+  match json.decode_str[SandboxConfig](enc) {
+    Ok(dec) => {
+      expect(dec.disk_gb == 250)
+      expect(dec.data_disk_path == "/tmp/work.raw")
+      expect(dec.data_disk_mount == "/work")
+      expect(dec.data_disk_gb == 250)
+    }
+    Err(_) => expect(false)
+  }
+  let init = build_sandbox_init_script()
+  expect(init.contains("visor.grow_root=1"))
+  expect(init.contains("visor.data_dev="))
+  expect(init.contains("visor.data_mount="))
+  expect(init.contains("resize2fs"))
+  expect(init.contains("mkfs.ext4"))
 }

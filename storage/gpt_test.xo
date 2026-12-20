@@ -1,0 +1,72 @@
+// Unit tests for IEEE CRC32 and pure-Xo GPT partition expansion.
+
+test "crc32_ieee matches standard check value" {
+  // Standard IEEE 802.3 CRC-32 of "123456789" is 0xCBF43926.
+  expect(crc32_ieee("123456789".bytes()) == 0xcbf4_3926)
+  expect(crc32_ieee("".bytes()) == 0)
+}
+
+test "expand_gpt_to_size grows last partition and updates both headers and MBR" {
+  // Synthetic 3 GiB Debian-like GPT: part 15 (EFI) at 2048..262143, part 1 (rootfs) at 262144..6289407.
+  var mbr: List[UInt8] = []
+  for _ in 0..512 { mbr.push(0) }
+  mbr[446 + 4] = 0xee
+  gpt_write_u32(mbr, 446 + 8, 1)
+  gpt_write_u32(mbr, 446 + 12, 6291455)
+  mbr[510] = 0x55
+  mbr[511] = 0xaa
+
+  var hdr: List[UInt8] = []
+  for _ in 0..512 { hdr.push(0) }
+  // "EFI PART"
+  hdr[0] = 0x45; hdr[1] = 0x46; hdr[2] = 0x49; hdr[3] = 0x20
+  hdr[4] = 0x50; hdr[5] = 0x41; hdr[6] = 0x52; hdr[7] = 0x54
+  gpt_write_u32(hdr, 8, 0x0001_0000)
+  gpt_write_u32(hdr, 12, 92)
+  gpt_write_u64(hdr, 24, 1)
+  gpt_write_u64(hdr, 32, 6291455)
+  gpt_write_u64(hdr, 40, 2048)
+  gpt_write_u64(hdr, 48, 6291422)
+  gpt_write_u64(hdr, 72, 2)
+  gpt_write_u32(hdr, 80, 128)
+  gpt_write_u32(hdr, 84, 128)
+
+  var ents: List[UInt8] = []
+  for _ in 0..(128 * 128) { ents.push(0) }
+  // Partition 1 (index 0): Linux rootfs 262144..6289407
+  ents[0] = 0xaf
+  gpt_write_u64(ents, 32, 262144)
+  gpt_write_u64(ents, 40, 6289407)
+  // Partition 15 (index 14): EFI System 2048..262143
+  let p15 = 14 * 128
+  ents[p15] = 0x28
+  gpt_write_u64(ents, p15 + 32, 2048)
+  gpt_write_u64(ents, p15 + 40, 262143)
+
+  // Grow to 250 GiB.
+  let target: UInt64 = UInt64(250) * 1024 * 1024 * 1024
+  let total_sectors = target / 512
+  match expand_gpt_to_size(mut_list_to_bytes(mbr), mut_list_to_bytes(hdr), mut_list_to_bytes(ents), target) {
+    Ok(exp) => {
+      expect(exp.expanded_part_index == 0)
+      expect(exp.new_last_usable_lba == total_sectors - 34)
+      expect(exp.backup_hdr_offset == (total_sectors - 1) * 512)
+      expect(exp.backup_entries_offset == (total_sectors - 33) * 512)
+      // Partition 1 ending LBA updated; Partition 15 untouched.
+      expect(gpt_read_u64(exp.entries, 40) == total_sectors - 34)
+      expect(gpt_read_u64(exp.entries, p15 + 40) == 262143)
+      // Primary header points to new backup LBA and valid CRCs.
+      expect(gpt_read_u64(exp.primary_hdr, 24) == 1)
+      expect(gpt_read_u64(exp.primary_hdr, 32) == total_sectors - 1)
+      expect(gpt_read_u64(exp.primary_hdr, 48) == total_sectors - 34)
+      expect(gpt_read_u32(exp.primary_hdr, 88) == crc32_ieee(exp.entries))
+      // Backup header mirrors primary with swapped my_lba/alt_lba and relocated entries LBA.
+      expect(gpt_read_u64(exp.backup_hdr, 24) == total_sectors - 1)
+      expect(gpt_read_u64(exp.backup_hdr, 32) == 1)
+      expect(gpt_read_u64(exp.backup_hdr, 72) == total_sectors - 33)
+      // Protective MBR updated to total_sectors - 1 (fits in u32 for 250 GiB).
+      expect(UInt64(gpt_read_u32(exp.mbr, 446 + 12)) == total_sectors - 1)
+    }
+    Err(_) => expect(false)
+  }
+}

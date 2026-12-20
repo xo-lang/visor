@@ -80,7 +80,7 @@ pub fn print_saved_images(os: Os, root: Str) uses (fs.read, stdio) {
 
 pub fn sandbox_images_build_help() -> Str {
   "usage: visor sandbox images build IMAGE --from BASE (--run CMD | --run-file PATH)... [--replace]\n" +
-  "                                  [--net-allow HOSTS | --net nat] [--env VAR] [--root DIR]\n" +
+  "                                  [--disk-gb N] [--net-allow HOSTS | --net nat] [--env VAR] [--root DIR]\n" +
   "       visor sandbox images build IMAGE --replace       (rebuild from its saved recipe)\n" +
   "\n" +
   "Builds saved image IMAGE in one step: boots a throwaway sandbox from BASE (debian or a\n" +

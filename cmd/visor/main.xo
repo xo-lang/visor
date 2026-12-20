@@ -792,6 +792,10 @@ fn print_sandbox_usage(os: Os) uses stdio {
   os.stdio.println("                              Examples: 5700:127.0.0.1:5700 or 5700:8080")
   os.stdio.println("  --tty, -t, -it              Allocate a guest Linux PTY with host raw mode + SIGWINCH")
   os.stdio.println("  --cpus N --ram-mb N         vCPUs (default: 4) and RAM MiB (default: 2048)")
+  os.stdio.println("  --disk-gb N                 Grow sparse rootfs to N GiB (e.g. 250; APFS sparse, disk images only)")
+  os.stdio.println("  --data-disk PATH[:MOUNT]    Attach persistent sparse VirtIO-BLK data disk (default mount: /work;")
+  os.stdio.println("                              creates a 250 GiB sparse image and formats ext4 if empty)")
+  os.stdio.println("  --data-disk-gb N            Sparse size in GiB when creating or growing --data-disk (default: 250)")
   os.stdio.println("  --cwd DIR                   Guest working dir (default: /workspace)")
   os.stdio.println("  --env K=V | --env K         Set guest env var (or forward host $K without exposing value)")
 }
@@ -892,6 +896,41 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int, extra: List[Str]
       cfg.cpus = parse_int_or(args[i + 1], 4); i = i + 2
     } else if a == "--ram-mb" && i + 1 < args.len() {
       cfg.ram_mb = parse_int_or(args[i + 1], 2048); i = i + 2
+    } else if a == "--disk-gb" && i + 1 < args.len() {
+      let gb = parse_int_or(args[i + 1], -1)
+      if gb < 1 || gb > 4096 {
+        os.stdio.eprintln("visor: --disk-gb must be an integer between 1 and 4096 (got '${args[i + 1]}')")
+        os.proc.exit(2)
+      }
+      cfg.disk_gb = gb
+      i = i + 2
+    } else if a == "--data-disk" && i + 1 < args.len() {
+      match vmm.parse_data_disk_spec(args[i + 1]) {
+        Ok((raw_path, mount)) => {
+          let home = vmm.home_dir_or_empty(os)
+          let res = vmm.resolve_bundle_path("", home, raw_path)
+          if !res.starts_with("/") {
+            let cur = os.fs.cwd_path() ?? _ => ""
+            cfg.data_disk_path = if cur != "" { "${cur}/${res}" } else { res }
+          } else {
+            cfg.data_disk_path = res
+          }
+          cfg.data_disk_mount = mount
+        }
+        Err(msg) => {
+          os.stdio.eprintln("visor: ${msg}")
+          os.proc.exit(2)
+        }
+      }
+      i = i + 2
+    } else if a == "--data-disk-gb" && i + 1 < args.len() {
+      let gb = parse_int_or(args[i + 1], -1)
+      if gb < 1 || gb > 4096 {
+        os.stdio.eprintln("visor: --data-disk-gb must be an integer between 1 and 4096 (got '${args[i + 1]}')")
+        os.proc.exit(2)
+      }
+      cfg.data_disk_gb = gb
+      i = i + 2
     } else if a == "--cwd" && i + 1 < args.len() {
       cwd = args[i + 1]; i = i + 2
     } else if (a == "--env" || a == "-e") && i + 1 < args.len() {

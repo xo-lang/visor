@@ -1,0 +1,246 @@
+// Pure-Xo sparse disk growth and GPT partition table expansion.
+// Extends raw disk images sparsely via ftruncate (zero extra APFS blocks) and, when a
+// valid GPT is present (e.g. Debian cloud images), expands the last partition to fill
+// the new disk capacity and relocates the backup GPT header + entry array to the end.
+use github.com/xo-lang/visor/hv
+
+const GPT_SECTOR_SIZE: UInt64 = 512
+
+pub fn crc32_ieee(data: Bytes) -> UInt32 {
+  var crc: UInt32 = 0xffff_ffff
+  for i in 0..data.len() {
+    crc = crc ^ UInt32(data[i])
+    for _ in 0..8 {
+      if (crc & 1) != 0 {
+        crc = (crc >> 1) ^ 0xedb8_8320
+      } else {
+        crc = crc >> 1
+      }
+    }
+  }
+  crc ^ 0xffff_ffff
+}
+
+fn gpt_read_u32(b: Bytes, at: Int) -> UInt32 {
+  UInt32(b[at]) | (UInt32(b[at + 1]) << 8) | (UInt32(b[at + 2]) << 16) | (UInt32(b[at + 3]) << 24)
+}
+
+fn gpt_read_u64(b: Bytes, at: Int) -> UInt64 {
+  UInt64(gpt_read_u32(b, at)) | (UInt64(gpt_read_u32(b, at + 4)) << 32)
+}
+
+fn gpt_write_u32(var buf: List[UInt8], at: Int, v: UInt32) {
+  buf[at] = UInt8(v & 0xff)
+  buf[at + 1] = UInt8((v >> 8) & 0xff)
+  buf[at + 2] = UInt8((v >> 16) & 0xff)
+  buf[at + 3] = UInt8((v >> 24) & 0xff)
+}
+
+fn gpt_write_u64(var buf: List[UInt8], at: Int, v: UInt64) {
+  gpt_write_u32(buf, at, UInt32(v & 0xffff_ffff))
+  gpt_write_u32(buf, at + 4, UInt32((v >> 32) & 0xffff_ffff))
+}
+
+fn bytes_to_mut_list(b: Bytes) -> List[UInt8] {
+  var out: List[UInt8] = []
+  for i in 0..b.len() { out.push(b[i]) }
+  out
+}
+
+fn mut_list_to_bytes(xs: List[UInt8]) -> Bytes {
+  var b = BytesBuilder.with_capacity(xs.len())
+  for i in 0..xs.len() { b.write_byte(xs[i]) }
+  b.freeze()
+}
+
+pub fn has_gpt_signature(hdr: Bytes) -> Bool {
+  if hdr.len() < 92 { return false }
+  // "EFI PART"
+  hdr[0] == 0x45 && hdr[1] == 0x46 && hdr[2] == 0x49 && hdr[3] == 0x20 &&
+    hdr[4] == 0x50 && hdr[5] == 0x41 && hdr[6] == 0x52 && hdr[7] == 0x54
+}
+
+pub struct ExpandedGpt {
+  pub mbr: Bytes
+  pub primary_hdr: Bytes
+  pub entries: Bytes
+  pub backup_hdr: Bytes
+  pub primary_entries_offset: UInt64
+  pub backup_entries_offset: UInt64
+  pub backup_hdr_offset: UInt64
+  pub expanded_part_index: Int
+  pub new_last_usable_lba: UInt64
+}
+
+// Pure GPT expansion: updates the protective MBR, grows the highest-ending active partition
+// to the new last usable LBA, recomputes both CRC32 checksums, and produces the relocated
+// backup GPT header.
+pub fn expand_gpt_to_size(
+  mbr_in: Bytes,
+  primary_hdr_in: Bytes,
+  entries_in: Bytes,
+  new_size_bytes: UInt64,
+) -> ExpandedGpt ! SnapshotErr {
+  if mbr_in.len() < 512 || primary_hdr_in.len() < 512 {
+    return Err(SnapshotErr.Invalid(msg: "GPT sectors truncated"))
+  }
+  if !has_gpt_signature(primary_hdr_in) {
+    return Err(SnapshotErr.Invalid(msg: "missing EFI PART signature"))
+  }
+  let hdr_size = Int(gpt_read_u32(primary_hdr_in, 12))
+  if hdr_size < 92 || hdr_size > 512 {
+    return Err(SnapshotErr.Invalid(msg: "unsupported GPT header size ${hdr_size}"))
+  }
+  let part_entry_lba = gpt_read_u64(primary_hdr_in, 72)
+  let num_entries = Int(gpt_read_u32(primary_hdr_in, 80))
+  let entry_size = Int(gpt_read_u32(primary_hdr_in, 84))
+  if num_entries <= 0 || entry_size < 128 || entries_in.len() < num_entries * entry_size {
+    return Err(SnapshotErr.Invalid(msg: "invalid GPT partition entry table"))
+  }
+  let total_sectors = new_size_bytes / GPT_SECTOR_SIZE
+  let table_bytes = num_entries * entry_size
+  let table_sectors = UInt64((table_bytes + 511) / 512)
+  if total_sectors < part_entry_lba + table_sectors + table_sectors + 2 {
+    return Err(SnapshotErr.Invalid(msg: "target disk too small for GPT"))
+  }
+
+  let new_alt_lba = total_sectors - 1
+  let new_backup_entries_lba = new_alt_lba - table_sectors
+  let new_last_usable_lba = new_backup_entries_lba - 1
+
+  // Find the active partition with the highest ending LBA and extend it.
+  var entries = bytes_to_mut_list(entries_in[0..table_bytes])
+  var last_idx = -1
+  var max_end: UInt64 = 0
+  for i in 0..num_entries {
+    let off = i * entry_size
+    var non_zero = false
+    for k in 0..16 {
+      if entries[off + k] != 0 {
+        non_zero = true
+        break
+      }
+    }
+    if !non_zero { continue }
+    let end_lba = gpt_read_u64(entries_in, off + 40)
+    if end_lba >= max_end {
+      max_end = end_lba
+      last_idx = i
+    }
+  }
+  if last_idx >= 0 && new_last_usable_lba > max_end {
+    let off = last_idx * entry_size
+    gpt_write_u64(entries, off + 40, new_last_usable_lba)
+  }
+
+  let entries_bytes = mut_list_to_bytes(entries)
+  let entries_crc = crc32_ieee(entries_bytes)
+
+  // Update primary GPT header (LBA 1).
+  var pri = bytes_to_mut_list(primary_hdr_in[0..512])
+  gpt_write_u64(pri, 24, 1)
+  gpt_write_u64(pri, 32, new_alt_lba)
+  gpt_write_u64(pri, 48, new_last_usable_lba)
+  gpt_write_u64(pri, 72, part_entry_lba)
+  gpt_write_u32(pri, 88, entries_crc)
+  gpt_write_u32(pri, 16, 0)
+  let pri_for_crc = mut_list_to_bytes(pri)
+  let pri_crc = crc32_ieee(pri_for_crc[0..hdr_size])
+  gpt_write_u32(pri, 16, pri_crc)
+  let primary_hdr = mut_list_to_bytes(pri)
+
+  // Build backup GPT header (LBA = new_alt_lba).
+  var bak = bytes_to_mut_list(primary_hdr)
+  gpt_write_u64(bak, 24, new_alt_lba)
+  gpt_write_u64(bak, 32, 1)
+  gpt_write_u64(bak, 72, new_backup_entries_lba)
+  gpt_write_u32(bak, 16, 0)
+  let bak_for_crc = mut_list_to_bytes(bak)
+  let bak_crc = crc32_ieee(bak_for_crc[0..hdr_size])
+  gpt_write_u32(bak, 16, bak_crc)
+  let backup_hdr = mut_list_to_bytes(bak)
+
+  // Update protective MBR (LBA 0) size field for the 0xEE entry.
+  var mbr = bytes_to_mut_list(mbr_in[0..512])
+  let mbr_sectors: UInt32 = if total_sectors - 1 > 0xffff_ffff {
+    0xffff_ffff
+  } else {
+    UInt32(total_sectors - 1)
+  }
+  for p in 0..4 {
+    let po = 446 + p * 16
+    if mbr[po + 4] == 0xee {
+      gpt_write_u32(mbr, po + 12, mbr_sectors)
+      break
+    }
+  }
+
+  Ok(ExpandedGpt{
+    mbr: mut_list_to_bytes(mbr),
+    primary_hdr: primary_hdr,
+    entries: entries_bytes,
+    backup_hdr: backup_hdr,
+    primary_entries_offset: part_entry_lba * GPT_SECTOR_SIZE,
+    backup_entries_offset: new_backup_entries_lba * GPT_SECTOR_SIZE,
+    backup_hdr_offset: new_alt_lba * GPT_SECTOR_SIZE,
+    expanded_part_index: last_idx,
+    new_last_usable_lba: new_last_usable_lba,
+  })
+}
+
+// Grows a raw disk image sparsely to `target_bytes`. If the disk has a GPT header,
+// expands the last partition and relocates the backup GPT to the new end of the disk.
+// Returns true if the disk was grown, false if it was already `target_bytes`.
+pub fn grow_disk_sparse(path: Str, target_bytes: UInt64) -> Bool ! SnapshotErr uses ffi {
+  let fd = hv.disk_open(path, false).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+  let cur_size = fd.size_bytes()
+  if target_bytes < cur_size {
+    fd.close().ignore_err("close before shrink error")
+    return Err(SnapshotErr.Io(msg: "cannot shrink disk ${path} from ${cur_size} B to ${target_bytes} B"))
+  }
+  if target_bytes == cur_size {
+    fd.close().ignore_err("close unchanged disk")
+    return Ok(false)
+  }
+
+  var is_gpt = false
+  var mbr = "".bytes()
+  var pri_hdr = "".bytes()
+  var entries = "".bytes()
+  if cur_size >= 34 * GPT_SECTOR_SIZE {
+    mbr = fd.read_at(0, 512)
+    pri_hdr = fd.read_at(GPT_SECTOR_SIZE, 512)
+    if has_gpt_signature(pri_hdr) {
+      let part_lba = gpt_read_u64(pri_hdr, 72)
+      let num_entries = Int(gpt_read_u32(pri_hdr, 80))
+      let entry_size = Int(gpt_read_u32(pri_hdr, 84))
+      let table_bytes = num_entries * entry_size
+      if num_entries > 0 && entry_size >= 128 && table_bytes <= 1024 * 1024 {
+        entries = fd.read_at(part_lba * GPT_SECTOR_SIZE, table_bytes)
+        if entries.len() == table_bytes {
+          is_gpt = true
+        }
+      }
+    }
+  }
+  fd.close().ignore_err("close before sparse resize")
+
+  hv.disk_resize_sparse(path, target_bytes).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+
+  if is_gpt {
+    let exp = expand_gpt_to_size(mbr, pri_hdr, entries, target_bytes)?
+    let fd2 = hv.disk_open(path, false).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+    let ok1 = fd2.write_at(0, exp.mbr)
+    let ok2 = fd2.write_at(GPT_SECTOR_SIZE, exp.primary_hdr)
+    let ok3 = fd2.write_at(exp.primary_entries_offset, exp.entries)
+    let ok4 = fd2.write_at(exp.backup_entries_offset, exp.entries)
+    let ok5 = fd2.write_at(exp.backup_hdr_offset, exp.backup_hdr)
+    let ok6 = fd2.flush()
+    fd2.close().ignore_err("close after gpt write")
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+      return Err(SnapshotErr.Io(msg: "failed writing expanded GPT to ${path}"))
+    }
+  }
+
+  Ok(true)
+}

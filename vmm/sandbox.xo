@@ -8,6 +8,7 @@
 //   - Both ephemeral one-shot (`visor sandbox -- <cmd>`) and persistent named sandboxes
 //     (`visor sandbox start|exec|shell|list|stop|rm`).
 use std/json
+use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/storage
 
 pub struct SandboxConfig {
@@ -32,7 +33,53 @@ pub struct SandboxConfig {
   pub publish: List[Str] = []         // ["[HOST_IP:]HOST_PORT:GUEST_PORT", ...] (ADR 0024)
   pub credential_proxies: List[Str] = [] // ["anthropic", "NAME=https://HOST,HEADER=VALUE", ...] (ADR 0025)
   pub user: Str = ""                    // guest user for exec/shell/MCP ("" = root; "agent" built in, ADR 0026)
+  pub disk_gb: Int = 0                  // >0: grow sparse rootfs to N GiB (default 0 = base image size)
+  pub data_disk_path: Str = ""          // optional persistent sparse VirtIO-BLK data disk path on host
+  pub data_disk_mount: Str = ""         // guest mount point (default "/work" when data_disk_path != "")
+  pub data_disk_gb: Int = 0             // >0: sparse size in GiB when creating/growing data_disk_path
 } derive Json
+
+pub const DEFAULT_DATA_DISK_MOUNT: Str = "/work"
+pub const DEFAULT_DATA_DISK_GB: Int = 250
+
+// Validates a guest mount point for --data-disk: absolute, no traversal or shell metacharacters,
+// and never shadowing critical system mount points or /workspace.
+pub fn sandbox_mount_path_ok(mount: Str) -> Bool {
+  if mount.len() < 2 || !mount.starts_with("/") || mount.ends_with("/") { return false }
+  if mount.contains("..") || mount.contains("//") { return false }
+  if mount == "/proc" || mount == "/sys" || mount == "/dev" || mount == "/run" ||
+    mount == "/tmp" || mount == "/workspace" || mount == "/newroot" {
+    return false
+  }
+  for b in mount.bytes() {
+    let ok = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) ||
+      b == 0x2f || b == 0x2d || b == 0x5f || b == 0x2e
+    if !ok { return false }
+  }
+  true
+}
+
+// Parses "--data-disk PATH[:MOUNT]" into (host_path, guest_mount). Default mount is "/work".
+pub fn parse_data_disk_spec(raw: Str) -> (Str, Str) ! Str {
+  let t = raw.trim()
+  if t == "" { return Err("--data-disk requires PATH or PATH:MOUNT") }
+  var path = t
+  var mount = DEFAULT_DATA_DISK_MOUNT
+  match t.rfind(":") {
+    Some(idx) => {
+      if idx > 0 && idx + 1 < t.len() && t[idx + 1..t.len()].starts_with("/") {
+        path = t[0..idx].trim()
+        mount = t[idx + 1..t.len()].trim()
+      }
+    }
+    None => {}
+  }
+  if path == "" { return Err("--data-disk path cannot be empty") }
+  if !sandbox_mount_path_ok(mount) {
+    return Err("--data-disk mount '${mount}' must be an absolute path like /work (alphanumeric, / - _ ., not /proc /sys /dev /run /tmp /workspace)")
+  }
+  Ok((path, mount))
+}
 
 pub struct SandboxInfo {
   pub dir: Str
@@ -149,11 +196,12 @@ pub fn build_sandbox_init_script() -> Str {
   "done\n" +
   "if [ \"$ROOT_MODE\" = \"disk\" ]; then\n" +
   "  MOUNTED=0\n" +
+  "  ROOT_DEV=''\n" +
   "  for attempt in 1 2 3 4 5 6 7 8 9 10; do\n" +
   "    for dev in /dev/vda1 /dev/vda2 /dev/vda3 /dev/vda; do\n" +
   "      if [ -b \"$dev\" ]; then\n" +
   "        if mount -t ext4 -o rw \"$dev\" /newroot 2>/dev/null; then\n" +
-  "          MOUNTED=1; break\n" +
+  "          ROOT_DEV=\"$dev\"; MOUNTED=1; break\n" +
   "        fi\n" +
   "      fi\n" +
   "    done\n" +
@@ -190,6 +238,7 @@ pub fn build_sandbox_init_script() -> Str {
   "mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/tmp /newroot/workspace\n" +
   "mount -t tmpfs tmpfs /newroot/run\n" +
   "mount -t tmpfs tmpfs /newroot/tmp\n" +
+  "if [ -n \"$ROOT_DEV\" ]; then printf '%s\\n' \"$ROOT_DEV\" > /newroot/run/visor-root-dev; fi\n" +
   "cp /usr/local/bin/visor-sandboxd /newroot/run/visor-sandboxd\n" +
   "chmod 0755 /newroot/run/visor-sandboxd\n" +
   "if [ \"$USE_SHARE\" = \"1\" ]; then\n" +
@@ -233,6 +282,48 @@ pub fn build_sandbox_init_script() -> Str {
   "  useradd -m -u 1000 -d /home/agent -s /bin/sh agent </dev/null >/dev/null 2>&1 || adduser -D -u 1000 -h /home/agent -s /bin/sh agent </dev/null >/dev/null 2>&1 || true\n" +
   "fi\n" +
   "mkdir -p /home/agent && chown agent:agent /home/agent 2>/dev/null || true\n" +
+  "# Online ext4 rootfs growth (--disk-gb) and persistent VirtIO-BLK data disk (--data-disk).\n" +
+  "GROW_ROOT=0\n" +
+  "DATA_DEV=''\n" +
+  "DATA_MOUNT=''\n" +
+  "GROW_DATA=0\n" +
+  "DATA_CHOWN=0\n" +
+  "for arg in $(cat /proc/cmdline); do\n" +
+  "  case \"$arg\" in\n" +
+  "    visor.grow_root=1) GROW_ROOT=1 ;;\n" +
+  "    visor.data_dev=*) DATA_DEV=\"/dev/\${arg#visor.data_dev=}\" ;;\n" +
+  "    visor.data_mount=*) DATA_MOUNT=\"\${arg#visor.data_mount=}\" ;;\n" +
+  "    visor.grow_data=1) GROW_DATA=1 ;;\n" +
+  "    visor.data_chown=1) DATA_CHOWN=1 ;;\n" +
+  "  esac\n" +
+  "done\n" +
+  "if [ \"$GROW_ROOT\" = \"1\" ] && [ -f /run/visor-root-dev ] && command -v resize2fs >/dev/null 2>&1; then\n" +
+  "  RDEV=$(cat /run/visor-root-dev)\n" +
+  "  if [ -b \"$RDEV\" ]; then resize2fs \"$RDEV\" >/dev/null 2>&1 || true; fi\n" +
+  "fi\n" +
+  "if [ -n \"$DATA_DEV\" ] && [ -n \"$DATA_MOUNT\" ]; then\n" +
+  "  for _ in 1 2 3 4 5 6 7 8 9 10; do\n" +
+  "    [ -b \"$DATA_DEV\" ] && break\n" +
+  "    sleep 0.2\n" +
+  "  done\n" +
+  "  if [ -b \"$DATA_DEV\" ]; then\n" +
+  "    mkdir -p \"$DATA_MOUNT\"\n" +
+  "    FORMATTED=0\n" +
+  "    if ! mount -t ext4 -o rw \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then\n" +
+  "      FS_TYPE=$(blkid -o value -s TYPE \"$DATA_DEV\" 2>/dev/null || true)\n" +
+  "      if [ -z \"$FS_TYPE\" ] && command -v mkfs.ext4 >/dev/null 2>&1; then\n" +
+  "        mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1,nodiscard \"$DATA_DEV\" >/dev/null 2>&1 || true\n" +
+  "        if mount -t ext4 -o rw \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then FORMATTED=1; fi\n" +
+  "      fi\n" +
+  "    fi\n" +
+  "    if [ \"$FORMATTED\" = \"1\" ] && [ \"$DATA_CHOWN\" = \"1\" ]; then\n" +
+  "      chown agent:agent \"$DATA_MOUNT\" 2>/dev/null || true\n" +
+  "    fi\n" +
+  "    if [ \"$GROW_DATA\" = \"1\" ] && command -v resize2fs >/dev/null 2>&1; then\n" +
+  "      resize2fs \"$DATA_DEV\" >/dev/null 2>&1 || true\n" +
+  "    fi\n" +
+  "  fi\n" +
+  "fi\n" +
   "# /workspace files are reported as root's; let git use them as any user.\n" +
   "grep -qs 'directory = \\*' /etc/gitconfig || printf '[safe]\\n\\tdirectory = *\\n' >> /etc/gitconfig\n" +
   "if grep -q 'visor.shell=1' /proc/cmdline; then\n" +
@@ -551,9 +642,50 @@ pub fn prepare_sandbox_instance(
       let _ = storage.clone_disk_cow(os.fs, rootfs_src, local_disk)
         .map_err(fn(e) { VmErr.Io(msg: "CoW clone rootfs: ${e.display()}") })?
     }
+    if cfg.disk_gb > 0 {
+      let target_bytes = UInt64(cfg.disk_gb) * 1024 * 1024 * 1024
+      let _ = storage.grow_disk_sparse(local_disk, target_bytes)
+        .map_err(fn(e) { VmErr.Io(msg: "grow rootfs to ${cfg.disk_gb} GiB: ${e.display()}") })?
+    }
     cfg.rootfs_path = local_disk
   } else {
+    if cfg.disk_gb > 0 {
+      return Err(VmErr.Io(msg: "--disk-gb requires a disk-backed image (debian, a saved image, or a disk path)"))
+    }
     cfg.rootfs_path = rootfs_src
+  }
+
+  // Persistent sparse VirtIO-BLK data disk (--data-disk PATH[:MOUNT]).
+  if cfg.data_disk_path != "" {
+    if cfg.data_disk_mount == "" { cfg.data_disk_mount = DEFAULT_DATA_DISK_MOUNT }
+    if !sandbox_mount_path_ok(cfg.data_disk_mount) {
+      return Err(VmErr.Io(msg: "invalid --data-disk mount point: '${cfg.data_disk_mount}'"))
+    }
+    let parent = dir_of_path(cfg.data_disk_path)
+    if parent != "" && parent != "." {
+      os.fs.create_dir_all(parent).map_err(fn(e) { VmErr.Io(msg: "mkdir ${parent}: ${e.display()}") })?
+    }
+    if !(os.fs.exists(cfg.data_disk_path) ?? _ => false) {
+      let gb = if cfg.data_disk_gb > 0 { cfg.data_disk_gb } else { DEFAULT_DATA_DISK_GB }
+      let bytes = UInt64(gb) * 1024 * 1024 * 1024
+      hv.disk_create_sparse(cfg.data_disk_path, bytes)
+        .map_err(fn(e) { VmErr.Hv(err: e) })?
+    } else {
+      let cur_sz = match os.fs.stat(cfg.data_disk_path) {
+        Ok(Some(fi)) => fi.size
+        _ => 0
+      }
+      if cur_sz == 0 {
+        let gb = if cfg.data_disk_gb > 0 { cfg.data_disk_gb } else { DEFAULT_DATA_DISK_GB }
+        let bytes = UInt64(gb) * 1024 * 1024 * 1024
+        hv.disk_resize_sparse(cfg.data_disk_path, bytes)
+          .map_err(fn(e) { VmErr.Hv(err: e) })?
+      } else if cfg.data_disk_gb > 0 {
+        let target_bytes = UInt64(cfg.data_disk_gb) * 1024 * 1024 * 1024
+        let _ = storage.grow_disk_sparse(cfg.data_disk_path, target_bytes)
+          .map_err(fn(e) { VmErr.Io(msg: "grow data disk to ${cfg.data_disk_gb} GiB: ${e.display()}") })?
+      }
+    }
   }
 
   // Workspace setup (live VirtIO-FS mount or disposable APFS CoW copy).
@@ -812,8 +944,17 @@ fn serve_sandbox_inner(
   let share_flag = if cfg.workspace_dir != "" { " visor.share=1" } else { "" }
   let share_ro_flag = if cfg.workspace_ro { " visor.share_ro=1" } else { "" }
   let shell_flag = if interactive_shell { " visor.shell=1" } else { "" }
+  let grow_root_flag = if cfg.disk_gb > 0 { " visor.grow_root=1" } else { "" }
+  var data_flags = ""
+  if cfg.data_disk_path != "" {
+    let data_dev = if cfg.root_mode == "disk" { "vdb" } else { "vda" }
+    let data_mount = if cfg.data_disk_mount != "" { cfg.data_disk_mount } else { DEFAULT_DATA_DISK_MOUNT }
+    data_flags = " visor.data_dev=${data_dev} visor.data_mount=${data_mount}"
+    if cfg.data_disk_gb > 0 { data_flags = data_flags + " visor.grow_data=1" }
+    if cfg.user != "" && cfg.user != "root" { data_flags = data_flags + " visor.data_chown=1" }
+  }
   let quiet_k = if quiet || interactive_shell { " quiet loglevel=1" } else { "" }
-  let cmdline = "console=ttyAMA0 rdinit=/visor-sandbox-init visor.root=${cfg.root_mode}${net_flag}${share_flag}${share_ro_flag}${shell_flag}${quiet_k}"
+  let cmdline = "console=ttyAMA0 rdinit=/visor-sandbox-init visor.root=${cfg.root_mode}${net_flag}${share_flag}${share_ro_flag}${shell_flag}${grow_root_flag}${data_flags}${quiet_k}"
 
   var ucfg = UefiConfig{
     vm_name: "sandbox:${cfg.name}",
@@ -853,6 +994,9 @@ fn serve_sandbox_inner(
     ucfg.disk_path = cfg.rootfs_path
   } else {
     ucfg.cdrom_path = cfg.rootfs_path
+  }
+  if cfg.data_disk_path != "" {
+    ucfg.data_disk_path = cfg.data_disk_path
   }
 
   os.fs.remove("${inst_dir}/${SANDBOX_STOP_REASON_FILE}").ignore_err("clear stale stop reason")
