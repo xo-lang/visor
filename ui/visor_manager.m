@@ -245,6 +245,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   }
 }
 
+extern void visor_run_install_cli_dialog(NSWindow *parentWin);
+
 - (void)buildMainMenu {
   NSMenu *menubar = [[NSMenu alloc] init];
 
@@ -254,6 +256,8 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
   NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Visor"];
   [appMenu addItemWithTitle:@"About Visor" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
   [appMenu addItemWithTitle:@"Check for Updates…" action:@selector(checkForUpdates:) keyEquivalent:@""];
+  NSMenuItem *miInstallCli = [appMenu addItemWithTitle:@"Install Command Line Tool (visor)…" action:@selector(installCliTool:) keyEquivalent:@""];
+  miInstallCli.target = self;
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Visor" action:@selector(terminate:) keyEquivalent:@"q"];
   appItem.submenu = appMenu;
@@ -1585,6 +1589,11 @@ static NSButton *make_checkbox(NSString *title, NSRect frame) {
 - (void)refreshLibrary:(id)sender {
   (void)sender;
   [self sendRequest:@{@"action": @"list"}];
+}
+
+- (void)installCliTool:(id)sender {
+  (void)sender;
+  visor_run_install_cli_dialog(self.window);
 }
 
 - (void)checkForUpdates:(id)sender {

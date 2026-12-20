@@ -1493,6 +1493,70 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
   [g_window center];
 }
 
+void visor_run_install_cli_dialog(NSWindow *parentWin) {
+  NSString *exePath = [[NSProcessInfo processInfo] arguments].firstObject;
+  if (!exePath || exePath.length == 0) {
+    exePath = [[NSBundle mainBundle] executablePath];
+  }
+  NSString *visorBin = [[exePath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"visor"];
+  if (![[NSFileManager defaultManager] isExecutableFileAtPath:visorBin]) {
+    NSAlert *err = [[NSAlert alloc] init];
+    err.alertStyle = NSAlertStyleWarning;
+    err.messageText = @"Visor CLI binary not found";
+    err.informativeText = [NSString stringWithFormat:@"Expected executable at %@", visorBin];
+    if (parentWin) {
+      [err beginSheetModalForWindow:parentWin completionHandler:nil];
+    } else {
+      [err runModal];
+    }
+    return;
+  }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:visorBin];
+    task.arguments = @[@"install-cli"];
+    NSPipe *outPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = outPipe;
+    NSError *launchErr = nil;
+    BOOL ok = [task launchAndReturnError:&launchErr];
+    NSData *data = nil;
+    int status = -1;
+    if (ok) {
+      data = [[outPipe fileHandleForReading] readDataToEndOfFile];
+      [task waitUntilExit];
+      status = task.terminationStatus;
+    }
+    NSString *msg = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+    msg = [msg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!ok && launchErr) {
+      msg = launchErr.localizedDescription;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSAlert *alert = [[NSAlert alloc] init];
+      if (ok && status == 0) {
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = @"Command Line Tool Installed";
+        alert.informativeText = msg.length > 0 ? msg : @"The `visor` CLI has been linked onto your PATH.";
+      } else {
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = @"Could Not Install Command Line Tool";
+        alert.informativeText = msg.length > 0 ? msg : @"Failed to run `visor install-cli`.";
+      }
+      if (parentWin) {
+        [alert beginSheetModalForWindow:parentWin completionHandler:nil];
+      } else {
+        [alert runModal];
+      }
+    });
+  });
+}
+
+- (void)onMenuInstallCli:(id)sender {
+  (void)sender;
+  visor_run_install_cli_dialog(g_window);
+}
+
 - (void)onMenuResPreset:(NSMenuItem *)sender {
   NSInteger tag = sender.tag;
   int32_t w = (int32_t)(tag >> 16);
@@ -1509,6 +1573,9 @@ static BOOL pasteboard_has_droppable_items(NSPasteboard *pb) {
   NSMenuItem *appItem = [[NSMenuItem alloc] init];
   [menubar addItem:appItem];
   NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Visor"];
+  NSMenuItem *miInstallCli = [appMenu addItemWithTitle:@"Install Command Line Tool (visor)…" action:@selector(onMenuInstallCli:) keyEquivalent:@""];
+  miInstallCli.target = self;
+  [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"Quit Visor" action:@selector(terminate:) keyEquivalent:@"q"];
   [appItem setSubmenu:appMenu];
 
