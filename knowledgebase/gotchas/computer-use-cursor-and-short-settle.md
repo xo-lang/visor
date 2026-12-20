@@ -39,4 +39,10 @@ driven by a local Gemma 4 E4B loop through `visor vm ctl`, see ADR 0027).
   wait ~200 ms after the click. Count changed pixels, not a bounding box: the pointer moving
   from its parked corner plus the icon's press state made one box over half the screen.
 
+- A settle can end before content arrives: the Search panel's frame was drawn (a big
+  change) at 95 ms and stayed blank long enough for an 80 ms quiet spell, so the frame
+  returned at 180 ms was an empty panel. Confirm the result, and look again after a longer
+  quiet spell when the confirmation says no (File Explorer's window took 654 ms to appear
+  and needed that second look).
+
 Implemented in the llm repo's `engine/metal/vm_drive.xo` (`bin/metal vm-drive`).
