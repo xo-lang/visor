@@ -14,18 +14,24 @@ pub struct VirtioBalloon {
   pub transport: VirtioTransport
   pub inflated_4k: Set[UInt64]
   pub reclaimed_16k_count: Int
+  pub reported_reclaimed_16k_count: Int
 }
 
 pub const BALLOON_F_DEFLATE_ON_OOM: UInt64 = 1 << 2
+pub const BALLOON_F_FREE_PAGE_REPORTING: UInt64 = 1 << 5
 
 pub fn virtio_balloon_new(pci_slot: Int) -> VirtioBalloon {
+  // VirtIO 1.2 §5.5.2: without STATS_VQ (bit 1) or FREE_PAGE_HINT (bit 3),
+  // queues are contiguous: 0 = inflateq, 1 = deflateq, 2 = reporting_vq.
+  let feats = BALLOON_F_DEFLATE_ON_OOM | BALLOON_F_FREE_PAGE_REPORTING
   VirtioBalloon{
     pci_slot: pci_slot,
     num_pages: 0,
     actual: 0,
-    transport: transport_new(BALLOON_F_DEFLATE_ON_OOM, 2, 128), // queue 0 = inflateq, queue 1 = deflateq
+    transport: transport_new(feats, 3, 128),
     inflated_4k: #{},
     reclaimed_16k_count: 0,
+    reported_reclaimed_16k_count: 0,
   }
 }
 
@@ -56,6 +62,7 @@ pub fn (var b: VirtioBalloon) mmio_write(bar_off: UInt64, val: UInt64, mem: Gues
     Some(qidx) => {
       if qidx == 0 { return b.process_queue(0, true, mem, reclaimer) }
       if qidx == 1 { return b.process_queue(1, false, mem, reclaimer) }
+      if qidx == 2 { return b.process_reporting_queue(mem, reclaimer) }
       false
     }
     None => false
@@ -134,6 +141,46 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
   completed
 }
 
+// Processes VirtIO 1.2 §5.5.6.4 free page reporting descriptors on reporting_vq (queue 2).
+// Unlike inflateq/deflateq, each descriptor's (addr, len) directly names a free guest RAM
+// range. Only strictly interior 16 KiB Apple Silicon host pages are reclaimed.
+fn (var b: VirtioBalloon) process_reporting_queue(mem: GuestMem, reclaimer: PageReclaimer) -> Bool uses ffi {
+  var q = b.transport.queues[2]
+  var completed = false
+  let host_mask: UInt64 = 0xffff_ffff_ffff_c000
+
+  while let Some(head) = q.pop_avail(mem) {
+    var idx = head
+    var guard = 0
+    while guard < 512 {
+      guard = guard + 1
+      let d = q.read_desc(mem, idx)
+      if d.len >= 16384 {
+        let start = (d.addr + 16383) & host_mask
+        let end = (d.addr + UInt64(d.len)) & host_mask
+        if end > start {
+          let reclaim_len = end - start
+          if reclaimer.reclaim_range(start, reclaim_len) {
+            let pages_16k = Int(reclaim_len / 16384)
+            b.reclaimed_16k_count = b.reclaimed_16k_count + pages_16k
+            b.reported_reclaimed_16k_count = b.reported_reclaimed_16k_count + pages_16k
+          }
+        }
+      }
+      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+      idx = d.next
+    }
+    q.push_used(mem, head, 0)
+    completed = true
+  }
+
+  b.transport.queues[2] = q
+  if completed {
+    b.transport.raise_queue_irq(2)
+  }
+  completed
+}
+
 // ---- Device-state snapshot (ADR 0014) ----
 pub struct BalloonState {
   pub num_pages: UInt32
@@ -141,12 +188,20 @@ pub struct BalloonState {
   pub transport: VirtioTransport
   pub inflated_4k: List[UInt64]
   pub reclaimed_16k_count: Int
+  pub reported_reclaimed_16k_count: Int = 0
 } derive Json
 
 pub fn (b: VirtioBalloon) save_state() -> BalloonState {
   var pages: List[UInt64] = []
   for p in b.inflated_4k { pages.push(p) }
-  BalloonState{num_pages: b.num_pages, actual: b.actual, transport: b.transport, inflated_4k: pages, reclaimed_16k_count: b.reclaimed_16k_count}
+  BalloonState{
+    num_pages: b.num_pages,
+    actual: b.actual,
+    transport: b.transport,
+    inflated_4k: pages,
+    reclaimed_16k_count: b.reclaimed_16k_count,
+    reported_reclaimed_16k_count: b.reported_reclaimed_16k_count,
+  }
 }
 
 pub fn (var b: VirtioBalloon) load_state(st: BalloonState) {
@@ -157,4 +212,5 @@ pub fn (var b: VirtioBalloon) load_state(st: BalloonState) {
   for p in st.inflated_4k { s.add(p) }
   b.inflated_4k = s
   b.reclaimed_16k_count = st.reclaimed_16k_count
+  b.reported_reclaimed_16k_count = st.reported_reclaimed_16k_count
 }

@@ -10,8 +10,9 @@ Because macOS is always the primary OS, Visor is engineered to minimize resident
 ## 2. Dynamic Memory Reclamation (`virtio-balloon` + `madvise`)
 
 - Listen to macOS host memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` in `hv/visor_hv.c`) and drive `BalloonPolicy` (`vmm/balloon_policy.xo`: `Normal` -> `0%`, `Warn` -> `25%`, `Critical` -> `50%`, always preserving `>= 512 MiB` guest headroom; overrideable via `--balloon-target-mb` / `--no-balloon-auto`).
-- When Windows frees pages or macOS enters memory pressure, inflate the balloon to obtain guest physical page frames, then release backing host pages immediately with `madvise(addr, len, MADV_DONTNEED)` / `MADV_FREE`.
-- Keep page alignment at 16 KiB boundaries (Apple Silicon host page size vs. 4 KiB Windows guest page size — track 4-guest-page groups before issuing `madvise`).
+- **Proactive Linux free page reporting (`VIRTIO_BALLOON_F_FREE_PAGE_REPORTING`, ADR 0029):** `virtio/balloon.xo` advertises feature bit 5 and processes `reporting_vq` (queue 2) so Linux guests proactively report freed 2 MiB pageblocks when idle without waiting for host memory pressure. `visor-sandbox-init` loads `virtio_balloon` automatically.
+- **Immediate macOS RSS release:** Because XNU `madvise(MADV_DONTNEED)` does not drop RSS while idle, `vhv_mem_madvise_dontneed` (`hv/visor_hv.c`) unmaps 16 KiB-aligned IPA sub-ranges, replaces the anonymous backing in-place with `mmap(MAP_FIXED)`, and re-maps the IPA range (`hv_vm_map`), returning freed guest RAM to macOS immediately (verified live: 2,929 MiB peak → 580 MiB idle within 10 s).
+- Keep page alignment at 16 KiB boundaries (Apple Silicon host page size vs. 4 KiB guest page size — track 4-guest-page groups on `inflateq` and align inward on `reporting_vq` before reclaiming).
 
 ## 3. Zero-CPU Idle Auto-Freeze
 

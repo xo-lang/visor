@@ -593,8 +593,38 @@ vhv_mut_bytes vhv_mem_mut_bytes(int64_t handle, uint64_t offset, int64_t n) {
 
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) {
   mem_region *r = get_mem(handle);
-  if (!r || offset > r->size || len > r->size - offset) return -1;
-  if (madvise((unsigned char *)r->host + offset, (size_t)len, MADV_DONTNEED) != 0) {
+  if (!r || offset > r->size || len > r->size - offset || len == 0) return -1;
+  unsigned char *addr = (unsigned char *)r->host + offset;
+  // On macOS (XNU), madvise(MADV_DONTNEED) only deactivates pages lazily and does not
+  // release physical pages or drop host RSS while the Mac is idle. For 16 KiB-aligned
+  // ranges, unmap the IPA sub-range, replace the anonymous pages in-place with fresh
+  // demand-paged zero-fill memory (MAP_FIXED), and re-map the IPA range so macOS
+  // reclaims the physical RAM immediately.
+  if ((offset & 0x3fffULL) == 0 && (len & 0x3fffULL) == 0) {
+    uint64_t ipa = r->ipa + offset;
+    hv_memory_flags_t hv_flags = 0;
+    if (r->flags & 1) hv_flags |= HV_MEMORY_READ;
+    if (r->flags & 2) hv_flags |= HV_MEMORY_WRITE;
+    if (r->flags & 4) hv_flags |= HV_MEMORY_EXEC;
+    hv_return_t urc = hv_vm_unmap(ipa, (size_t)len);
+    if (urc == HV_SUCCESS) {
+      void *remapped = mmap(addr, (size_t)len, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+      if (remapped == MAP_FAILED) {
+        set_errno_err("mmap MAP_FIXED reclaim", errno);
+        // Best-effort remap existing backing so guest IPA is not left unmapped.
+        (void)hv_vm_map(addr, ipa, (size_t)len, hv_flags);
+        return -1;
+      }
+      hv_return_t mrc = hv_vm_map(addr, ipa, (size_t)len, hv_flags);
+      if (mrc != HV_SUCCESS) {
+        set_err("hv_vm_map reclaim", mrc);
+        return -1;
+      }
+      return 0;
+    }
+  }
+  if (madvise(addr, (size_t)len, MADV_DONTNEED) != 0) {
     set_errno_err("madvise", errno);
     return -1;
   }

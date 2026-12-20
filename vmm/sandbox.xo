@@ -191,7 +191,7 @@ pub fn build_sandbox_init_script() -> Str {
   "    visor.shell=1) USE_SHELL=1 ;;\n" +
   "  esac\n" +
   "done\n" +
-  "for m in virtio_pci virtio_blk virtio_scsi sd_mod sr_mod isofs ext4 virtio_net fuse virtiofs; do\n" +
+  "for m in virtio_pci virtio_blk virtio_scsi sd_mod sr_mod isofs ext4 virtio_net virtio_balloon fuse virtiofs; do\n" +
   "  modprobe \"$m\" 2>/dev/null || true\n" +
   "done\n" +
   "if [ \"$ROOT_MODE\" = \"disk\" ]; then\n" +
