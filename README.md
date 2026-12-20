@@ -28,7 +28,7 @@ Download signed builds from [Releases](https://github.com/xo-lang/visor/releases
 ## Limitations
 
 - **ARM64 guests only.** No x86 emulation (Windows' built-in Prism runs x86/x64 apps inside the guest).
-- **Windows 3D is experimental and off by default** (`--gpu-3d`). Vulkan presents through a CPU copy, so it is FIFO-only and runs at roughly 60 to 100 FPS. Long, uncapped Vulkan loads have crashed Windows with `0x133 DPC_WATCHDOG_VIOLATION` (under investigation).
+- **Windows 3D is experimental and off by default** (`--gpu-3d`). Vulkan presents through a CPU copy, so it is FIFO-only and runs at roughly 60 to 100 FPS.
 - **Frame rate follows the Mac display.** Guest frames are paced to the host refresh rate.
 - **Linux OpenGL:** VirGL tops out at OpenGL 3.0 / ES 3.0; OpenGL 4.6 comes through Zink.
 - **Vulkan on Metal gaps:** no 64-bit float shaders, wireframe fill, wide lines, or pipeline statistics queries.
