@@ -28,7 +28,7 @@ Microsoft does not publish a public Windows Server ARM64 ISO, so Windows 11 ARM6
   - All existing `visor sandbox` lifecycle, network firewall, credential proxy, `--publish`, `--data-disk`, and `net-log` features work automatically for Windows 11 sandboxes.
 - **Trade-offs:**
   - Requires a user-installed Windows 11 ARM64 `.visorvm` template with `visor-agent.exe --allow-exec` (Windows media is copyrighted and cannot be auto-downloaded).
-  - Interactive PTY (`--tty` / `visor sandbox shell`) is not yet bridged over ConPTY; `visor sandbox exec` executes non-interactive `cmd.exe`/`powershell.exe` commands with full stdout/stderr/stdin and exit code propagation.
+  - Interactive terminals (`visor sandbox shell`, `visor sandbox exec --tty`, and zero-command `visor sandbox --image <Bundle>`) use Xo's built-in `std/pty` ConPTY (`CreatePseudoConsole`/`ResizePseudoConsole`) via `PtyStart`/`PtyStdin`/`PtyResize`/`PtyKill`/`PtyData`/`PtyExit` (`CAP_PTY` in `guest/proto/proto.xo`), verified live with an interactive `cmd.exe` session (`echo`, `whoami`, `exit` → exit code 0). Templates with an older `visor-agent.exe` can be updated in place via `visor vm update-agent`.
 
 ## Alternatives Considered
 

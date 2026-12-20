@@ -2647,8 +2647,16 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     control_server_none()
   }
   defer { ctl_srv.close() }
+  let win_pty_router = win_pty_router_new()
   let win_sandbox_addr = if ucfg.sandbox_rpc_addr != "" && ucfg.guest_os == "windows" && ctl_srv.addr != "" {
-    let wsb = sandbox_windows_bridge_start(os, ucfg.sandbox_rpc_addr, ctl_srv.addr, ucfg.sandbox_env)?
+    let wsb = sandbox_windows_bridge_start(
+      os,
+      ucfg.sandbox_rpc_addr,
+      ctl_srv.addr,
+      ucfg.sandbox_env,
+      fn(m: proto.AgentMsg) -> Bool uses (ffi, net, sync) { agent_ch.send_msg(m) },
+      win_pty_router,
+    )?
     if !ucfg.quiet_serial {
       os.stdio.eprintln("visor: windows sandbox RPC listening on ${wsb.addr}")
     }
@@ -4207,6 +4215,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         proto.AgentMsg.ExecResp(id, exit_code, _, _, _, _) => {
           if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent exec #${id} exit=${exit_code}") }
         }
+        proto.AgentMsg.PtyData(_, _) | proto.AgentMsg.PtyExit(_, _, _) => {
+          win_pty_router.deliver(m)
+        }
         proto.AgentMsg.SetClipboard(text) => {
           if ucfg.gui && text != agent_host.last_clip_text {
             agent_host.last_clip_text = text
@@ -4524,6 +4535,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   }
 
   guest_ops.fail_everything("vm stopped", os.fs)
+  win_pty_router.fail_all("vm stopped")
   for bch in deps.blk_kick_chs { bch.close() }
   for dbch in deps.data_blk_kick_chs { dbch.close() }
   deps.gpu_ctrl_kick_ch.close()

@@ -16,6 +16,7 @@ pub const AGENT_PROTO_VERSION: Str = "2"
 pub const CAP_EXEC: Str = "exec"
 pub const CAP_FILE_PUT: Str = "file-put"
 pub const CAP_FILE_GET: Str = "file-get"
+pub const CAP_PTY: Str = "pty"
 pub const CAP_EXEC_DISABLED: Str = "exec-disabled"
 
 pub enum AgentMsg {
@@ -43,6 +44,13 @@ pub enum AgentMsg {
   FileGet(id: Int, path: Str)
   // Agent -> host: outcome of a "put" transfer, or the failure of a FileGet.
   FileDone(id: Int, ok: Bool, error: Str)
+  // Interactive PTY sessions (Windows ConPTY / Linux PTY via std/pty).
+  PtyStart(id: Int, cmd: Str, args: List[Str], cwd: Str?, env: List[Str]?, cols: Int, rows: Int)
+  PtyStdin(id: Int, data_b64: Str)
+  PtyResize(id: Int, cols: Int, rows: Int)
+  PtyKill(id: Int)
+  PtyData(id: Int, data_b64: Str)
+  PtyExit(id: Int, exit_code: Int, error: Str?)
 } derive Json(tag: "type")
 
 pub fn encode_frame(msg: AgentMsg) -> Bytes {

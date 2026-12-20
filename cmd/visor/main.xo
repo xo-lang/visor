@@ -1023,7 +1023,8 @@ fn validate_host_forwards(specs: List[Str]) -> () ! vmm.VmErr {
   Ok(())
 }
 
-fn default_interactive_shell_cmd() -> List[Str] {
+fn default_interactive_shell_cmd(root_mode: Str = "disk") -> List[Str] {
+  if root_mode == "windows" { return ["cmd.exe"] }
   ["/bin/sh", "-c", "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi"]
 }
 
@@ -1305,7 +1306,11 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     if !running || rpc_addr == "" {
       return Err(vmm.VmErr.Io(msg: "sandbox '${safe_name}' is not running (start it with: visor sandbox start ${safe_name})"))
     }
-    let shell_cmd = if parsed.cmd.len() > 0 { parsed.cmd } else { default_interactive_shell_cmd() }
+    let cfg_mode = match vmm.load_sandbox_config(os.fs, inst_dir) {
+      Ok(c) => c.root_mode
+      Err(_) => "disk"
+    }
+    let shell_cmd = if parsed.cmd.len() > 0 { parsed.cmd } else { default_interactive_shell_cmd(cfg_mode) }
     let code = vmm.sandbox_rpc_exec_tty(os, rpc_addr, shell_cmd, parsed.cwd, parsed.env_vars, parsed.cfg.user)?
     if code != 0 {
       os.proc.exit(code)
@@ -1383,7 +1388,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
   let inst_dir = "${vmm.sandbox_instances_dir(root)}/${eph_name}"
   var cfg = parsed.cfg
   cfg.name = eph_name
-  let _ = vmm.prepare_sandbox_instance(os, root, inst_dir, cfg)?
+  let prep_cfg = vmm.prepare_sandbox_instance(os, root, inst_dir, cfg)?
   defer {
     os.fs.remove_all(inst_dir).ignore_err("cleanup ephemeral sandbox")
   }
@@ -1394,7 +1399,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
   let (child, rpc_addr) = vmm.spawn_sandbox_daemon(os, inst_dir, 45, lease)?
   let exit_code = if parsed.cmd.len() == 0 {
     // Interactive ephemeral PTY shell (raw terminal + SIGWINCH + clean exit).
-    vmm.sandbox_rpc_exec_tty(os, rpc_addr, default_interactive_shell_cmd(), parsed.cwd, parsed.env_vars)?
+    vmm.sandbox_rpc_exec_tty(os, rpc_addr, default_interactive_shell_cmd(prep_cfg.root_mode), parsed.cwd, parsed.env_vars)?
   } else if parsed.tty {
     // Ephemeral one-shot interactive TUI command inside a guest Linux PTY.
     vmm.sandbox_rpc_exec_tty(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars)?

@@ -4,6 +4,7 @@
 // the matching control commands on the VM's `guest_exec` setting.
 use std/base64
 use std/proctree
+use std/pty
 use std/task
 use github.com/xo-lang/visor/guest/proto
 
@@ -14,7 +15,7 @@ pub type SendFn = fn(proto.AgentMsg) -> Bool uses (fs.write, net, proc, sync)
 // Capabilities this agent build advertises in AgentHello.
 pub fn agent_caps(allow_exec: Bool) -> List[Str] {
   if allow_exec {
-    [proto.CAP_EXEC, proto.CAP_FILE_PUT, proto.CAP_FILE_GET]
+    [proto.CAP_EXEC, proto.CAP_FILE_PUT, proto.CAP_FILE_GET, proto.CAP_PTY]
   } else {
     [proto.CAP_EXEC_DISABLED]
   }
@@ -44,6 +45,13 @@ pub fn inline_reply(msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.Agen
     }
     proto.AgentMsg.FileGet(id, _) => {
       if allow_exec { None } else { Some(proto.AgentMsg.FileDone(id: id, ok: false, error: TRANSFER_DISABLED_MSG)) }
+    }
+    proto.AgentMsg.PtyStart(id, _, _, _, _, _, _) => {
+      if allow_exec {
+        None
+      } else {
+        Some(proto.AgentMsg.PtyExit(id: id, exit_code: -1, error: Some("host exec disabled (start visor-agent with --allow-exec to enable)")))
+      }
     }
     _ => None
   }
@@ -351,4 +359,123 @@ pub fn stream_file_get(fs: Fs, id: Int, path: Str, send: SendFn) uses (fs, net, 
     }
   }
   let _ = send(proto.AgentMsg.FileEnd(id: id))
+}
+
+// ---- Interactive PTY sessions (Windows ConPTY / Linux PTY via std/pty) ----
+
+struct ActivePty {
+  pt: pty.Pty
+  child: Child
+}
+
+pub struct PtyManager {
+  sessions: Mutex[Map[Int, ActivePty]]
+}
+
+pub fn pty_manager_new() -> PtyManager {
+  PtyManager{sessions: Mutex.new({})}
+}
+
+pub fn (m: PtyManager) start(
+  proc: Proc,
+  tasks: task.Group,
+  id: Int,
+  prog: Str,
+  args: List[Str],
+  cwd: Str,
+  env: List[Str],
+  cols: Int,
+  rows: Int,
+  send: SendFn,
+) uses (fs.write, net, proc, sync) {
+  if prog == "" {
+    let _ = send(proto.AgentMsg.PtyExit(id: id, exit_code: -1, error: Some("empty command")))
+    return
+  }
+  var c = proc.cmd(prog, args)
+  if cwd != "" { c = c.dir(cwd) }
+  for kv in env {
+    match split_env_kv(kv) {
+      Some((k, v)) => { c = c.set_env(k, v) }
+      None => {}
+    }
+  }
+  let use_cols = if cols > 0 { cols } else { 80 }
+  let use_rows = if rows > 0 { rows } else { 24 }
+  let (pt, child) = match pty.start(proc, c, pty.Attach.All, Some(pty.Size{rows: use_rows, cols: use_cols})) {
+    Ok(pair) => pair
+    Err(e) => {
+      let _ = send(proto.AgentMsg.PtyExit(id: id, exit_code: -1, error: Some("pty start ${prog}: ${e.display()}")))
+      return
+    }
+  }
+  m.sessions.with(fn(var s) { s.put(id, ActivePty{pt: pt, child: child}) })
+  let _ = tasks.spawn_background(fn() uses (fs.write, net, proc, sync) {
+    while true {
+      match pt.read(4096) {
+        Ok(Some(chunk)) => {
+          if chunk.len() == 0 { continue }
+          if !send(proto.AgentMsg.PtyData(id: id, data_b64: base64.encode(chunk))) { break }
+        }
+        Ok(None) | Err(_) => break
+      }
+    }
+    let code = child.wait() ?? _ => -1
+    m.sessions.with(fn(var s) { let _ = s.remove(id) })
+    pt.close()
+    let _ = send(proto.AgentMsg.PtyExit(id: id, exit_code: code, error: None))
+  })
+}
+
+pub fn (m: PtyManager) write_stdin(id: Int, data_b64: Str) uses (proc, sync) {
+  let raw = base64.decode(data_b64) ?? _ => "".bytes()
+  if raw.len() == 0 { return }
+  let pt_opt = m.sessions.with_read(fn(s) -> pty.Pty? {
+    match s.get(id) {
+      Some(ap) => Some(ap.pt)
+      None => None
+    }
+  })
+  match pt_opt {
+    Some(pt) => pt.write(raw).ignore_err("pty write")
+    None => {}
+  }
+}
+
+pub fn (m: PtyManager) resize(id: Int, cols: Int, rows: Int) uses (proc, sync) {
+  if cols <= 0 || rows <= 0 { return }
+  let pt_opt = m.sessions.with_read(fn(s) -> pty.Pty? {
+    match s.get(id) {
+      Some(ap) => Some(ap.pt)
+      None => None
+    }
+  })
+  match pt_opt {
+    Some(pt) => pt.set_size(pty.Size{rows: rows, cols: cols}).ignore_err("pty resize")
+    None => {}
+  }
+}
+
+pub fn (m: PtyManager) kill(id: Int) uses (proc, sync) {
+  let ap_opt = m.sessions.with(fn(var s) -> ActivePty? { s.remove(id) })
+  match ap_opt {
+    Some(ap) => {
+      ap.child.kill()
+      ap.pt.close()
+    }
+    None => {}
+  }
+}
+
+pub fn (m: PtyManager) close_all() uses (proc, sync) {
+  let all = m.sessions.with(fn(var s) -> List[ActivePty] {
+    var out: List[ActivePty] = []
+    for (_, v) in s { out.push(v) }
+    s = {}
+    out
+  })
+  for ap in all {
+    ap.child.kill()
+    ap.pt.close()
+  }
 }

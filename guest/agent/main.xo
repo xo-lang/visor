@@ -732,6 +732,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
         active_conn_mu.with(fn(var slot) { slot = Some(conn) })
         let alive = Atomic.new(true)
         let write_mu = Mutex.new(0)
+        let pty_mgr = agentops.pty_manager_new()
         // Initial handshake ping, then the capabilities this agent offers.
         let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.Ping(seq: 1))
         let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("windows", allow_exec, os.proc.pid()))
@@ -746,6 +747,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
               inf.file.close().ignore_err("close partial")
               os.fs.remove(inf.tmp_path).ignore_err("rm partial")
             }
+            pty_mgr.close_all()
             alive.set(false)
             conn.close()
           }
@@ -888,6 +890,23 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                           })
                         }
                       }
+                    }
+                    proto.AgentMsg.PtyStart(id, cmd, args, cwd, env, cols, rows) => {
+                      match agentops.inline_reply(m, allow_exec) {
+                        Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
+                        None => {
+                          pty_mgr.start(os.proc, os.tasks, id, cmd, args, cwd ?? "", env ?? [], cols, rows, send_fn)
+                        }
+                      }
+                    }
+                    proto.AgentMsg.PtyStdin(id, data_b64) => {
+                      if allow_exec { pty_mgr.write_stdin(id, data_b64) }
+                    }
+                    proto.AgentMsg.PtyResize(id, cols, rows) => {
+                      if allow_exec { pty_mgr.resize(id, cols, rows) }
+                    }
+                    proto.AgentMsg.PtyKill(id) => {
+                      if allow_exec { pty_mgr.kill(id) }
                     }
                     _ => {}
                   }

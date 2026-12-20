@@ -677,11 +677,16 @@ You can run headless Windows 11 ARM64 sandboxes using the same `visor sandbox` C
 # Start a persistent headless Windows 11 sandbox (instant APFS CoW clone, airgapped from internet)
 ./bin/visor sandbox start win-dev --image "Windows 11 ARM64" --no-dir
 
-# Execute cmd.exe or PowerShell commands directly from your macOS terminal
+# Open an interactive Windows terminal (cmd.exe or PowerShell over Windows ConPTY)
+./bin/visor sandbox shell win-dev
+./bin/visor sandbox shell win-dev -- powershell.exe
+
+# Or run non-interactive commands directly from your macOS terminal
 ./bin/visor sandbox exec win-dev -- cmd.exe /c "ver && whoami"
 ./bin/visor sandbox exec win-dev -- powershell.exe -NoProfile -Command "Get-Date"
 
-# Or run a throwaway one-shot command (clones, runs, powers off, deletes clone)
+# Or run a throwaway one-shot interactive shell or command (clones, runs, powers off, deletes clone)
+./bin/visor sandbox --image "Windows 11 ARM64" --no-dir
 ./bin/visor sandbox --image "Windows 11 ARM64" --no-dir -- cmd.exe /c "echo hello from windows"
 
 # Optional: resume from a saved warm VM snapshot for ~1-2s startup

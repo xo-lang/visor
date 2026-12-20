@@ -6,6 +6,7 @@ use std/base64
 use std/json
 use std/pty
 use github.com/xo-lang/visor/hv
+use github.com/xo-lang/visor/guest/proto
 use github.com/xo-lang/visor/guest/sandboxproto
 
 struct SandboxClientWaiter {
@@ -282,15 +283,70 @@ pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: Lis
   Ok(out + "}")
 }
 
+// Routes streaming PtyData / PtyExit frames from visor-agent.exe to active
+// Windows sandbox --tty / shell sessions.
+pub struct WinPtyRouter {
+  next_id: Atomic[Int]
+  waiters: Mutex[Map[Int, Chan[proto.AgentMsg]]]
+}
+
+pub fn win_pty_router_new() -> WinPtyRouter {
+  WinPtyRouter{next_id: Atomic.new(1), waiters: Mutex.new({})}
+}
+
+pub fn (r: WinPtyRouter) register() -> (Int, Chan[proto.AgentMsg]) uses sync {
+  let id = r.next_id.add(1)
+  let ch: Chan[proto.AgentMsg] = Chan.new(256)
+  r.waiters.with(fn(var w) { w.put(id, ch) })
+  (id, ch)
+}
+
+pub fn (r: WinPtyRouter) unregister(id: Int) uses sync {
+  r.waiters.with(fn(var w) { let _ = w.remove(id) })
+}
+
+pub fn (r: WinPtyRouter) deliver(msg: proto.AgentMsg) uses sync {
+  let id = match msg {
+    proto.AgentMsg.PtyData(i, _) => i
+    proto.AgentMsg.PtyExit(i, _, _) => i
+    _ => return
+  }
+  let ch_opt = r.waiters.with_read(fn(w) -> Chan[proto.AgentMsg]? {
+    match w.get(id) {
+      Some(c) => Some(c)
+      None => None
+    }
+  })
+  match ch_opt {
+    Some(ch) => { let _ = ch.try_send(msg) }
+    None => {}
+  }
+}
+
+pub fn (r: WinPtyRouter) fail_all(reason: Str) uses sync {
+  let all = r.waiters.with(fn(var w) -> List[(Int, Chan[proto.AgentMsg])] {
+    var out: List[(Int, Chan[proto.AgentMsg])] = []
+    for (k, v) in w { out.push((k, v)) }
+    w = {}
+    out
+  })
+  for (id, ch) in all {
+    let _ = ch.try_send(proto.AgentMsg.PtyExit(id: id, exit_code: -1, error: Some(reason)))
+  }
+}
+
 // Host-side Sandbox RPC bridge for headless Windows 11 ARM64 sandboxes (ADR 0031).
 // Speaks the exact same SandboxReq/SandboxEvent TCP protocol as Linux sandboxes, routing
-// wait_ready/exec/shutdown to the VM's control API -> visor-agent.exe over virtio-vsock.
+// wait_ready/exec/shutdown to the VM's control API and interactive --tty/shell sessions
+// to visor-agent.exe's ConPTY (std/pty) over virtio-vsock / compat TCP.
 pub fn sandbox_windows_bridge_start(
   os: Os,
   bind_addr: Str,
   ctl_addr: Str,
   base_env: List[Str],
-) -> SandboxHostBridge ! VmErr uses (net, sync, clock) {
+  send_agent: fn(proto.AgentMsg) -> Bool uses (ffi, net, sync),
+  pty_router: WinPtyRouter,
+) -> SandboxHostBridge ! VmErr uses (ffi, net, sync, clock) {
   let listener = os.net.listen(bind_addr)
     .map_err(fn(e) { VmErr.Io(msg: "windows sandbox rpc listen ${bind_addr}: ${e.display()}") })?
   let bound = listener.addr()
@@ -304,11 +360,11 @@ pub fn sandbox_windows_bridge_start(
     last_activity_ms: os.clock.now().unix_millis(),
   })
 
-  let _ = os.tasks.spawn_background(fn() uses (net, sync, clock) {
+  let _ = os.tasks.spawn_background(fn() uses (ffi, net, sync, clock) {
     while true {
       match listener.accept() {
         Ok(conn) => {
-          let _ = os.tasks.spawn_background(fn() uses (net, sync, clock) {
+          let _ = os.tasks.spawn_background(fn() uses (ffi, net, sync, clock) {
             defer { conn.close() }
             match read_server_line(conn) {
               Some(line) => {
@@ -377,6 +433,95 @@ pub fn sandbox_windows_bridge_start(
                           conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
                         }
                       }
+                      return
+                    }
+                    if req_in.op == "exec" && req_in.tty {
+                      if req_in.cmd.len() == 0 {
+                        let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "windows sandbox shell requires a command (e.g. cmd.exe)"}
+                        conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                        return
+                      }
+                      let prog = req_in.cmd[0]
+                      var pargs: List[Str] = []
+                      for i in 1..req_in.cmd.len() { pargs.push(req_in.cmd[i]) }
+                      let cwd_opt: Str? = if req_in.cwd != "" && req_in.cwd != "/workspace" && req_in.cwd != "/" {
+                        Some(req_in.cwd)
+                      } else {
+                        None
+                      }
+                      let merged_env = base_env + req_in.env
+                      let env_opt: List[Str]? = if merged_env.len() > 0 { Some(merged_env) } else { None }
+                      let cols = if req_in.cols > 0 { req_in.cols } else { 80 }
+                      let rows = if req_in.rows > 0 { req_in.rows } else { 24 }
+                      let (pid, ev_ch) = pty_router.register()
+                      defer { pty_router.unregister(pid) }
+                      if !send_agent(proto.AgentMsg.PtyStart(
+                        id: pid,
+                        cmd: prog,
+                        args: pargs,
+                        cwd: cwd_opt,
+                        env: env_opt,
+                        cols: cols,
+                        rows: rows,
+                      )) {
+                        let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "windows guest agent not connected"}
+                        conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                        return
+                      }
+                      let session_done = Atomic.new(false)
+                      let _ = os.tasks.spawn_background(fn() uses (ffi, net, sync) {
+                        while !session_done.get() {
+                          match read_server_line(conn) {
+                            Some(sub_line) => {
+                              let st = sub_line.trim()
+                              if st == "" { continue }
+                              match json.decode_str[sandboxproto.SandboxReq](st) {
+                                Ok(sub) => {
+                                  if sub.op == "stdin" {
+                                    let _ = send_agent(proto.AgentMsg.PtyStdin(id: pid, data_b64: sub.data_b64))
+                                  } else if sub.op == "resize" {
+                                    let _ = send_agent(proto.AgentMsg.PtyResize(id: pid, cols: sub.cols, rows: sub.rows))
+                                  } else if sub.op == "kill" {
+                                    let _ = send_agent(proto.AgentMsg.PtyKill(id: pid))
+                                  }
+                                }
+                                Err(_) => {}
+                              }
+                            }
+                            None => {
+                              if !session_done.get() {
+                                let _ = send_agent(proto.AgentMsg.PtyKill(id: pid))
+                              }
+                              break
+                            }
+                          }
+                        }
+                      })
+                      while let Some(msg) = ev_ch.recv() {
+                        match msg {
+                          proto.AgentMsg.PtyData(_, data_b64) => {
+                            let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stdout", data_b64: data_b64}
+                            if conn.write("${json.encode_str(ev)}\n".bytes()).is_err() { break }
+                          }
+                          proto.AgentMsg.PtyExit(_, exit_code, err_opt) => {
+                            match err_opt {
+                              Some(emsg) => {
+                                if emsg != "" {
+                                  let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: emsg}
+                                  conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write err")
+                                  break
+                                }
+                              }
+                              None => {}
+                            }
+                            let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "exit", code: exit_code}
+                            conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write exit")
+                            break
+                          }
+                          _ => {}
+                        }
+                      }
+                      session_done.set(true)
                       return
                     }
                     if req_in.op == "exec" {
