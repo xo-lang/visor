@@ -547,6 +547,14 @@ pub fn (d: FileDisk) discard(offset: UInt64, len: UInt64) -> Bool uses ffi {
   raw.vhv_disk_discard(d.handle, offset, len) == 0
 }
 
+pub fn (d: FileDisk) read_to_gpa(offset: UInt64, gpa: UInt64, n: Int) -> Bool uses ffi {
+  raw.vhv_disk_read_gpa(d.handle, offset, gpa, n) == 0
+}
+
+pub fn (d: FileDisk) write_from_gpa(offset: UInt64, gpa: UInt64, n: Int) -> Bool uses ffi {
+  raw.vhv_disk_write_gpa(d.handle, offset, gpa, n) == 0
+}
+
 pub fn disk_create_sparse(path: Str, size_bytes: UInt64) -> () ! HvErr uses ffi {
   if raw.vhv_disk_create_sparse(size_bytes, path) != 0 {
     return Err(last_err("vhv_disk_create_sparse failed"))

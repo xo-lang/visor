@@ -1,7 +1,9 @@
 #include "visor_hv.h"
 
 #include <Hypervisor/Hypervisor.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -591,15 +593,19 @@ vhv_mut_bytes vhv_mem_mut_bytes(int64_t handle, uint64_t offset, int64_t n) {
   return out;
 }
 
+#ifndef MADV_ZERO
+#define MADV_ZERO 11
+#endif
+
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) {
   mem_region *r = get_mem(handle);
   if (!r || offset > r->size || len > r->size - offset || len == 0) return -1;
   unsigned char *addr = (unsigned char *)r->host + offset;
   // On macOS (XNU), madvise(MADV_DONTNEED) only deactivates pages lazily and does not
   // release physical pages or drop host RSS while the Mac is idle. For 16 KiB-aligned
-  // ranges, unmap the IPA sub-range, replace the anonymous pages in-place with fresh
-  // demand-paged zero-fill memory (MAP_FIXED), and re-map the IPA range so macOS
-  // reclaims the physical RAM immediately.
+  // ranges, unmap the IPA sub-range, call madvise(MADV_ZERO) in-place (which releases
+  // physical pages immediately WITHOUT splitting the vm_map_entry / creating thousands of
+  // non-coalesced VM regions like mmap(MAP_FIXED) does), and re-map the IPA range.
   if ((offset & 0x3fffULL) == 0 && (len & 0x3fffULL) == 0) {
     uint64_t ipa = r->ipa + offset;
     hv_memory_flags_t hv_flags = 0;
@@ -608,13 +614,16 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) 
     if (r->flags & 4) hv_flags |= HV_MEMORY_EXEC;
     hv_return_t urc = hv_vm_unmap(ipa, (size_t)len);
     if (urc == HV_SUCCESS) {
-      void *remapped = mmap(addr, (size_t)len, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-      if (remapped == MAP_FAILED) {
-        set_errno_err("mmap MAP_FIXED reclaim", errno);
-        // Best-effort remap existing backing so guest IPA is not left unmapped.
-        (void)hv_vm_map(addr, ipa, (size_t)len, hv_flags);
-        return -1;
+      int zrc = madvise(addr, (size_t)len, MADV_ZERO);
+      if (zrc != 0) {
+        // Fallback for older macOS kernels without MADV_ZERO.
+        void *remapped = mmap(addr, (size_t)len, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        if (remapped == MAP_FAILED) {
+          set_errno_err("mmap MAP_FIXED reclaim", errno);
+          (void)hv_vm_map(addr, ipa, (size_t)len, hv_flags);
+          return -1;
+        }
       }
       hv_return_t mrc = hv_vm_map(addr, ipa, (size_t)len, hv_flags);
       if (mrc != HV_SUCCESS) {
@@ -1005,6 +1014,96 @@ int64_t vhv_disk_discard(int64_t handle, uint64_t offset, uint64_t len) {
   pthread_rwlock_unlock(&g_disks_rwlock);
   // Discard is advisory; ignore ENOTSUP/EINVAL on non-APFS filesystems.
   (void)rc;
+  return 0;
+}
+
+static unsigned char *resolve_gpa_host(uint64_t gpa, uint64_t len) {
+  for (int i = 0; i < MAX_MEM_REGIONS; i++) {
+    mem_region *r = &g_mem[i];
+    if (!r->used) continue;
+    if (gpa >= r->ipa && gpa - r->ipa <= r->size && len <= r->size - (gpa - r->ipa)) {
+      return (unsigned char *)r->host + (gpa - r->ipa);
+    }
+  }
+  return NULL;
+}
+
+// Reads `n` bytes from disk at `disk_off` directly into guest RAM at `gpa` using
+// mach_vm_write so the host process never faults guest RAM pages into its own Stage-1
+// pmap (preventing XNU's 2x phys_footprint/RSS double-counting on Hypervisor.framework).
+int64_t vhv_disk_read_gpa(int64_t handle, uint64_t disk_off, uint64_t gpa, int64_t n) {
+  if (n <= 0) return 0;
+  unsigned char *dst = resolve_gpa_host(gpa, (uint64_t)n);
+  if (!dst) return -1;
+  pthread_rwlock_rdlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
+  if (!d || disk_off > d->size || (uint64_t)n > d->size - disk_off) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
+    return -1;
+  }
+  int fd = d->fd;
+  pthread_rwlock_unlock(&g_disks_rwlock);
+
+  enum { CHUNK = 256 * 1024 };
+  static __thread unsigned char bounce[CHUNK];
+  int64_t done = 0;
+  while (done < n) {
+    int64_t want = (n - done) > CHUNK ? CHUNK : (n - done);
+    int64_t got = 0;
+    while (got < want) {
+      ssize_t r = pread(fd, bounce + got, (size_t)(want - got), (off_t)(disk_off + (uint64_t)done + (uint64_t)got));
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        set_errno_err("pread", errno);
+        return -1;
+      }
+      if (r == 0) return -1;
+      got += (int64_t)r;
+    }
+    kern_return_t kr = mach_vm_write(mach_task_self(), (mach_vm_address_t)(dst + done),
+                                     (vm_offset_t)bounce, (mach_msg_type_number_t)want);
+    if (kr != KERN_SUCCESS) return -1;
+    done += want;
+  }
+  return 0;
+}
+
+// Writes `n` bytes from guest RAM at `gpa` directly to disk at `disk_off` using
+// mach_vm_read_overwrite so host disk writes never fault guest pages into Stage-1.
+int64_t vhv_disk_write_gpa(int64_t handle, uint64_t disk_off, uint64_t gpa, int64_t n) {
+  if (n <= 0) return 0;
+  unsigned char *src = resolve_gpa_host(gpa, (uint64_t)n);
+  if (!src) return -1;
+  pthread_rwlock_rdlock(&g_disks_rwlock);
+  disk_slot *d = get_disk_locked(handle);
+  if (!d || d->read_only || disk_off > d->size || (uint64_t)n > d->size - disk_off) {
+    pthread_rwlock_unlock(&g_disks_rwlock);
+    return -1;
+  }
+  int fd = d->fd;
+  pthread_rwlock_unlock(&g_disks_rwlock);
+
+  enum { CHUNK = 256 * 1024 };
+  static __thread unsigned char bounce[CHUNK];
+  int64_t done = 0;
+  while (done < n) {
+    int64_t want = (n - done) > CHUNK ? CHUNK : (n - done);
+    mach_vm_size_t out_sz = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(src + done),
+                                              (mach_vm_size_t)want, (mach_vm_address_t)bounce, &out_sz);
+    if (kr != KERN_SUCCESS || (int64_t)out_sz != want) return -1;
+    int64_t wrote = 0;
+    while (wrote < want) {
+      ssize_t w = pwrite(fd, bounce + wrote, (size_t)(want - wrote), (off_t)(disk_off + (uint64_t)done + (uint64_t)wrote));
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        set_errno_err("pwrite", errno);
+        return -1;
+      }
+      wrote += (int64_t)w;
+    }
+    done += want;
+  }
   return 0;
 }
 

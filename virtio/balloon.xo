@@ -150,6 +150,7 @@ fn (var b: VirtioBalloon) process_reporting_queue(mem: GuestMem, reclaimer: Page
   let host_mask: UInt64 = 0xffff_ffff_ffff_c000
 
   while let Some(head) = q.pop_avail(mem) {
+    var ranges: List[(UInt64, UInt64)] = []
     var idx = head
     var guard = 0
     while guard < 512 {
@@ -159,16 +160,45 @@ fn (var b: VirtioBalloon) process_reporting_queue(mem: GuestMem, reclaimer: Page
         let start = (d.addr + 16383) & host_mask
         let end = (d.addr + UInt64(d.len)) & host_mask
         if end > start {
-          let reclaim_len = end - start
-          if reclaimer.reclaim_range(start, reclaim_len) {
-            let pages_16k = Int(reclaim_len / 16384)
-            b.reclaimed_16k_count = b.reclaimed_16k_count + pages_16k
-            b.reported_reclaimed_16k_count = b.reported_reclaimed_16k_count + pages_16k
-          }
+          ranges.push((start, end))
         }
       }
       if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
       idx = d.next
+    }
+    // Sort and coalesce contiguous reported ranges in this batch so adjacent 2 MiB
+    // pageblocks turn into a single hv_vm_unmap + MADV_ZERO + hv_vm_map call.
+    if ranges.len() > 1 {
+      for i in 1..ranges.len() {
+        let cur = ranges[i]
+        var j = i - 1
+        while j >= 0 && ranges[j].0 > cur.0 {
+          ranges[j + 1] = ranges[j]
+          j = j - 1
+        }
+        ranges[j + 1] = cur
+      }
+    }
+    var merged: List[(UInt64, UInt64)] = []
+    for (s, e) in ranges {
+      if merged.len() > 0 {
+        let last_i = merged.len() - 1
+        let (ls, le) = merged[last_i]
+        if s <= le {
+          let ne = if e > le { e } else { le }
+          merged[last_i] = (ls, ne)
+          continue
+        }
+      }
+      merged.push((s, e))
+    }
+    for (start, end) in merged {
+      let reclaim_len = end - start
+      if reclaimer.reclaim_range(start, reclaim_len) {
+        let pages_16k = Int(reclaim_len / 16384)
+        b.reclaimed_16k_count = b.reclaimed_16k_count + pages_16k
+        b.reported_reclaimed_16k_count = b.reported_reclaimed_16k_count + pages_16k
+      }
     }
     q.push_used(mem, head, 0)
     completed = true

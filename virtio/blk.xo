@@ -23,6 +23,8 @@ pub interface BlockBackend {
   fn write_at(self, offset: UInt64, data: Bytes) -> Bool uses ffi
   fn flush(self) -> Bool uses ffi
   fn discard(self, offset: UInt64, len: UInt64) -> Bool uses ffi
+  fn read_to_gpa(self, offset: UInt64, gpa: UInt64, n: Int) -> Bool uses ffi
+  fn write_from_gpa(self, offset: UInt64, gpa: UInt64, n: Int) -> Bool uses ffi
 }
 
 // Simple in-memory block backend (great for unit tests and RAM disks).
@@ -77,6 +79,16 @@ pub fn (d: MemDisk) discard(offset: UInt64, len: UInt64) -> Bool uses ffi {
     b.put(off, zeros.freeze())
     true
   })
+}
+
+pub fn (d: MemDisk) read_to_gpa(offset: UInt64, gpa: UInt64, n: Int) -> Bool uses ffi {
+  let _ = offset; let _ = gpa; let _ = n
+  false
+}
+
+pub fn (d: MemDisk) write_from_gpa(offset: UInt64, gpa: UInt64, n: Int) -> Bool uses ffi {
+  let _ = offset; let _ = gpa; let _ = n
+  false
 }
 
 pub struct VirtioBlk {
@@ -270,51 +282,71 @@ pub fn execute_blk_req(
   var used_zc = false
 
   if req.req_type == VIRTIO_BLK_T_IN {
-    match direct_file {
-      Some(df) => {
-        let disk_sz = disk.size_bytes()
-        var byte_off = req.sector * 512
-        var reqs: List[ReadReq] = []
-        var req_written: UInt32 = 1
-        var can_direct = true
-        for i in 1..(req.descs.len() - 1) {
-          let d = req.descs[i]
-          let n = Int(d.len)
-          if n <= 0 || byte_off > disk_sz || UInt64(n) > disk_sz - byte_off {
-            can_direct = false
-            break
+    // Prefer Stage-1-fault-free mach_vm_write DMA directly into guest RAM so host disk reads
+    // do not double-count guest RAM in XNU's phys_footprint/RSS ledger.
+    let disk_sz = disk.size_bytes()
+    var byte_off = req.sector * 512
+    var req_written: UInt32 = 1
+    var gpa_ok = true
+    for i in 1..(req.descs.len() - 1) {
+      let d = req.descs[i]
+      let n = Int(d.len)
+      if n <= 0 || byte_off > disk_sz || UInt64(n) > disk_sz - byte_off || !disk.read_to_gpa(byte_off, d.addr, n) {
+        gpa_ok = false
+        break
+      }
+      byte_off = byte_off + UInt64(n)
+      req_written = req_written + d.len
+    }
+    if gpa_ok && req.descs.len() >= 3 {
+      written = req_written
+      used_zc = true
+    } else {
+      match direct_file {
+        Some(df) => {
+          var d_off = req.sector * 512
+          var reqs: List[ReadReq] = []
+          var d_written: UInt32 = 1
+          var can_direct = true
+          for i in 1..(req.descs.len() - 1) {
+            let d = req.descs[i]
+            let n = Int(d.len)
+            if n <= 0 || d_off > disk_sz || UInt64(n) > disk_sz - d_off {
+              can_direct = false
+              break
+            }
+            let dst = zmem.mut_bytes(d.addr, n)
+            if dst.len() != n {
+              can_direct = false
+              break
+            }
+            reqs.push(ReadReq{file: df, offset: Int(d_off), dst: dst})
+            d_off = d_off + UInt64(n)
+            d_written = d_written + d.len
           }
-          let dst = zmem.mut_bytes(d.addr, n)
-          if dst.len() != n {
-            can_direct = false
-            break
+          if can_direct && reqs.len() > 0 {
+            match read_ranges(reqs) {
+              Ok(_) => {
+                written = d_written
+                used_zc = true
+              }
+              Err(_) => {
+                let (fs_st, fs_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
+                status = fs_st
+                written = fs_wr
+              }
+            }
+          } else {
+            let (fb_st, fb_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
+            status = fb_st
+            written = fb_wr
           }
-          reqs.push(ReadReq{file: df, offset: Int(byte_off), dst: dst})
-          byte_off = byte_off + UInt64(n)
-          req_written = req_written + d.len
         }
-        if can_direct && reqs.len() > 0 {
-          match read_ranges(reqs) {
-            Ok(_) => {
-              written = req_written
-              used_zc = true
-            }
-            Err(_) => {
-              let (fs_st, fs_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
-              status = fs_st
-              written = fs_wr
-            }
-          }
-        } else {
+        None => {
           let (fb_st, fb_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
           status = fb_st
           written = fb_wr
         }
-      }
-      None => {
-        let (fb_st, fb_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
-        status = fb_st
-        written = fb_wr
       }
     }
   } else {
@@ -387,10 +419,12 @@ fn handle_blk_non_read_ro(
       for i in 1..(descs.len() - 1) {
         let d = descs[i]
         let n = Int(d.len)
-        let chunk = mem.read_bytes(d.addr, n)
-        if chunk.len() != n || !disk.write_at(byte_off, chunk) {
-          status = VIRTIO_BLK_S_IOERR
-          break
+        if !disk.write_from_gpa(byte_off, d.addr, n) {
+          let chunk = mem.read_bytes(d.addr, n)
+          if chunk.len() != n || !disk.write_at(byte_off, chunk) {
+            status = VIRTIO_BLK_S_IOERR
+            break
+          }
         }
         byte_off = byte_off + UInt64(n)
       }
