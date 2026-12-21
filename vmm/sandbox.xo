@@ -1093,7 +1093,7 @@ fn serve_sandbox_inner(
       if cfg.user != "" && cfg.user != "root" { data_flags = data_flags + " visor.data_chown=1" }
     }
     let quiet_k = if quiet || interactive_shell { " quiet loglevel=1" } else { "" }
-    let cmdline = "console=ttyAMA0 rdinit=/visor-sandbox-init visor.root=${cfg.root_mode}${net_flag}${share_flag}${share_ro_flag}${shell_flag}${grow_root_flag}${data_flags}${quiet_k}"
+    let cmdline = "console=ttyAMA0 rdinit=/visor-sandbox-init page_reporting.page_reporting_order=2 slub_min_order=2 visor.root=${cfg.root_mode}${net_flag}${share_flag}${share_ro_flag}${shell_flag}${grow_root_flag}${data_flags}${quiet_k}"
     var lcfg = UefiConfig{
       vm_name: "sandbox:${cfg.name}",
       kernel_path: cfg.kernel_path,

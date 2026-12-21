@@ -643,7 +643,7 @@ pub fn run_vm_bundle(
       return Err(VmErr.Io(msg: msg))
     }
     if ucfg.cmdline.trim() == "" {
-      ucfg.cmdline = "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000"
+      ucfg.cmdline = "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000 page_reporting.page_reporting_order=2 slub_min_order=2"
     }
     if !(os.fs.exists(ucfg.kernel_path) ?? _ => false) {
       let msg = "Linux kernel not found: ${ucfg.kernel_path}"

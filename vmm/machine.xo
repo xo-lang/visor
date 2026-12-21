@@ -2018,9 +2018,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     let cmdline = if ucfg.cmdline != "" {
       ucfg.cmdline
     } else if ucfg.gui {
-      "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000"
+      "console=ttyAMA0 console=tty0 earlycon=pl011,0x09000000 page_reporting.page_reporting_order=2 slub_min_order=2"
     } else {
-      "console=ttyAMA0 earlycon=pl011,0x09000000"
+      "console=ttyAMA0 earlycon=pl011,0x09000000 page_reporting.page_reporting_order=2 slub_min_order=2"
     }
     let dtb = board.build_virt_fdt_linux(bcfg, board.LinuxBootFdt{
       bootargs: cmdline,

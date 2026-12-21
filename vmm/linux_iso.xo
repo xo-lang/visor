@@ -360,6 +360,8 @@ pub fn parse_syslinux_cfg(text: Str, base_dir: Str) -> IsoBootSpec? {
 pub fn normalize_direct_cmdline(raw: Str) -> Str {
   var kept: List[Str] = []
   var has_earlycon = false
+  var has_page_reporting = false
+  var has_slub_min_order = false
   for tok in split_ws_tokens(raw) {
     if tok == "console=tty0" || tok == "console=ttyAMA0" {
       continue
@@ -367,12 +369,24 @@ pub fn normalize_direct_cmdline(raw: Str) -> Str {
     if tok.starts_with("earlycon=") {
       has_earlycon = true
     }
+    if tok.starts_with("page_reporting.page_reporting_order=") {
+      has_page_reporting = true
+    }
+    if tok.starts_with("slub_min_order=") {
+      has_slub_min_order = true
+    }
     kept.push(tok)
   }
   kept.push("console=ttyAMA0")
   kept.push("console=tty0")
   if !has_earlycon {
     kept.push("earlycon=pl011,0x09000000")
+  }
+  if !has_page_reporting {
+    kept.push("page_reporting.page_reporting_order=2")
+  }
+  if !has_slub_min_order {
+    kept.push("slub_min_order=2")
   }
   join_tokens(kept)
 }

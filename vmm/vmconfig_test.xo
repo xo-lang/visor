@@ -196,6 +196,13 @@ test "parse_grub_cfg and normalize_direct_cmdline handle Alpine, Ubuntu, and Fed
       let norm = normalize_direct_cmdline(spec.cmdline)
       expect(norm.contains("console=ttyAMA0 console=tty0"))
       expect(norm.contains("earlycon=pl011,0x09000000"))
+      expect(norm.contains("page_reporting.page_reporting_order=2"))
+      expect(norm.contains("slub_min_order=2"))
+      let custom = normalize_direct_cmdline("page_reporting.page_reporting_order=4 slub_min_order=0")
+      expect(custom.contains("page_reporting.page_reporting_order=4"))
+      expect(!custom.contains("page_reporting.page_reporting_order=2"))
+      expect(custom.contains("slub_min_order=0"))
+      expect(!custom.contains("slub_min_order=2"))
     }
     None => expect(false)
   }

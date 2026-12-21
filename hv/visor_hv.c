@@ -593,19 +593,19 @@ vhv_mut_bytes vhv_mem_mut_bytes(int64_t handle, uint64_t offset, int64_t n) {
   return out;
 }
 
-#ifndef MADV_ZERO
-#define MADV_ZERO 11
-#endif
-
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) {
   mem_region *r = get_mem(handle);
   if (!r || offset > r->size || len > r->size - offset || len == 0) return -1;
   unsigned char *addr = (unsigned char *)r->host + offset;
-  // On macOS (XNU), madvise(MADV_DONTNEED) only deactivates pages lazily and does not
-  // release physical pages or drop host RSS while the Mac is idle. For 16 KiB-aligned
-  // ranges, unmap the IPA sub-range, call madvise(MADV_ZERO) in-place (which releases
-  // physical pages immediately WITHOUT splitting the vm_map_entry / creating thousands of
-  // non-coalesced VM regions like mmap(MAP_FIXED) does), and re-map the IPA range.
+  // On macOS (XNU):
+  // - madvise(MADV_DONTNEED) and madvise(MADV_FREE) do not debit phys_footprint while idle.
+  // - madvise(MADV_ZERO) only zeroes resident pages in-place without releasing them or
+  //   dropping phys_footprint / Dirty.
+  // - mmap(MAP_FIXED) releases pages immediately but splits the vm_map_entry into thousands
+  //   of non-coalesced Untagged VM regions.
+  // For 16 KiB-aligned ranges, unmap the Stage-2 IPA sub-range, call madvise(MADV_FREE_REUSABLE)
+  // in-place (which immediately debits phys_footprint & Dirty, moves pages to XNU's reusable
+  // pool without splitting vm_map_entry), and re-map the IPA range.
   if ((offset & 0x3fffULL) == 0 && (len & 0x3fffULL) == 0) {
     uint64_t ipa = r->ipa + offset;
     hv_memory_flags_t hv_flags = 0;
@@ -614,16 +614,10 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) 
     if (r->flags & 4) hv_flags |= HV_MEMORY_EXEC;
     hv_return_t urc = hv_vm_unmap(ipa, (size_t)len);
     if (urc == HV_SUCCESS) {
-      int zrc = madvise(addr, (size_t)len, MADV_ZERO);
-      if (zrc != 0) {
-        // Fallback for older macOS kernels without MADV_ZERO.
-        void *remapped = mmap(addr, (size_t)len, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-        if (remapped == MAP_FAILED) {
-          set_errno_err("mmap MAP_FIXED reclaim", errno);
-          (void)hv_vm_map(addr, ipa, (size_t)len, hv_flags);
-          return -1;
-        }
+      int rrc = madvise(addr, (size_t)len, MADV_FREE_REUSABLE);
+      if (rrc != 0) {
+        // Fallback if MADV_FREE_REUSABLE is unsupported on this kernel.
+        (void)madvise(addr, (size_t)len, MADV_FREE);
       }
       hv_return_t mrc = hv_vm_map(addr, ipa, (size_t)len, hv_flags);
       if (mrc != HV_SUCCESS) {
@@ -633,7 +627,8 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) 
       return 0;
     }
   }
-  if (madvise(addr, (size_t)len, MADV_DONTNEED) != 0) {
+  if (madvise(addr, (size_t)len, MADV_FREE_REUSABLE) != 0 &&
+      madvise(addr, (size_t)len, MADV_DONTNEED) != 0) {
     set_errno_err("madvise", errno);
     return -1;
   }
@@ -1060,9 +1055,21 @@ int64_t vhv_disk_read_gpa(int64_t handle, uint64_t disk_off, uint64_t gpa, int64
       if (r == 0) return -1;
       got += (int64_t)r;
     }
-    kern_return_t kr = mach_vm_write(mach_task_self(), (mach_vm_address_t)(dst + done),
-                                     (vm_offset_t)bounce, (mach_msg_type_number_t)want);
-    if (kr != KERN_SUCCESS) return -1;
+    // Cap each mach_vm_write to <= 16 KiB (Apple Silicon PAGE_SIZE). On XNU,
+    // mach_vm_write >= 32 KiB switches to vm_map_copy_overwrite_aligned COW-splicing,
+    // which splits guest RAM into thousands of Untagged VM regions and creates shadow
+    // object chains that inflate phys_footprint ~2.5x over Dirty.
+    enum { WRITE_CHUNK = 16 * 1024 };
+    int64_t woff = 0;
+    while (woff < want) {
+      int64_t wlen = (want - woff) > WRITE_CHUNK ? WRITE_CHUNK : (want - woff);
+      kern_return_t kr = mach_vm_write(mach_task_self(),
+                                       (mach_vm_address_t)(dst + done + woff),
+                                       (vm_offset_t)(bounce + woff),
+                                       (mach_msg_type_number_t)wlen);
+      if (kr != KERN_SUCCESS) return -1;
+      woff += wlen;
+    }
     done += want;
   }
   return 0;
