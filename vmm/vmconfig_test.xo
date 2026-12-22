@@ -520,3 +520,9 @@ test "an ISO member name is data for bsdtar, never an option or a pattern" {
   expect(bsdtar_member_args("/x.iso", "--use-compress-program=sh /vmlinuz") == ["-xOf", "/x.iso", "--", "--use-compress-program=sh /vmlinuz"])
   expect(bsdtar_member_args("/x.iso", "a*[b]?\\c") == ["-xOf", "/x.iso", "--", "a\\*\\[b]\\?\\\\c"])
 }
+
+test "saving the Manager form keeps the settings it does not show" {
+  let saved = VmConfig{mac_address: "52:54:00:aa:bb:cc", host_forwards: ["22:2222"], guest_exec: true, refresh_hz: 120, cpus: 2}
+  let c = keep_unshown_settings(VmConfig{cpus: 8}, saved)
+  expect(c.cpus == 8 && c.mac_address == "52:54:00:aa:bb:cc" && c.host_forwards == ["22:2222"] && c.guest_exec && c.refresh_hz == 120)
+}

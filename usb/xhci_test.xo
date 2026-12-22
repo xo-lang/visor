@@ -768,3 +768,32 @@ test "mac_keycode_to_usb_hid maps full numeric keypad, navigation cluster, and e
   expect(mac_keycode_to_usb_hid(0x6e) == 0x65) // Context Menu
   expect(mac_keycode_to_usb_hid(0x0a) == 0x64) // ISO Section
 }
+
+fn cd_read12(lba: Int, blocks: Int, len: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(31)
+  b.write_le(0x43425355, 4)
+  b.write_le(1, 4)
+  b.write_le(len, 4)
+  b.write_byte(0x80)
+  b.write_byte(0)
+  b.write_byte(16)
+  b.write_byte(0x88) // READ(16)
+  b.write_byte(0)
+  b.write_be(lba, 8)
+  b.write_be(blocks, 4)
+  for _ in 0..2 { b.write_byte(0) }
+  b.freeze()
+}
+
+test "a CD READ allocates what the transfer takes, not what the command asks" {
+  var bot = bot_state_new()
+  let be = NullScsiBackend{}
+  bot.handle_cbw(cd_read12(0, 0xffffffff, 512), 1, UInt64(1073741824), be)
+  expect(bot.data_buf.len() == 512)
+  bot.handle_cbw(cd_read12(0, 0xffffffff, 0xffffffff), 1, UInt64(1073741824), be)
+  expect(bot.data_buf.len() == CD_MAX_READ_BYTES)
+  // An LBA whose byte offset does not fit in 64 bits.
+  var c = bot_state_new()
+  c.handle_cbw(cd_read12(0x7fffffffffffffff, 1, 2048), 1, UInt64(1073741824), be)
+  expect(c.data_buf.len() == 2048)
+}

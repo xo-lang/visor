@@ -1438,7 +1438,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
   Ok(())
 }
 
-fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiConfig {
+fn parse_vm_flags(os: Os, args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiConfig uses (stdio, proc) {
   var name = ""
   var fw = ""
   var vars = ""
@@ -1570,19 +1570,13 @@ fn parse_vm_flags(args: List[Str], start_idx: Int, is_linux: Bool) -> vmm.UefiCo
       share_ro = sr
       i = i + 2
     } else if a == "--net" && i + 1 < args.len() {
-      net_mode = args[i + 1]
+      net_mode = net_mode_flag(os, args[i + 1], false)
       i = i + 2
     } else if a == "--net-allow" && i + 1 < args.len() {
-      for p in args[i + 1].split(",") {
-        let trimmed = p.trim()
-        if trimmed != "" { net_allow.push(trimmed) }
-      }
+      net_allow = net_allow + host_list_flag(os, "--net-allow", args[i + 1])
       i = i + 2
     } else if a == "--net-deny" && i + 1 < args.len() {
-      for p in args[i + 1].split(",") {
-        let trimmed = p.trim()
-        if trimmed != "" { net_deny.push(trimmed) }
-      }
+      net_deny = net_deny + host_list_flag(os, "--net-deny", args[i + 1])
       i = i + 2
     } else if a == "--host-forward" && i + 1 < args.len() {
       for p in args[i + 1].split(",") {
@@ -1857,7 +1851,7 @@ fn run_cli(os: Os) ! {
           }
           let defs = vmm.detect_host_defaults(os, lib_dir)
           var cfg = vmm.vm_preset_config(preset, name, defs)
-          let parsed = parse_vm_flags(args, 2, preset == "linux-direct")
+          let parsed = parse_vm_flags(os, args, 2, preset == "linux-direct")
           if parsed.fw_path != "" { cfg.fw_path = parsed.fw_path; cfg.boot_mode = "uefi" }
           if parsed.vars_path != "" { cfg.vars_path = parsed.vars_path }
           if parsed.kernel_path != "" { cfg.kernel_path = parsed.kernel_path; cfg.boot_mode = "linux" }
@@ -1883,7 +1877,7 @@ fn run_cli(os: Os) ! {
             if args[k] == "--ram-mb" && k + 1 < args.len() { cfg.ram_mb = parse_int_or(args[k + 1], cfg.ram_mb) }
             if args[k] == "--width" && k + 1 < args.len() { cfg.width = parse_int_or(args[k + 1], cfg.width) }
             if args[k] == "--height" && k + 1 < args.len() { cfg.height = parse_int_or(args[k + 1], cfg.height) }
-            if args[k] == "--net" && k + 1 < args.len() { cfg.net_mode = args[k + 1] }
+            if args[k] == "--net" && k + 1 < args.len() { cfg.net_mode = net_mode_flag(os, args[k + 1], false) }
             if args[k] == "--no-gpu" { cfg.gui = false; cfg.enable_gpu = false; cfg.gpu_3d = false }
             if args[k] == "--gpu-3d" { cfg.enable_gpu = true; cfg.gpu_3d = true }
             if args[k] == "--no-gpu-3d" { cfg.gpu_3d = false }
@@ -1894,6 +1888,9 @@ fn run_cli(os: Os) ! {
           let bdir = vmm.bundle_dir_for_name(lib_dir, name)
           if vmm.bundle_taken(os.fs, bdir) {
             return Err(vmm.VmErr.Io(msg: "a VM named '${name}' already exists at ${bdir}; choose another name, or delete it first with `visor vm delete`"))
+          }
+          if disk_gb > 0 && cfg.disk_path.starts_with("/") && (os.fs.exists(cfg.disk_path) ?? _ => true) {
+            return Err(vmm.VmErr.Io(msg: "--disk-gb makes a new disk, but ${cfg.disk_path} already exists; leave out --disk-gb to use it"))
           }
           vmm.save_vm_bundle(os.fs, bdir, cfg)?
           if cfg.boot_mode != "linux" {
@@ -2013,7 +2010,7 @@ fn run_cli(os: Os) ! {
       return Ok(())
     }
     "linux" => {
-      var cfg = parse_vm_flags(args, 1, true)
+      var cfg = parse_vm_flags(os, args, 1, true)
       if cfg.kernel_path == "" && cfg.cdrom_path != "" {
         let cache_dir = "${vmm.default_library_dir(os)}/.iso-boot-cli"
         let (ekern, einitrd, ecmd) = vmm.extract_linux_boot_from_iso(os, cfg.cdrom_path, cache_dir)?
@@ -2029,7 +2026,7 @@ fn run_cli(os: Os) ! {
       return Ok(())
     }
     "uefi" => {
-      let cfg = parse_vm_flags(args, 1, false)
+      let cfg = parse_vm_flags(os, args, 1, false)
       if cfg.fw_path == "" {
         os.stdio.eprintln("error: --fw PATH is required")
         os.proc.exit(2)

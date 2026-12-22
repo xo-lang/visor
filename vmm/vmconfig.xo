@@ -31,7 +31,7 @@ pub struct VmConfig {
   pub share_dir: Str = ""
   pub share_tag: Str = "visor"
   pub share_ro: Bool = false
-  pub net_mode: Str = "shared"        // "shared" | "nat" | "none"
+  pub net_mode: Str = "shared"        // "shared" | "nat" | "host-only" | "none"
   pub mac_address: Str = ""           // optional fixed MAC; auto-derived per VM if empty
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
@@ -45,6 +45,18 @@ pub struct VmConfig {
   // Allow the GuestExec, GuestPutFile and GuestGetFile control commands (ADR 0017).
   pub guest_exec: Bool = false
 } derive Json
+
+// The settings the Manager window has no field for, taken over from the saved config when
+// its form is saved, which would otherwise reset them.
+pub fn keep_unshown_settings(form: VmConfig, saved: VmConfig) -> VmConfig {
+  var c = form
+  c.version = saved.version
+  c.refresh_hz = saved.refresh_hz
+  c.mac_address = saved.mac_address
+  c.host_forwards = saved.host_forwards
+  c.guest_exec = saved.guest_exec
+  c
+}
 
 pub struct VmRunState {
   pub pid: Int = 0

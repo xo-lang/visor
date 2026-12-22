@@ -565,7 +565,8 @@ extern void visor_run_install_cli_dialog(NSWindow *parentWin);
   [self.netModePopup addItemsWithTitles:@[
     @"Shared Virtual LAN (VM-to-VM + Internet)",
     @"Isolated NAT (Internet Only)",
-    @"None (Airgapped)"
+    @"None (Airgapped)",
+    @"Host Services Only (no Internet)"
   ]];
   self.netModePopup.target = self;
   self.netModePopup.action = @selector(netModeChanged:);
@@ -969,7 +970,7 @@ extern void visor_run_install_cli_dialog(NSWindow *parentWin);
   self.bootPathsNote.frame = nf;
 
   // Hide network host allow/deny lists when Network Mode is None (Airgapped).
-  BOOL isAirgapped = (self.netModePopup.indexOfSelectedItem == 2);
+  BOOL isAirgapped = (self.netModePopup.indexOfSelectedItem >= 2);
   self.netPolicySection.hidden = isAirgapped;
 
   // Hide manual balloon target when automatic VirtIO-Balloon is enabled.
@@ -1026,6 +1027,7 @@ extern void visor_run_install_cli_dialog(NSWindow *parentWin);
   NSInteger nmIdx = 0;
   if ([nm isEqualToString:@"nat"]) nmIdx = 1;
   else if ([nm isEqualToString:@"none"]) nmIdx = 2;
+  else if ([nm isEqualToString:@"host-only"]) nmIdx = 3;
   [self.netModePopup selectItemAtIndex:nmIdx];
   self.netAllowField.stringValue = [json_str_list(cfg, @"net_allow") componentsJoinedByString:@", "];
   self.netDenyField.stringValue = [json_str_list(cfg, @"net_deny") componentsJoinedByString:@", "];
@@ -1087,7 +1089,7 @@ extern void visor_run_install_cli_dialog(NSWindow *parentWin);
     @"share_dir": [self.shareDirField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]],
     @"share_tag": tag,
     @"share_ro": (self.shareRoCheck.state == NSControlStateValueOn) ? @YES : @NO,
-    @"net_mode": (self.netModePopup.indexOfSelectedItem == 2) ? @"none" : ((self.netModePopup.indexOfSelectedItem == 1) ? @"nat" : @"shared"),
+    @"net_mode": @[@"shared", @"nat", @"none", @"host-only"][MAX(0, MIN(3, self.netModePopup.indexOfSelectedItem))],
     @"net_allow": split_csv(self.netAllowField.stringValue),
     @"net_deny": split_csv(self.netDenyField.stringValue),
     @"idle_freeze_ms": @(MAX(0, self.idleFreezeField.integerValue)),

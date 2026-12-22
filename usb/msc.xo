@@ -18,6 +18,9 @@ const CD_SECTOR_SIZE: UInt64 = 2048
 const CBW_SIG: UInt32 = 0x43425355 // "USBC"
 const CSW_SIG: UInt32 = 0x53425355 // "USBS"
 
+// The most one READ gives; drivers ask for a few hundred KiB at a time.
+const CD_MAX_READ_BYTES: Int = 64 * 1024 * 1024
+
 pub struct BotState {
   pub phase: Int
   pub tag: UInt32
@@ -553,8 +556,12 @@ pub fn (var bot: BotState) handle_cbw(
       (msc_be64(cdb, 2), msc_be32(cdb, 10))
     }
     if blocks > 0 {
-      let off = lba * CD_SECTOR_SIZE
-      let byte_len = Int(blocks * CD_SECTOR_SIZE)
+      // Both numbers are the guest's: a huge LBA must not overflow, and a huge count must
+      // not make the host allocate more than the transfer can take.
+      let off = (if lba > total_blocks { total_blocks } else { lba }) * CD_SECTOR_SIZE
+      var byte_len = Int(blocks * CD_SECTOR_SIZE)
+      if byte_len > bot.expected_len { byte_len = bot.expected_len }
+      if byte_len > CD_MAX_READ_BYTES { byte_len = CD_MAX_READ_BYTES }
       let raw = backend.read_target(target_id, off, byte_len)
       if raw.len() == byte_len {
         bot.data_buf = raw

@@ -154,7 +154,13 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                     push_manager_state(ui_child, os, lib_dir, defs, false, "Missing VM config")
                   })
                 }
-                Some(cfg) => {
+                Some(form) => {
+                  let cfg = if req.bundle_dir == "" { form } else {
+                    match load_vm_bundle(os.fs, lib_dir, req.bundle_dir) {
+                      Ok((_, saved)) => keep_unshown_settings(form, saved)
+                      Err(_) => form
+                    }
+                  }
                   let target_dir = if req.bundle_dir != "" {
                     req.bundle_dir
                   } else {
