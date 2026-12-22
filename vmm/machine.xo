@@ -2094,9 +2094,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       Some(df) => df.close().ignore_err("teardown")
       None => {}
     }
-    match blk_disk_opt {
-      Some(fd) => fd.close().ignore_err("teardown")
-      None => {}
+    if let Some(fd) = blk_disk_opt {
+      fd.close().ignore_err("teardown")
     }
   }
 
@@ -2119,9 +2118,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       Some(df) => df.close().ignore_err("teardown data disk")
       None => {}
     }
-    match data_blk_disk_opt {
-      Some(fd) => fd.close().ignore_err("teardown data disk")
-      None => {}
+    if let Some(fd) = data_blk_disk_opt {
+      fd.close().ignore_err("teardown data disk")
     }
   }
 
@@ -2283,9 +2281,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     None
   }
   defer {
-    match vswitch_opt {
-      Some(sw) => sw.close()
-      None => {}
+    if let Some(sw) = vswitch_opt {
+      sw.close()
     }
   }
   let guest_ip: UInt32 = match vswitch_opt {
@@ -2551,9 +2548,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       cur = None
       old
     })
-    match cur_cd2 {
-      Some(fd) => fd.close().ignore_err("teardown cdrom2")
-      None => {}
+    if let Some(fd) = cur_cd2 {
+      fd.close().ignore_err("teardown cdrom2")
     }
   }
   if ucfg.gui {

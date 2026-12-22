@@ -232,9 +232,8 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
     Err(_) => None
   }
   defer {
-    match lock_opt {
-      Some(lk) => lk.unlock()
-      None => {}
+    if let Some(lk) = lock_opt {
+      lk.unlock()
     }
   }
 

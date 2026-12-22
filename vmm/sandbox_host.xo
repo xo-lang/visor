@@ -900,9 +900,8 @@ pub fn sandbox_rpc_exec_tty(
     None
   }
   defer {
-    match raw_opt {
-      Some(st) => { st.restore().ignore_err("restore raw tty") }
-      None => {}
+    if let Some(st) = raw_opt {
+      st.restore().ignore_err("restore raw tty")
     }
   }
 

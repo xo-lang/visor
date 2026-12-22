@@ -153,3 +153,14 @@ For each item, record:
    - *Symptom:* A parent polling for a child's ready file cannot tell that the child has already exited, so failures surfaced only at the timeout.
    - *Current Workaround:* The child writes `serve-error` and the parent polls for it.
    - *Proposed Xo Addition:* `Child.try_wait() -> Int?`, or `wait` with a deadline.
+
+21. **Xo 0.64.1 and later, native backend: undefined local symbol (Observed 2026-12-21):**
+   - *Area:* Compiler
+   - *Symptom:* `xo build ./cmd/visor` with Xo 0.64.1, 0.65.0 and 0.65.2 fails in the assembler: `local symbol 'LpdPNtZz_f19_b603' not defined` in `prog-darwin.0.s`. 0.63.2 builds the same source.
+   - *Current Workaround:* build with 0.63.2, or with `--backend=llvm` on 0.65.2.
+   - *Proposed Xo Fix:* emit every block that a branch in the function names.
+
+22. **Xo 0.65: `{}` as the last arm of a `match` that ends a `defer` block (Observed 2026-12-21):**
+   - *Area:* Language
+   - *Symptom:* `defer { match x { Some(v) => { ... } None => {} } }` fails with `XO0401` since 0.65.0 (0.64.1 accepts it): the empty arm is read as an empty Map.
+   - *Current Workaround:* `if let Some(v) = x { ... }`.
