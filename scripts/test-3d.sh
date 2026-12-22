@@ -890,6 +890,11 @@ try:
     assert rd.get("ok"), f"desktop 3D screenshot failed: {rd}"
     wd, hd, nzd, _ = png_nonzero_bytes(shot_desk)
     assert nzd > 10, f"Fedora 3D desktop screenshot appears black (nonzero_samples={nzd})"
+    # A desktop that is painting has a fence in flight now and then; a stuck one never clears.
+    t_fence = time.monotonic()
+    while st_desk["pending_gpu_fences"] != 0 and time.monotonic() - t_fence < 5.0:
+        time.sleep(0.05)
+        st_desk = ctl(port, {"cmd": "Stats"})
     assert st_desk["pending_gpu_fences"] == 0, f"stuck pending_gpu_fences={st_desk['pending_gpu_fences']}"
     assert "virtio_gpu" not in buf or "*ERROR*" not in buf, "virtio_gpu *ERROR* seen in guest kernel log"
 
