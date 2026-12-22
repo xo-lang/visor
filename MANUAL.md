@@ -162,7 +162,7 @@ You can override a saved VM's mode at launch without editing its `config.json`:
 | `visor vm list [--dir DIR]` | List all `.visorvm` bundles with live running/stopped status and PID. |
 | `visor vm create <NAME> [flags]` | Create a new `.visorvm` bundle (`--preset`, `--disk-gb`, and any VM flag). |
 | `visor vm clone <SRC> <NEW_NAME> [--dir DIR]` | APFS CoW clone a stopped `.visorvm` bundle. |
-| `visor vm stop <NAME\|BUNDLE> [--dir DIR]` | Gracefully shut down a running VM bundle. |
+| `visor vm stop <NAME\|BUNDLE> [--force] [--dir DIR]` | Ask a running VM to shut down and wait until it is off; its power is cut after 120 s, or at once with `--force`. |
 | `visor vm wait\|exec\|put\|get\|ctl\|update-agent <NAME> …` | Wait for the guest agent, run a guest command, copy files, or send a raw control command (see [section 10](#10-autonomous-control-api---control-addr)). |
 | `visor vm prune [--dir DIR]` | Delete `--ephemeral` bundles left behind by a crash. |
 | `visor vm delete <NAME\|BUNDLE> [--dir DIR]` | Delete a stopped `.visorvm` bundle. |
@@ -218,7 +218,7 @@ Serial and log output written to a file or pipe has ANSI escape sequences remove
 | `--audio` / `--no-audio` | Enable or disable CoreAudio output. |
 | `--screenshot PATH` | Save a PNG screenshot on exit (headless or GUI). |
 | `--share HOST_DIR[:TAG[:ro]]` | Share a macOS directory via VirtIO-FS and host HTTP/WebDAV. |
-| **--net shared\|nat\|none** | Shared Virtual LAN (`shared`, VM-to-VM + internet), isolated NAT (`nat`), or airgapped (`none`). |
+| **--net shared\|nat\|host-only\|none** | Shared Virtual LAN (`shared`, VM-to-VM + internet), isolated NAT (`nat`), only Mac services (`host-only`), or airgapped (`none`). Anything else is an error. |
 | `--net-allow HOSTS` | Comma-separated egress allowlist (e.g. `github.com,*.ubuntu.com`). |
 | `--net-deny HOSTS` | Comma-separated egress denylist. |
 | `--idle-freeze-ms N` | Auto-pause hidden/idle VM after `N` ms. |
@@ -462,7 +462,9 @@ Visor includes a pure-Xo virtual network stack that requires no root privileges 
 
 - **Shared Virtual LAN (`shared`, default for new VMs):** Connects all running `shared` VMs to a leaderless virtual L2 Ethernet switch on `10.0.2.0/24` (`~/Visor/.vswitch/`). Each VM automatically gets its own **unique MAC address** (`52:54:00:xx:yy:zz`), **unique IPv4 address** (`10.0.2.15`–`10.0.2.250`, kernel-locked to prevent collisions), and **unique IPv6 Link-Local address**, while retaining full outbound internet NAT (`10.0.2.2`), DNS (`10.0.2.3`), `visor-agent.exe` (`10.0.2.2:5500`), and Mac Shared Folder (`http://10.0.2.2:5501/`). VMs can communicate directly via ARP, ICMP (`ping`), TCP (SSH, RDP, HTTP, SMB), UDP, and LAN broadcasts. *(Note on Windows 11: Windows Defender Firewall blocks inbound `ping` on **Public** networks by default—switch the network profile to **Private** under Settings → Network & internet → Ethernet to allow inbound ICMP/SMB between Windows VMs.)*
 - **Isolated NAT (`nat`):** Places the VM in its own private `10.0.2.15/24` NAT sandbox with outbound internet access but isolated from other VMs.
+- **Host services only (`host-only`):** No internet and no DNS; the guest reaches the Mac shared folder, the agent bridge and `--host-forward` ports.
 - **None / Airgapped (`none`):** Disables networking completely.
+- **The Mac itself:** In every mode a guest cannot reach the Mac's own `127.0.0.1` services; use `--host-forward` for the ones it needs ([ADR 0032](knowledgebase/decisions/0032-guest-network-reach-and-control-port.md)).
 - **Restricted egress:** Use `--net-allow github.com,*.alpinelinux.org` or `--net-deny example.com` (also editable under **Sharing & Network** in the Manager UI) to filter outbound internet traffic in `shared` or `nat` mode.
 
 ### Memory & Battery Efficiency
@@ -496,10 +498,11 @@ Passing `--control-addr 127.0.0.1:PORT` (enabled automatically on an ephemeral p
 {"cmd":"SaveSnapshot","dir":"/path/to/snap1"}
 {"cmd":"RestoreSnapshot","dir":"/path/to/snap1"}
 {"cmd":"PowerButton"}
-{"cmd":"Shutdown"}
+{"cmd":"Shutdown","grace_ms":120000}
+{"cmd":"ForceOff"}
 ```
 
-The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anything else returns an `invalid json command` error. `Key.code` is a macOS virtual keycode (36 = Return, 53 = Escape, 55 = Command/Windows). Mouse coordinates use normalized absolute tablet units `0..32767` by default; pass `"units":"px"` to give screenshot pixels instead (the reply echoes the `abs_x`/`abs_y` it sent). `TypeText` queues keystrokes and replies with `queued` and `untypable` (characters it cannot type, skipped); with `"wait":true` the reply comes only after the last key reached the guest (`"delivered":true`). It can still drop characters when long strings are sent back to back in a busy Windows guest; send one character per request with a short delay when exact input matters (passwords). The Win+R box keeps only about 260 characters, so use `GuestExec` for anything longer.
+The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anything else returns an `invalid json command` error, and a line that is not a JSON object ends the connection. `Shutdown` asks the guest to power off and cuts its power after `grace_ms` (default 120000); `ForceOff` cuts it at once ([ADR 0033](knowledgebase/decisions/0033-power-off-pause-and-snapshot-consistency.md)). `Key.code` is a macOS virtual keycode (36 = Return, 53 = Escape, 55 = Command/Windows). Mouse coordinates use normalized absolute tablet units `0..32767` by default; pass `"units":"px"` to give screenshot pixels instead (the reply echoes the `abs_x`/`abs_y` it sent). `TypeText` queues keystrokes and replies with `queued` and `untypable` (characters it cannot type, skipped); with `"wait":true` the reply comes only after the last key reached the guest (`"delivered":true`). It can still drop characters when long strings are sent back to back in a busy Windows guest; send one character per request with a short delay when exact input matters (passwords). The Win+R box keeps only about 260 characters, so use `GuestExec` for anything longer.
 
 **Screen settle and watch (ADR 0027).** `Screenshot` writes JPEG (quality 85) when the path ends in `.jpg` or `.jpeg`, else PNG; JPEG is ~28 ms at 1440x900 against ~158 ms for PNG. `Stats` reports `display_seq` (GPU flushes so far), `screen_still_ms` and `user_idle_ms` (ms since the last input in the VM window, -1 = never). `WaitScreen` replies once the display changed after `since` (any change without it) and then stayed still `settle_ms` (default 250), or at `timeout_ms` (default 5000, at most 120000): `{changed, settled, waited_ms, display_seq, user_idle_ms, changed_rect?, image?}`. With `path` it writes the frame; with `crop` the rectangle is a pixel diff against the frame this VM last answered with (Windows flushes the whole screen every time, so flush rectangles cannot locate changes), the image is cropped to it, and changes under `min_area` pixels wait on. With `settle_area`, only a frame-to-frame change of at least that many pixels counts as the change and restarts the settle clock (a button's press animation, a blinking caret or the pointer do not), and the reply adds `change_ms`: with Windows animations off, a click on Start settles ~200 ms after the click instead of ~650 ms. Input typed or clicked in the VM window cancels keys an agent still has queued (pending `TypeText` waits reply `"interrupted":true`).
 
@@ -507,7 +510,7 @@ The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anyth
 
 An agent from before Visor 0.3.71 (no `AgentHello`) is refused `GuestExec` and file transfer, because it would ignore `cwd`, `env`, `stdin` and timeouts; `visor vm update-agent VM` replaces it from the Mac (Windows layouts `C:\ProgramData\Visor` and older `C:\Visor\start-agent.vbs` installs; Linux to `~/.local/share/visor/visor-agent`), starting the new agent with `--allow-exec`. `WaitReady` only answers after a fresh frame from the agent, so it never reports a killed agent as ready; `agent_pid` identifies the agent process and Stats' `agent_idle_ms` shows how long the agent has been silent.
 
-The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm exec VM [--shell] [--cwd DIR] [--env K=V] [--stdin-file F] [--timeout-ms N] [--json] -- PROGRAM ARGS` (exits with the guest's code, 124 on timeout, 127 when the program cannot start), `visor vm put VM MAC_PATH GUEST_PATH`, `visor vm get VM GUEST_PATH MAC_PATH`, and `visor vm ctl VM 'JSON'`. `SaveSnapshot` freezes the guest, captures RAM, vCPUs, GIC, every device and a CoW clone of the disk into `dir`, and resumes it; it fails with a reason (and the VM keeps running) for VMs using 3D GPU acceleration, virtio-fs or virtio-snd. `RestoreSnapshot` restarts the VM in the same window from `dir`, including its disk; the reply arrives before the restart. See [ADR 0014](knowledgebase/decisions/0014-device-state-snapshots.md).
+The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm exec VM [--shell] [--cwd DIR] [--env K=V] [--stdin-file F] [--timeout-ms N] [--json] -- PROGRAM ARGS` (exits with the guest's code, 124 on timeout, 127 when the program cannot start), `visor vm put VM MAC_PATH GUEST_PATH`, `visor vm get VM GUEST_PATH MAC_PATH`, and `visor vm ctl VM 'JSON'`. `SaveSnapshot` freezes the guest, captures RAM, vCPUs, GIC, every device and a CoW clone of the disk into `dir`, and resumes it; it fails with a reason (and the VM keeps running) for VMs using 3D GPU acceleration, virtio-fs, virtio-snd or a data disk. `RestoreSnapshot` restarts the VM in the same window from `dir`, including its disk; the reply arrives before the restart. See [ADR 0014](knowledgebase/decisions/0014-device-state-snapshots.md).
 
 ---
 
@@ -519,7 +522,7 @@ The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm e
 
 ### Security Defaults
 
-- **Airgapped by default (`--net none`):** No network interface is attached unless you pass `--host-forward` (enables `host-only` mode: blocks all DNS and external internet traffic while allowing only the listed `10.0.2.2:<guest_port>` forwards), `--net-allow <domains>` (enables filtered NAT strictly for the listed hosts/wildcards), or `--net nat`. Host desktop bridges (`10.0.2.2:5500` clipboard/OpenURL and `10.0.2.2:5501` WebDAV) are disabled inside sandboxes.
+- **Airgapped by default (`--net none`):** No network interface is attached unless you pass `--host-forward` (enables `host-only` mode: blocks all DNS and external internet traffic while allowing only the listed `10.0.2.2:<guest_port>` forwards), `--net-allow <domains>` (enables filtered NAT strictly for the listed hosts/wildcards), or `--net nat`. Private networks (your LAN, a VPN) stay closed unless you add `--net-lan` or name the address in `--net-allow`; the Mac's own loopback is always closed. Host desktop bridges (`10.0.2.2:5500` clipboard/OpenURL and `10.0.2.2:5501` WebDAV) are disabled inside sandboxes.
 - **Scoped workspace (`/workspace`):** Mounts only `--dir` (default: current directory) via VirtIO-FS. Use `--ro` for read-only access, `--copy` for an instant APFS CoW disposable copy that never touches your host folder, or `--no-dir` to mount nothing.
 - **Images (`~/Visor/sandboxes/images/`):** Supports `debian` (default — Debian 12 glibc ARM64, `~0.73 s` mean cached cold boot, for full compatibility with Node, Python wheels, Go, Rust, and CLI agents), `alpine` (Alpine 3.25 musl, `~0.48 s` mean cached cold boot, `~1.6 s` mean full ISO login), or any custom ARM64 Linux ext4 disk image (`--image /path/to/rootfs.raw`) and/or `--kernel`/`--initrd`. See [knowledgebase/infrastructure/sandbox-benchmarks.md](knowledgebase/infrastructure/sandbox-benchmarks.md) for the test machine, exact commands, and per-run timings.
 - **Interactive PTY & Secret Forwarding:** Pass `--tty` (`-t`, `-it`) on `exec` or ephemeral runs (automatic for `sandbox shell` and zero-command `visor sandbox`) to allocate a real Linux `/dev/pts/*` PTY with macOS raw mode and live `SIGWINCH` window resizing. Pass `--env VAR_NAME` (without `=VAL`) to forward a host environment variable into the guest over UART1 RPC without persisting it to disk. See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) for end-to-end Claude Code and local-model agent recipes.
@@ -556,7 +559,7 @@ A `--copy` sandbox works on a clone, so its changes stay out of your folder unti
 ./bin/visor sandbox apply dev --branch       # git repos: fetch the sandbox's commits into sandbox/dev instead
 ```
 
-`apply` writes a file only if your copy is still what the sandbox started from (or already matches). Symbolic links the agent created are held back unless you pass `--allow-symlinks`. `.git` is never copied in file mode; use `--branch` for commits. A restarted sandbox keeps its saved settings: `sandbox start NAME` with different flags is refused until you `sandbox rm NAME`.
+`apply` writes a file only if your copy is still what the sandbox started from (or already matches). Symbolic links the agent created are held back unless you pass `--allow-symlinks`. `.git` is never copied in file mode, in any spelling; use `--branch` for commits. An error leaves your folder as it was. A restarted sandbox keeps its saved settings: `sandbox start NAME` with different flags is refused until you `sandbox rm NAME`.
 
 ### Keeping API Keys Out of the Sandbox (`--credential-proxy`)
 

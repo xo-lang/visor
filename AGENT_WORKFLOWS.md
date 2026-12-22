@@ -10,7 +10,7 @@ When an AI coding agent installs packages, runs tests, or executes generated she
 
 Each `visor sandbox` gives an agent:
 - **Its own hardware VM (`Hypervisor.framework`):** Dedicated Linux ARM64 kernel and memory space, never shared with other sandboxes.
-- **Airgapped by default (`--net none`):** No virtual NIC is attached unless you opt in with `--host-forward`, `--net-allow`, or `--net nat`.
+- **Airgapped by default (`--net none`):** No virtual NIC is attached unless you opt in with `--host-forward`, `--net-allow`, or `--net nat`. Private networks need `--net-lan` as well, and the Mac's loopback is reachable only through `--host-forward`.
 - **Host desktop bridges disabled:** Unlike desktop VMs, sandboxes never expose the macOS clipboard/OpenURL agent (`10.0.2.2:5500`) or WebDAV share (`10.0.2.2:5501`).
 - **Scoped workspace (`/workspace`):** Only the single `--dir` you pass is visible, optionally read-only (`--ro`) or an instant disposable APFS Copy-on-Write clone (`--copy`).
 - **Real interactive PTY (`--tty` / `sandbox shell`):** Full raw-terminal passthrough with `SIGWINCH` window resizing so full-screen agent TUIs render like a native terminal tab.
@@ -129,7 +129,7 @@ Example persistent configuration that survives Claude Code / Cursor / Claude Des
 
 ### 3. Optional flags for multi-sandbox and GUI VM automation
 
-- **`--allow-multi`:** Enables `sandbox_start`, `sandbox_list`, `sandbox_stop`, and `sandbox_rm` so the agent can manage multiple parallel sandboxes. All sandboxes still inherit the host-pinned image, network allowlist, and workspace bounds (optional `subdir` arguments are validated to prevent `..` or absolute path escapes). `sandbox_start` also takes `worktree: true` (a private copy on branch `sandbox/<name>`, for parallel agents on one repository) and `user: "agent"`; a non-root user pinned with the host's `--user` cannot be changed by a tool.
+- **`--allow-multi`:** Enables `sandbox_start`, `sandbox_list`, `sandbox_stop`, and `sandbox_rm` so the agent can manage multiple parallel sandboxes. It sees only those this server made (and the one named with `--name`), never your other sandboxes. All sandboxes still inherit the host-pinned image, network allowlist, and workspace bounds (optional `subdir` arguments are validated to prevent `..`, absolute path and symbolic link escapes). `sandbox_start` also takes `worktree: true` (a private copy on branch `sandbox/<name>`, for parallel agents on one repository) and `user: "agent"`; a non-root user pinned with the host's `--user` cannot be changed by a tool.
 - **`--enable-vm-tools`:** Enables autonomous GUI VM automation (`vm_list`, `vm_status`, `vm_screenshot`, `vm_watch`, `vm_type_text`, `vm_key_event`, `vm_mouse_move`, `vm_mouse_click`, `vm_wait_ready`, `vm_exec`, `vm_put_file`, `vm_get_file`, `vm_pause`, `vm_resume`, `vm_snapshot_save`, `vm_snapshot_restore`) against running `.visorvm` bundles in `~/Visor/` (or `--vm-dir DIR`). `vm_screenshot` returns the live Windows 11 or Linux display directly as a native MCP image content block (JPEG by default, `format: "png"` for pixel-exact); the input tools take `settle_ms` to return the settled screen, and `vm_watch` waits for the next visible change. `vm_snapshot_save` / `vm_snapshot_restore` capture and restore the full VM (RAM, vCPUs, devices, disk) under `<bundle>/snapshots/`; VMs using 3D GPU acceleration, virtio-fs or virtio-snd are refused with a reason.
 
 Example enabling both multi-sandbox and GUI VM automation:
