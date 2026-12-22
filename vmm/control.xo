@@ -50,7 +50,7 @@ pub enum ControlCmd {
 
 pub const DEFAULT_WAIT_READY_MS: Int = 300000
 // How long a guest gets to power off by itself after Shutdown.
-pub const DEFAULT_SHUTDOWN_GRACE_MS: Int = 60000
+pub const DEFAULT_SHUTDOWN_GRACE_MS: Int = 120000
 pub const DEFAULT_GUEST_EXEC_MS: Int = 300000
 pub const DEFAULT_GUEST_FILE_MS: Int = 600000
 // Extra time the host waits past a guest-side exec timeout for the (killed) result.

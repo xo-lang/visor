@@ -2753,6 +2753,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var pending_click_up: Int? = None
   var power_off_req = false
   var power_deadline_ms = 0
+  var power_ask_again_ms = 0
+  var power_nudged = false
   var power_agent_asked = false
   // Running totals for TypeText {"wait": true}: a wait completes once delivered >= its target.
   var keys_enqueued = 0
@@ -3886,7 +3888,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 let grace = grace_ms ?? DEFAULT_SHUTDOWN_GRACE_MS
                 // A second request can only bring the deadline forward.
                 if power_deadline_ms == 0 || now_s + grace < power_deadline_ms { power_deadline_ms = now_s + grace }
-                power_off_req = true
+                power_ask_again_ms = 0
+                power_nudged = false
                 req.reply_ch.send("{\"ok\":true}")
               }
               ControlCmd.ForceOff => {
@@ -4470,6 +4473,22 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     }
     if power_deadline_ms > 0 {
       let now_p = os.clock.now().unix_millis()
+      // A guest that is still starting up misses the first request.
+      if now_p >= power_ask_again_ms {
+        if ucfg.guest_os == "windows" && !power_nudged {
+          // Windows ignores its power button while the display sleeps, as it does after it
+          // resumes from Fast Startup. Moving the pointer wakes the display.
+          power_nudged = true
+          power_ask_again_ms = now_p + 1500
+          inject_pointer_move(bus_mu, deps, 16000, 16000)
+          inject_pointer_move(bus_mu, deps, 16400, 16400)
+          wake_vcpus(gate, last_active_ms, wake_chs, now_p, ucfg.trace_mmio, "power-off", os)
+        } else {
+          power_nudged = false
+          power_ask_again_ms = now_p + 13500
+          power_off_req = true
+        }
+      }
       // An OS that ignores its power button (a setting in Windows) gets asked by its agent.
       if !power_agent_asked && ucfg.guest_os == "windows" && now_p > power_deadline_ms - DEFAULT_SHUTDOWN_GRACE_MS * 2 / 3 && agent_ch.is_connected() {
         power_agent_asked = true
