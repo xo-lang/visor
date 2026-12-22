@@ -24,8 +24,9 @@ pub struct ConfinedFsBackend {
   handles: Mutex[CfsHandleTable]
 }
 
-pub fn confined_fs_backend_new(fs: Fs, share_dir: Str, read_only: Bool) -> ConfinedFsBackend ! FsErr uses ffi {
-  let d = hv.cfs_open_root(share_dir)?
+// pin: a folder share_dir lies in, below which no link is followed ("" for none).
+pub fn confined_fs_backend_new(fs: Fs, share_dir: Str, read_only: Bool, pin: Str = "") -> ConfinedFsBackend ! FsErr uses ffi {
+  let d = if pin == "" { hv.cfs_open_root(share_dir)? } else { hv.cfs_open_root_under(pin, share_dir)? }
   Ok(ConfinedFsBackend{
     dir: d,
     fs: fs,

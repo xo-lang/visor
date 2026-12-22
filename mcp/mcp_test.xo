@@ -171,3 +171,33 @@ test "vm screen helpers: formats, WaitScreen JSON and Stats fields" {
   expect(mcp_screen_state("{\"ok\":true,\"display_seq\":42,\"user_idle_ms\":900}") == (42, 900))
   expect(mcp_screen_state("{\"ok\":true}") == (-1, -1))
 }
+
+test "with --allow-multi an agent reaches only its own sandboxes" {
+  let cfg = McpConfig{sandbox_name: "dev", allow_multi: true, base_cfg: vmm.SandboxConfig{workspace_src: "/work/repo"}}
+  expect(mcp_not_ours(cfg, "dev", None) == "")
+  expect(mcp_not_ours(cfg, "w1", Some(vmm.SandboxConfig{mcp_owner: mcp_owner_tag(cfg)})) == "")
+  expect(mcp_not_ours(cfg, "mine", Some(vmm.SandboxConfig{})) != "")
+  expect(mcp_not_ours(cfg, "mine", Some(vmm.SandboxConfig{mcp_owner: "mcp:/other"})) != "")
+  expect(mcp_not_ours(cfg, "broken", None) != "")
+  let nat = vmm.SandboxConfig{net_mode: "nat"}
+  expect(mcp_same_policy(vmm.SandboxConfig{}, vmm.SandboxConfig{cpus: 8}))
+  expect(!mcp_same_policy(vmm.SandboxConfig{}, nat))
+}
+
+test "a subdir never leads through a link a sandbox planted" uses (env, fs, proc, ffi) {
+  let r = "${temp_dir(os.env)}/visor-mcp-link-${os.proc.pid()}"
+  os.fs.create_dir_all("${r}/repo/a/b").ignore_err("mkdir")
+  os.fs.create_dir_all("${r}/home/secret").ignore_err("mkdir")
+  defer { os.fs.remove_all(r).ignore_err("clean") }
+  os.fs.symlink("${r}/home", "${r}/repo/x").ignore_err("ln")
+  let repo = "${r}/repo"
+  expect(mcp_subdir_link(os.fs, repo, "${repo}/a/b") == "")
+  expect(mcp_subdir_link(os.fs, repo, "${repo}/x") == "${repo}/x")
+  expect(mcp_subdir_link(os.fs, repo, "${repo}/x/secret") == "${repo}/x")
+  // The share itself is opened the same way, also when the link appears after the check.
+  expect(vmm.confined_fs_backend_new(os.fs, "${repo}/a/b", false, repo).is_ok())
+  expect(vmm.confined_fs_backend_new(os.fs, repo, false, repo).is_ok())
+  expect(vmm.confined_fs_backend_new(os.fs, "${repo}/x", false, repo).is_err())
+  expect(vmm.confined_fs_backend_new(os.fs, "${repo}/x/secret", false, repo).is_err())
+  expect(vmm.confined_fs_backend_new(os.fs, "${r}/home", false, repo).is_err())
+}

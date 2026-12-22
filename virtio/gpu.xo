@@ -1474,9 +1474,8 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       size: blob_size,
       entries_raw: packed,
     }
-    if virgl.resource_create_blob(bargs) != 0 {
-      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
-    }
+    // An id used again: its old resource goes first. Afterwards the id means the new one,
+    // and the unmap and unref would hit that.
     if g.active_res_id == res_id {
       if g.active_res.blob_mapped { let _ = virgl.resource_unmap_blob(res_id) }
       if g.active_res.is_3d { virgl.resource_unref(res_id) }
@@ -1490,6 +1489,9 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
         }
         None => {}
       }
+    }
+    if virgl.resource_create_blob(bargs) != 0 {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
     }
     g.resources.put(res_id, GpuResource{
       id: res_id,
@@ -1567,9 +1569,8 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
     if !use_3d || args.res_id == 0 {
       return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
     }
-    if virgl.resource_create_3d(args) != 0 {
-      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
-    }
+    // An id used again: its old resource goes first. Afterwards the id means the new one,
+    // and the unmap and unref would hit that.
     if g.active_res_id == args.res_id {
       if g.active_res.blob_mapped { let _ = virgl.resource_unmap_blob(args.res_id) }
       if g.active_res.is_3d { virgl.resource_unref(args.res_id) }
@@ -1583,6 +1584,9 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
         }
         None => {}
       }
+    }
+    if virgl.resource_create_3d(args) != 0 {
+      return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_UNSPEC, resp_flags, fence_id, ctx_id, ring_idx))
     }
     g.resources.put(args.res_id, GpuResource{
       id: args.res_id,

@@ -22,6 +22,8 @@ pub struct SandboxConfig {
   pub cpus: Int = 4
   pub ram_mb: Int = 2048
   pub workspace_src: Str = ""         // original host directory
+  pub workspace_pin: Str = ""         // folder workspace_src lies in, below which no link is followed
+  pub mcp_owner: Str = ""             // the MCP server that made it (its workspace root), "" for the user
   pub workspace_dir: Str = ""         // actual mounted host directory (live or CoW copy)
   pub workspace_ro: Bool = false
   pub workspace_copy: Bool = false
@@ -792,7 +794,17 @@ pub fn prepare_sandbox_instance(
         let base_dst = "${inst_dir}/${WS_BASE_DIR}"
         os.fs.remove_all(part).ignore_err("drop partial workspace")
         os.fs.remove_all(base_dst).ignore_err("drop partial base")
-        clone_workspace_cow(os, cfg.workspace_src, part)?
+        if cfg.workspace_pin == "" || cfg.workspace_pin == cfg.workspace_src {
+          clone_workspace_cow(os, cfg.workspace_src, part)?
+        } else {
+          let d = hv.cfs_open_root_under(cfg.workspace_pin, cfg.workspace_src)
+            .map_err(fn(e) { VmErr.Io(msg: "open workspace ${cfg.workspace_src}: ${e.display()}") })?
+          d.close()
+          let pin = hv.cfs_open_root(cfg.workspace_pin).map_err(fn(e) { VmErr.Io(msg: "open ${cfg.workspace_pin}: ${e.display()}") })?
+          let r = pin.clone_to(cfg.workspace_src[(cfg.workspace_pin.trim_suffix("/").len() + 1)..cfg.workspace_src.len()], part)
+          pin.close()
+          r.map_err(fn(e) { VmErr.Io(msg: "copy workspace ${cfg.workspace_src}: ${e.display()}") })?
+        }
         if cfg.worktree {
           match start_sandbox_branch(os, part, sandbox_branch_for(inst_dir)) {
             Ok(_) => {}
@@ -1070,6 +1082,7 @@ fn serve_sandbox_inner(
       gui: false,
       enable_audio: false,
       share_dir: cfg.workspace_dir,
+      share_pin: if cfg.workspace_copy { "" } else { cfg.workspace_pin },
       share_tag: "visor",
       share_ro: cfg.workspace_ro,
       net_mode: if use_net { "nat" } else { "none" },
@@ -1121,6 +1134,7 @@ fn serve_sandbox_inner(
       disable_gpu: true,
       gui: false,
       share_dir: cfg.workspace_dir,
+      share_pin: if cfg.workspace_copy { "" } else { cfg.workspace_pin },
       share_tag: "visor",
       share_ro: cfg.workspace_ro,
       net_mode: if use_net { "nat" } else { "none" },

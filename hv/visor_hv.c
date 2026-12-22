@@ -659,6 +659,10 @@ int64_t vhv_mem_is_zero(int64_t handle, uint64_t offset, uint64_t len) {
   return 1;
 }
 
+// The host address of a guest *RAM* range, or NULL. RAM stays mapped for the life of the VM,
+// so the pointer may be kept. The GPU's shared-memory window is left out on purpose: its host
+// memory goes away whenever the guest unmaps a blob, and a kept pointer into it would then
+// read or write whatever the host put there. gpa_copy_out copies from that window safely.
 static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
   for (int i = 0; i < MAX_MEM_REGIONS; i++) {
     mem_region *r = &g_mem[i];
@@ -667,21 +671,31 @@ static unsigned char *resolve_gpa(uint64_t ipa, uint64_t len) {
       return (unsigned char *)r->host + (ipa - r->ipa);
     }
   }
-  if (atomic_load_explicit(&g_shm_map_count, memory_order_acquire) == 0) {
-    return NULL;
-  }
-  pthread_mutex_lock(&g_shm_map_mu);
-  for (int i = 0; i < MAX_SHM_MAPS; i++) {
-    shm_map_entry *s = &g_shm_maps[i];
-    if (!s->used) continue;
-    if (ipa >= s->ipa && len <= s->size && (ipa - s->ipa) <= s->size - len) {
-      unsigned char *p = (unsigned char *)s->host + (ipa - s->ipa);
-      pthread_mutex_unlock(&g_shm_map_mu);
-      return p;
-    }
-  }
-  pthread_mutex_unlock(&g_shm_map_mu);
   return NULL;
+}
+
+// Copies a guest range (RAM or a mapped blob) to dst, or zeros where nothing is mapped. The
+// blob table stays locked during a copy from it, so the blob cannot be unmapped meanwhile.
+static void gpa_copy_out(unsigned char *dst, uint64_t ipa, size_t len) {
+  unsigned char *p = resolve_gpa(ipa, (uint64_t)len);
+  if (p) {
+    memcpy(dst, p, len);
+    return;
+  }
+  if (atomic_load_explicit(&g_shm_map_count, memory_order_acquire) != 0) {
+    pthread_mutex_lock(&g_shm_map_mu);
+    for (int i = 0; i < MAX_SHM_MAPS; i++) {
+      shm_map_entry *s = &g_shm_maps[i];
+      if (!s->used) continue;
+      if (ipa >= s->ipa && len <= s->size && (ipa - s->ipa) <= s->size - len) {
+        memcpy(dst, (unsigned char *)s->host + (ipa - s->ipa), len);
+        pthread_mutex_unlock(&g_shm_map_mu);
+        return;
+      }
+    }
+    pthread_mutex_unlock(&g_shm_map_mu);
+  }
+  memset(dst, 0, len);
 }
 
 unsigned char *vhv_resolve_gpa_ptr(uint64_t ipa, uint64_t len) {
@@ -719,12 +733,7 @@ vhv_bytes vhv_gpa_gather(const unsigned char *entries, int64_t entries_len,
       uint64_t in_e = need_off - pos;
       uint64_t avail = elen - in_e;
       int64_t take = ((uint64_t)remaining < avail) ? remaining : (int64_t)avail;
-      unsigned char *p = resolve_gpa(eaddr + in_e, (uint64_t)take);
-      if (p) {
-        memcpy(tls_gather_buf + written, p, (size_t)take);
-      } else {
-        memset(tls_gather_buf + written, 0, (size_t)take);
-      }
+      gpa_copy_out(tls_gather_buf + written, eaddr + in_e, (size_t)take);
       written += take;
       need_off += (uint64_t)take;
       remaining -= take;
@@ -783,12 +792,7 @@ vhv_bytes vhv_gpa_gather_rect(const unsigned char *entries, int64_t entries_len,
         uint64_t in_e = need_off - cur_pos;
         uint64_t avail = elen - in_e;
         int64_t take = ((uint64_t)rem < avail) ? rem : (int64_t)avail;
-        unsigned char *p = resolve_gpa(eaddr + in_e, (uint64_t)take);
-        if (p) {
-          memcpy(tls_gather_buf + dst_off, p, (size_t)take);
-        } else {
-          memset(tls_gather_buf + dst_off, 0, (size_t)take);
-        }
+        gpa_copy_out(tls_gather_buf + dst_off, eaddr + in_e, (size_t)take);
         dst_off += take;
         need_off += (uint64_t)take;
         rem -= take;
@@ -1012,23 +1016,12 @@ int64_t vhv_disk_discard(int64_t handle, uint64_t offset, uint64_t len) {
   return 0;
 }
 
-static unsigned char *resolve_gpa_host(uint64_t gpa, uint64_t len) {
-  for (int i = 0; i < MAX_MEM_REGIONS; i++) {
-    mem_region *r = &g_mem[i];
-    if (!r->used) continue;
-    if (gpa >= r->ipa && gpa - r->ipa <= r->size && len <= r->size - (gpa - r->ipa)) {
-      return (unsigned char *)r->host + (gpa - r->ipa);
-    }
-  }
-  return NULL;
-}
-
 // Reads `n` bytes from disk at `disk_off` directly into guest RAM at `gpa` using
 // mach_vm_write so the host process never faults guest RAM pages into its own Stage-1
 // pmap (preventing XNU's 2x phys_footprint/RSS double-counting on Hypervisor.framework).
 int64_t vhv_disk_read_gpa(int64_t handle, uint64_t disk_off, uint64_t gpa, int64_t n) {
   if (n <= 0) return 0;
-  unsigned char *dst = resolve_gpa_host(gpa, (uint64_t)n);
+  unsigned char *dst = resolve_gpa(gpa, (uint64_t)n);
   if (!dst) return -1;
   pthread_rwlock_rdlock(&g_disks_rwlock);
   disk_slot *d = get_disk_locked(handle);
@@ -1079,7 +1072,7 @@ int64_t vhv_disk_read_gpa(int64_t handle, uint64_t disk_off, uint64_t gpa, int64
 // mach_vm_read_overwrite so host disk writes never fault guest pages into Stage-1.
 int64_t vhv_disk_write_gpa(int64_t handle, uint64_t disk_off, uint64_t gpa, int64_t n) {
   if (n <= 0) return 0;
-  unsigned char *src = resolve_gpa_host(gpa, (uint64_t)n);
+  unsigned char *src = resolve_gpa(gpa, (uint64_t)n);
   if (!src) return -1;
   pthread_rwlock_rdlock(&g_disks_rwlock);
   disk_slot *d = get_disk_locked(handle);
@@ -2056,12 +2049,7 @@ vhv_bytes vhv_surf_transfer_2d(int64_t surf_id, const unsigned char *entries, in
         uint64_t in_e = need_off - cur_pos;
         uint64_t avail = elen - in_e;
         int64_t take = ((uint64_t)rem < avail) ? rem : (int64_t)avail;
-        unsigned char *p = resolve_gpa(eaddr + in_e, (uint64_t)take);
-        if (p) {
-          memcpy(row_dst, p, (size_t)take);
-        } else {
-          memset(row_dst, 0, (size_t)take);
-        }
+        gpa_copy_out(row_dst, eaddr + in_e, (size_t)take);
         row_dst += take;
         need_off += (uint64_t)take;
         rem -= take;

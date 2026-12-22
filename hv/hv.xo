@@ -1050,6 +1050,18 @@ pub fn cfs_open_root(path: Str) -> ConfinedDir ! FsErr uses ffi {
   Ok(ConfinedDir{fd: fd, root_path: path})
 }
 
+// The folder `path`, reached from its parent `pin` without following any link below pin: for a
+// folder inside one that a guest can write, where it could plant a link to somewhere else.
+pub fn cfs_open_root_under(pin: Str, path: Str) -> ConfinedDir ! FsErr uses ffi {
+  let base = pin.trim_suffix("/")
+  if path.trim_suffix("/") == base { return cfs_open_root(path) }
+  if !path.starts_with("${base}/") { return Err(FsErr.Denied(path: path)) }
+  let d = cfs_open_root(pin)?
+  let r = d.open_fd(path[(base.len() + 1)..path.len()].trim_suffix("/"), CFS_OPEN_DIR)
+  d.close()
+  Ok(ConfinedDir{fd: r?, root_path: path})
+}
+
 pub fn (d: ConfinedDir) close() uses ffi {
   let _ = raw.vhv_cfs_close(d.fd)
 }

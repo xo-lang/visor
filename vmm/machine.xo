@@ -355,6 +355,7 @@ pub struct UefiConfig {
   pub gpu_refresh_hz: Int = 0
   pub screenshot_path: Str = ""
   pub share_dir: Str = ""
+  pub share_pin: Str = "" // folder share_dir lies in, below which no link is followed
   pub share_tag: Str = "visor"
   pub share_ro: Bool = false
   pub net_mode: Str = "nat"
@@ -2249,7 +2250,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     }
     pcie.add_virtio_pci(8, virtio.VIRTIO_ID_FS, 0x018000)
     // Confined: no symbolic link in or swapped into the share is ever followed (ADR 0020).
-    fs_backend = confined_fs_backend_new(os.fs, ucfg.share_dir, ucfg.share_ro)
+    fs_backend = confined_fs_backend_new(os.fs, ucfg.share_dir, ucfg.share_ro, ucfg.share_pin)
       .map_err(fn(e) { VmErr.Io(msg: "open share ${ucfg.share_dir}: ${e.display()}") })?
     has_fs = true
     let mode_lbl = if ucfg.share_ro { "ro" } else { "rw" }
@@ -2318,7 +2319,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   let agent_ch = agent_channel_new(agent_bridge)
   defer { agent_ch.close() }
   let share_http = if has_net && has_fs && !ucfg.disable_host_agent {
-    let sh = share_http_server_start(ucfg.share_dir, ucfg.share_ro, os)?
+    let sh = share_http_server_start(ucfg.share_dir, ucfg.share_ro, os, ucfg.share_pin)?
     host_fwds.put(SHARE_HTTP_GUEST_PORT, sh.host_port)
     sh
   } else {

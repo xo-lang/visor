@@ -449,11 +449,11 @@ fn find_header_end(buf: Bytes) -> Int {
   -1
 }
 
-pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os) -> ShareHttpServer ! VmErr uses (fs, net.listen, sync, ffi) {
+pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os, pin: Str = "") -> ShareHttpServer ! VmErr uses (fs, net.listen, sync, ffi) {
   let listener = os.net.listen("127.0.0.1:0")
     .map_err(fn(e) { VmErr.Io(msg: "share http listen: ${e.display()}") })?
   let host_port = parse_bound_port(listener.addr())
-  let share = confined_fs_backend_new(os.fs, share_dir, ro)
+  let share = confined_fs_backend_new(os.fs, share_dir, ro, pin)
     .map_err(fn(e) { VmErr.Io(msg: "open share ${share_dir}: ${e.display()}") })?
   let closed = Atomic.new(false)
 

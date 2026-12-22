@@ -242,6 +242,53 @@ pub fn mcp_validate_subdir(base_dir: Str, subdir: Str) -> Str ! Str {
   Ok(joined)
 }
 
+// The first link below base_dir on the way to dir, or "". A sandbox with a live share can make
+// links in it, so a subdir is checked, and later opened, without following any.
+pub fn mcp_subdir_link(fs: Fs, base_dir: Str, dir: Str) -> Str uses fs.read {
+  let base = base_dir.trim_suffix("/")
+  if !dir.starts_with("${base}/") { return "" }
+  var cur = base
+  for part in dir[(base.len() + 1)..dir.len()].split("/") {
+    if part == "" { continue }
+    cur = "${cur}/${part}"
+    match fs.read_link(cur) {
+      Ok(Some(_)) => return cur
+      _ => {}
+    }
+  }
+  ""
+}
+
+// Marks the sandboxes a server makes. Servers with the same pinned workspace share them, so
+// a --keep-alive sandbox is still the agent's after the client restarts.
+pub fn mcp_owner_tag(cfg: McpConfig) -> Str {
+  "mcp:${cfg.base_cfg.workspace_src.trim_suffix("/")}"
+}
+
+// Why this server may not touch the sandbox `name`, or "". It may use the one the user named
+// (--name, or the session's own) and those it made; the user's other sandboxes hold their
+// work, with other folders and network rules, and are not the agent's to use or delete.
+pub fn mcp_not_ours(cfg: McpConfig, name: Str, saved: vmm.SandboxConfig?) -> Str {
+  if name == cfg.sandbox_name { return "" }
+  match saved {
+    Some(s) if s.mcp_owner == mcp_owner_tag(cfg) => ""
+    _ => "sandbox '${name}' was not made by this MCP server, so it is not available here; choose another name (the user can manage it with `visor sandbox`)"
+  }
+}
+
+fn mcp_check_owner(fs: Fs, cfg: McpConfig, root: Str, name: Str) -> Str uses fs.read {
+  let inst_dir = "${vmm.sandbox_instances_dir(root)}/${name}"
+  if !(fs.exists(inst_dir) ?? _ => true) { return "" }
+  mcp_not_ours(cfg, name, vmm.load_sandbox_config(fs, inst_dir).ok())
+}
+
+// Whether a running sandbox still follows the network rules this server was started with.
+pub fn mcp_same_policy(base: vmm.SandboxConfig, saved: vmm.SandboxConfig) -> Bool {
+  saved.net_mode == base.net_mode && saved.net_allow == base.net_allow && saved.net_deny == base.net_deny &&
+    saved.net_lan == base.net_lan && saved.host_forwards == base.host_forwards && saved.publish == base.publish &&
+    saved.credential_proxies == base.credential_proxies
+}
+
 pub fn mcp_resolve_sandbox_name(cfg: McpConfig, req_name: Str) -> Str ! Str {
   let raw = req_name.trim()
   if raw == "" {
@@ -639,6 +686,15 @@ fn ensure_mcp_sandbox_running(
   let inst_dir = "${vmm.sandbox_instances_dir(root)}/${name}"
   let (running, _, _, rpc_addr) = vmm.probe_sandbox_running(os.fs, inst_dir)
   if running && rpc_addr != "" {
+    if name != cfg.sandbox_name {
+      let ok = match vmm.load_sandbox_config(os.fs, inst_dir) {
+        Ok(saved) => mcp_saved_within_pins(cfg.base_cfg, saved) && mcp_same_policy(cfg.base_cfg, saved)
+        Err(_) => false
+      }
+      if !ok {
+        return Err(vmm.VmErr.Io(msg: "sandbox '${name}' is running with other settings than this server's; stop it with sandbox_stop first"))
+      }
+    }
     return Ok((inst_dir, rpc_addr, false))
   }
 
@@ -657,6 +713,8 @@ fn ensure_mcp_sandbox_running(
       var scfg = cfg.base_cfg
       scfg.name = name
       scfg.workspace_src = saved.workspace_src
+      scfg.workspace_pin = cfg.base_cfg.workspace_src
+      scfg.mcp_owner = saved.mcp_owner
       scfg.workspace_copy = saved.workspace_copy
       scfg.worktree = saved.worktree
       scfg.user = saved.user
@@ -671,9 +729,15 @@ fn ensure_mcp_sandbox_running(
     Ok(p) => p
     Err(msg) => return Err(vmm.VmErr.Io(msg: msg))
   }
+  let link = mcp_subdir_link(os.fs, cfg.base_cfg.workspace_src, ws_src)
+  if link != "" {
+    return Err(vmm.VmErr.Io(msg: "subdir goes through a symbolic link (${link}); name the folder itself"))
+  }
   var scfg = cfg.base_cfg
   scfg.name = name
   scfg.workspace_src = ws_src
+  scfg.workspace_pin = cfg.base_cfg.workspace_src
+  scfg.mcp_owner = mcp_owner_tag(cfg)
   if worktree {
     if ws_src == "" {
       return Err(vmm.VmErr.Io(msg: "worktree needs a workspace; this MCP server was started with --no-dir"))
@@ -813,6 +877,13 @@ fn dispatch_mcp_tool(
   args: json.Value,
   var started_sandboxes: Set[Str],
 ) -> json.Value uses (ffi, fs, proc, stdio, net, clock, env, sync) {
+  if cfg.allow_multi && tool_name.starts_with("sandbox_") {
+    let asked = arg_str(args, "name", "").trim()
+    if asked != "" {
+      let why = mcp_check_owner(os.fs, cfg, vmm.sandbox_root_dir(os, cfg.sandbox_root), vmm.sanitize_bundle_name(asked))
+      if why != "" { return mcp_text_result(why, true) }
+    }
+  }
   // --- Core sandbox tools ---
   if tool_name == "sandbox_exec" {
     let target_name = match mcp_resolve_sandbox_name(cfg, arg_str(args, "name", "")) {
@@ -972,6 +1043,7 @@ fn dispatch_mcp_tool(
       let items = vmm.list_sandboxes(os.fs, root)
       var arr: List[json.Value] = []
       for s in items {
+        if mcp_not_ours(cfg, s.config.name, Some(s.config)) != "" { continue }
         arr.push(j_obj([
           ("name", j_str(s.config.name)),
           ("running", j_bool(s.running)),
