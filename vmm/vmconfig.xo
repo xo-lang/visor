@@ -451,6 +451,34 @@ pub fn ensure_bundle_vars_template(fs: Fs, bundle_dir: Str, vars_rel: Str, templ
   }
 }
 
+// The network modes a VM and a sandbox know. Anything else (a typo such as "off") is refused:
+// an unknown mode must never fall back to an open network.
+pub fn vm_net_mode_ok(mode: Str) -> Bool {
+  mode == "shared" || mode == "nat" || mode == "host-only" || mode == "none"
+}
+
+pub fn sandbox_net_mode_ok(mode: Str) -> Bool {
+  mode == "nat" || mode == "host-only" || mode == "none"
+}
+
+// The entries of a comma-separated host list. None when there are none: an empty allow list
+// would permit every host, so `--net-allow "$UNSET"` must be an error and not a filter.
+pub fn parse_host_list(raw: Str) -> List[Str]? {
+  var out: List[Str] = []
+  for p in raw.split(",") {
+    let t = p.trim()
+    if t != "" { out.push(t) }
+  }
+  if out.len() == 0 { None } else { Some(out) }
+}
+
+// Whether a VM already lives in bundle_dir. Creating a new VM there would replace its
+// settings, so "new" and `vm create` refuse it.
+pub fn bundle_taken(fs: Fs, bundle_dir: Str) -> Bool uses fs.read {
+  fs.exists("${bundle_dir}/config.json") ?? _ => true
+}
+
+// Creates a blank sparse disk. An existing file is an error, never overwritten.
 pub fn create_bundle_sparse_disk(bundle_dir: Str, filename: Str, size_gb: Int) -> Str ! VmErr uses ffi {
   if size_gb <= 0 || size_gb > 4096 {
     return Err(VmErr.Io(msg: "disk size must be between 1 and 4096 GiB"))

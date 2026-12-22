@@ -1116,6 +1116,12 @@ pub fn (d: ConfinedDir) rename(old_rel: Str, new_rel: Str) -> () ! FsErr uses ff
   Ok(())
 }
 
+// Clones rel to the host path dst in one step (see vhv_cfs_clone).
+pub fn (d: ConfinedDir) clone_to(rel: Str, dst: Str) -> () ! FsErr uses ffi {
+  if raw.vhv_cfs_clone(d.fd, rel, dst) != 0 { return Err(cfs_err(rel)) }
+  Ok(())
+}
+
 pub fn (d: ConfinedDir) read_link(rel: Str) -> Str ! FsErr uses ffi {
   let b = raw.vhv_cfs_readlink(d.fd, rel)
   if b.len() == 0 { return Err(cfs_err(rel)) }

@@ -644,8 +644,16 @@ pub fn resolve_iso_boot_spec(
   None
 }
 
+// The arguments that make bsdtar print one member. The name comes from the ISO, which is
+// untrusted: after "--" it is never an option (--use-compress-program=CMD would run CMD),
+// and its pattern characters are escaped so it names one member.
+pub fn bsdtar_member_args(iso_path: Str, member: Str) -> List[Str] {
+  let pat = member.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")
+  ["-xOf", iso_path, "--", pat]
+}
+
 fn bsdtar_read_member(os: Os, iso_path: Str, member: Str) -> Bytes? uses proc {
-  match os.proc.cmd("bsdtar", ["-xOf", iso_path, member]).output() {
+  match os.proc.cmd("bsdtar", bsdtar_member_args(iso_path, member)).output() {
     Ok(out) => {
       if out.code == 0 && out.stdout.len() > 0 {
         Some(out.stdout)

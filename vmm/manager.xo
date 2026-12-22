@@ -160,7 +160,12 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                   } else {
                     bundle_dir_for_name(lib_dir, cfg.name)
                   }
-                  match save_vm_bundle(os.fs, target_dir, cfg) {
+                  let saved = if req.bundle_dir == "" && bundle_taken(os.fs, target_dir) {
+                    Err(VmErr.Io(msg: "a VM named '${cfg.name}' already exists; choose another name"))
+                  } else {
+                    save_vm_bundle(os.fs, target_dir, cfg)
+                  }
+                  match saved {
                     Ok(_) => {
                       if cfg.boot_mode != "linux" {
                         ensure_bundle_vars_template(os.fs, target_dir, cfg.vars_path, defs.uefi_vars)

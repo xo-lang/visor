@@ -358,6 +358,7 @@ pub struct UefiConfig {
   pub share_tag: Str = "visor"
   pub share_ro: Bool = false
   pub net_mode: Str = "nat"
+  pub net_allow_lan: Bool = true // private address ranges are reachable (off for sandboxes)
   pub mac_address: Str = ""
   pub vswitch_dir: Str = ""
   pub net_allow: List[Str] = []
@@ -2255,6 +2256,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     os.stdio.eprintln("visor: attached virtio-fs at PCI 00:08.0 (${ucfg.share_dir}, tag=${share_tag}, ${mode_lbl})")
   }
 
+  if !vm_net_mode_ok(ucfg.net_mode) {
+    return Err(VmErr.Io(msg: "unknown network mode '${ucfg.net_mode}' (use shared, nat, host-only or none)"))
+  }
   let has_net = ucfg.net_mode != "none" || ucfg.host_forwards.len() > 0
   let guest_mac = if ucfg.mac_address != "" {
     match vnet.parse_mac(ucfg.mac_address) {
@@ -2327,7 +2331,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     deny_hosts: ucfg.net_deny,
     host_forwards: host_fwds,
     host_forward_addrs: host_fwd_addrs,
-    host_forwards_only: ucfg.net_host_forwards_only,
+    // "none" with a --host-forward has a network card for that forward and nothing else.
+    host_forwards_only: ucfg.net_host_forwards_only || ucfg.net_mode == "host-only" || ucfg.net_mode == "none",
+    allow_lan: ucfg.net_allow_lan,
   }
   let nat_router = vnet.host_nat_new(nat_policy, os.net, os.tasks, guest_mac, guest_ip)
   defer { nat_router.close() }

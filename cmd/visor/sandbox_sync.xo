@@ -105,8 +105,8 @@ fn print_unified(os: Os, left_root: Str, right_root: Str, c: vmm.WsChange) uses 
   let left = if c.op == "add" { "/dev/null" } else { "${left_root}/${c.path}" }
   let right = if c.op == "delete" { "/dev/null" } else { "${right_root}/${c.path}" }
   if c.kind == "link" {
-    os.stdio.println("--- a/${c.path}")
-    os.stdio.println("+++ b/${c.path}")
+    os.stdio.println("--- a/${vmm.ws_show_path(c.path)}")
+    os.stdio.println("+++ b/${vmm.ws_show_path(c.path)}")
     let old_t = if c.op == "add" { "" } else { link_target(os, left) }
     let new_t = if c.op == "delete" { "" } else { link_target(os, right) }
     if old_t != "" { os.stdio.println("-symlink -> ${old_t}") }
@@ -114,7 +114,7 @@ fn print_unified(os: Os, left_root: Str, right_root: Str, c: vmm.WsChange) uses 
     return
   }
   // A link on either side is never handed to diff(1), which would follow it.
-  let out = os.proc.cmd("/usr/bin/diff", ["-u", "--label", "a/${c.path}", "--label", "b/${c.path}", left, right]).output()
+  let out = os.proc.cmd("/usr/bin/diff", ["-u", "--label", "a/${vmm.ws_show_path(c.path)}", "--label", "b/${vmm.ws_show_path(c.path)}", left, right]).output()
   match out {
     Ok(o) => os.stdio.write(o.stdout).ignore_err("write diff")
     Err(e) => os.stdio.eprintln("visor: diff ${c.path}: ${e.display()}")
@@ -168,7 +168,7 @@ fn print_plan(os: Os, p: vmm.WsApplyPlan, dry: Bool) uses stdio {
   }
 }
 
-pub fn sandbox_apply_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, env, proc, stdio) {
+pub fn sandbox_apply_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, env, proc, stdio) {
   let a = parse_sync_args(args)
   if a.help || a.name == "" {
     os.stdio.print(sandbox_apply_help())
@@ -176,13 +176,17 @@ pub fn sandbox_apply_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, en
     return Ok(())
   }
   if a.bad != "" { return Err(vmm.VmErr.Io(msg: "sandbox apply: unexpected argument '${a.bad}' (see visor sandbox apply --help)")) }
-  let (name, _, host, ws, base, has_base) = load_copy_sandbox(os, a)?
+  let (name, _, host, live_ws, base, has_base) = load_copy_sandbox(os, a)?
   if a.branch_mode {
-    return sandbox_apply_branch(os, name, host, ws, if a.branch != "" { a.branch } else { "sandbox/${name}" }, a.dry_run)
+    return sandbox_apply_branch(os, name, host, live_ws, if a.branch != "" { a.branch } else { "sandbox/${name}" }, a.dry_run)
   }
   if !has_base {
     return Err(vmm.VmErr.Io(msg: "sandbox '${name}' predates diff/apply and has no recorded starting point, so host edits cannot be told apart from the sandbox's; review `visor sandbox diff ${name}` and copy by hand, use --branch for a git repository, or recreate the sandbox"))
   }
+  // The sandbox may be running: compare, plan and write from one frozen clone of its copy.
+  let snap = vmm.ws_snapshot(os.fs, live_ws, ".")?
+  defer { os.fs.remove_all(snap).ignore_err("drop workspace snapshot") }
+  let ws = "${snap}/${vmm.WS_COPY_DIR}"
   let changes = vmm.ws_changes(os.fs, base, ws, a.excludes)
     .map_err(fn(e) { vmm.VmErr.Io(msg: "compare ${base} with ${ws}: ${e.display()}") })?
   if changes.len() == 0 {
@@ -197,14 +201,14 @@ pub fn sandbox_apply_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (fs, en
   }
   if a.dry_run { return Ok(()) }
   let done = vmm.ws_apply(os.fs, base, ws, host, plan.apply)
-    .map_err(fn(e) { vmm.VmErr.Io(msg: "apply stopped partway (paths before the error were written and recorded): ${e.display()}") })?
+    .map_err(fn(e) { vmm.VmErr.Io(msg: "apply failed, and the host folder is as it was: ${e.display()}") })?
   os.stdio.eprintln("visor: applied ${done.len()} path(s) to ${host}")
   Ok(())
 }
 
 
 // Fetches the copy's HEAD into a branch of the real repository (vmm.ws_fetch_branch).
-fn sandbox_apply_branch(os: Os, name: Str, host: Str, ws: Str, branch: Str, dry: Bool) -> () ! vmm.VmErr uses (fs.read, proc, stdio) {
+fn sandbox_apply_branch(os: Os, name: Str, host: Str, ws: Str, branch: Str, dry: Bool) -> () ! vmm.VmErr uses (ffi, fs, proc, stdio) {
   if dry {
     if !vmm.sandbox_branch_name_ok(branch) {
       return Err(vmm.VmErr.Io(msg: "not a usable branch name: '${branch}'"))
@@ -212,7 +216,7 @@ fn sandbox_apply_branch(os: Os, name: Str, host: Str, ws: Str, branch: Str, dry:
     os.stdio.println("would run: git -C ${host} fetch --no-tags --no-recurse-submodules ${ws} +HEAD:refs/heads/${branch}")
     return Ok(())
   }
-  let txt = vmm.ws_fetch_branch(os, host, ws, branch)?
+  let txt = vmm.ws_fetch_branch(os.fs, os.proc, host, ws, branch)?
   if txt == "" {
     os.stdio.eprintln("visor: branch ${branch} has no commits that are not already on your current branch")
   } else {

@@ -1114,15 +1114,21 @@ int64_t vhv_disk_write_gpa(int64_t handle, uint64_t disk_off, uint64_t gpa, int6
   return 0;
 }
 
+// Never replaces a file: an existing path is a disk with someone's data (O_EXCL).
 int64_t vhv_disk_create_sparse(uint64_t size_bytes, const char *path) {
-  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+  int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
   if (fd < 0) {
-    set_errno_err("vhv_disk_create_sparse open", errno);
+    if (errno == EEXIST) {
+      snprintf(g_err, sizeof(g_err), "%s already exists; it was left as it is", path);
+    } else {
+      set_errno_err("vhv_disk_create_sparse open", errno);
+    }
     return -1;
   }
   if (ftruncate(fd, (off_t)size_bytes) != 0) {
     set_errno_err("vhv_disk_create_sparse ftruncate", errno);
     close(fd);
+    unlink(path);
     return -1;
   }
   close(fd);

@@ -761,3 +761,210 @@ test "publish specs: one port, host:guest, or ip:host:guest; loopback by default
   expect(parse_publish_spec("localhost:1:2").is_none())
   expect(parse_publish_spec("a:b").is_none())
 }
+
+fn dials_of(acts: List[NatAction]) -> List[Str] {
+  var out: List[Str] = []
+  for x in acts {
+    match x {
+      TcpDial(_, ip, p) => out.push("${ipv4_str(ip)}:${p}")
+      _ => {}
+    }
+  }
+  out
+}
+
+fn syn_to(sport: Int, dst: UInt32) -> Bytes {
+  make_guest_eth_ipv4(default_gateway_mac(), default_guest_mac(), GUEST_IP, dst, IP_PROTO_TCP, guest_tcp(sport, 443, UInt32(100), UInt32(0), 0x02, true, "".bytes()))
+}
+
+test "a guest never reaches the Mac's own addresses, whatever the policy" {
+  let open = default_nat_policy(true)
+  let listed = NatPolicy{enabled: true, allow_hosts: ["127.0.0.1", "0.0.0.0/0"], deny_hosts: []}
+  for pol in [open, listed] {
+    var sw = nat_switch_new(pol)
+    for ip in [0x7f000001, 0x7f123456, 0x00000000, 0xa9fea9fe, 0xe0000001] {
+      expect(dials_of(sw.handle_tx(syn_to(40000, UInt32(ip)))).len() == 0)
+      expect(!sw.permits_dst_ip(UInt32(ip)))
+    }
+    expect(dials_of(sw.handle_tx(syn_to(40001, 0x5db8d822))) == ["93.184.216.34:443"])
+  }
+}
+
+test "private networks are reachable only with allow_lan or an address in the allow list" {
+  let lan: UInt32 = 0xc0a80105
+  expect(nat_switch_new(default_nat_policy(true)).permits_dst_ip(lan))
+  let shut = NatPolicy{enabled: true, allow_hosts: [], deny_hosts: [], allow_lan: false}
+  var sw = nat_switch_new(shut)
+  for ip in [lan, 0x0a010101, 0xac100001, 0xac1fffff, 0x64400001] { expect(!sw.permits_dst_ip(UInt32(ip))) }
+  for ip in [0xac0fffff, 0xac200000, 0x64800000, 0x08080808] { expect(sw.permits_dst_ip(UInt32(ip))) }
+  expect(sw.ip_denial_reason(lan).contains("--net-lan"))
+  let listed = nat_switch_new(NatPolicy{enabled: true, allow_hosts: ["192.168.1.0/24", "nas.example"], deny_hosts: [], allow_lan: false})
+  expect(listed.permits_dst_ip(lan))
+  // An allowed name that resolves to a private address does not open it.
+  var named = nat_switch_new(NatPolicy{enabled: true, allow_hosts: ["nas.example"], deny_hosts: [], allow_lan: false})
+  named.record_allowed_ip(lan)
+  expect(!named.permits_dst_ip(lan))
+}
+
+// Opens a flow and returns (switch id, first host sequence number after the SYN-ACK).
+fn open_flow(var sw: NatSwitch, sport: Int, dst: UInt32) -> (Int, UInt32) {
+  var fid = 0
+  for x in sw.handle_tx(syn_to(sport, dst)) {
+    match x {
+      TcpDial(id, _, _) => { fid = id }
+      _ => {}
+    }
+  }
+  let sa = sw.on_tcp_connected(fid) ?? "".bytes()
+  (fid, u32_wrap_add(be32(sa, 38), 1))
+}
+
+fn seg_to(sport: Int, dst: UInt32, seq: Int, ack: UInt32, flags: Int, data: Bytes) -> Bytes {
+  make_guest_eth_ipv4(default_gateway_mac(), default_guest_mac(), GUEST_IP, dst, IP_PROTO_TCP, guest_tcp(sport, 443, UInt32(seq), ack, flags, false, data))
+}
+
+test "a flow is forgotten once both sides have closed, in either order" {
+  let ip: UInt32 = 0x5db8d822
+  for host_first in [false, true] {
+    var sw = nat_switch_new(default_nat_policy(true))
+    for i in 0..20 {
+      let sp = 41000 + i
+      let (fid, hs) = open_flow(sw, sp, ip)
+      if host_first {
+        expect(sw.on_tcp_eof(fid).is_some())
+        let _ = sw.handle_tx(seg_to(sp, ip, 101, u32_wrap_add(hs, 1), 0x11, "".bytes()))
+      } else {
+        let _ = sw.handle_tx(seg_to(sp, ip, 101, hs, 0x11, "".bytes()))
+        expect(sw.on_tcp_eof(fid).is_some())
+        let _ = sw.handle_tx(seg_to(sp, ip, 102, u32_wrap_add(hs, 1), 0x10, "".bytes()))
+      }
+    }
+    expect(sw.tcp_flows.len() == 0)
+    expect(sw.tcp_by_key.len() == 0)
+  }
+}
+
+test "a lost host FIN is sent again, and a guest that never answers is given up" {
+  let ip: UInt32 = 0x5db8d822
+  var sw = nat_switch_new(default_nat_policy(true))
+  let (fid, hs) = open_flow(sw, 41000, ip)
+  expect(sw.on_tcp_eof(fid).is_some())
+  var fins = 0
+  for _ in 0..9 {
+    for f in sw.tick_rto() {
+      expect(Int(f[47]) == 0x11)
+      expect(be32(f, 38) == hs)
+      fins = fins + 1
+    }
+  }
+  expect(fins == 3)
+  expect(sw.dead_flows().len() == 0)
+  for _ in 0..(TCP_DEAD_TICKS + 1) { let _ = sw.tick_rto() }
+  expect(sw.dead_flows() == [fid])
+}
+
+test "a repeated SYN does not dial again" {
+  var sw = nat_switch_new(default_nat_policy(true))
+  expect(dials_of(sw.handle_tx(syn_to(41000, 0x5db8d822))).len() == 1)
+  expect(sw.handle_tx(syn_to(41000, 0x5db8d822)).len() == 0)
+  expect(sw.tcp_flows.len() == 1)
+}
+
+test "guest data that does not fit is not acknowledged, and the window reopens" {
+  let ip: UInt32 = 0x5db8d822
+  var sw = nat_switch_new(default_nat_policy(true))
+  let (fid, hs) = open_flow(sw, 41000, ip)
+  let big = Bytes.zeroed(32768)
+  var sent = 0
+  var taken = 0
+  for _ in 0..200 {
+    for x in sw.handle_tx(seg_to(41000, ip, 101 + sent, hs, 0x18, big)) {
+      match x {
+        TcpWrite(_, d) => { taken = taken + d.len() }
+        SendRx(f) => expect(Int(be32(f, 42)) == 101 + taken) // never acknowledges more than it took
+        _ => {}
+      }
+    }
+    if taken > sent { sent = taken }
+  }
+  expect(taken == TCP_TX_QUEUE_BYTES)
+  let upd = sw.on_tcp_written(fid, TCP_TX_QUEUE_BYTES, 128) ?? "".bytes()
+  expect(upd.len() >= 54)
+  expect(be16(upd, 48) == TCP_TX_QUEUE_BYTES >> 7)
+}
+
+test "a failed host connection resets the guest instead of ending the stream" {
+  let ip: UInt32 = 0x5db8d822
+  var sw = nat_switch_new(default_nat_policy(true))
+  let (fid, _) = open_flow(sw, 41000, ip)
+  let f = sw.on_tcp_abort(fid) ?? "".bytes()
+  expect((Int(f[47]) & 0x04) != 0)
+  expect(sw.tcp_flows.len() == 0)
+}
+
+test "only A questions get an address" {
+  var sw = nat_switch_new(default_nat_policy(true))
+  for t in [28, 65, 15, 16] {
+    let acts = sw.handle_tx(make_guest_eth_ipv4(default_gateway_mac(), default_guest_mac(), GUEST_IP, DNS_IP, IP_PROTO_UDP, make_udp_pkt(GUEST_IP, DNS_IP, 5000, 53, make_dns_query(7, "example.com", t))))
+    expect(acts.len() == 1)
+    let f = expect_send_rx(acts[0])
+    expect(be16(f, 14 + 20 + 8 + 6) == 0)          // no answers
+    expect((be16(f, 14 + 20 + 8 + 2) & 0x0f) == 0) // NOERROR
+  }
+}
+
+test "an upload to a slow host connection delivers every acknowledged byte" {
+  let g = default_guest_mac()
+  let gw = default_gateway_mac()
+  let ln = os.net.listen("127.0.0.1:0").or_fault("listen")
+  let port = Int.parse(ln.addr().split(":")[1]).or_fault("port")
+  let pol = NatPolicy{enabled: true, allow_hosts: ["example.com"], deny_hosts: [], host_forwards: {5700: port}}
+  let h = host_nat_new(pol, os.net, os.tasks, g, GUEST_IP)
+  h.handle_tx(make_guest_eth_ipv4(gw, g, GUEST_IP, GW_IP, IP_PROTO_TCP, guest_tcp(41000, 5700, UInt32(100), UInt32(0), 0x02, true, "".bytes())))
+  let conn = ln.accept().or_fault("accept")
+  var isn: UInt32 = 0
+  while isn == 0 {
+    for f in h.recv_rx_batch(64) ?? [] {
+      if f.len() > 54 && Int(f[47]) == 0x12 { isn = be32(f, 38) }
+    }
+  }
+  let hs = u32_wrap_add(isn, 1)
+  let chunk = Bytes.zeroed(1460)
+  let total = 6000 * 1460
+  var acked = 0
+  var got = 0
+  var stalls = 0
+  // A guest that sends on from what was acknowledged, against a server that reads now and then.
+  while acked < total && stalls < 100000 {
+    let before = acked
+    for i in 0..64 {
+      let off = acked + i * 1460
+      if off < total {
+        h.handle_tx(make_guest_eth_ipv4(gw, g, GUEST_IP, GW_IP, IP_PROTO_TCP, guest_tcp(41000, 5700, UInt32(101 + off), hs, 0x18, false, chunk)))
+      }
+    }
+    for f in h.drain_rx() {
+      if f.len() >= 54 {
+        let a = Int(be32(f, 42)) - 101
+        if a > acked { acked = a }
+      }
+    }
+    if acked == before {
+      stalls = stalls + 1
+      match conn.read(65536) {
+        Ok(Some(b)) => { got = got + b.len() }
+        Ok(None) | Err(_) => break
+      }
+    }
+  }
+  expect(acked == total)
+  h.handle_tx(make_guest_eth_ipv4(gw, g, GUEST_IP, GW_IP, IP_PROTO_TCP, guest_tcp(41000, 5700, UInt32(101 + total), hs, 0x11, false, "".bytes())))
+  while {
+    match conn.read(65536) {
+      Ok(Some(b)) => { got = got + b.len() }
+      Ok(None) | Err(_) => break
+    }
+  }
+  expect(got == total)
+  h.close()
+}

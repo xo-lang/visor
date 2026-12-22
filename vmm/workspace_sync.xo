@@ -10,8 +10,12 @@
 //
 // `diff` lists base -> ws. `apply` copies each such change to host only where host still
 // equals base (or already equals ws); anything else is a conflict and nothing is written.
+// The guest may be running and writing: apply works on a clone of ws taken in one step
+// (ws_snapshot), so what was checked is what is written. It writes everything or nothing.
 // Symbolic links are never followed: a link the agent planted is reported as a link, and a
 // new or changed link is applied only with --allow-symlinks.
+
+use github.com/xo-lang/visor/hv
 
 pub const WS_BASE_DIR: Str = "workspace.base"
 pub const WS_COPY_DIR: Str = "workspace"
@@ -41,9 +45,12 @@ pub struct WsApplyPlan {
 
 // True when rel (or one of its parent folders) is excluded. A pattern without '/' matches
 // any path component ("node_modules"); one with '/' matches a leading path ("build/out").
-pub fn ws_excluded(rel: Str, excludes: List[Str]) -> Bool {
+// Names compare without case, as macOS's file system does: "Secrets" is "secrets" there.
+pub fn ws_excluded(rel_path: Str, excludes: List[Str]) -> Bool {
+  if ws_protected(rel_path) { return true }
+  let rel = rel_path.to_lower()
   for raw in excludes {
-    let pat = raw.trim().trim_chars("/")
+    let pat = raw.trim().trim_chars("/").to_lower()
     if pat == "" { continue }
     if pat.contains("/") {
       if rel == pat || rel.starts_with("${pat}/") { return true }
@@ -52,6 +59,22 @@ pub fn ws_excluded(rel: Str, excludes: List[Str]) -> Bool {
         if comp == pat { return true }
       }
     }
+  }
+  false
+}
+
+// True for a path inside a .git folder, in any spelling macOS takes for one: git runs
+// programs named there (hooks, core.fsmonitor), so a sandbox's .git never reaches the host.
+// As git does (is_hfs_dotgit), code points HFS+ ignores are ignored.
+pub fn ws_protected(rel: Str) -> Bool {
+  for comp in rel.split("/") {
+    var b = BytesBuilder.new()
+    for ch in comp.runes() {
+      let c = Int(ch)
+      let ignored = (c >= 0x200c && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x206a && c <= 0x206f) || c == 0xfeff
+      if !ignored { b.write_str("${ch}") }
+    }
+    if b.freeze().to_str_lossy().to_lower() == ".git" { return true }
   }
   false
 }
@@ -121,7 +144,12 @@ pub fn ws_entry(fs: Fs, root: Str, rel: Str) -> WsEntry ! FsErr uses fs.read {
     Ok(Some(t)) => return Ok(WsEntry{kind: "link", link: t})
     _ => {}
   }
-  match fs.stat(p)? {
+  let found = match fs.stat(p) {
+    Ok(x) => x
+    Err(FsErr.NotDir(_)) => None // a parent folder is a file now
+    Err(e) => return Err(e)
+  }
+  match found {
     None => Ok(WsEntry{})
     Some(fi) => {
       if fi.is_dir { return Ok(WsEntry{kind: "dir"}) }
@@ -215,9 +243,28 @@ pub fn ws_plan(
   allow_symlinks: Bool,
 ) -> WsApplyPlan ! FsErr uses fs.read {
   var plan = WsApplyPlan{}
+  // Paths deleted under another spelling: README.md -> readme.md is a delete and an add of
+  // one file on the host, where both names open it.
+  var renamed_from: Map[Str, Str] = {}
   for c in changes {
+    if c.op == "delete" { renamed_from[c.path.to_lower()] = c.path }
+  }
+  for c in changes {
+    if c.op == "add" {
+      match renamed_from.get(c.path.to_lower()) {
+        Some(old) => {
+          let eh = ws_entry(fs, host, c.path)?
+          if eh.kind != "none" && ws_same(fs, host, eh, base, ws_entry(fs, base, old)?, old)? {
+            if ws_entry(fs, ws, c.path)?.kind == "link" && !allow_symlinks { plan.symlinks.push(c) } else { plan.apply.push(c) }
+            continue
+          }
+        }
+        None => {}
+      }
+    }
     let eb = ws_entry(fs, base, c.path)?
-    let ew = ws_entry(fs, ws, c.path)?
+    // Not looked up for a delete: under another spelling the new file answers to the old name.
+    let ew = if c.op == "delete" { WsEntry{} } else { ws_entry(fs, ws, c.path)? }
     let eh = ws_entry(fs, host, c.path)?
     if ws_same(fs, host, eh, ws, ew, c.path)? {
       plan.already.push(c)
@@ -250,45 +297,19 @@ fn parent_of(rel: Str) -> Str {
   }
 }
 
-// Copies one path from `from` to `to` (or deletes it at `to` when it is absent in `from`).
-// Files go through a temporary file and a rename, so a reader never sees half a file.
-fn ws_copy_path(fs: Fs, from: Str, to: Str, rel: Str) -> () ! FsErr uses fs {
-  let src = ws_entry(fs, from, rel)?
-  let dst = "${to}/${rel}"
-  let par = parent_of(rel)
-  if src.kind == "none" {
-    match fs.read_link(dst) {
-      Ok(Some(_)) => fs.remove(dst)?
-      _ => {
-        if fs.exists(dst) ?? _ => false { fs.remove(dst)? }
-      }
-    }
-    return Ok(())
+// Copies one file or link from `from` to `to`, whose parent folder must exist. The name at
+// `to` must be free.
+fn ws_put_entry(fs: Fs, from: Str, to: Str) -> () ! FsErr uses fs {
+  match fs.read_link(from) {
+    Ok(Some(target)) => fs.symlink(target, to)
+    _ => fs.copy(from, to)
   }
-  fs.create_dir_all(if par == "" { to } else { "${to}/${par}" })?
-  if src.kind == "link" {
-    match fs.read_link(dst) {
-      Ok(Some(_)) => fs.remove(dst)?
-      _ => {
-        if fs.exists(dst) ?? _ => false { fs.remove(dst)? }
-      }
-    }
-    fs.symlink(src.link, dst)?
-    return Ok(())
-  }
-  // A link at the destination is replaced, never written through.
-  match fs.read_link(dst) {
-    Ok(Some(_)) => fs.remove(dst)?
-    _ => {}
-  }
-  let tmp = "${dst}.visor-apply-tmp"
-  fs.copy("${from}/${rel}", tmp)?
-  match fs.rename(tmp, dst) {
-    Ok(_) => Ok(())
-    Err(e) => {
-      fs.remove(tmp).ignore_err("remove apply temp")
-      Err(e)
-    }
+}
+
+fn ws_present(fs: Fs, path: Str) -> Bool uses fs.read {
+  match fs.read_link(path) {
+    Ok(Some(_)) => true
+    _ => fs.exists(path) ?? _ => true
   }
 }
 
@@ -307,24 +328,166 @@ fn prune_empty_parents(fs: Fs, root: Str, rel: Str) uses fs {
   }
 }
 
-// Writes the planned changes to host and records them in base, so the next diff starts from
-// what was applied. Returns the paths written.
-pub fn ws_apply(fs: Fs, base: Str, ws: Str, host: Str, changes: List[WsChange]) -> List[Str] ! FsErr uses fs {
-  var done: List[Str] = []
-  for c in changes {
-    ws_copy_path(fs, ws, host, c.path)?
-    if c.op == "delete" { prune_empty_parents(fs, host, c.path) }
-    ws_copy_path(fs, ws, base, c.path)?
-    if c.op == "delete" { prune_empty_parents(fs, base, c.path) }
-    done.push(c.path)
+// One step done on the host, for undoing it.
+struct WsDone {
+  dst: Str
+  saved: Str      // where the previous file went ("" when there was none)
+  placed: Bool    // a new file is at dst
+}
+
+// Deletes first, so a folder that became a file (or the reverse, or another spelling of the
+// same name) finds its place free.
+fn ws_ordered(changes: List[WsChange]) -> List[WsChange] {
+  var out: List[WsChange] = []
+  for c in changes { if c.op == "delete" { out.push(c) } }
+  for c in changes { if c.op != "delete" { out.push(c) } }
+  out
+}
+
+fn ws_swap_in(fs: Fs, host: Str, stage: Str, i: Int, c: WsChange, var done: List[WsDone]) -> () ! FsErr uses fs {
+  let dst = "${host}/${c.path}"
+  let par = parent_of(c.path)
+  if c.op != "delete" { fs.create_dir_all(if par == "" { host } else { "${host}/${par}" })? }
+  var saved = ""
+  if ws_present(fs, dst) {
+    let is_link = (fs.read_link(dst) ?? _ => None).is_some()
+    let is_dir = !is_link && (match fs.stat(dst)? { Some(fi) => fi.is_dir; None => false })
+    if is_dir { return Err(FsErr.Io(path: dst, msg: "a folder with other files is in the way")) }
+    saved = "${stage}/old-${i}"
+    fs.rename(dst, saved)?
+    done.push(WsDone{dst: dst, saved: saved, placed: false})
   }
-  Ok(done)
+  if c.op == "delete" {
+    prune_empty_parents(fs, host, c.path)
+    return Ok(())
+  }
+  fs.rename("${stage}/new-${i}", dst)?
+  if saved == "" {
+    done.push(WsDone{dst: dst, saved: "", placed: true})
+  } else {
+    done[done.len() - 1] = WsDone{dst: dst, saved: saved, placed: true}
+  }
+  Ok(())
+}
+
+// Writes the planned changes to host, all of them or none: new files are first copied into a
+// staging folder on the same volume, then renamed into place, and an error puts back what was
+// moved. Records them in base afterwards, so the next diff starts from what was applied.
+// Returns the paths written. `ws` must not change meanwhile (see ws_snapshot).
+pub fn ws_apply(fs: Fs, base: Str, ws: Str, host: Str, changes: List[WsChange]) -> List[Str] ! FsErr uses fs {
+  let steps = ws_ordered(changes)
+  for c in steps {
+    if ws_protected(c.path) { return Err(FsErr.Denied(path: c.path)) }
+  }
+  // Never reuse one: a leftover holds the user's files from an apply that was killed.
+  var n = 0
+  while ws_present(fs, "${host}/.visor-apply-${n}") { n = n + 1 }
+  let stage = "${host}/.visor-apply-${n}"
+  fs.create_dir_all(stage)?
+  for (i, c) in steps.indexed() {
+    if c.op == "delete" { continue }
+    if let Err(e) = ws_put_entry(fs, "${ws}/${c.path}", "${stage}/new-${i}") {
+      fs.remove_all(stage).ignore_err("drop apply staging")
+      return Err(e)
+    }
+  }
+  var done: List[WsDone] = []
+  for (i, c) in steps.indexed() {
+    if let Err(e) = ws_swap_in(fs, host, stage, i, c, done) {
+      if ws_undo(fs, done) {
+        fs.remove_all(stage).ignore_err("drop apply staging")
+        return Err(e)
+      }
+      return Err(FsErr.Io(path: stage, msg: "could not put every file back after \"${e.display()}\"; the originals are in this folder"))
+    }
+  }
+  fs.remove_all(stage).ignore_err("drop apply staging")
+  var out: List[Str] = []
+  for c in steps {
+    ws_record(fs, ws, base, c).ignore_err("record applied path")
+    out.push(c.path)
+  }
+  Ok(out.sort())
+}
+
+// Reverses the steps, newest first. False when a file could not be put back.
+fn ws_undo(fs: Fs, done: List[WsDone]) -> Bool uses fs {
+  var ok = true
+  var i = done.len() - 1
+  while i >= 0 {
+    let d = done[i]
+    if d.placed {
+      if let Err(_) = fs.remove(d.dst) { ok = false }
+    }
+    if d.saved != "" {
+      match d.dst.rfind("/") {
+        Some(k) => fs.create_dir_all(d.dst[0..k]).ignore_err("restore folder")
+        None => {}
+      }
+      if let Err(_) = fs.rename(d.saved, d.dst) { ok = false }
+    }
+    i = i - 1
+  }
+  ok
+}
+
+// Makes base/path what ws/path is. A failure only means the next diff lists the path again,
+// where the plan finds that the host already matches.
+fn ws_record(fs: Fs, ws: Str, base: Str, c: WsChange) -> () ! FsErr uses fs {
+  let dst = "${base}/${c.path}"
+  if ws_present(fs, dst) { fs.remove(dst)? }
+  if c.op == "delete" {
+    prune_empty_parents(fs, base, c.path)
+    return Ok(())
+  }
+  let par = parent_of(c.path)
+  fs.create_dir_all(if par == "" { base } else { "${base}/${par}" })?
+  ws_put_entry(fs, "${ws}/${c.path}", dst)
+}
+
+// Clones `rel` of the agent-written folder `ws` ("." for all of it) into a fresh folder next
+// to it and returns that folder; the caller removes it. The clone is taken in one step, so
+// nothing in it changes between a check and its use, unlike in ws while the guest runs.
+pub fn ws_snapshot(fs: Fs, ws: Str, rel: Str) -> Str ! VmErr uses (ffi, fs) {
+  let clean = ws_clean_path(ws)
+  let cut = clean.rfind("/") ?? return Err(VmErr.Io(msg: "not an absolute path: ${ws}"))
+  let parent = clean[0..cut]
+  let src = if rel == "." { clean[(cut + 1)..clean.len()] } else { "${clean[(cut + 1)..clean.len()]}/${rel}" }
+  var n = 0
+  while ws_present(fs, "${parent}/.ws-snapshot-${n}") { n = n + 1 }
+  let tmp = "${parent}/.ws-snapshot-${n}"
+  fs.create_dir_all(tmp).map_err(fn(e) { VmErr.Io(msg: "create ${tmp}: ${e.display()}") })?
+  let dst = if rel == "." { "${tmp}/${WS_COPY_DIR}" } else { "${tmp}/${rel}" }
+  let r = match hv.cfs_open_root(parent) {
+    Ok(d) => {
+      let x = d.clone_to(src, dst)
+      d.close()
+      x
+    }
+    Err(e) => Err(e)
+  }
+  if let Err(e) = r {
+    fs.remove_all(tmp).ignore_err("drop snapshot folder")
+    return Err(VmErr.Io(msg: "clone ${ws}: ${e.display()} (it needs an APFS volume)"))
+  }
+  Ok(tmp)
+}
+
+// A path for the terminal: control characters (a file name can hold an escape sequence or a
+// newline that fakes a line of this list) are written as \xNN.
+pub fn ws_show_path(p: Str) -> Str {
+  var out = ""
+  for ch in p.runes() {
+    let c = Int(ch)
+    out = if c < 0x20 || (c >= 0x7f && c < 0xa0) { "${out}\\x${c / 16:x}${c % 16:x}" } else { "${out}${ch}" }
+  }
+  out
 }
 
 pub fn ws_change_line(c: WsChange) -> Str {
   let tag = if c.op == "add" { "A" } else if c.op == "delete" { "D" } else { "M" }
   let suffix = if c.kind == "link" { " (symlink)" } else { "" }
-  "${tag} ${c.path}${suffix}"
+  "${tag} ${ws_show_path(c.path)}${suffix}"
 }
 
 pub fn sandbox_branch_name_ok(b: Str) -> Bool {
@@ -338,17 +501,36 @@ pub fn sandbox_branch_name_ok(b: Str) -> Bool {
   true
 }
 
+// Why a clone of an agent-written .git folder must not be read: anything in it that makes
+// git read objects from elsewhere on the Mac, which a fetch would then hand to the agent
+// (another private repository, say). "" when it is self-contained.
+pub fn ws_git_escape(fs: Fs, git_dir: Str) -> Str ! FsErr uses fs.read {
+  for f in ["commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates"] {
+    if ws_present(fs, "${git_dir}/${f}") { return Ok("it points at another repository (${f})") }
+  }
+  for fi in fs.walk(git_dir)? {
+    if fi.is_symlink { return Ok("it contains a symbolic link (${ws_show_path(rel_of(git_dir, fi.path))})") }
+  }
+  Ok("")
+}
+
 // Fetches the copy's HEAD into refs/heads/BRANCH of the host repository and returns the
 // commits on it that the host's HEAD lacks (oneline, newest first, up to 20). Git runs only
 // in the host repository: running it inside the agent-written copy would read that copy's
 // config (core.fsmonitor and similar run programs). As a fetch source the copy is read by
-// git-upload-pack, which git documents as safe against untrusted repositories.
-pub fn ws_fetch_branch(os: Os, host: Str, ws: Str, branch: Str) -> Str ! VmErr uses (fs.read, proc) {
+// git-upload-pack, which git documents as safe against untrusted repositories; it does follow
+// links and alternates, so it reads a checked clone of the copy's .git (ws_git_escape).
+// A branch under sandbox/ is Visor's to move; any other is only fast-forwarded.
+pub fn ws_fetch_branch(fs: Fs, proc: Proc, host: Str, ws: Str, branch: Str) -> Str ! VmErr uses (ffi, fs, proc) {
   if !sandbox_branch_name_ok(branch) {
     return Err(VmErr.Io(msg: "not a usable branch name: '${branch}'"))
   }
-  let ws_git = os.fs.stat("${ws}/.git") ?? _ => None
-  match ws_git {
+  let ws_git = "${ws}/.git"
+  match fs.read_link(ws_git) {
+    Ok(Some(_)) => return Err(VmErr.Io(msg: "the sandbox's .git is a symbolic link; not reading it"))
+    _ => {}
+  }
+  match fs.stat(ws_git) ?? _ => None {
     Some(fi) => {
       if !fi.is_dir {
         return Err(VmErr.Io(msg: "the sandbox's copy has a .git file, not a folder (a git worktree); its history lives outside the copy, so it cannot be fetched; apply files instead"))
@@ -356,17 +538,24 @@ pub fn ws_fetch_branch(os: Os, host: Str, ws: Str, branch: Str) -> Str ! VmErr u
     }
     None => return Err(VmErr.Io(msg: "the sandbox's copy of ${host} is not a git repository; apply files instead"))
   }
-  let probe = os.proc.cmd("/usr/bin/git", ["-C", host, "rev-parse", "--git-dir"]).output()
+  let snap = ws_snapshot(fs, ws, ".git")?
+  defer { fs.remove_all(snap).ignore_err("drop .git snapshot") }
+  let why = ws_git_escape(fs, "${snap}/.git").map_err(fn(e) { VmErr.Io(msg: "check the sandbox's .git: ${e.display()}") })?
+  if why != "" {
+    return Err(VmErr.Io(msg: "not fetching from the sandbox's .git: ${why}"))
+  }
+  let probe = proc.cmd("/usr/bin/git", ["-C", host, "rev-parse", "--git-dir"]).output()
     .map_err(fn(e) { VmErr.Io(msg: "run git: ${e.display()} (install the Xcode command line tools)") })?
   if probe.code != 0 {
     return Err(VmErr.Io(msg: "${host} is not a git repository: ${probe.stderr.to_str_lossy().trim()}"))
   }
-  let out = os.proc.cmd("/usr/bin/git", ["-C", host, "fetch", "--no-tags", "--no-recurse-submodules", "--", ws, "+HEAD:refs/heads/${branch}"]).output()
+  let force = if branch.starts_with("sandbox/") { "+" } else { "" }
+  let out = proc.cmd("/usr/bin/git", ["-C", host, "fetch", "--no-tags", "--no-recurse-submodules", "--", snap, "${force}HEAD:refs/heads/${branch}"]).output()
     .map_err(fn(e) { VmErr.Io(msg: "run git fetch: ${e.display()}") })?
   if out.code != 0 {
     return Err(VmErr.Io(msg: "git fetch from the sandbox copy failed: ${out.stderr.to_str_lossy().trim()}"))
   }
-  match os.proc.cmd("/usr/bin/git", ["-C", host, "log", "--oneline", "--no-decorate", "-n", "20", "HEAD..${branch}"]).output() {
+  match proc.cmd("/usr/bin/git", ["-C", host, "log", "--oneline", "--no-decorate", "-n", "20", "HEAD..${branch}", "--"]).output() {
     Ok(o) => Ok(o.stdout.to_str_lossy().trim())
     Err(_) => Ok("")
   }

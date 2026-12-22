@@ -893,7 +893,7 @@ fn dispatch_mcp_tool(
       return mcp_text_result("sandbox_apply_branch needs a --copy or --worktree workspace; this sandbox's /workspace is the user's folder itself (or none), so there is nothing to hand back", true)
     }
     let branch = mcp_apply_branch_name(target_name)
-    match vmm.ws_fetch_branch(os, scfg.workspace_src, "${inst_dir}/${vmm.WS_COPY_DIR}", branch) {
+    match vmm.ws_fetch_branch(os.fs, os.proc, scfg.workspace_src, "${inst_dir}/${vmm.WS_COPY_DIR}", branch) {
       Ok(log) => {
         var commits: List[json.Value] = []
         for l in log.split("\n") { if l.trim() != "" { commits.push(j_str(l.trim())) } }

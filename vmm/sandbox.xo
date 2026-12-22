@@ -29,6 +29,7 @@ pub struct SandboxConfig {
   pub net_mode: Str = "none"          // "none" (default airgapped) | "host-only" | "nat"
   pub net_allow: List[Str] = []
   pub net_deny: List[Str] = []
+  pub net_lan: Bool = false           // private networks (the LAN, VPNs) are reachable too
   pub host_forwards: List[Str] = []   // ["GUEST_PORT:HOST_ADDR:HOST_PORT", ...]
   pub publish: List[Str] = []         // ["[HOST_IP:]HOST_PORT:GUEST_PORT", ...] (ADR 0024)
   pub credential_proxies: List[Str] = [] // ["anthropic", "NAME=https://HOST,HEADER=VALUE", ...] (ADR 0025)
@@ -144,9 +145,12 @@ pub fn sandbox_net_label(c: SandboxConfig) -> Str {
     "nat"
   } else if c.net_mode == "host-only" || fwd > 0 || c.publish.len() > 0 || c.credential_proxies.len() > 0 {
     "host-only"
-  } else {
+  } else if c.net_mode == "none" {
     "airgapped"
+  } else {
+    "invalid(${c.net_mode})"
   }
+  if c.net_lan && (c.net_allow.len() > 0 || c.net_mode == "nat") { s = s + "+lan" }
   if fwd > 0 { s = s + "+fwd(${fwd})" }
   if c.publish.len() > 0 { s = s + "+publish(${c.publish.len()})" }
   if c.credential_proxies.len() > 0 { s = s + "+proxy(${c.credential_proxies.len()})" }
@@ -782,19 +786,26 @@ pub fn prepare_sandbox_instance(
     if cfg.workspace_copy {
       let ws_dst = "${inst_dir}/${WS_COPY_DIR}"
       if !(os.fs.exists(ws_dst) ?? _ => false) {
-        clone_workspace_cow(os, cfg.workspace_src, ws_dst)?
+        // Built under another name and renamed last: a copy that failed halfway must not be
+        // taken for the workspace by the next start.
+        let part = "${ws_dst}.partial"
+        let base_dst = "${inst_dir}/${WS_BASE_DIR}"
+        os.fs.remove_all(part).ignore_err("drop partial workspace")
+        os.fs.remove_all(base_dst).ignore_err("drop partial base")
+        clone_workspace_cow(os, cfg.workspace_src, part)?
         if cfg.worktree {
-          match start_sandbox_branch(os, ws_dst, sandbox_branch_for(inst_dir)) {
+          match start_sandbox_branch(os, part, sandbox_branch_for(inst_dir)) {
             Ok(_) => {}
             Err(e) => {
-              os.fs.remove_all(ws_dst).ignore_err("drop failed worktree copy")
+              os.fs.remove_all(part).ignore_err("drop failed worktree copy")
               return Err(e)
             }
           }
         }
         // The starting point for `sandbox diff`/`apply` (ADR 0019), cloned before the guest
         // can touch ws and kept outside the shared folder so the guest never can.
-        clone_workspace_cow(os, ws_dst, "${inst_dir}/${WS_BASE_DIR}")?
+        clone_workspace_cow(os, part, base_dst)?
+        os.fs.rename(part, ws_dst).map_err(fn(e) { VmErr.Io(msg: "place workspace copy: ${e.display()}") })?
       }
       cfg.workspace_dir = ws_dst
     } else {
@@ -1037,6 +1048,9 @@ fn serve_sandbox_inner(
   // Windows sandboxes default to host-only (zero DNS/internet) when --net none so
   // visor-agent.exe can always reach the guest-local 10.0.2.2:5500 compat bridge when
   // viosocklib.dll is not registered (gotchas/windows-agent-viosock-and-tcp-compat.md).
+  if !sandbox_net_mode_ok(cfg.net_mode) {
+    return Err(VmErr.Io(msg: "sandbox '${cfg.name}' has an unknown network mode '${cfg.net_mode}' (use none, host-only or nat); not starting it"))
+  }
   let host_only = cfg.net_mode == "host-only" || (cfg.net_mode == "none" && cfg.net_allow.len() == 0 && (has_fwd || is_win))
   let use_net = cfg.net_mode != "none" || cfg.net_allow.len() > 0 || has_fwd || is_win
 
@@ -1066,6 +1080,7 @@ fn serve_sandbox_inner(
       publish: cfg.publish,
       publish_to_loopback: true,
       net_host_forwards_only: host_only,
+      net_allow_lan: cfg.net_lan,
       net_log_path: "${inst_dir}/${NET_LOG_FILE}",
       disable_host_agent: false,
       guest_exec: true,
@@ -1118,6 +1133,7 @@ fn serve_sandbox_inner(
       publish: cfg.publish,
       publish_to_loopback: true,
       net_host_forwards_only: host_only,
+      net_allow_lan: cfg.net_lan,
       net_log_path: "${inst_dir}/${NET_LOG_FILE}",
       disable_host_agent: true,
       balloon_auto: true,

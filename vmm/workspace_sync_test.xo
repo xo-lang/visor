@@ -183,3 +183,130 @@ test "ws_clean_path collapses slashes so walk paths match the root" {
   expect(ws_clean_path("/") == "/")
   expect(ws_clean_path("a///b") == "a/b")
 }
+
+test "a .git folder in any spelling stays in the sandbox" uses (env, fs, proc) {
+  for p in [".git/config", ".GIT/config", "sub/.Git/hooks/x", ".g\u{200c}it/config"] {
+    expect(ws_protected(p))
+    expect(ws_excluded(p, []))
+  }
+  expect(!ws_protected(".gitignore"))
+  expect(!ws_protected("x.git/config"))
+  expect(ws_excluded("Secrets/key", ["secrets"]))
+  let r = wscratch(os, "dotgit")
+  defer { os.fs.remove_all(r).ignore_err("clean") }
+  three_trees(os, r)
+  os.fs.remove_all("${r}/ws/.git").ignore_err("rm")
+  put(os, "${r}/ws/.GIT/config", "[core]\n\tfsmonitor = EVIL\n")
+  let cs = ws_changes(os.fs, "${r}/base", "${r}/ws", []) ?? _ => [WsChange{path: "err", op: "add", kind: "file"}]
+  expect(cs.len() == 0)
+  // Also when a change list names it all the same.
+  let bad = [WsChange{path: ".GIT/config", op: "add", kind: "file"}]
+  expect(ws_apply(os.fs, "${r}/base", "${r}/ws", "${r}/host", bad).is_err())
+  expect(text(os, "${r}/host/.git/config") == "<missing>")
+}
+
+test "apply: a folder that became a file, and a file that became a folder" uses (env, fs, proc) {
+  let r = wscratch(os, "swap")
+  defer { os.fs.remove_all(r).ignore_err("clean") }
+  three_trees(os, r)
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  os.fs.remove_all("${w}/gone").ignore_err("rm")
+  put(os, "${w}/gone", "now a file\n")
+  os.fs.remove("${w}/edit.txt").ignore_err("rm")
+  put(os, "${w}/edit.txt/inner", "now a folder\n")
+  let cs = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => []
+  let plan = ws_plan(os.fs, b, w, h, cs, false) ?? _ => WsApplyPlan{}
+  expect(plan.conflicts.len() == 0)
+  expect(ws_apply(os.fs, b, w, h, plan.apply).is_ok())
+  expect(text(os, "${h}/gone") == "now a file\n")
+  expect(text(os, "${h}/edit.txt/inner") == "now a folder\n")
+  expect((ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => cs).len() == 0)
+  expect(!(os.fs.exists("${h}/.visor-apply-0") ?? _ => true))
+}
+
+test "apply writes everything or nothing" uses (env, fs, proc) {
+  let r = wscratch(os, "atomic")
+  defer { os.fs.remove_all(r).ignore_err("clean") }
+  three_trees(os, r)
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  put(os, "${w}/edit.txt", "new\n")
+  os.fs.remove("${w}/keep.txt").ignore_err("rm")
+  os.fs.remove_all("${w}/gone").ignore_err("rm")
+  put(os, "${w}/gone", "now a file\n")
+  // The host's folder holds a file the sandbox never saw, so "gone" cannot be replaced.
+  put(os, "${h}/gone/mine.txt", "precious\n")
+  let cs = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => []
+  expect(cs.len() == 4)
+  expect(ws_apply(os.fs, b, w, h, cs).is_err())
+  expect(text(os, "${h}/edit.txt") == "old\n")
+  expect(text(os, "${h}/keep.txt") == "same\n")
+  expect(text(os, "${h}/gone/only.txt") == "bye\n")
+  expect(text(os, "${h}/gone/mine.txt") == "precious\n")
+  expect(!(os.fs.exists("${h}/.visor-apply-0") ?? _ => true))
+}
+
+test "apply keeps a file whose name changed only in case" uses (env, fs, proc) {
+  let r = wscratch(os, "case")
+  defer { os.fs.remove_all(r).ignore_err("clean") }
+  three_trees(os, r)
+  let (b, w, h) = ("${r}/base", "${r}/ws", "${r}/host")
+  os.fs.rename("${w}/keep.txt", "${w}/k").ignore_err("mv")
+  os.fs.rename("${w}/k", "${w}/KEEP.txt").ignore_err("mv")
+  let cs = ws_changes(os.fs, b, w, ws_default_excludes()) ?? _ => []
+  expect(cs.len() == 2)
+  let plan = ws_plan(os.fs, b, w, h, cs, false) ?? _ => WsApplyPlan{}
+  expect(plan.apply.len() == 2)
+  expect(ws_apply(os.fs, b, w, h, plan.apply).is_ok())
+  expect(text(os, "${h}/KEEP.txt") == "same\n")
+}
+
+fn git(os: testing.TestOs, dir: Str, args: List[Str]) -> Str uses proc {
+  match os.proc.cmd("/usr/bin/git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"] + args).output() {
+    Ok(o) => if o.code == 0 { o.stdout.to_str_lossy().trim() } else { "error: ${o.stderr.to_str_lossy()}" }
+    Err(e) => "error: ${e.display()}"
+  }
+}
+
+test "a branch is fetched only from a self-contained .git" uses (env, fs, proc, ffi) {
+  let r = wscratch(os, "branch")
+  defer { os.fs.remove_all(r).ignore_err("clean") }
+  for d in ["host", "private"] {
+    put(os, "${r}/${d}/f.txt", "${d}\n")
+    let _ = git(os, "${r}/${d}", ["init", "-q", "-b", "main"])
+    let _ = git(os, "${r}/${d}", ["add", "."])
+    let _ = git(os, "${r}/${d}", ["commit", "-q", "-m", "${d} secret subject"])
+  }
+  let _ = git(os, r, ["clone", "-q", "${r}/host", "${r}/inst/workspace"])
+  let ws = "${r}/inst/workspace"
+  put(os, "${ws}/g.txt", "work\n")
+  let _ = git(os, ws, ["add", "."])
+  let _ = git(os, ws, ["commit", "-q", "-m", "sandbox work"])
+  match ws_fetch_branch(os.fs, os.proc, "${r}/host", ws, "sandbox/a") {
+    Ok(log) => expect(log.contains("sandbox work"))
+    Err(e) => { expect(e.display() == ""); return }
+  }
+  // Another branch is never overwritten.
+  let _ = git(os, "${r}/host", ["branch", "mine"])
+  let _ = git(os, "${r}/host", ["checkout", "-q", "mine"])
+  put(os, "${r}/host/m.txt", "m\n")
+  let _ = git(os, "${r}/host", ["add", "."])
+  let _ = git(os, "${r}/host", ["commit", "-q", "-m", "mine"])
+  let _ = git(os, "${r}/host", ["checkout", "-q", "main"])
+  expect(ws_fetch_branch(os.fs, os.proc, "${r}/host", ws, "mine").is_err())
+  // Links and alternates that reach the private repository.
+  put(os, "${ws}/.git/objects/info/alternates", "${r}/private/.git/objects\n")
+  expect(ws_fetch_branch(os.fs, os.proc, "${r}/host", ws, "sandbox/b").is_err())
+  os.fs.remove("${ws}/.git/objects/info/alternates").ignore_err("rm")
+  expect(ws_fetch_branch(os.fs, os.proc, "${r}/host", ws, "sandbox/b").is_ok())
+  os.fs.symlink("${r}/private/.git/refs", "${ws}/.git/evil").ignore_err("ln")
+  expect(ws_fetch_branch(os.fs, os.proc, "${r}/host", ws, "sandbox/c").is_err())
+  os.fs.remove_all("${ws}/.git").ignore_err("rm")
+  os.fs.symlink("${r}/private/.git", "${ws}/.git").ignore_err("ln")
+  expect(ws_fetch_branch(os.fs, os.proc, "${r}/host", ws, "sandbox/d").is_err())
+  expect(!git(os, "${r}/host", ["log", "--all", "--oneline"]).contains("private"))
+  expect((os.fs.read_dir("${r}/inst") ?? _ => []).len() == 1) // no snapshot left behind
+}
+
+test "control characters in a changed path are shown, not sent to the terminal" {
+  expect(ws_show_path("a\u{1b}[2Jb\nc") == "a\\x1b[2Jb\\x0ac")
+}

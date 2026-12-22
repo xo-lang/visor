@@ -493,3 +493,30 @@ test "load_vm_bundle finds a VM by display name when its bundle folder is named 
     Err(e) => expect(e.display().contains("more than one"))
   }
 }
+
+test "creating a disk or a VM never replaces an existing one" uses (env, fs, proc, ffi) {
+  let d = "${temp_dir(os.env)}/visor-disk-${os.proc.pid()}"
+  os.fs.create_dir_all(d).ignore_err("mkdir")
+  defer { os.fs.remove_all(d).ignore_err("clean") }
+  expect(!bundle_taken(os.fs, d))
+  expect(create_bundle_sparse_disk(d, "new.img", 1).is_ok())
+  os.fs.write("${d}/disk.img", "windows".bytes()).ignore_err("write")
+  expect(create_bundle_sparse_disk(d, "disk.img", 1).is_err())
+  expect((os.fs.read_text("${d}/disk.img") ?? _ => "") == "windows")
+  os.fs.write("${d}/config.json", "cfg".bytes()).ignore_err("write")
+  expect(bundle_taken(os.fs, d))
+}
+
+test "network modes and host lists fail closed" {
+  for m in ["off", "None", "", "hostonly", "shared"] { expect(!sandbox_net_mode_ok(m)) }
+  for m in ["off", "None", "", "bridge"] { expect(!vm_net_mode_ok(m)) }
+  expect(parse_host_list("").is_none())
+  expect(parse_host_list(" , ").is_none())
+  expect(parse_host_list("a.com, b.com") == Some(["a.com", "b.com"]))
+  expect(sandbox_net_label(SandboxConfig{net_mode: "off"}) == "invalid(off)")
+}
+
+test "an ISO member name is data for bsdtar, never an option or a pattern" {
+  expect(bsdtar_member_args("/x.iso", "--use-compress-program=sh /vmlinuz") == ["-xOf", "/x.iso", "--", "--use-compress-program=sh /vmlinuz"])
+  expect(bsdtar_member_args("/x.iso", "a*[b]?\\c") == ["-xOf", "/x.iso", "--", "a\\*\\[b]\\?\\\\c"])
+}

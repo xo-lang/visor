@@ -593,6 +593,27 @@ fn run_net_probe(os: Os) -> () ! hv.HvErr uses (fs, net, sync, clock, stdio) {
   Ok(())
 }
 
+// The value of --net-allow or --net-deny; an empty list ends the program (see
+// vmm.parse_host_list).
+fn host_list_flag(os: Os, flag: Str, raw: Str) -> List[Str] uses (stdio, proc) {
+  match vmm.parse_host_list(raw) {
+    Some(xs) => xs
+    None => {
+      os.stdio.eprintln("visor: ${flag} needs at least one host (got '${raw}')")
+      os.proc.exit(2)
+    }
+  }
+}
+
+fn net_mode_flag(os: Os, mode: Str, sandbox: Bool) -> Str uses (stdio, proc) {
+  let ok = if sandbox { vmm.sandbox_net_mode_ok(mode) } else { vmm.vm_net_mode_ok(mode) }
+  if !ok {
+    os.stdio.eprintln("visor: unknown --net mode '${mode}' (use ${if sandbox { "none, host-only or nat" } else { "shared, nat, host-only or none" }})")
+    os.proc.exit(2)
+  }
+  mode
+}
+
 fn parse_int_or(s: Str, def: Int) -> Int {
   let b = s.bytes()
   if b.len() == 0 { return def }
@@ -782,6 +803,8 @@ fn print_sandbox_usage(os: Os) uses stdio {
   os.stdio.println("  --net none|host-only|nat    Network mode (default: none = airgapped)")
   os.stdio.println("  --net-allow HOSTS           Comma-separated allowlist (enables filtered NAT)")
   os.stdio.println("  --net-deny HOSTS            Comma-separated denylist")
+  os.stdio.println("  --net-lan                   With nat or --net-allow: also reach private networks (LAN, VPN);")
+  os.stdio.println("                              the Mac's own loopback needs --host-forward")
   os.stdio.println("  --user agent|root|NAME      Guest user for commands (default root; 'agent' is uid 1000, built in);")
   os.stdio.println("                              on exec/shell it applies to that call only")
   os.stdio.println("  --credential-proxy anthropic|openai|NAME=https://HOST,HEADER=VALUE")
@@ -864,20 +887,16 @@ fn parse_sandbox_flags(os: Os, args: List[Str], start_idx: Int, extra: List[Str]
     } else if a == "--copy" {
       cfg.workspace_copy = true; i = i + 1
     } else if a == "--net" && i + 1 < args.len() {
-      cfg.net_mode = args[i + 1]; explicit_net = true; i = i + 2
+      cfg.net_mode = net_mode_flag(os, args[i + 1], true); explicit_net = true; i = i + 2
+    } else if a == "--net-lan" {
+      cfg.net_lan = true; i = i + 1
     } else if a == "--net-allow" && i + 1 < args.len() {
-      for p in args[i + 1].split(",") {
-        let trimmed = p.trim()
-        if trimmed != "" { cfg.net_allow.push(trimmed) }
-      }
+      for p in host_list_flag(os, a, args[i + 1]) { cfg.net_allow.push(p) }
       cfg.net_mode = "nat"
       explicit_net = true
       i = i + 2
     } else if a == "--net-deny" && i + 1 < args.len() {
-      for p in args[i + 1].split(",") {
-        let trimmed = p.trim()
-        if trimmed != "" { cfg.net_deny.push(trimmed) }
-      }
+      for p in host_list_flag(os, a, args[i + 1]) { cfg.net_deny.push(p) }
       i = i + 2
     } else if a == "--host-forward" && i + 1 < args.len() {
       for p in args[i + 1].split(",") {
@@ -1871,6 +1890,9 @@ fn run_cli(os: Os) ! {
           }
           if headless { cfg.gui = false }
           let bdir = vmm.bundle_dir_for_name(lib_dir, name)
+          if vmm.bundle_taken(os.fs, bdir) {
+            return Err(vmm.VmErr.Io(msg: "a VM named '${name}' already exists at ${bdir}; choose another name, or delete it first with `visor vm delete`"))
+          }
           vmm.save_vm_bundle(os.fs, bdir, cfg)?
           if cfg.boot_mode != "linux" {
             vmm.ensure_bundle_vars_template(os.fs, bdir, cfg.vars_path, defs.uefi_vars)

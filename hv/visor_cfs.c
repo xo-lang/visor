@@ -5,6 +5,7 @@
 // policy (which operations a share allows) stays in Xo.
 #include "visor_hv.h"
 
+#include <sys/clonefile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -104,7 +105,9 @@ int64_t vhv_cfs_open(int64_t root, const char *rel, int64_t flags) {
   char name[1024];
   int pfd = open_parent((int)root, rel, name, sizeof(name));
   if (pfd < 0) return -1;
-  int of = O_NOFOLLOW | O_CLOEXEC;
+  // O_NONBLOCK: opening a FIFO without a writer would block the caller (a vCPU thread)
+  // before the regular-file check below; it changes nothing for regular files.
+  int of = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
   if (flags & 16) {
     of |= O_RDONLY | O_DIRECTORY;
   } else {
@@ -243,6 +246,19 @@ int64_t vhv_cfs_rename(int64_t root, const char *old_rel, const char *new_rel) {
   int e = errno;
   put_parent((int)root, op);
   put_parent((int)root, np);
+  return rc == 0 ? 0 : fail(e);
+}
+
+// A copy-on-write clone of rel (a file or a whole folder) at the host path dst, which must
+// not exist. APFS takes it in one step, so a guest writing meanwhile cannot swap a link in
+// halfway; links inside are cloned as links, and rel itself is never followed.
+int64_t vhv_cfs_clone(int64_t root, const char *rel, const char *dst) {
+  char name[1024];
+  int pfd = open_parent((int)root, rel, name, sizeof(name));
+  if (pfd < 0) return -1;
+  int rc = clonefileat(pfd, name, AT_FDCWD, dst, CLONE_NOFOLLOW);
+  int e = errno;
+  put_parent((int)root, pfd);
   return rc == 0 ? 0 : fail(e);
 }
 
