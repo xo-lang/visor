@@ -324,7 +324,12 @@ pub fn build_sandbox_init_script() -> Str {
   "    FORMATTED=0\n" +
   "    if ! mount -t ext4 -o rw,discard \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then\n" +
   "      FS_TYPE=$(blkid -o value -s TYPE \"$DATA_DEV\" 2>/dev/null || true)\n" +
-  "      if [ -z \"$FS_TYPE\" ] && command -v mkfs.ext4 >/dev/null 2>&1; then\n" +
+  "      # Only a disk whose start is all zeros is new: no type also means a partition table,\n" +
+  "      # a volume manager, or a filesystem this system does not know.\n" +
+  "      USED=$(head -c 1048576 \"$DATA_DEV\" | tr -d '\\000' | head -c 1 | wc -c)\n" +
+  "      if [ -n \"$FS_TYPE\" ] || [ \"$USED\" -ne 0 ]; then\n" +
+  "        echo \"visor: the data disk holds something that is not a mountable ext4 filesystem; it was left alone and is not mounted\" >/dev/console\n" +
+  "      elif command -v mkfs.ext4 >/dev/null 2>&1; then\n" +
   "        mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1,nodiscard \"$DATA_DEV\" >/dev/null 2>&1 || true\n" +
   "        if mount -t ext4 -o rw,discard \"$DATA_DEV\" \"$DATA_MOUNT\" 2>/dev/null; then FORMATTED=1; fi\n" +
   "      fi\n" +

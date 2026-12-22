@@ -3195,3 +3195,85 @@ test "virtio-gpu collects the union of flushed rectangles until taken" {
   expect(g.take_dirty_rect() == Some((20, 50, 90, 155)))
   expect(g.take_dirty_rect().is_none())
 }
+
+fn fs_req(op: UInt32, ino: UInt64, body: Bytes) -> Bytes {
+  var b = BytesBuilder.new()
+  write_fuse_hdr(b, 40 + body.len(), op, 1, ino)
+  b.write(body)
+  b.freeze()
+}
+
+fn rename_body(flags: Int, a: Str, c: Str) -> Bytes {
+  var b = BytesBuilder.new()
+  b.write_le(1, 8) // newdir: the root
+  b.write_le(flags, 4)
+  b.write_le(0, 4)
+  b.write_str("${a}\0${c}\0")
+  b.freeze()
+}
+
+fn fs_err_of(r: Bytes?) -> UInt32 {
+  match r {
+    Some(b) => read_u32_le(b, 4)
+    None => 1
+  }
+}
+
+fn fs_text(m: MemFsBackend, p: Str) -> Str uses (fs, ffi) {
+  (m.read_range(p, 0, 99) ?? _ => "<none>".bytes()).to_str_lossy()
+}
+
+test "virtio-fs keeps the flags of a rename" uses (fs, ffi) {
+  let m = mem_fs_backend_new(false)
+  m.seed_file("a", "A".bytes())
+  m.seed_file("b", "B".bytes())
+  var v = virtio_fs_new(1, "t")
+  expect(fs_err_of(v.handle_fuse_req(fs_req(45, 1, rename_body(1, "a", "b")), m)) == 0xffffffef) // -EEXIST
+  expect(fs_err_of(v.handle_fuse_req(fs_req(45, 1, rename_body(4, "a", "b")), m)) == 0xffffffea) // -EINVAL
+  expect(fs_text(m, "a") == "A" && fs_text(m, "b") == "B")
+  expect(fs_err_of(v.handle_fuse_req(fs_req(45, 1, rename_body(2, "a", "b")), m)) == 0)
+  expect(fs_text(m, "a") == "B" && fs_text(m, "b") == "A")
+  expect(fs_err_of(v.handle_fuse_req(fs_req(45, 1, rename_body(0, "a", "b")), m)) == 0)
+  expect(fs_text(m, "a") == "<none>" && fs_text(m, "b") == "B")
+}
+
+test "virtio-fs: known files under a renamed folder keep their inodes" uses (fs, ffi) {
+  var v = virtio_fs_new(1, "t")
+  let d = v.intern_path("d")
+  let f = v.intern_path("d/x/f")
+  let other = v.intern_path("dd")
+  let gone = v.intern_path("e")
+  v.move_paths("d", "e", false)
+  expect(v.inode_to_path.get(d) == Some("e") && v.inode_to_path.get(f) == Some("e/x/f"))
+  expect(v.inode_to_path.get(other) == Some("dd") && v.inode_to_path.get(gone).is_none())
+  v.move_paths("e", "dd", true)
+  expect(v.inode_to_path.get(f) == Some("dd/x/f") && v.inode_to_path.get(other) == Some("e"))
+}
+
+test "virtio-fs: deleting while a folder is read skips no file" uses (fs, ffi) {
+  let m = mem_fs_backend_new(false)
+  for i in 0..20 { m.seed_file("f${i + 10}", "x".bytes()) }
+  var v = virtio_fs_new(1, "t")
+  let fh = read_u64_le(v.handle_fuse_req(fs_req(27, 1, "\0\0\0\0\0\0\0\0".bytes()), m) ?? "".bytes(), 16)
+  var seen: List[Str] = []
+  var off: UInt64 = 0
+  while true {
+    var b = BytesBuilder.new()
+    b.write_le(Int(fh), 8)
+    b.write_le(Int(off), 8)
+    b.write_le(100, 4)
+    for _ in 0..5 { b.write_le(0, 4) }
+    let r = v.handle_fuse_req(fs_req(28, 1, b.freeze()), m) ?? "".bytes()
+    if r.len() <= 16 { break }
+    var at = 16
+    while at < r.len() {
+      off = read_u64_le(r, at + 8)
+      let n = Int(read_u32_le(r, at + 16))
+      let name = r[(at + 24)..(at + 24 + n)].clone().to_str_lossy()
+      seen.push(name)
+      m.remove_entry(name).ignore_err("rm") // as `rm -r` does
+      at = at + (24 + n + 7) / 8 * 8
+    }
+  }
+  expect(seen.len() == 20)
+}

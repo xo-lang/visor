@@ -1,6 +1,7 @@
 // Shared host <-> guest desktop integration protocol (pure Xo).
 // Compiled natively for BOTH darwin/arm64 (macOS host) and windows/arm64 (guest agent)
 // over virtio-vsock using length-prefixed JSON frames (u32_le len + JSON payload).
+use std/base64
 use std/json
 
 pub const AGENT_VSOCK_PORT: Int = 5500
@@ -162,4 +163,18 @@ pub fn sanitize_transfer_filename(raw: Str) -> Str {
     return name[0..200]
   }
   name
+}
+
+// Writes one FileChunk. Err: what went wrong (a full disk, a damaged frame).
+pub fn write_chunk(file: File, data_b64: Str) -> Int ! Str uses fs.write {
+  let raw = base64.decode(data_b64).map_err(fn(e) { "damaged data: ${e.display()}" })?
+  file.write(raw).map_err(fn(e) { "write: ${e.display()}" })?
+  Ok(raw.len())
+}
+
+// Why a transfer that has ended is not a whole copy, or "".
+pub fn transfer_problem(size: Int, got: Int, err: Str) -> Str {
+  if err != "" { return err }
+  if got != size { return "got ${got} of ${size} bytes" }
+  ""
 }

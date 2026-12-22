@@ -289,3 +289,27 @@ test "begin_put then finish_put writes the file at its destination" uses (env, f
     Err(_) => expect(false)
   }
 }
+
+test "a put that failed or came up short leaves the target as it was" uses (env, fs, proc) {
+  let dir = "${temp_dir(os.env)}/visor-put-short-${os.proc.pid()}"
+  os.fs.create_dir_all(dir).ignore_err("mkdir")
+  defer { os.fs.remove_all(dir).ignore_err("clean") }
+  let dest = "${dir}/a.txt"
+  os.fs.write(dest, "old".bytes()).ignore_err("write")
+  os.fs.write("${dest}.visor-part", "ne".bytes()).ignore_err("write")
+  expect(proto.transfer_problem(3, 3, "") == "")
+  let p = proto.transfer_problem(3, 2, "")
+  expect(p == "got 2 of 3 bytes")
+  expect(proto.transfer_problem(3, 3, "write: disk full") == "write: disk full")
+  match finish_put(os.fs, 1, "${dest}.visor-part", dest, p) {
+    proto.AgentMsg.FileDone(_, ok, err) => expect(!ok && err.contains("got 2 of 3 bytes"))
+    _ => expect(false)
+  }
+  expect((os.fs.read_text(dest) ?? _ => "") == "old")
+  os.fs.write("${dest}.visor-part", "new".bytes()).ignore_err("write")
+  match finish_put(os.fs, 1, "${dest}.visor-part", dest) {
+    proto.AgentMsg.FileDone(_, ok, _) => expect(ok)
+    _ => expect(false)
+  }
+  expect((os.fs.read_text(dest) ?? _ => "") == "new")
+}

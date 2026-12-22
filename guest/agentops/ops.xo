@@ -302,10 +302,14 @@ pub fn begin_put(fs: Fs, dest: Str, allow_exec: Bool) -> OpenPut ! Str uses fs {
   }
 }
 
-// Finishes a "put" after its FileEnd: moves the temp file into place, and returns the
-// FileDone to send.
-pub fn finish_put(fs: Fs, id: Int, tmp_path: Str, final_path: Str) -> proto.AgentMsg uses fs {
-  fs.remove(final_path).ignore_err("replace put target")
+// Finishes a "put" after its FileEnd: moves the temp file into place (the rename replaces
+// an older file in one step), and returns the FileDone to send. With a problem, the target
+// keeps what it had.
+pub fn finish_put(fs: Fs, id: Int, tmp_path: Str, final_path: Str, problem: Str = "") -> proto.AgentMsg uses fs {
+  if problem != "" {
+    fs.remove(tmp_path).ignore_err("cleanup failed put")
+    return proto.AgentMsg.FileDone(id: id, ok: false, error: "${final_path} not written: ${problem}")
+  }
   match fs.rename(tmp_path, final_path) {
     Ok(_) => proto.AgentMsg.FileDone(id: id, ok: true, error: "")
     Err(e) => {

@@ -1123,8 +1123,9 @@ pub fn (d: ConfinedDir) remove(rel: Str) -> () ! FsErr uses ffi {
   Ok(())
 }
 
-pub fn (d: ConfinedDir) rename(old_rel: Str, new_rel: Str) -> () ! FsErr uses ffi {
-  if raw.vhv_cfs_rename(d.fd, old_rel, new_rel) != 0 { return Err(cfs_err(old_rel)) }
+// flags as Linux renameat2: 1 fails when new_rel exists, 2 swaps the two.
+pub fn (d: ConfinedDir) rename(old_rel: Str, new_rel: Str, flags: Int = 0) -> () ! FsErr uses ffi {
+  if raw.vhv_cfs_rename(d.fd, old_rel, new_rel, flags) != 0 { return Err(cfs_err(old_rel)) }
   Ok(())
 }
 

@@ -2,7 +2,6 @@
 // GuestExec, GuestPutFile, GuestGetFile and WaitReady. The VM loop owns one GuestOps,
 // feeds it agent frames and the clock, and it replies on each request's channel exactly
 // once: with the result, a guest-side error, a timeout, or an agent disconnect.
-use std/base64
 use std/json
 use github.com/xo-lang/visor/guest/proto
 
@@ -28,6 +27,8 @@ struct PendingGet {
   tmp_path: Str
   file: File?
   received: Int
+  size: Int = 0     // announced in FileBegin
+  err: Str = ""     // the first failed write
 }
 
 struct PendingWait {
@@ -354,7 +355,7 @@ fn (var g: GuestOps) handle_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) ->
         None => false
       }
     }
-    proto.AgentMsg.FileBegin(id, _, _, purpose, _) => {
+    proto.AgentMsg.FileBegin(id, _, size, purpose, _) => {
       if purpose != "get" { return false }
       match g.gets.get(id) {
         Some(p0) => {
@@ -366,6 +367,7 @@ fn (var g: GuestOps) handle_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) ->
           match opened {
             Ok(f) => {
               p.file = Some(f)
+              p.size = size
               g.gets.put(id, p)
             }
             Err(e) => {
@@ -385,13 +387,12 @@ fn (var g: GuestOps) handle_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) ->
           var p = p0
           match p.file {
             Some(f) => {
-              match base64.decode(data_b64) {
-                Ok(raw) => {
-                  f.write(raw).ignore_err("write get chunk")
-                  p.received = p.received + raw.len()
-                  g.gets.put(id, p)
+              if p.err == "" {
+                match proto.write_chunk(f, data_b64) {
+                  Ok(n) => { p.received = p.received + n }
+                  Err(e) => { p.err = e }
                 }
-                Err(_) => {}
+                g.gets.put(id, p)
               }
             }
             None => {}
@@ -406,8 +407,16 @@ fn (var g: GuestOps) handle_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) ->
         Some(p) => {
           match p.file {
             Some(f) => {
-              f.close().ignore_err("close get file")
-              fs.remove(p.dest).ignore_err("replace get dest")
+              var problem = proto.transfer_problem(p.size, p.received, p.err)
+              match f.close() {
+                Ok(()) => {}
+                Err(e) => { if problem == "" { problem = "close: ${e.display()}" } }
+              }
+              if problem != "" {
+                fs.remove(p.tmp_path).ignore_err("rm get tmp")
+                p.reply_ch.send(control_err_json("${p.dest} not written: ${problem}"))
+                return true
+              }
               match fs.rename(p.tmp_path, p.dest) {
                 Ok(_) => p.reply_ch.send("{\"ok\":true,\"bytes\":${p.received},\"dest\":${json.encode_str(p.dest)},\"duration_ms\":${now_ms - p.start_ms}}")
                 Err(e) => {

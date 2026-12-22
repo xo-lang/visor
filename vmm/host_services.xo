@@ -298,10 +298,61 @@ pub fn share_http_server_none() -> ShareHttpServer {
   }
 }
 
+fn hex_digit(b: UInt8) -> Int {
+  if b >= 0x30 && b <= 0x39 { return Int(b) - 0x30 }
+  let c = Int(b) | 0x20
+  if c >= 0x61 && c <= 0x66 { return c - 0x61 + 10 }
+  -1
+}
+
+// None: a broken escape, a NUL, or bytes that are not UTF-8.
+pub fn percent_decode(s: Str) -> Str? {
+  let b = s.bytes()
+  var out = BytesBuilder.with_capacity(b.len())
+  var i = 0
+  while i < b.len() {
+    if b[i] == 0x25 {
+      if i + 2 >= b.len() { return None }
+      let v = hex_digit(b[i + 1]) * 16 + hex_digit(b[i + 2])
+      if hex_digit(b[i + 1]) < 0 || hex_digit(b[i + 2]) < 0 || v == 0 { return None }
+      out.write_byte(UInt8(v))
+      i = i + 3
+    } else {
+      out.write_byte(b[i])
+      i = i + 1
+    }
+  }
+  out.freeze().to_str()
+}
+
+// A path as it goes into a link: everything but unreserved characters and "/" is encoded.
+pub fn percent_encode_path(s: Str) -> Str {
+  let digits = "0123456789ABCDEF".bytes()
+  let b = s.bytes()
+  var out = BytesBuilder.with_capacity(b.len())
+  for i in 0..b.len() {
+    let c = b[i]
+    let plain = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) ||
+      c == 0x2d || c == 0x2e || c == 0x5f || c == 0x7e || c == 0x2f
+    if plain {
+      out.write_byte(c)
+    } else {
+      out.write_byte(0x25)
+      out.write_byte(digits[Int(c) / 16])
+      out.write_byte(digits[Int(c) % 16])
+    }
+  }
+  out.freeze().to_str_lossy()
+}
+
 fn sanitize_share_relpath(raw_target: Str) -> Str? {
-  // Strip query string and decode %20.
+  // The query goes first, then the percent encoding, and only then the checks: an encoded
+  // slash or ".." is judged as what it means.
   let q_parts = raw_target.split("?")
-  let path_raw = q_parts[0].replace("%20", " ").replace("\\", "/")
+  let path_raw = match percent_decode(q_parts[0]) {
+    Some(p) => p.replace("\\", "/")
+    None => return None
+  }
   var segs: List[Str] = []
   for seg in path_raw.split("/") {
     if seg == "" || seg == "." { continue }
@@ -321,8 +372,10 @@ fn xml_escape(s: Str) -> Str {
   s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
-fn build_http_resp(status: Str, content_type: Str, body: Bytes, extra_hdrs: Str = "") -> Bytes {
-  let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n${extra_hdrs}\r\n"
+// head_len: the length a HEAD answer names while it sends no body.
+fn build_http_resp(status: Str, content_type: Str, body: Bytes, extra_hdrs: Str = "", head_len: Int = -1) -> Bytes {
+  let clen = if head_len >= 0 { head_len } else { body.len() }
+  let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${clen}\r\nConnection: close\r\n${extra_hdrs}\r\n"
   var b = BytesBuilder.with_capacity(hdr.bytes().len() + body.len())
   b.write(hdr.bytes())
   b.write(body)
@@ -331,7 +384,7 @@ fn build_http_resp(status: Str, content_type: Str, body: Bytes, extra_hdrs: Str 
 
 // Served through the confined backend (ADR 0020): no symbolic link is followed, and links
 // are left out of listings and answered 404, since WebDAV has no way to show one.
-fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target: Str, depth: Str, body: Bytes) -> Bytes uses (fs, ffi) {
+fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target: Str, depth: Str) -> Bytes uses (fs, ffi) {
   let rel = match sanitize_share_relpath(target) {
     Some(r) => r
     None => return build_http_resp("403 Forbidden", "text/plain", "invalid path\n".bytes())
@@ -353,7 +406,7 @@ fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target
     let base_href = if rel == "." { "/" } else { "/${rel}" }
     let self_href = if st.is_dir && !base_href.ends_with("/") { "${base_href}/" } else { base_href }
     let self_rt = if st.is_dir { "<D:collection/>" } else { "" }
-    xml = "${xml}<D:response><D:href>${xml_escape(self_href)}</D:href><D:propstat><D:prop><D:resourcetype>${self_rt}</D:resourcetype><D:getcontentlength>${st.size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+    xml = "${xml}<D:response><D:href>${percent_encode_path(self_href)}</D:href><D:propstat><D:prop><D:resourcetype>${self_rt}</D:resourcetype><D:getcontentlength>${st.size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
     if st.is_dir && depth != "0" {
       match c.read_dir_items(rel) {
         Ok(entries) => {
@@ -362,7 +415,7 @@ fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target
             let child_rel = if rel == "." { ent.name } else { "${rel}/${ent.name}" }
             let child_href = if ent.is_dir { "/${child_rel}/" } else { "/${child_rel}" }
             let child_rt = if ent.is_dir { "<D:collection/>" } else { "" }
-            xml = "${xml}<D:response><D:href>${xml_escape(child_href)}</D:href><D:propstat><D:prop><D:resourcetype>${child_rt}</D:resourcetype><D:getcontentlength>${ent.size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            xml = "${xml}<D:response><D:href>${percent_encode_path(child_href)}</D:href><D:propstat><D:prop><D:resourcetype>${child_rt}</D:resourcetype><D:getcontentlength>${ent.size}</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
           }
         }
         Err(_) => {}
@@ -388,7 +441,7 @@ fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target
             let child_rel = if rel == "." { ent.name } else { "${rel}/${ent.name}" }
             let href = if ent.is_dir { "/${child_rel}/" } else { "/${child_rel}" }
             let lbl = if ent.is_dir { "${ent.name}/" } else { ent.name }
-            html = "${html}<li><a href=\"${xml_escape(href)}\">${xml_escape(lbl)}</a></li>"
+            html = "${html}<li><a href=\"${percent_encode_path(href)}\">${xml_escape(lbl)}</a></li>"
           }
         }
         Err(_) => {}
@@ -397,28 +450,14 @@ fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target
       let out_b = if method == "HEAD" { "".bytes() } else { html.bytes() }
       return build_http_resp("200 OK", "text/html; charset=utf-8", out_b)
     }
+    if method == "HEAD" {
+      return build_http_resp("200 OK", "application/octet-stream", "".bytes(), "", st.size)
+    }
     match c.read_all(rel) {
       Ok(data) => {
-        if method == "HEAD" {
-          return build_http_resp("200 OK", "application/octet-stream", "".bytes(), "Content-Length: ${data.len()}\r\n")
-        }
         return build_http_resp("200 OK", "application/octet-stream", data)
       }
       Err(_) => return build_http_resp("500 Internal Server Error", "text/plain", "read failed\n".bytes())
-    }
-  }
-  if method == "PUT" {
-    if ro { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
-    let parent = match rel.rfind("/") {
-      Some(i) => rel[0..i]
-      None => "."
-    }
-    if parent != "." {
-      c.create_dir_all(parent).ignore_err("put parent")
-    }
-    match c.write_all(rel, body) {
-      Ok(_) => return build_http_resp("201 Created", "text/plain", "".bytes())
-      Err(_) => return build_http_resp("500 Internal Server Error", "text/plain", "write failed\n".bytes())
     }
   }
   if method == "MKCOL" {
@@ -438,6 +477,75 @@ fn handle_share_http_request(c: ConfinedFsBackend, ro: Bool, method: Str, target
   build_http_resp("405 Method Not Allowed", "text/plain", "unsupported method\n".bytes())
 }
 
+// Stores the body of a PUT: `first`, then what next() returns until content_len bytes are
+// there. It is written beside the target and renamed over it at the end, so a connection
+// that breaks off or a full disk leaves the old file as it was. Returns the answer to send.
+pub fn share_put(c: ConfinedFsBackend, target: Str, first: Bytes, content_len: Int, next: fn() -> Bytes? uses net) -> Bytes uses (fs, net, ffi) {
+  if c.is_read_only() { return build_http_resp("403 Forbidden", "text/plain", "read-only share\n".bytes()) }
+  let rel = match sanitize_share_relpath(target) {
+    Some(r) if r != "." => r
+    _ => return build_http_resp("403 Forbidden", "text/plain", "invalid path\n".bytes())
+  }
+  if content_len < 0 { return build_http_resp("411 Length Required", "text/plain", "send Content-Length\n".bytes()) }
+  let old = c.stat_path(rel).ok()
+  if let Some(st) = old {
+    if st.is_dir || st.is_link { return build_http_resp("409 Conflict", "text/plain", "not a file\n".bytes()) }
+  }
+  let parent = match rel.rfind("/") {
+    Some(i) => rel[0..i]
+    None => "."
+  }
+  if parent != "." { c.create_dir_all(parent).ignore_err("put parent") }
+  let (tmp, f) = match c.create_temp(parent) {
+    Ok(x) => x
+    Err(e) => return build_http_resp("409 Conflict", "text/plain", "create: ${e.display()}\n".bytes())
+  }
+  var got = 0
+  var problem = ""
+  var chunk = first
+  while true {
+    let take = if got + chunk.len() > content_len { content_len - got } else { chunk.len() }
+    if take > 0 {
+      match f.write_at(got, chunk[0..take]) {
+        Ok(_) => { got = got + take }
+        Err(e) => {
+          problem = "write: ${e.display()}"
+          break
+        }
+      }
+    }
+    if got >= content_len { break }
+    match next() {
+      Some(b) => { chunk = b }
+      None => {
+        problem = "the connection ended after ${got} of ${content_len} bytes"
+        break
+      }
+    }
+  }
+  match f.close() {
+    Ok(()) => {}
+    Err(e) => { if problem == "" { problem = "close: ${e.display()}" } }
+  }
+  if problem == "" {
+    if let Some(st) = old { c.copy_mode(tmp, st.mode) }
+    match c.rename_entry(tmp, rel) {
+      Ok(()) => return build_http_resp(if old.is_some() { "204 No Content" } else { "201 Created" }, "text/plain", "".bytes())
+      Err(e) => { problem = "rename: ${e.display()}" }
+    }
+  }
+  c.remove_entry(tmp).ignore_err("remove put temp")
+  build_http_resp("500 Internal Server Error", "text/plain", "${problem}\n".bytes())
+}
+
+// The Content-Length of a request: -1 when it has none, None when it is not a length.
+pub fn parse_content_length(v: Str) -> Int? {
+  match Int.parse(v.trim()) {
+    Some(n) if n >= 0 => Some(n)
+    _ => None
+  }
+}
+
 fn find_header_end(buf: Bytes) -> Int {
   var i = 0
   while i + 3 < buf.len() {
@@ -449,7 +557,7 @@ fn find_header_end(buf: Bytes) -> Int {
   -1
 }
 
-pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os, pin: Str = "") -> ShareHttpServer ! VmErr uses (fs, net.listen, sync, ffi) {
+pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os, pin: Str = "") -> ShareHttpServer ! VmErr uses (fs, net, sync, ffi) {
   let listener = os.net.listen("127.0.0.1:0")
     .map_err(fn(e) { VmErr.Io(msg: "share http listen: ${e.display()}") })?
   let host_port = parse_bound_port(listener.addr())
@@ -457,12 +565,12 @@ pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os, pin: Str = "") 
     .map_err(fn(e) { VmErr.Io(msg: "open share ${share_dir}: ${e.display()}") })?
   let closed = Atomic.new(false)
 
-  let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync, ffi) {
+  let _ = os.tasks.spawn_background(fn() uses (fs, net, sync, ffi) {
     while !closed.get() {
       match listener.accept() {
         Err(_) => break
         Ok(conn) => {
-          let _ = os.tasks.spawn_background(fn() uses (fs, net.listen, sync, ffi) {
+          let _ = os.tasks.spawn_background(fn() uses (fs, net, sync, ffi) {
             defer { conn.close() }
             var acc = BytesBuilder.new()
             var hdr_end = -1
@@ -488,37 +596,52 @@ pub fn share_http_server_start(share_dir: Str, ro: Bool, os: Os, pin: Str = "") 
             if req_parts.len() < 2 { return }
             let method = req_parts[0]
             let target = req_parts[1]
-            var content_len = 0
+            var content_len = -1
+            var bad_len = false
+            var expect_100 = false
             var depth = "1"
             for i in 1..lines.len() {
               let ln = lines[i]
               let low = ln.to_lower()
               if low.starts_with("content-length:") {
-                match Int.parse(ln[15..ln.len()].trim()) {
+                match parse_content_length(ln[15..ln.len()]) {
                   Some(n) => { content_len = n }
-                  None => {}
+                  None => { bad_len = true }
                 }
+              } else if low.starts_with("expect:") {
+                expect_100 = low.contains("100-continue")
               } else if low.starts_with("depth:") {
                 depth = ln[6..ln.len()].trim()
               }
             }
-            var body_b = BytesBuilder.with_capacity(content_len)
-            if hdr_end + 4 < raw_all.len() {
-              body_b.write(raw_all[(hdr_end + 4)..raw_all.len()])
+            if bad_len {
+              conn.write(build_http_resp("400 Bad Request", "text/plain", "bad Content-Length\n".bytes())).ignore_err("share http write")
+              return
             }
-            var body = body_b.freeze()
-            while body.len() < content_len && body.len() < 32 * 1024 * 1024 {
-              match conn.read(16384) {
-                Ok(Some(chunk)) => {
-                  var nb = BytesBuilder.with_capacity(body.len() + chunk.len())
-                  nb.write(body)
-                  nb.write(chunk)
-                  body = nb.freeze()
-                }
-                Ok(None) | Err(_) => break
+            let first = if hdr_end + 4 < raw_all.len() { raw_all[(hdr_end + 4)..raw_all.len()].clone() } else { "".bytes() }
+            let next = fn() -> Bytes? uses net {
+              match conn.read(65536) {
+                Ok(Some(chunk)) => Some(chunk)
+                Ok(None) | Err(_) => None
               }
             }
-            let resp = handle_share_http_request(share, ro, method, target, depth, body)
+            if expect_100 && first.len() == 0 && content_len > 0 {
+              conn.write("HTTP/1.1 100 Continue\r\n\r\n".bytes()).ignore_err("share http continue")
+            }
+            let resp = if method == "PUT" {
+              share_put(share, target, first, content_len, next)
+            } else {
+              // Other bodies (a PROPFIND's list of properties) are read and not used.
+              var got = first.len()
+              while got < content_len {
+                if got > 1048576 { return }
+                match next() {
+                  Some(b) => { got = got + b.len() }
+                  None => return
+                }
+              }
+              handle_share_http_request(share, ro, method, target, depth)
+            }
             conn.write(resp).ignore_err("share http write")
           })
         }

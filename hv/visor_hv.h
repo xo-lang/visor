@@ -252,7 +252,7 @@ vhv_bytes vhv_cfs_stat(int64_t root, const char *rel);
 vhv_bytes vhv_cfs_readdir(int64_t root, const char *rel);
 int64_t vhv_cfs_mkdir(int64_t root, const char *rel, int64_t mode);
 int64_t vhv_cfs_remove(int64_t root, const char *rel);
-int64_t vhv_cfs_rename(int64_t root, const char *old_rel, const char *new_rel);
+int64_t vhv_cfs_rename(int64_t root, const char *old_rel, const char *new_rel, int64_t flags);
 int64_t vhv_cfs_clone(int64_t root, const char *rel, const char *dst);
 vhv_bytes vhv_cfs_readlink(int64_t root, const char *rel);
 int64_t vhv_cfs_symlink(int64_t root, const char *target, const char *rel);

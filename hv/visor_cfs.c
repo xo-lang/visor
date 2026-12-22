@@ -236,13 +236,14 @@ int64_t vhv_cfs_remove(int64_t root, const char *rel) {
   return rc == 0 ? 0 : fail(e);
 }
 
-int64_t vhv_cfs_rename(int64_t root, const char *old_rel, const char *new_rel) {
+int64_t vhv_cfs_rename(int64_t root, const char *old_rel, const char *new_rel, int64_t flags) {
   char on[1024], nn[1024];
   int op = open_parent((int)root, old_rel, on, sizeof(on));
   if (op < 0) return -1;
   int np = open_parent((int)root, new_rel, nn, sizeof(nn));
   if (np < 0) { put_parent((int)root, op); return -1; }
-  int rc = renameat(op, on, np, nn);
+  int rc = flags == 0 ? renameat(op, on, np, nn)
+                      : renameatx_np(op, on, np, nn, flags == 2 ? RENAME_SWAP : RENAME_EXCL);
   int e = errno;
   put_parent((int)root, op);
   put_parent((int)root, np);

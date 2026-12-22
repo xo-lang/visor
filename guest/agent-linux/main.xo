@@ -13,6 +13,9 @@ struct IncomingGuestFile {
   final_path: Str
   purpose: Str
   file: File
+  size: Int       // announced in FileBegin
+  got: Int
+  err: Str        // the first failed write, "" for none
 }
 
 fn home_dir(os: Os) -> Str uses env {
@@ -285,7 +288,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
           send_frame_locked(conn, write_mu, m)
         }
 
-        let _ = os.tasks.spawn_background(fn() uses clock, env, fs, net, proc, sync {
+        let _ = os.tasks.spawn_background(fn() uses (clock, env, fs, net, proc, stdio, sync) {
           var incoming: Map[Int, IncomingGuestFile] = {}
           defer {
             for (_, inf) in incoming {
@@ -306,12 +309,12 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                     proto.AgentMsg.SetClipboard(text) => {
                       clip.set_text(os, text)
                     }
-                    proto.AgentMsg.FileBegin(id, name, _size, purpose, put_dest) => {
+                    proto.AgentMsg.FileBegin(id, name, size, purpose, put_dest) => {
                       if purpose == "put" {
                         // Host-requested write to an absolute guest path (ADR 0017).
                         match agentops.begin_put(os.fs, put_dest ?? "", allow_exec) {
                           Ok(op) => {
-                            incoming.put(id, IncomingGuestFile{tmp_path: op.tmp_path, final_path: op.final_path, purpose: purpose, file: op.file})
+                            incoming.put(id, IncomingGuestFile{tmp_path: op.tmp_path, final_path: op.final_path, purpose: purpose, file: op.file, size: size, got: 0, err: ""})
                           }
                           Err(msg) => {
                             let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.FileDone(id: id, ok: false, error: msg))
@@ -336,6 +339,9 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                                   final_path: final_path,
                                   purpose: purpose,
                                   file: wf,
+                                  size: size,
+                                  got: 0,
+                                  err: "",
                                 })
                               }
                               Err(_) => { os.fs.remove(tmp_path).ignore_err("rm tmp") }
@@ -347,10 +353,14 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                     }
                     proto.AgentMsg.FileChunk(id, data_b64) => {
                       match incoming.get(id) {
-                        Some(inf) => {
-                          match base64.decode(data_b64) {
-                            Ok(raw) => { inf.file.write(raw).ignore_err("write chunk") }
-                            Err(_) => {}
+                        Some(inf0) => {
+                          var inf = inf0
+                          if inf.err == "" {
+                            match proto.write_chunk(inf.file, data_b64) {
+                              Ok(n) => { inf.got = inf.got + n }
+                              Err(e) => { inf.err = e }
+                            }
+                            incoming.put(id, inf)
                           }
                         }
                         None => {}
@@ -359,9 +369,18 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                     proto.AgentMsg.FileEnd(id) => {
                       match incoming.remove(id) {
                         Some(inf) => {
-                          inf.file.close().ignore_err("close file")
+                          var problem = proto.transfer_problem(inf.size, inf.got, inf.err)
+                          match inf.file.close() {
+                            Ok(()) => {}
+                            Err(e) => { if problem == "" { problem = "close: ${e.display()}" } }
+                          }
                           if inf.purpose == "put" {
-                            let _ = send_frame_locked(conn, write_mu, agentops.finish_put(os.fs, id, inf.tmp_path, inf.final_path))
+                            let _ = send_frame_locked(conn, write_mu, agentops.finish_put(os.fs, id, inf.tmp_path, inf.final_path, problem))
+                            continue
+                          }
+                          if problem != "" {
+                            os.stdio.eprintln("visor-agent: ${inf.final_path} not written: ${problem}")
+                            os.fs.remove(inf.tmp_path).ignore_err("cleanup incomplete file")
                             continue
                           }
                           if inf.purpose != "drop" {

@@ -221,9 +221,9 @@ pub fn (c: ConfinedFsBackend) remove_entry(rel_path: Str) -> () ! FsErr uses (fs
   c.dir.remove(crel(rel_path)?)
 }
 
-pub fn (c: ConfinedFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr uses (fs.write, ffi) {
+pub fn (c: ConfinedFsBackend) rename_entry(old_rel: Str, new_rel: Str, flags: Int = 0) -> () ! FsErr uses (fs.write, ffi) {
   if c.read_only { return Err(FsErr.Denied(path: old_rel)) }
-  c.dir.rename(crel(old_rel)?, crel(new_rel)?)
+  c.dir.rename(crel(old_rel)?, crel(new_rel)?, flags)
 }
 
 pub fn (c: ConfinedFsBackend) stat_fs() -> DiskUsage ! FsErr uses (fs.read, ffi) {
@@ -276,16 +276,30 @@ pub fn (c: ConfinedFsBackend) read_all(rel_path: Str) -> Bytes ! FsErr uses (fs.
   Ok(b.freeze())
 }
 
-pub fn (c: ConfinedFsBackend) write_all(rel_path: Str, data: Bytes) -> () ! FsErr uses (fs.write, ffi) {
-  if c.read_only { return Err(FsErr.Denied(path: rel_path)) }
-  let fd = c.dir.open_fd(crel(rel_path)?, hv.CFS_OPEN_RW | hv.CFS_OPEN_CREATE | hv.CFS_OPEN_TRUNC)?
-  let path = "/dev/fd/${fd}"
-  let fres = c.fs.open_rw(path)
-  hv.cfs_close_fd(fd)
-  let f = fres?
-  let res = f.write_at(0, data)
-  f.close().ignore_err("close")
-  res
+// A new, empty file in the folder dir_rel, to be renamed over its target when complete.
+pub fn (c: ConfinedFsBackend) create_temp(dir_rel: Str) -> (Str, File) ! FsErr uses (fs.write, ffi) {
+  if c.read_only { return Err(FsErr.Denied(path: dir_rel)) }
+  let dir = crel(dir_rel)?
+  for i in 0..1000 {
+    let name = if dir == "." { ".visor-put-${i}" } else { "${dir}/.visor-put-${i}" }
+    match c.dir.open_fd(name, hv.CFS_OPEN_RW | hv.CFS_OPEN_CREATE | hv.CFS_OPEN_EXCL) {
+      Ok(fd) => {
+        let f = c.fs.open_rw("/dev/fd/${fd}")
+        hv.cfs_close_fd(fd)
+        return Ok((name, f?))
+      }
+      Err(FsErr.Exists(..)) => {}
+      Err(e) => return Err(e)
+    }
+  }
+  Err(FsErr.Exists(path: "${dir}/.visor-put-*"))
+}
+
+pub fn (c: ConfinedFsBackend) copy_mode(rel_path: Str, mode: Int) uses (fs.write, ffi) {
+  match crel(rel_path) {
+    Ok(p) => c.dir.chmod(p, mode & 0x1ff).ignore_err("keep mode")
+    Err(_) => {}
+  }
 }
 
 // mkdir -p, each level through the confined call.

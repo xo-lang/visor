@@ -25,6 +25,7 @@ struct IncomingHostFile {
   last_pct: Int
   pull_req_id: Int
   file: File
+  err: Str // the first failed write, "" for none
 }
 
 fn calc_xfer_pct(done: Int, total: Int) -> Int {
@@ -4322,6 +4323,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     last_pct: 0,
                     pull_req_id: pull_req_id,
                     file: wf,
+                    err: "",
                   })
                   if ucfg.gui {
                     let _ = ui.set_transfer_progress(0, "Receiving ${safe_name}… 0%")
@@ -4348,10 +4350,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
           match host_incoming.get(id) {
             Some(inf0) => {
               var inf = inf0
-              match base64.decode(data_b64) {
-                Ok(raw) => {
-                  inf.file.write(raw).ignore_err("write host chunk")
-                  inf.received = inf.received + raw.len()
+              if inf.err != "" { continue }
+              match proto.write_chunk(inf.file, data_b64) {
+                Ok(n) => {
+                  inf.received = inf.received + n
                   if ucfg.gui {
                     let pct = calc_xfer_pct(inf.received, inf.total_size)
                     if pct >= inf.last_pct + 2 || pct == 100 {
@@ -4361,7 +4363,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                   }
                   host_incoming.put(id, inf)
                 }
-                Err(_) => {}
+                Err(e) => {
+                  inf.err = e
+                  host_incoming.put(id, inf)
+                }
               }
             }
             None => {}
@@ -4370,9 +4375,14 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         proto.AgentMsg.FileEnd(id) => {
           match host_incoming.remove(id) {
             Some(inf) => {
-              inf.file.close().ignore_err("close host file")
-              os.fs.remove(inf.final_path).ignore_err("replace host file")
-              match os.fs.rename(inf.tmp_path, inf.final_path) {
+              var problem = proto.transfer_problem(inf.total_size, inf.received, inf.err)
+              match inf.file.close() {
+                Ok(()) => {}
+                Err(e) => { if problem == "" { problem = "close: ${e.display()}" } }
+              }
+              if problem != "" { os.stdio.eprintln("visor: ${inf.safe_name} from the guest not saved: ${problem}") }
+              let placed: Result[(), FsErr] = if problem == "" { os.fs.rename(inf.tmp_path, inf.final_path) } else { Err(FsErr.Io(path: inf.final_path, msg: problem)) }
+              match placed {
                 Ok(_) => {
                   if inf.purpose == "dragout" && inf.pull_req_id > 0 {
                     let _ = drag_pull_targets.remove(id)

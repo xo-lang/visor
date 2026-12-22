@@ -49,7 +49,7 @@ test "a link to a file outside the share is a link, and is never opened" uses (e
   expect(b.write_range("abs-link", 0, "PWNED".bytes()).is_err())
   expect(b.truncate_file("abs-link", 0).is_err())
   expect(b.read_all("abs-link").is_err())
-  expect(b.write_all("abs-link", "PWNED".bytes()).is_err())
+  expect(!share_put(b, "/abs-link", "PWNED".bytes(), 5, fn() -> Bytes? { None }).to_str_lossy().starts_with("HTTP/1.1 20"))
   expect(secret(os, d) == "SECRET\n")
 }
 
@@ -171,22 +171,22 @@ test "the WebDAV share neither lists nor serves links, and cannot write through 
       return
     }
   }
-  let get = handle_share_http_request(b, false, "GET", "/abs-link", "", "".bytes()).to_str_lossy()
+  let get = handle_share_http_request(b, false, "GET", "/abs-link", "").to_str_lossy()
   expect(get.starts_with("HTTP/1.1 404"))
   expect(!get.contains("SECRET"))
-  let trav = handle_share_http_request(b, false, "GET", "/rel-dir/secret.txt", "", "".bytes()).to_str_lossy()
+  let trav = handle_share_http_request(b, false, "GET", "/rel-dir/secret.txt", "").to_str_lossy()
   expect(trav.starts_with("HTTP/1.1 404"))
-  let put = handle_share_http_request(b, false, "PUT", "/abs-link", "", "PWNED".bytes()).to_str_lossy()
+  let put = share_put(b, "/abs-link", "PWNED".bytes(), 5, fn() -> Bytes? { None }).to_str_lossy()
   expect(!put.starts_with("HTTP/1.1 201"))
-  let put2 = handle_share_http_request(b, false, "PUT", "/rel-dir/new.txt", "", "PWNED".bytes()).to_str_lossy()
+  let put2 = share_put(b, "/rel-dir/new.txt", "PWNED".bytes(), 5, fn() -> Bytes? { None }).to_str_lossy()
   expect(!put2.starts_with("HTTP/1.1 201"))
   expect(secret(os, d) == "SECRET\n")
   expect(!(os.fs.exists("${d}/outside/new.txt") ?? _ => true))
-  let listing = handle_share_http_request(b, false, "PROPFIND", "/", "1", "".bytes()).to_str_lossy()
+  let listing = handle_share_http_request(b, false, "PROPFIND", "/", "1").to_str_lossy()
   expect(listing.contains("/sub/") && !listing.contains("abs-link") && !listing.contains("rel-dir"))
-  let ok = handle_share_http_request(b, false, "PUT", "/new/dir/f.txt", "", "hi".bytes()).to_str_lossy()
+  let ok = share_put(b, "/new/dir/f.txt", "hi".bytes(), 2, fn() -> Bytes? { None }).to_str_lossy()
   expect(ok.starts_with("HTTP/1.1 201"))
-  let back = handle_share_http_request(b, false, "GET", "/new/dir/f.txt", "", "".bytes()).to_str_lossy()
+  let back = handle_share_http_request(b, false, "GET", "/new/dir/f.txt", "").to_str_lossy()
   expect(back.ends_with("\r\n\r\nhi"))
 }
 
@@ -206,4 +206,40 @@ test "saved images are found by name only, listed and removed" uses (env, fs, pr
   expect(remove_saved_image(os.fs, d, "py").is_ok())
   expect(remove_saved_image(os.fs, d, "py").is_err())
   expect(remove_saved_image(os.fs, d, "..").is_err())
+}
+
+test "a WebDAV PUT is stored whole or not at all, under its decoded name" uses (env, fs, proc, ffi) {
+  let d = cscratch(os, "davput")
+  defer { os.fs.remove_all(d).ignore_err("cleanup") }
+  let b = match backend(os, d, false) {
+    Some(x) => x
+    None => {
+      expect(false)
+      return
+    }
+  }
+  let none = fn() -> Bytes? { None }
+  // In pieces, longer than the first read.
+  let more = fn() -> Bytes? { Some("defghiEXTRA".bytes()) }
+  expect(share_put(b, "/caf%C3%A9%231%20a.txt", "abc".bytes(), 9, more).to_str_lossy().starts_with("HTTP/1.1 201"))
+  expect((b.read_all("caf\u{e9}#1 a.txt") ?? _ => "".bytes()).to_str_lossy() == "abcdefghi")
+  let get = handle_share_http_request(b, false, "GET", "/caf%c3%a9%231%20a.txt", "").to_str_lossy()
+  expect(get.starts_with("HTTP/1.1 200") && get.ends_with("\r\n\r\nabcdefghi"))
+  let list = handle_share_http_request(b, false, "PROPFIND", "/", "1").to_str_lossy()
+  expect(list.contains("/caf%C3%A9%231%20a.txt"))
+  // The connection breaks off: the old file stays, and nothing is left beside it.
+  expect(share_put(b, "/caf%C3%A9%231%20a.txt", "NEW".bytes(), 9, none).to_str_lossy().starts_with("HTTP/1.1 500"))
+  expect((b.read_all("caf\u{e9}#1 a.txt") ?? _ => "".bytes()).to_str_lossy() == "abcdefghi")
+  let after = handle_share_http_request(b, false, "PROPFIND", "/", "1").to_str_lossy()
+  expect(!after.contains(".visor-put"))
+  expect(share_put(b, "/x.txt", "".bytes(), -1, none).to_str_lossy().starts_with("HTTP/1.1 411"))
+  expect(share_put(b, "/empty.txt", "".bytes(), 0, none).to_str_lossy().starts_with("HTTP/1.1 201"))
+  expect(share_put(b, "/sub", "x".bytes(), 1, none).to_str_lossy().starts_with("HTTP/1.1 409"))
+  // ".." and "/" count after decoding.
+  expect(share_put(b, "/%2e%2e%2foutside%2fx.txt", "x".bytes(), 1, none).to_str_lossy().starts_with("HTTP/1.1 403"))
+  expect(!(os.fs.exists("${d}/outside/x.txt") ?? _ => true))
+  expect(percent_decode("a%2").is_none() && percent_decode("a%zz").is_none() && percent_decode("a%00").is_none() && percent_decode("%ff").is_none())
+  let head = handle_share_http_request(b, false, "HEAD", "/empty.txt", "").to_str_lossy()
+  expect(head.split("Content-Length").len() == 2)
+  expect(parse_content_length(" 12") == Some(12) && parse_content_length("-1").is_none() && parse_content_length("x").is_none())
 }

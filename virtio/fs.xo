@@ -105,7 +105,8 @@ pub interface FsBackend {
   fn create_file(self, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
   fn create_dir(self, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
   fn remove_entry(self, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
-  fn rename_entry(self, old_rel: Str, new_rel: Str) -> () ! FsErr uses (fs.write, ffi)
+  // flags: RENAME_NOREPLACE (1), RENAME_EXCHANGE (2), or 0.
+  fn rename_entry(self, old_rel: Str, new_rel: Str, flags: Int) -> () ! FsErr uses (fs.write, ffi)
   fn stat_fs(self) -> DiskUsage ! FsErr uses (fs.read, ffi)
   fn read_link(self, rel_path: Str) -> Str ! FsErr uses (fs.read, ffi)
   fn make_symlink(self, target: Str, rel_path: Str) -> () ! FsErr uses (fs.write, ffi)
@@ -354,7 +355,7 @@ pub fn (m: MemFsBackend) remove_entry(rel_path: Str) -> () ! FsErr uses fs.write
   })
 }
 
-pub fn (m: MemFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr uses fs.write {
+pub fn (m: MemFsBackend) rename_entry(old_rel: Str, new_rel: Str, flags: Int) -> () ! FsErr uses fs.write {
   if m.read_only { return Err(FsErr.Denied(path: old_rel)) }
   let so = match sanitize_rel_path(old_rel) {
     Some(p) => p
@@ -365,9 +366,13 @@ pub fn (m: MemFsBackend) rename_entry(old_rel: Str, new_rel: Str) -> () ! FsErr 
     None => return Err(FsErr.Denied(path: new_rel))
   }
   m.st.with(fn(var s) {
+    let there = s.files.get(sn)
+    if flags == 1 && there.is_some() { return Err(FsErr.Exists(path: new_rel)) }
+    if flags == 2 && there.is_none() { return Err(FsErr.NotFound(path: new_rel)) }
     match s.files.get(so) {
       Some(b) => {
         s.files.remove(so)
+        if flags == 2 { s.files[so] = there ?? "".bytes() }
         s.files[sn] = b
         return Ok(())
       }
@@ -404,6 +409,9 @@ pub struct VirtioFs {
   next_inode: UInt64
   handles: Map[UInt64, UInt64]
   fh_backend: Map[UInt64, UInt64]
+  // Per open directory: its names as they were when the guest began to read it. READDIR
+  // goes on by position, which a file created or deleted meanwhile must not move.
+  dir_names: Map[UInt64, List[Str]]
   next_fh: UInt64
   pub request_count: Int
   pub last_debug: Str
@@ -439,6 +447,7 @@ pub fn virtio_fs_new(pci_slot: Int, tag: Str) -> VirtioFs {
     next_inode: 2,
     handles: {},
     fh_backend: {},
+    dir_names: {},
     next_fh: 1,
     request_count: 0,
     last_debug: "",
@@ -471,6 +480,7 @@ pub fn (var v: VirtioFs) mmio_write(
   if bar_off == 0x14 && (val & 0xff) == 0 {
     v.handles = {}
     v.fh_backend = {}
+    v.dir_names = {}
     backend.close_all_handles()
   }
   match v.transport.write_common_or_notify(bar_off, val) {
@@ -608,6 +618,30 @@ fn (var v: VirtioFs) intern_path(path: Str) -> UInt64 {
   }
 }
 
+// After a rename: the inodes of old_rel and of everything below it get their new paths (for
+// an exchange, those of new_rel theirs too). Without this a folder's open files and known
+// children would be looked for where they no longer are.
+fn (var v: VirtioFs) move_paths(old_rel: Str, new_rel: Str, exchange: Bool) {
+  var moved: List[(Str, Str, UInt64)] = []
+  for (path, ino) in v.path_to_inode {
+    if path == old_rel || path.starts_with(old_rel + "/") {
+      moved.push((path, new_rel + path[old_rel.len()..path.len()], ino))
+    } else if path == new_rel || path.starts_with(new_rel + "/") {
+      // Without an exchange the replaced file is gone, and its inode with it.
+      moved.push((path, if exchange { old_rel + path[new_rel.len()..path.len()] } else { "" }, ino))
+    }
+  }
+  for (path, _, _) in moved { v.path_to_inode.remove(path) }
+  for (_, to, ino) in moved {
+    if to == "" {
+      v.inode_to_path.remove(ino)
+    } else {
+      v.path_to_inode[to] = ino
+      v.inode_to_path[ino] = to
+    }
+  }
+}
+
 fn parent_of(rel: Str) -> Str {
   if rel == "." || rel == "" { return "." }
   let parts = rel.split("/")
@@ -741,6 +775,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
   if opcode == FUSE_DESTROY {
     v.handles = {}
     v.fh_backend = {}
+    v.dir_names = {}
     backend.close_all_handles()
     return Some(fuse_error_reply(unique, 0))
   }
@@ -865,6 +900,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     if req.len() >= 48 {
       let fh = fs_u64(req, 40)
       v.handles.remove(fh)
+      v.dir_names.remove(fh)
       if let Some(bfh) = v.fh_backend.get(fh) {
         v.fh_backend.remove(fh)
         backend.close_handle(bfh)
@@ -996,6 +1032,10 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     if ro { return Some(fuse_error_reply(unique, LINUX_EROFS)) }
     let min_hdr = if opcode == FUSE_RENAME2 { 56 } else { 48 }
     if req.len() < min_hdr { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
+    // A plain rename in place of one that must not replace (or must swap) loses a file, so
+    // what cannot be done is refused; programs then fall back by themselves.
+    let flags = if opcode == FUSE_RENAME2 { Int(fs_u32(req, 48)) } else { 0 }
+    if flags > 2 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
     let newdir_ino = fs_u64(req, 40)
     let newdir_path = match v.inode_to_path.get(newdir_ino) {
       Some(p) => p
@@ -1011,17 +1051,14 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
       Some(p) => p
       None => return Some(fuse_error_reply(unique, LINUX_EACCES))
     }
-    if let Err(e) = backend.rename_entry(old_rel, new_rel) {
-      return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
-    }
-    match v.path_to_inode.get(old_rel) {
-      Some(ino) => {
-        v.path_to_inode.remove(old_rel)
-        v.path_to_inode[new_rel] = ino
-        v.inode_to_path[ino] = new_rel
+    if let Err(e) = backend.rename_entry(old_rel, new_rel, flags) {
+      let no = match e {
+        FsErr.Io(..) if flags != 0 => LINUX_EINVAL // the Mac's volume cannot do it
+        _ => fs_err_to_errno(e)
       }
-      None => {}
+      return Some(fuse_error_reply(unique, no))
     }
+    v.move_paths(old_rel, new_rel, flags == 2)
     return Some(fuse_error_reply(unique, 0))
   }
 
@@ -1034,9 +1071,23 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
       Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
     let plus = opcode == FUSE_READDIRPLUS
+    let fh = fs_u64(req, 40)
+    var by_name: Map[Str, FsDirItem] = {}
+    for it in items { by_name[it.name] = it }
+    let names = match v.dir_names.get(fh) {
+      Some(ns) if offset > 0 => ns
+      _ => {
+        let ns = items.map(fn(it) { it.name })
+        if v.handles.contains(fh) { v.dir_names[fh] = ns }
+        ns
+      }
+    }
     var out = BytesBuilder.new()
-    for (idx, it) in items.indexed() {
-      if idx < offset { continue }
+    for idx in offset..names.len() {
+      let it = match by_name.get(names[idx]) {
+        Some(x) => x
+        None => continue // deleted since
+      }
       let child_rel = match child_join(dir_or_path, it.name) {
         Some(cp) => cp
         None => continue

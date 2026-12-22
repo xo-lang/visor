@@ -280,3 +280,21 @@ test "a new agent session fails the requests the previous process never answered
   expect(!g.on_agent_msg(proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC], pid: Some(11)), 5010, os.fs))
   expect(take(w).contains("\"agent_pid\":11"))
 }
+
+test "a get that lost data keeps the old file and says so" uses (env, fs, proc, sync) {
+  let dir = "${temp_dir(os.env)}/visor-get-short-${os.proc.pid()}"
+  os.fs.create_dir_all(dir).ignore_err("mkdir")
+  defer { os.fs.remove_all(dir).ignore_err("clean") }
+  let dest = "${dir}/out.bin"
+  os.fs.write(dest, "old".bytes()).ignore_err("write")
+  var g = guest_ops_new()
+  let ch: Chan[Str] = Chan.new(1)
+  g.add_get(5, ch, 0, 60000, dest)
+  let _ = g.on_agent_msg(proto.AgentMsg.FileBegin(id: 5, name: "out.bin", size: 10, purpose: "get", dest: None), 1, os.fs)
+  let _ = g.on_agent_msg(proto.AgentMsg.FileChunk(id: 5, data_b64: base64.encode("short".bytes())), 2, os.fs)
+  let _ = g.on_agent_msg(proto.AgentMsg.FileEnd(id: 5), 3, os.fs)
+  let r = take(ch)
+  expect(r.contains("\"ok\":false") && r.contains("got 5 of 10 bytes"))
+  expect((os.fs.read_text(dest) ?? _ => "") == "old")
+  expect(!(os.fs.exists("${dest}.visor-part") ?? _ => true))
+}
