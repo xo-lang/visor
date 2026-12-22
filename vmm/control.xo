@@ -22,7 +22,10 @@ pub enum ControlCmd {
   SaveSnapshot(dir: Str)
   RestoreSnapshot(dir: Str)
   PowerButton
-  Shutdown
+  // Asks the guest to power off, and cuts the power when it has not after grace_ms.
+  Shutdown(grace_ms: Int?)
+  // Cuts the power at once: the guest loses what it has not written to its disk.
+  ForceOff
   // Replies once the guest agent is connected and has answered (ADR 0017).
   WaitReady(timeout_ms: Int?)
   // Runs a program in the guest through visor-agent; needs the VM's guest_exec setting.
@@ -46,6 +49,8 @@ pub enum ControlCmd {
 } derive Json(tag: "cmd")
 
 pub const DEFAULT_WAIT_READY_MS: Int = 300000
+// How long a guest gets to power off by itself after Shutdown.
+pub const DEFAULT_SHUTDOWN_GRACE_MS: Int = 60000
 pub const DEFAULT_GUEST_EXEC_MS: Int = 300000
 pub const DEFAULT_GUEST_FILE_MS: Int = 600000
 // Extra time the host waits past a guest-side exec timeout for the (killed) result.
@@ -278,6 +283,13 @@ pub fn control_server_none() -> ControlServer {
   }
 }
 
+// A web page can make a browser post to a loopback port, and the body of the request can be a
+// valid command. Its first line never is one, so the connection ends there.
+pub fn control_line_foreign(line: Str) -> Bool {
+  let t = line.trim()
+  t != "" && !t.starts_with("{")
+}
+
 pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (net.listen, sync) {
   let listener = os.net.listen(addr).map_err(fn(e) { VmErr.Io(msg: "control listen ${addr}: ${e.display()}") })?
   let bound_addr = listener.addr()
@@ -301,6 +313,10 @@ pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (ne
                     if all[i] == 0x0a {
                       let line = all[start..i].clone().to_str_lossy()
                       start = i + 1
+                      if control_line_foreign(line) {
+                        conn.write("${control_err_json("not a JSON command")}\n".bytes()).ignore_err("ctl write")
+                        return
+                      }
                       let resp = match decode_control_cmd(line) {
                         Ok(cmd) => {
                           let rch: Chan[Str] = Chan.new(1)

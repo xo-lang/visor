@@ -1017,7 +1017,10 @@ fn dispatch_mcp_tool(
     }
     let root = vmm.sandbox_root_dir(os, cfg.sandbox_root)
     let inst_dir = "${vmm.sandbox_instances_dir(root)}/${target_name}"
-    vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop before reset")
+    match vmm.stop_sandbox_instance(os, inst_dir) {
+      Ok(()) => {}
+      Err(e) => return mcp_text_result("sandbox_reset failed: ${e.display()}", true)
+    }
     os.fs.remove_all(inst_dir).ignore_err("remove before reset")
     match ensure_mcp_sandbox_running(os, cfg, target_name, "") {
       Ok((_, _, spawned)) => {

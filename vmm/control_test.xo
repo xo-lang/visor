@@ -130,3 +130,49 @@ test "WaitScreen decodes with every field optional" {
     _ => expect(false)
   }
 }
+
+test "Shutdown takes an optional grace, and ForceOff is its own command" {
+  match decode_control_cmd("{\"cmd\":\"Shutdown\"}") {
+    Ok(ControlCmd.Shutdown(g)) => expect(g == None)
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"Shutdown\",\"grace_ms\":5000}") {
+    Ok(ControlCmd.Shutdown(g)) => expect(g == Some(5000))
+    _ => expect(false)
+  }
+  match decode_control_cmd("{\"cmd\":\"ForceOff\"}") {
+    Ok(ControlCmd.ForceOff) => {}
+    _ => expect(false)
+  }
+}
+
+test "an HTTP request on the control port is not a command" {
+  expect(control_line_foreign("POST / HTTP/1.1\r"))
+  expect(control_line_foreign("GET /x HTTP/1.1"))
+  expect(!control_line_foreign(" {\"cmd\":\"Stats\"}"))
+  expect(!control_line_foreign(""))
+}
+
+test "a device event does not start a paused or held guest" uses sync {
+  let g = vcpu_gate_new(2, Atomic.new(false))
+  let wake: List[Chan[()]] = [Chan.new(1), Chan.new(1)]
+  expect(!g.closed())
+  expect(g.all_parked())
+  g.parked[1].set(false)
+  expect(!g.all_parked())
+  g.idle.set(true)
+  g.paused.set(true)
+  expect(g.closed())
+  let _ = g.idle.swap(false) // what an event clears
+  expect(g.closed())
+  expect(wake[0].try_recv().is_none())
+  g.snap.set(true)
+  g.paused.set(false)
+  g.reopen(wake)
+  expect(g.closed())
+  expect(wake[0].try_recv().is_none())
+  g.snap.set(false)
+  g.reopen(wake)
+  expect(!g.closed())
+  expect(wake[0].try_recv().is_some() && wake[1].try_recv().is_some())
+}

@@ -390,13 +390,13 @@ printf '\n__CHECKS_DONE__\n'
     try:
         proc.wait(timeout=20)
     except subprocess.TimeoutExpired:
-        ctl(ctl_addr, {"cmd": "Shutdown"})
+        ctl(ctl_addr, {"cmd": "ForceOff"})
         proc.wait(timeout=10)
     print("OK: Guest app visual & 3D torture suite passed!", flush=True)
 finally:
     if proc.poll() is None:
         if ctl_addr:
-            try: ctl(ctl_addr, {"cmd": "Shutdown"})
+            try: ctl(ctl_addr, {"cmd": "ForceOff"})
             except Exception: pass
         try: proc.wait(timeout=10)
         except subprocess.TimeoutExpired:

@@ -1181,8 +1181,10 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
         break
       }
     }
-    vmm.sandbox_rpc_shutdown(os, rpc_addr)
-    vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop build sandbox")
+    match vmm.stop_sandbox_instance(os, inst_dir) {
+      Ok(()) => {}
+      Err(e) => return Err(vmm.VmErr.Io(msg: "stop the build sandbox: ${e.display()}; image '${image}' not saved"))
+    }
     child.wait().ignore_err("reap build sandbox")
     if failed != "" {
       return Err(vmm.VmErr.Io(msg: "${failed}; image '${image}' not saved"))
@@ -1915,7 +1917,7 @@ fn run_cli(os: Os) ! {
         }
         "stop" => {
           if args.len() < 3 {
-            os.stdio.eprintln("usage: visor vm stop <NAME|BUNDLE> [--dir DIR]")
+            os.stdio.eprintln("usage: visor vm stop <NAME|BUNDLE> [--force] [--dir DIR]")
             os.proc.exit(2)
           }
           let (bdir, cfg) = vmm.load_vm_bundle(os.fs, lib_dir, args[2])?
@@ -1925,8 +1927,22 @@ fn run_cli(os: Os) ! {
             return Ok(())
           }
           if ctl != "" {
-            let _ = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}")?
-            os.stdio.println("sent shutdown to '${cfg.name}' (pid ${pid})")
+            if args.contains("--force") {
+              vmm.force_vm_off(os, ctl)
+              os.stdio.println("cut the power of '${cfg.name}' (pid ${pid})")
+            } else {
+              let _ = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}")?
+              os.stdio.println("asked '${cfg.name}' to shut down (pid ${pid}); its power is cut after ${vmm.DEFAULT_SHUTDOWN_GRACE_MS / 1000}s")
+            }
+            for _ in 0..(vmm.DEFAULT_SHUTDOWN_GRACE_MS / 100 + 100) {
+              let (still, _, _) = vmm.probe_bundle_running(os.fs, bdir)
+              if !still {
+                os.stdio.println("'${cfg.name}' is off")
+                return Ok(())
+              }
+              os.clock.sleep(100ms)
+            }
+            return Err(vmm.VmErr.Io(msg: "'${cfg.name}' is still running (pid ${pid})"))
           } else if pid > 0 {
             os.proc.kill(pid, "TERM")?
             os.stdio.println("sent SIGTERM to '${cfg.name}' (pid ${pid})")

@@ -362,6 +362,20 @@ pub fn restore_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vc
   if ram_view.len() != Int(ram.size) {
     return Err(SnapshotErr.Hv(err: hv.HvErr.Failed(msg: "restore snapshot: unable to map ram window")))
   }
+  // Zero pages are left out of the file, but this machine may have written there already
+  // (its firmware, or a kernel it loaded before the restore).
+  let ps = img.page_size
+  if ps > 0 {
+    var saved: Set[UInt64] = #{}
+    for (off, _) in img.pages { saved.add(off) }
+    let zero = Bytes.zeroed(ps)
+    for p in 0..Int(ram.size / UInt64(ps)) {
+      let off = UInt64(p * ps)
+      if !saved.contains(off) && !ram.is_zero(off, UInt64(ps)) {
+        let _ = ram_view.slice(Int(off), ps).copy_from(zero)
+      }
+    }
+  }
   for (off, data) in img.pages {
     let end = off + UInt64(data.len())
     if end > ram.size {

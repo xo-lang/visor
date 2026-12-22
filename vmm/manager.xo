@@ -333,7 +333,7 @@ pub fn run_manager_ui(os: Os, lib_dir_arg: Str) -> () ! VmErr uses (ffi, fs, env
                 var msg = ""
                 if ctl != "" {
                   match send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}") {
-                    Ok(_) => { msg = "Sent shutdown to VM (pid ${pid})" }
+                    Ok(_) => { msg = "Asked the VM to shut down (pid ${pid}); its power is cut after ${DEFAULT_SHUTDOWN_GRACE_MS / 1000}s" }
                     Err(e) => { msg = "Stop request error: ${e.display()}" }
                   }
                 } else if pid > 0 {

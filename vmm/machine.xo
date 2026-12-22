@@ -652,8 +652,56 @@ fn step_stop(err_msg: Str) -> StepOutcome {
   }
 }
 
+// What keeps the vCPUs from running: idle (nothing to do; any device event ends it), paused
+// (the user; only a resume ends it) and snap (a snapshot is being taken). A device event
+// during a pause must not start the guest, so events clear only `idle`.
+struct VcpuGate {
+  idle: Atomic[Bool]
+  paused: Atomic[Bool]
+  snap: Atomic[Bool]
+  // Per vCPU: not running, and its registers hold all of its state.
+  parked: List[Atomic[Bool]]
+}
+
+fn vcpu_gate_new(ncpus: Int, snap: Atomic[Bool]) -> VcpuGate {
+  var parked: List[Atomic[Bool]] = []
+  for _ in 0..ncpus { parked.push(Atomic.new(true)) }
+  VcpuGate{idle: Atomic.new(false), paused: Atomic.new(false), snap: snap, parked: parked}
+}
+
+fn (g: VcpuGate) closed() -> Bool uses sync {
+  g.idle.get() || g.paused.get() || g.snap.get()
+}
+
+fn (g: VcpuGate) all_parked() -> Bool uses sync {
+  for p in g.parked {
+    if !p.get() { return false }
+  }
+  true
+}
+
+// After the gate was closed: waits until no vCPU runs. false when one still does.
+fn (g: VcpuGate) wait_parked(cpus: List[hv.Vcpu], os: Os, timeout_ms: Int) -> Bool uses (ffi, sync, clock) {
+  let start = os.clock.now().unix_millis()
+  while !g.all_parked() {
+    if os.clock.now().unix_millis() - start > timeout_ms { return false }
+    for c in cpus { c.exit_now().ignore_err("park") }
+    os.clock.sleep(1ms)
+  }
+  true
+}
+
+// Lets the vCPUs go on after paused or snap was cleared.
+fn (g: VcpuGate) reopen(wake_chs: List[Chan[()]]) uses sync {
+  g.idle.set(false)
+  if g.closed() { return }
+  for wch in wake_chs {
+    let _ = wch.try_send(())
+  }
+}
+
 fn wake_vcpus(
-  frozen: Atomic[Bool],
+  gate: VcpuGate,
   last_active_ms: Atomic[Int],
   wake_chs: List[Chan[()]],
   now_ms: Int,
@@ -662,7 +710,7 @@ fn wake_vcpus(
   os: Os,
 ) uses (sync, stdio) {
   last_active_ms.set(now_ms)
-  if frozen.swap(false) {
+  if gate.idle.swap(false) && !gate.closed() {
     for wch in wake_chs {
       let _ = wch.try_send(())
     }
@@ -673,14 +721,14 @@ fn wake_vcpus(
 }
 
 fn freeze_vcpus(
-  frozen: Atomic[Bool],
+  gate: VcpuGate,
   wake_chs: List[Chan[()]],
   cpus: List[hv.Vcpu],
   trace_mmio: Bool,
   reason: Str,
   os: Os,
 ) -> Bool uses (ffi, sync, stdio) {
-  if frozen.get() { return false }
+  if gate.idle.get() { return false }
   for wch in wake_chs {
     var drained = false
     while !drained {
@@ -690,7 +738,7 @@ fn freeze_vcpus(
       }
     }
   }
-  frozen.set(true)
+  gate.idle.set(true)
   for c in cpus { c.exit_now().ignore_err("freeze") }
   if trace_mmio {
     os.stdio.eprintln("visor: entered zero-cpu idle freeze (${reason})")
@@ -2633,7 +2681,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   // it from this snapshot directory.
   var restore_request = ""
   let gpu_kick_ch: Chan[Int] = Chan.new(1)
-  let frozen = Atomic.new(false)
+  let gate = vcpu_gate_new(ncpus, deps.snap_hold)
   let last_active_ms = Atomic.new(os.clock.now().unix_millis())
   var wake_chs: List[Chan[()]] = []
   for _ in 0..ncpus {
@@ -2702,6 +2750,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var pending_keys: List[(Int, Bool)] = []
   var pending_key_head = 0
   var pending_click_up: Int? = None
+  var power_off_req = false
+  var power_deadline_ms = 0
+  var power_agent_asked = false
   // Running totals for TypeText {"wait": true}: a wait completes once delivered >= its target.
   var keys_enqueued = 0
   var keys_delivered = 0
@@ -2772,83 +2823,108 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       let already_online = restored_online[id]
       let t = vm_scope.spawn_pinned(fn() uses (ffi, fs, clock, stdio, sync, net, rand) {
         hv.set_thread_qos_interactive()
-        if id > 0 && !already_online {
-          match sch.recv() {
-            Some((entry, ctx)) => {
-              cpu_handle.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).ignore_err("cpsr")
-              cpu_handle.set_reg(hv.REG_PC, entry).ignore_err("pc")
-              cpu_handle.set_reg(hv.REG_X0, ctx).ignore_err("ctx")
-            }
-            None => {
-              done_ch.send("")
-              return
-            }
-          }
-        }
-
-        var pending_set_pc = false
-        var pending_pc: UInt64 = 0
-        var pending_wr_reg = hv.NO_REG
-        var pending_wr_val: UInt64 = 0
-        var pending_unmask = false
-
-        while !stopped.get() {
-          while frozen.get() && !stopped.get() {
-            match wch.recv() {
-              Some(_) => {}
-              None => break
-            }
-          }
-          if stopped.get() { break }
-          match cpu_handle.step(pending_set_pc, pending_pc, pending_wr_reg, pending_wr_val, pending_unmask) {
-            Err(e) => {
-              if !stopped.get() {
-                stopped.set(true)
-                for c in cpus { c.exit_now().ignore_err("wake") }
-                done_ch.send("cpu ${id}: ${e.display()}")
-              } else {
+        let me = gate.parked[id]
+        let sctlr_reset = cpu_handle.get_sys_reg(hv.SYS_SCTLR_EL1)
+        var wait_start = id > 0 && !already_online
+        // Once around per CPU_ON: a CPU that turned itself off can be turned on again.
+        while true {
+          if wait_start {
+            me.set(true)
+            match sch.recv() {
+              Some((entry, ctx)) => {
+                me.set(false)
+                cpu_handle.set_sys_reg(hv.SYS_SCTLR_EL1, sctlr_reset).ignore_err("sctlr")
+                cpu_handle.set_reg(hv.REG_CPSR, hv.CPSR_EL1H).ignore_err("cpsr")
+                cpu_handle.set_reg(hv.REG_PC, entry).ignore_err("pc")
+                cpu_handle.set_reg(hv.REG_X0, ctx).ignore_err("ctx")
+              }
+              None => {
                 done_ch.send("")
+                return
               }
-              return
             }
-            Ok(ex) => {
-              let out = handle_vcpu_exit(id, cpu_handle, ex, bus_mu, deps, os)
-              pending_set_pc = out.set_pc
-              pending_pc = out.next_pc
-              pending_wr_reg = out.wr_reg
-              pending_wr_val = out.wr_val
-              pending_unmask = out.unmask_vtimer
-              if out.active {
-                last_active_ms.set(os.clock.now().unix_millis())
+          }
+
+          var pending_set_pc = false
+          var pending_pc: UInt64 = 0
+          var pending_wr_reg = hv.NO_REG
+          var pending_wr_val: UInt64 = 0
+          var pending_unmask = false
+
+          var turned_off = false
+          while !stopped.get() {
+            me.set(false)
+            if gate.closed() {
+              // The last exit's result (a read's value, the next PC) goes into the registers
+              // now: a snapshot reads those, and would otherwise repeat or skip the access.
+              if pending_wr_reg != hv.NO_REG { cpu_handle.set_reg(pending_wr_reg, pending_wr_val).ignore_err("park reg") }
+              if pending_set_pc { cpu_handle.set_reg(hv.REG_PC, pending_pc).ignore_err("park pc") }
+              pending_wr_reg = hv.NO_REG
+              pending_set_pc = false
+              me.set(true)
+              while gate.closed() && !stopped.get() {
+                match wch.recv() {
+                  Some(_) => {}
+                  None => break
+                }
               }
-              if out.tx_bytes.len() > 0 && !ucfg.quiet_serial {
-                if strip_serial {
-                  let clean = serial_strip_mu.with(fn(var st) { st.push(out.tx_bytes) })
-                  if clean.len() > 0 { os.stdio.write(clean).ignore_err("stdout") }
+              continue
+            }
+            match cpu_handle.step(pending_set_pc, pending_pc, pending_wr_reg, pending_wr_val, pending_unmask) {
+              Err(e) => {
+                if !stopped.get() {
+                  stopped.set(true)
+                  for c in cpus { c.exit_now().ignore_err("wake") }
+                  done_ch.send("cpu ${id}: ${e.display()}")
                 } else {
-                  os.stdio.write(out.tx_bytes).ignore_err("stdout")
+                  done_ch.send("")
                 }
-              }
-              if out.dirty_gpu && ucfg.gui {
-                let _ = gpu_kick_ch.try_send(1)
-              }
-              for (tid, entry, ctx) in out.cpu_starts {
-                if tid > 0 && tid < start_chs.len() {
-                  start_chs[tid].send((entry, ctx))
-                }
-              }
-              if out.stop_all {
-                stopped.set(true)
-                for c in cpus { c.exit_now().ignore_err("stop") }
-                done_ch.send(out.err_msg)
                 return
               }
-              if !out.keep_running {
-                done_ch.send("")
-                return
+              Ok(ex) => {
+                let out = handle_vcpu_exit(id, cpu_handle, ex, bus_mu, deps, os)
+                pending_set_pc = out.set_pc
+                pending_pc = out.next_pc
+                pending_wr_reg = out.wr_reg
+                pending_wr_val = out.wr_val
+                pending_unmask = out.unmask_vtimer
+                if out.active {
+                  last_active_ms.set(os.clock.now().unix_millis())
+                }
+                if out.tx_bytes.len() > 0 && !ucfg.quiet_serial {
+                  if strip_serial {
+                    let clean = serial_strip_mu.with(fn(var st) { st.push(out.tx_bytes) })
+                    if clean.len() > 0 { os.stdio.write(clean).ignore_err("stdout") }
+                  } else {
+                    os.stdio.write(out.tx_bytes).ignore_err("stdout")
+                  }
+                }
+                if out.dirty_gpu && ucfg.gui {
+                  let _ = gpu_kick_ch.try_send(1)
+                }
+                for (tid, entry, ctx) in out.cpu_starts {
+                  if tid > 0 && tid < start_chs.len() {
+                    gate.parked[tid].set(false)
+                    start_chs[tid].send((entry, ctx))
+                  }
+                }
+                if out.stop_all {
+                  stopped.set(true)
+                  for c in cpus { c.exit_now().ignore_err("stop") }
+                  done_ch.send(out.err_msg)
+                  return
+                }
+                if !out.keep_running {
+                  turned_off = true
+                  break
+                }
               }
             }
           }
+          if pending_wr_reg != hv.NO_REG { cpu_handle.set_reg(pending_wr_reg, pending_wr_val).ignore_err("stop reg") }
+          if pending_set_pc { cpu_handle.set_reg(hv.REG_PC, pending_pc).ignore_err("stop pc") }
+          if !turned_off || stopped.get() { break }
+          wait_start = true
         }
         done_ch.send("")
       })
@@ -2880,7 +2956,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     results.push(virtio.execute_blk_req(req, ro, deps.gmem, deps.gmem, deps.blk_direct, fd))
                   }
                   complete_blk_batch_q(deps, qidx, results)
-                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "blk", os)
+                  wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "blk", os)
                 }
               }
             }
@@ -2913,7 +2989,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     results.push(virtio.execute_blk_req(req, ro, deps.gmem, deps.gmem, deps.data_blk_direct, fd))
                   }
                   complete_data_blk_batch_q(deps, qidx, results)
-                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "data-blk", os)
+                  wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "data-blk", os)
                 }
               }
             }
@@ -2944,13 +3020,21 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         Some(rx_frames) => {
           if stopped.get() { break }
           if rx_frames.len() > 0 {
-            deps.net_mu.with(fn(var n) {
-              for rf in rx_frames { n.enqueue_rx(rf) }
-              if n.flush_rx(deps.gmem) {
-                deliver_virtio_irq(deps, 10, n.transport)
-              }
-            })
-            wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "net-rx", os)
+            // Under the lock the snapshot reads the device with: a batch received just before
+            // the hold waits here, so guest memory and the device state stay the same moment.
+            var given = false
+            while !given && !stopped.get() {
+              given = deps.net_mu.with(fn(var n) -> Bool {
+                if deps.snap_hold.get() { return false }
+                for rf in rx_frames { n.enqueue_rx(rf) }
+                if n.flush_rx(deps.gmem) {
+                  deliver_virtio_irq(deps, 10, n.transport)
+                }
+                true
+              })
+              if !given { os.clock.sleep(1ms) }
+            }
+            wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "net-rx", os)
           }
         }
         None => break
@@ -2970,6 +3054,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
       let now_ns_aud = os.clock.now().unix_nanos()
       let (audio_chunks, active_alt) = deps.xhci_mu.with(fn(var x) {
+        if deps.snap_hold.get() { return ([], true) }
         let wrapped = x.tick_mfindex_wrap(now_ns_aud, deps.gmem)
         let pumped = x.pump_audio_isoch(deps.gmem, 64)
         if wrapped || pumped {
@@ -2998,7 +3083,6 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     }
   })
 
-  let manual_paused = Atomic.new(false)
   let gui_ctrl_ch: Chan[ui.UiEvent] = Chan.new(64)
   // Event-driven GUI input pinned thread: blocks in kernel poll() on the visor-ui socketpair
   // (0% idle CPU) and injects mouse/click/key/scroll events in <10 us.
@@ -3007,13 +3091,14 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     hv.set_thread_qos_interactive()
     while !stopped.get() {
       let ready = ui.wait_events(12)
+      while deps.snap_hold.get() && !stopped.get() { os.clock.sleep(1ms) }
       if stopped.get() { break }
       if ready == 0 {
         // Watchdog: retire any vblank-paced RESOURCE_FLUSH older than 22 ms so display
         // sleep or suspended CADisplayLink can never stall a guest compositor.
         let now_ms = os.clock.now().unix_millis()
         if retire_stale_vblank_now(deps, now_ms, 22) {
-          wake_vcpus(frozen, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
+          wake_vcpus(gate, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
         }
         continue
       }
@@ -3037,7 +3122,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
           continue
         }
         if ev.kind == ui.EV_POINTER_MOVE {
-          if !manual_paused.get() {
+          if !gate.paused.get() {
             pending_mx = ev.x
             pending_my = ev.y
             has_pending_move = true
@@ -3050,17 +3135,17 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
           had_input = true
         }
         if ev.kind == ui.EV_KEY {
-          if !manual_paused.get() {
+          if !gate.paused.get() {
             inject_mac_key(bus_mu, deps, ev.code, ev.value != 0)
             had_input = true
           }
         } else if ev.kind == ui.EV_MOUSE_BTN {
-          if !manual_paused.get() {
+          if !gate.paused.get() {
             inject_mouse_btn(bus_mu, deps, ev.code, ev.value != 0)
             had_input = true
           }
         } else if ev.kind == ui.EV_SCROLL {
-          if !manual_paused.get() {
+          if !gate.paused.get() {
             inject_scroll(deps, ev.value)
             had_input = true
           }
@@ -3076,18 +3161,18 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         had_input = true
       }
       if vblank_retired {
-        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-vblank", os)
+        wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-vblank", os)
       } else {
         let now_ms = os.clock.now().unix_millis()
         if retire_stale_vblank_now(deps, now_ms, 22) {
-          wake_vcpus(frozen, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
+          wake_vcpus(gate, last_active_ms, wake_chs, now_ms, ucfg.trace_mmio, "gpu-vblank-wdt", os)
         }
       }
       if had_input {
         last_user_input_ms.set(os.clock.now().unix_millis())
       }
-      if had_input && !manual_paused.get() {
-        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui-input", os)
+      if had_input && !gate.paused.get() {
+        wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui-input", os)
       }
     }
     gui_ctrl_ch.close()
@@ -3343,7 +3428,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                   ui.request_vblank_ack()
                 }
                 if irq_raised {
-                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-ctrl", os)
+                  wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-ctrl", os)
                 }
                 if out.flushed && ucfg.gui {
                   batch_flushed = true
@@ -3415,7 +3500,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
               more = m
             }
             if completed {
-              wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-fence", os)
+              wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gpu-fence", os)
             }
             if !more { break }
             last_seq = hv.virgl_wait_fence_event(last_seq, 10)
@@ -3435,7 +3520,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       Some(btn) => {
         inject_mouse_btn(bus_mu, deps, btn, false)
         pending_click_up = None
-        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-click-up", os)
+        wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-click-up", os)
       }
       None => {}
     }
@@ -3462,7 +3547,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
       if kc >= 0 {
         inject_mac_key(bus_mu, deps, kc, down)
-        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-key", os)
+        wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-key", os)
       }
       keys_delivered = keys_delivered + 1
       guest_ops.on_keys_delivered(keys_delivered)
@@ -3509,7 +3594,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
               }
               ControlCmd.Key(code, down) => {
                 inject_mac_key(bus_mu, deps, code, down)
-                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-key", os)
+                wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-key", os)
                 req.reply_ch.send("{\"ok\":true}")
               }
               ControlCmd.TypeText(text, wait) => {
@@ -3518,7 +3603,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 agent_type_ms = os.clock.now().unix_millis()
                 keys_enqueued = keys_enqueued + evs.len()
                 let untypable = count_untypable(text)
-                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-type", os)
+                wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-type", os)
                 if wait ?? false {
                   guest_ops.add_type_wait(req.reply_ch, keys_enqueued, evs.len(), untypable)
                 } else {
@@ -3529,7 +3614,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 match pointer_abs_xy(bus_mu, deps, x, y, units) {
                   Ok((ax, ay)) => {
                     inject_pointer_move(bus_mu, deps, ax, ay)
-                    wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-mouse", os)
+                    wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-mouse", os)
                     req.reply_ch.send("{\"ok\":true,\"abs_x\":${ax},\"abs_y\":${ay}}")
                   }
                   Err(e) => req.reply_ch.send(control_err_json(e))
@@ -3541,7 +3626,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     inject_pointer_move(bus_mu, deps, ax, ay)
                     inject_mouse_btn(bus_mu, deps, button, true)
                     pending_click_up = Some(button)
-                    wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-click", os)
+                    wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-click", os)
                     req.reply_ch.send("{\"ok\":true,\"abs_x\":${ax},\"abs_y\":${ay}}")
                   }
                   Err(e) => req.reply_ch.send(control_err_json(e))
@@ -3549,7 +3634,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
               }
               ControlCmd.SerialSend(text) => {
                 inject_serial_input(bus_mu, text)
-                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-serial", os)
+                wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-serial", os)
                 req.reply_ch.send("{\"ok\":true,\"bytes\":${text.bytes().len()}}")
               }
               ControlCmd.DropFile(path) => {
@@ -3559,14 +3644,14 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                   let _ = os.tasks.spawn_background(fn() uses (clock, ffi, fs.read, stdio, sync) {
                     let _ = stream_host_file_to_guest(os, agent_ch, xid, drop_path, "drop", false)
                   })
-                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-drop", os)
+                  wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-drop", os)
                   req.reply_ch.send("{\"ok\":true,\"id\":${xid}}")
                 } else {
                   req.reply_ch.send("{\"ok\":false,\"error\":\"agent not connected\"}")
                 }
               }
               ControlCmd.Stats => {
-                let base = query_stats_json(bus_mu, deps, frozen.get(), agent_ch.is_connected())
+                let base = query_stats_json(bus_mu, deps, gate.closed(), agent_ch.is_connected())
                 let now_s = os.clock.now().unix_millis()
                 let lui = last_user_input_ms.get()
                 let user_idle = if lui == 0 { -1 } else { now_s - lui }
@@ -3578,7 +3663,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 guest_ops.set_connected(agent_ch.is_connected(), os.fs)
                 guest_ops.add_wait(req.reply_ch, now_w, timeout_ms ?? DEFAULT_WAIT_READY_MS)
                 // The reply needs a fresh frame from the agent: wake an idle-frozen guest.
-                wake_vcpus(frozen, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait", os)
+                wake_vcpus(gate, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait", os)
               }
               ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent) => {
                 let now_pc = os.clock.now().unix_millis()
@@ -3612,7 +3697,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     ))
                     if sent {
                       guest_ops.add_exec(xid, req.reply_ch, now_x, now_x + t_ms + GUEST_EXEC_GRACE_MS)
-                      wake_vcpus(frozen, last_active_ms, wake_chs, now_x, ucfg.trace_mmio, "ctl-exec", os)
+                      wake_vcpus(gate, last_active_ms, wake_chs, now_x, ucfg.trace_mmio, "ctl-exec", os)
                     } else {
                       req.reply_ch.send(control_err_json("could not queue the request to the guest agent"))
                     }
@@ -3639,7 +3724,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                         let why = stream_host_file_to_guest(os, agent_ch, xid, put_src, "put", false, Some(put_dest))
                         if why != "" { let _ = put_fail_ch.try_send((xid, why)) }
                       })
-                      wake_vcpus(frozen, last_active_ms, wake_chs, now_p, ucfg.trace_mmio, "ctl-put", os)
+                      wake_vcpus(gate, last_active_ms, wake_chs, now_p, ucfg.trace_mmio, "ctl-put", os)
                     }
                   }
                 }
@@ -3723,7 +3808,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                   big_ms: big,
                 })
                 // An idle-frozen guest must run to finish what the last input started.
-                wake_vcpus(frozen, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait-screen", os)
+                wake_vcpus(gate, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait-screen", os)
               }
               ControlCmd.GuestGetFile(src, dest, timeout_ms) => {
                 match guest_op_precheck(ucfg.guest_exec, agent_ch.is_connected(), guest_ops, proto.CAP_FILE_GET, os.clock.now().unix_millis(), false) {
@@ -3733,7 +3818,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     let xid = host_xfer_id.add(1)
                     if agent_ch.send_msg(proto.AgentMsg.FileGet(id: xid, path: src)) {
                       guest_ops.add_get(xid, req.reply_ch, now_g, now_g + (timeout_ms ?? DEFAULT_GUEST_FILE_MS), dest)
-                      wake_vcpus(frozen, last_active_ms, wake_chs, now_g, ucfg.trace_mmio, "ctl-get", os)
+                      wake_vcpus(gate, last_active_ms, wake_chs, now_g, ucfg.trace_mmio, "ctl-get", os)
                     } else {
                       req.reply_ch.send(control_err_json("could not queue the request to the guest agent"))
                     }
@@ -3741,9 +3826,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 }
               }
               ControlCmd.Pause => {
-                if !manual_paused.get() {
-                  manual_paused.set(true)
-                  if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "ctl pause", os) {
+                if !gate.paused.swap(true) {
+                  if freeze_vcpus(gate, wake_chs, cpus, ucfg.trace_mmio, "ctl pause", os) {
                     freeze_count = freeze_count + 1
                   }
                   if ucfg.gui { ui.set_title("${win_title} [Paused]") }
@@ -3752,11 +3836,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 req.reply_ch.send("{\"ok\":true,\"paused\":true}")
               }
               ControlCmd.SaveSnapshot(dir) => {
-                let was_frozen = frozen.get()
-                if !was_frozen {
-                  let _ = freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "ctl save snapshot", os)
-                }
-                let reply = match take_live_snapshot(os, deps, bus_mu, cpus, dir) {
+                let reply = match take_live_snapshot(os, deps, bus_mu, cpus, dir, gate) {
                   Ok(msg) => {
                     os.stdio.eprintln("visor: ${msg}")
                     "{\"ok\":true,\"dir\":${json_quote(dir)}}"
@@ -3766,9 +3846,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                     "{\"ok\":false,\"error\":${json_quote(e)}}"
                   }
                 }
-                if !was_frozen && !manual_paused.get() {
-                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "after ctl save snapshot", os)
-                }
+                last_active_ms.set(os.clock.now().unix_millis())
+                gate.reopen(wake_chs)
                 req.reply_ch.send(reply)
               }
               ControlCmd.RestoreSnapshot(dir) => {
@@ -3784,9 +3863,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 }
               }
               ControlCmd.Resume => {
-                if manual_paused.get() {
-                  manual_paused.set(false)
-                  wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl resume", os)
+                if gate.paused.swap(false) {
+                  last_active_ms.set(os.clock.now().unix_millis())
+                  gate.reopen(wake_chs)
                   if ucfg.gui { ui.set_title(win_title) }
                   os.stdio.eprintln("visor: VM resumed")
                 }
@@ -3798,11 +3877,19 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                   ev = ev | board.GED_EVT_POWER_BTN
                   hv.gic_set_spi(board.GED_SPI_INTID, true).ignore_err("ged power btn")
                 })
-                wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-pwrbtn", os)
+                wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "ctl-pwrbtn", os)
                 req.reply_ch.send("{\"ok\":true}")
               }
-              ControlCmd.Shutdown => {
-                bus_mu.with(fn(var st) { st.stop_reason = "control shutdown" })
+              ControlCmd.Shutdown(grace_ms) => {
+                let now_s = os.clock.now().unix_millis()
+                let grace = grace_ms ?? DEFAULT_SHUTDOWN_GRACE_MS
+                // A second request can only bring the deadline forward.
+                if power_deadline_ms == 0 || now_s + grace < power_deadline_ms { power_deadline_ms = now_s + grace }
+                power_off_req = true
+                req.reply_ch.send("{\"ok\":true}")
+              }
+              ControlCmd.ForceOff => {
+                bus_mu.with(fn(var st) { st.stop_reason = "control force power off" })
                 stopped.set(true)
                 req.reply_ch.send("{\"ok\":true}")
                 ctl_done = true
@@ -3902,50 +3989,23 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
             pending_keys.push((0x3a, false))
             pending_keys.push((0x3b, false))
           } else if ev.code == ui.MENU_PAUSE_TOGGLE {
-            let now_paused = !manual_paused.get()
-            manual_paused.set(now_paused)
+            let now_paused = !gate.paused.get()
+            gate.paused.set(now_paused)
             if now_paused {
-              if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "menu pause", os) {
+              if freeze_vcpus(gate, wake_chs, cpus, ucfg.trace_mmio, "menu pause", os) {
                 freeze_count = freeze_count + 1
               }
               ui.set_title("${win_title} [Paused]")
               os.stdio.eprintln("visor: VM paused (0% CPU)")
             } else {
-              wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "menu resume", os)
+              last_active_ms.set(os.clock.now().unix_millis())
+              gate.reopen(wake_chs)
               ui.set_title(win_title)
               os.stdio.eprintln("visor: VM resumed")
             }
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
-            shutdown_requested.set(true)
-            if ucfg.guest_os == "linux" && agent_ch.is_connected() {
-              os.stdio.eprintln("visor: requesting graceful Linux shutdown via Visor Guest Agent")
-              let _ = agent_ch.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
-            } else if is_direct_linux {
-              os.stdio.eprintln("visor: requesting graceful Linux shutdown (KEY_POWER + Ctrl+Alt+Del)")
-              bus_mu.with(fn(var st) {
-                st.kbd.push_event(virtio.EV_KEY, 116, 1) // KEY_POWER down
-                st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
-                st.kbd.push_event(virtio.EV_KEY, 116, 0) // KEY_POWER up
-                st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
-                if st.kbd.flush_events(deps.gmem) {
-                  deliver_virtio_irq(deps, st.kbd.pci_slot, st.kbd.transport)
-                }
-              })
-              pending_keys.push((0x3b, true))
-              pending_keys.push((0x3a, true))
-              pending_keys.push((0x75, true))
-              pending_keys.push((0x75, false))
-              pending_keys.push((0x3a, false))
-              pending_keys.push((0x3b, false))
-            } else {
-              os.stdio.eprintln("visor: asserting ACPI GED power button (SPI ${board.GED_SPI_INTID}) for graceful shutdown")
-              deps.ged_mu.with(fn(var gev) {
-                gev = gev | board.GED_EVT_POWER_BTN
-                hv.gic_set_spi(board.GED_SPI_INTID, true).ignore_err("ged power btn")
-              })
-              wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "menu-pwrbtn", os)
-            }
+            power_off_req = true
           } else if ev.code == ui.MENU_RESTART {
             shutdown_requested.set(false)
             if agent_ch.is_connected() {
@@ -3983,17 +4043,12 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
             stopped.set(true)
             break
           } else if ev.code == ui.MENU_SAVE_SNAP && ev.path != "" {
-            let was_frozen = frozen.get()
-            if !was_frozen {
-              let _ = freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "save snapshot", os)
-            }
-            match take_live_snapshot(os, deps, bus_mu, cpus, ev.path) {
+            match take_live_snapshot(os, deps, bus_mu, cpus, ev.path, gate) {
               Ok(msg) => os.stdio.eprintln("visor: ${msg}")
               Err(e) => os.stdio.eprintln("visor: save snapshot failed: ${e}")
             }
-            if !was_frozen && !manual_paused.get() {
-              wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "after save snapshot", os)
-            }
+            last_active_ms.set(os.clock.now().unix_millis())
+            gate.reopen(wake_chs)
           } else if ev.code == ui.MENU_RESTORE_SNAP && ev.path != "" {
             match snapshot_restore_check(os, ev.path) {
               Ok(()) => {
@@ -4080,10 +4135,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         }
       }
       if stopped.get() { break }
-      if had_gui_ev && !manual_paused.get() {
-        wake_vcpus(frozen, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui", os)
+      if had_gui_ev && !gate.paused.get() {
+        wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "gui", os)
       } else if hide_requested && ucfg.idle_freeze_ms > 0 {
-        if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "window hidden", os) {
+        if freeze_vcpus(gate, wake_chs, cpus, ucfg.trace_mmio, "window hidden", os) {
           freeze_count = freeze_count + 1
         }
       }
@@ -4366,6 +4421,60 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
     }
 
+    if power_off_req {
+      power_off_req = false
+      // A paused guest has to run to power off.
+      if gate.paused.swap(false) {
+        gate.reopen(wake_chs)
+        if ucfg.gui { ui.set_title(win_title) }
+      }
+      shutdown_requested.set(true)
+      if ucfg.guest_os == "linux" && agent_ch.is_connected() {
+        os.stdio.eprintln("visor: requesting graceful Linux shutdown via Visor Guest Agent")
+        let _ = agent_ch.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
+      } else if is_direct_linux {
+        os.stdio.eprintln("visor: requesting graceful Linux shutdown (KEY_POWER + Ctrl+Alt+Del)")
+        bus_mu.with(fn(var st) {
+          st.kbd.push_event(virtio.EV_KEY, 116, 1) // KEY_POWER down
+          st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+          st.kbd.push_event(virtio.EV_KEY, 116, 0) // KEY_POWER up
+          st.kbd.push_event(virtio.EV_SYN, virtio.SYN_REPORT, 0)
+          if st.kbd.flush_events(deps.gmem) {
+            deliver_virtio_irq(deps, st.kbd.pci_slot, st.kbd.transport)
+          }
+        })
+        pending_keys.push((0x3b, true))
+        pending_keys.push((0x3a, true))
+        pending_keys.push((0x75, true))
+        pending_keys.push((0x75, false))
+        pending_keys.push((0x3a, false))
+        pending_keys.push((0x3b, false))
+      } else {
+        os.stdio.eprintln("visor: asserting ACPI GED power button (SPI ${board.GED_SPI_INTID}) for graceful shutdown")
+        deps.ged_mu.with(fn(var gev) {
+          gev = gev | board.GED_EVT_POWER_BTN
+          hv.gic_set_spi(board.GED_SPI_INTID, true).ignore_err("ged power btn")
+        })
+      }
+      wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "power-off", os)
+    }
+    if power_deadline_ms > 0 {
+      let now_p = os.clock.now().unix_millis()
+      // An OS that ignores its power button (a setting in Windows) gets asked by its agent.
+      if !power_agent_asked && ucfg.guest_os == "windows" && now_p > power_deadline_ms - DEFAULT_SHUTDOWN_GRACE_MS * 2 / 3 && agent_ch.is_connected() {
+        power_agent_asked = true
+        os.stdio.eprintln("visor: asking the guest agent to shut down")
+        let _ = agent_ch.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
+        wake_vcpus(gate, last_active_ms, wake_chs, now_p, ucfg.trace_mmio, "power-off", os)
+      }
+      if now_p >= power_deadline_ms {
+        os.stdio.eprintln("visor: the guest did not power off in time; cutting its power")
+        bus_mu.with(fn(var st) { st.stop_reason = "control shutdown (the guest did not power off)" })
+        stopped.set(true)
+        break
+      }
+    }
+
     if ucfg.balloon_auto || ucfg.balloon_target_mb > 0 {
       balloon_poll_ctr = (balloon_poll_ctr + 1) % 30
       if balloon_poll_ctr == 1 {
@@ -4382,7 +4491,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
     }
 
-    if has_net {
+    if has_net && !gate.paused.get() {
       let now_ms_rto = os.clock.now().unix_millis()
       if now_ms_rto - last_rto_ms >= 100 {
         last_rto_ms = now_ms_rto
@@ -4390,10 +4499,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
     }
 
-    if ucfg.idle_freeze_ms > 0 && !frozen.get() {
+    if ucfg.idle_freeze_ms > 0 && !gate.closed() {
       let now_ms = os.clock.now().unix_millis()
       if now_ms - last_active_ms.get() >= ucfg.idle_freeze_ms {
-        if freeze_vcpus(frozen, wake_chs, cpus, ucfg.trace_mmio, "idle timeout", os) {
+        if freeze_vcpus(gate, wake_chs, cpus, ucfg.trace_mmio, "idle timeout", os) {
           freeze_count = freeze_count + 1
         }
       }
@@ -4528,7 +4637,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
     }
 
-    if frozen.get() && !ucfg.gui {
+    if gate.closed() && !ucfg.gui {
       os.clock.sleep(25ms)
     } else if ucfg.gui {
       os.clock.sleep(16ms)

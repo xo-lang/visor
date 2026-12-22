@@ -53,6 +53,9 @@ struct DeviceSnapshot {
 // Reasons this VM's device state cannot be captured, empty when it can.
 fn devsnap_unsupported(deps: MachineDeps) -> List[Str] uses sync {
   var out: List[Str] = []
+  if deps.data_blk_disk.is_some() {
+    out.push("a data disk is not part of a snapshot yet, and restoring memory next to a newer data disk would damage its filesystem")
+  }
   if deps.has_fs {
     out.push("virtio-fs keeps open host file handles that cannot be re-opened yet (ADR 0014 phase 2)")
   }
@@ -70,11 +73,19 @@ fn devsnap_unsupported(deps: MachineDeps) -> List[Str] uses sync {
 // so nothing new can arrive. Err after `timeout_ms`.
 fn devsnap_quiesce(deps: MachineDeps, os: Os, timeout_ms: Int) -> () ! Str uses (sync, clock) {
   let start = os.clock.now().unix_millis()
+  // Idle for several looks in a row: a request the guest just queued reaches its worker a
+  // moment later.
+  var quiet = 0
   while true {
     let blk_busy = deps.blk_mu.with_read(fn(b) { b.inflight })
     let fences = deps.gpu_io_mu.with_read(fn(io) { io.pending_fences.len() + io.vblank_fences.len() })
     let ctrl = deps.gpu_io_mu.with_read(fn(io) { io.ctrl_kicked })
-    if blk_busy == 0 && fences == 0 && !ctrl { return Ok(()) }
+    if blk_busy == 0 && fences == 0 && !ctrl {
+      quiet = quiet + 1
+      if quiet >= 10 { return Ok(()) }
+    } else {
+      quiet = 0
+    }
     if os.clock.now().unix_millis() - start > timeout_ms {
       return Err("devices did not go idle within ${timeout_ms} ms (blk inflight=${blk_busy}, gpu fences=${fences}, ctrl kicked=${ctrl})")
     }
@@ -213,22 +224,53 @@ fn read_device_snapshot(os: Os, dir: Str) -> DeviceSnapshot? ! Str uses fs.read 
   }
 }
 
-// Saves RAM + vCPUs + GIC + devices (+ a CoW disk clone) into `dir` while the guest is
-// frozen. The caller freezes vCPUs before and wakes them after. Returns a summary line.
-fn take_live_snapshot(os: Os, deps: MachineDeps, bus_mu: Mutex[MachineBus], cpus: List[hv.Vcpu], dir: Str) -> Str ! Str uses (sync, ffi, fs, clock) {
+// Saves RAM + vCPUs + GIC + devices (+ a CoW disk clone) into `dir`, holding the guest
+// still meanwhile; the caller reopens the gate. The files are written next to `dir` and
+// take its place at the end, so a failure keeps the snapshot that was there.
+fn take_live_snapshot(os: Os, deps: MachineDeps, bus_mu: Mutex[MachineBus], cpus: List[hv.Vcpu], dir: Str, gate: VcpuGate) -> Str ! Str uses (sync, ffi, fs, clock) {
   let reasons = devsnap_unsupported(deps)
   if reasons.len() > 0 { return Err(reasons.join("; ")) }
   deps.snap_hold.set(true)
   defer { deps.snap_hold.set(false) }
+  if !gate.wait_parked(cpus, os, 3000) { return Err("the vCPUs did not stop within 3000 ms") }
   devsnap_quiesce(deps, os, 3000)?
+  let part = "${dir.trim_suffix("/")}.partial"
+  os.fs.remove_all(part).ignore_err("remove old partial snapshot")
+  let done = match write_live_snapshot(os, deps, bus_mu, cpus, dir, part) {
+    Ok(msg) => match replace_dir(os.fs, part, dir.trim_suffix("/")) {
+      Ok(()) => Ok(msg)
+      Err(e) => Err("put the snapshot in place: ${e.display()}")
+    }
+    Err(e) => Err(e)
+  }
+  if done.is_err() { os.fs.remove_all(part).ignore_err("remove partial snapshot") }
+  done
+}
+
+// Renames `src` to `dst`; what was at dst goes away only after src has its name.
+fn replace_dir(fs: Fs, src: Str, dst: Str) -> () ! FsErr uses fs {
+  let old = "${dst}.old"
+  fs.remove_all(old).ignore_err("remove old")
+  let had = fs.exists(dst)?
+  if had { fs.rename(dst, old)? }
+  match fs.rename(src, dst) {
+    Ok(()) => {}
+    Err(e) => {
+      if had { fs.rename(old, dst).ignore_err("put back") }
+      return Err(e)
+    }
+  }
+  if had { fs.remove_all(old).ignore_err("remove replaced") }
+  Ok(())
+}
+
+fn write_live_snapshot(os: Os, deps: MachineDeps, bus_mu: Mutex[MachineBus], cpus: List[hv.Vcpu], dir: Str, part: Str) -> Str ! Str uses (sync, ffi, fs) {
   let dsnap = capture_devices(deps, bus_mu)?
-  let sv = storage.save_vm_snapshot(os.fs, dir, deps.ram, cpus, hv.page_size()).map_err(fn(e) { "save snapshot: ${e.display()}" })?
-  write_device_snapshot(os, dir, dsnap)?
+  let sv = storage.save_vm_snapshot(os.fs, part, deps.ram, cpus, hv.page_size()).map_err(fn(e) { "save snapshot: ${e.display()}" })?
+  write_device_snapshot(os, part, dsnap)?
   var disk_note = ""
   if deps.ucfg.disk_path != "" {
-    let snap_disk = "${dir}/disk.img"
-    let _ = os.fs.remove(snap_disk).ignore_err("overwrite snapshot disk")
-    match storage.clone_disk_cow(os.fs, deps.ucfg.disk_path, snap_disk) {
+    match storage.clone_disk_cow(os.fs, deps.ucfg.disk_path, "${part}/disk.img") {
       Ok(method) => disk_note = ", disk ${method.label()}"
       Err(e) => return Err("clone disk into snapshot: ${e.display()}")
     }

@@ -925,13 +925,11 @@ fn sandbox_self_stop(
   os.stdio.eprintln("visor: stopping sandbox '${name}': ${reason}")
   let (_, _, ctl, rpc) = probe_sandbox_running(os.fs, inst_dir)
   sandbox_rpc_shutdown(os, rpc)
-  for _ in 0..50 {
+  for _ in 0..(SANDBOX_STOP_GRACE_MS / 100) {
     if vm_done.get() { return }
     os.clock.sleep(100ms)
   }
-  if ctl != "" {
-    send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}").ignore_err("self-stop ctl shutdown")
-  }
+  force_vm_off(os, ctl)
   for _ in 0..50 {
     if vm_done.get() { return }
     os.clock.sleep(100ms)
@@ -1257,10 +1255,28 @@ pub fn spawn_sandbox_daemon(
   }
 }
 
+// How long a sandbox gets to write its data out and power off (its `sync` can take a while).
+pub const SANDBOX_STOP_GRACE_MS: Int = 30000
+
+// Cuts a VM's power. A process from before ForceOff existed did that on Shutdown.
+pub fn force_vm_off(os: Os, ctl: Str) uses (net.dial, clock) {
+  if ctl == "" { return }
+  match send_vm_control_cmd(os, ctl, "{\"cmd\":\"ForceOff\"}") {
+    Ok(r) if r.contains("\"ok\":true") => {}
+    _ => send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}").ignore_err("force off (older VM)")
+  }
+}
+
+// Powers a sandbox off and returns once its process has let go of the disk; cuts the power
+// when the guest does not finish in time. Err: it still runs.
 pub fn stop_sandbox_instance(os: Os, inst_dir: Str) -> () ! VmErr uses (fs, net, proc, clock) {
   let (running, pid, ctl, rpc) = probe_sandbox_running(os.fs, inst_dir)
   if !running {
     return Ok(())
+  }
+  if ctl != "" {
+    // A paused guest could not power off.
+    send_vm_control_cmd(os, ctl, "{\"cmd\":\"Resume\"}").ignore_err("resume before stop")
   }
   if rpc != "" {
     sandbox_rpc_shutdown(os, rpc)
@@ -1269,16 +1285,19 @@ pub fn stop_sandbox_instance(os: Os, inst_dir: Str) -> () ! VmErr uses (fs, net,
   } else if pid > 0 {
     os.proc.kill(pid, "TERM").ignore_err("term sandbox")
   }
-  // Wait briefly for clean exit, then force control shutdown if guest didn't power off.
-  for _ in 0..20 {
+  if wait_sandbox_stopped(os, inst_dir, SANDBOX_STOP_GRACE_MS) { return Ok(()) }
+  force_vm_off(os, ctl)
+  if wait_sandbox_stopped(os, inst_dir, 10000) { return Ok(()) }
+  Err(VmErr.Io(msg: "the sandbox did not stop (pid ${pid}); its files were left alone"))
+}
+
+fn wait_sandbox_stopped(os: Os, inst_dir: Str, ms: Int) -> Bool uses (fs, clock) {
+  for _ in 0..(ms / 100) {
     let (still, _, _, _) = probe_sandbox_running(os.fs, inst_dir)
-    if !still { return Ok(()) }
+    if !still { return true }
     os.clock.sleep(100ms)
   }
-  if ctl != "" {
-    send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}").ignore_err("ctl force shutdown")
-  }
-  Ok(())
+  false
 }
 
 pub fn remove_sandbox_instance(os: Os, inst_dir: Str) -> () ! VmErr uses fs {
