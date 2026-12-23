@@ -223,7 +223,7 @@ Serial and log output written to a file or pipe has ANSI escape sequences remove
 | `--net-deny HOSTS` | Comma-separated egress denylist. |
 | `--idle-freeze-ms N` | Auto-pause hidden/idle VM after `N` ms. |
 | `--no-balloon-auto` / `--balloon-target-mb N` | Tune VirtIO-Balloon memory reclamation. |
-| `--save-snapshot DIR` / `--restore-snapshot DIR` | Save a snapshot at exit, or start from one (RAM, vCPUs, GIC, devices and disk). |
+| `--save-snapshot DIR` / `--restore-snapshot DIR` | Save a snapshot at exit, or start from one (RAM, vCPUs, GIC, devices and disks). |
 | `--control-addr HOST:PORT` | Enable JSON TCP control server. |
 | `--prompt TEXT` / `--send TEXT` | Wait for serial text, then inject input. |
 | `--timeout-ms N` | Automatic exit timeout in milliseconds. |
@@ -510,7 +510,7 @@ The commands are exactly the variants of `ControlCmd` in `vmm/control.xo`; anyth
 
 An agent from before Visor 0.3.71 (no `AgentHello`) is refused `GuestExec` and file transfer, because it would ignore `cwd`, `env`, `stdin` and timeouts; `visor vm update-agent VM` replaces it from the Mac (Windows layouts `C:\ProgramData\Visor` and older `C:\Visor\start-agent.vbs` installs; Linux to `~/.local/share/visor/visor-agent`), starting the new agent with `--allow-exec`. `WaitReady` only answers after a fresh frame from the agent, so it never reports a killed agent as ready; `agent_pid` identifies the agent process and Stats' `agent_idle_ms` shows how long the agent has been silent.
 
-The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm exec VM [--shell] [--cwd DIR] [--env K=V] [--stdin-file F] [--timeout-ms N] [--json] -- PROGRAM ARGS` (exits with the guest's code, 124 on timeout, 127 when the program cannot start), `visor vm put VM MAC_PATH GUEST_PATH`, `visor vm get VM GUEST_PATH MAC_PATH`, and `visor vm ctl VM 'JSON'`. `SaveSnapshot` freezes the guest, captures RAM, vCPUs, GIC, every device and a CoW clone of the disk into `dir`, and resumes it; it fails with a reason (and the VM keeps running) for VMs using 3D GPU acceleration, virtio-fs, virtio-snd or a data disk. `RestoreSnapshot` restarts the VM in the same window from `dir`, including its disk; the reply arrives before the restart. See [ADR 0014](knowledgebase/decisions/0014-device-state-snapshots.md).
+The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm exec VM [--shell] [--cwd DIR] [--env K=V] [--stdin-file F] [--timeout-ms N] [--json] -- PROGRAM ARGS` (exits with the guest's code, 124 on timeout, 127 when the program cannot start), `visor vm put VM MAC_PATH GUEST_PATH`, `visor vm get VM GUEST_PATH MAC_PATH`, and `visor vm ctl VM 'JSON'`. `SaveSnapshot` freezes the guest, captures RAM, vCPUs, GIC, every device and CoW clones of the disk and the data disk into `dir`, and resumes it; it fails with a reason (and the VM keeps running) for VMs using 3D GPU acceleration, virtio-fs or virtio-snd. `RestoreSnapshot` restarts the VM in the same window from `dir`, including its disks; the reply arrives before the restart. A data disk outlives its VMs, so the one a restore replaces stays beside it as `PATH.before-restore-<seconds since 1970>`; delete those yourself. A VM with a data disk takes only snapshots that have one, and the other way round. See [ADR 0014](knowledgebase/decisions/0014-device-state-snapshots.md) and [ADR 0035](knowledgebase/decisions/0035-data-disks-in-snapshots.md).
 
 ---
 
@@ -698,7 +698,7 @@ You can run headless Windows 11 ARM64 sandboxes using the same `visor sandbox` C
 
 - **APFS CoW clone:** `disk.img` and `vars.fd` are cloned with `clonefile(2)` (instant, zero extra disk until written); the source `.visorvm` template is never modified.
 - **Airgapped by default:** Blocks all DNS and outbound internet (`host-only` NAT, allowing only the guest-local `10.0.2.2:5500` agent compat channel when `viosocklib.dll` isn't registered); pass `--net-allow` or `--net nat` to enable outbound access.
-- **Warm snapshots:** Place a snapshot at `<template>.visorvm/sandbox-ready.snap` (or pass `--snapshot PATH`) to skip cold Windows boot.
+- **Warm snapshots:** Place a snapshot at `<template>.visorvm/sandbox-ready.snap` (or pass `--snapshot PATH`) to skip cold Windows boot. With `--data-disk`, `--snapshot` is refused and `sandbox-ready.snap` is not used, because every start would set the data disk back.
 
 ### Persistent Named Sandboxes (~15 ms `exec` & Interactive PTY)
 

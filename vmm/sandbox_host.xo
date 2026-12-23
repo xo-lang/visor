@@ -645,10 +645,11 @@ pub fn (b: SandboxHostBridge) on_guest_uart1_tx(chunk: Bytes) uses sync {
 
 // --- Client-side RPC helpers used by `visor sandbox` and `visor sandbox exec` ---
 
-pub fn sandbox_rpc_wait_ready(os: Os, rpc_addr: Str, timeout_sec: Int) -> () ! VmErr uses (net, clock) {
-  let deadline = os.clock.now().unix_millis() + timeout_sec * 1000
-  while os.clock.now().unix_millis() < deadline {
-    match os.net.dial_timeout(rpc_addr, 2s) {
+// With `child`, gives up as soon as that process has ended.
+pub fn sandbox_rpc_wait_ready(net: Net, clock: Clock, rpc_addr: Str, timeout_sec: Int, child: Child? = None) -> () ! VmErr uses (net, clock, proc) {
+  let deadline = clock.now().unix_millis() + timeout_sec * 1000
+  while clock.now().unix_millis() < deadline {
+    match net.dial_timeout(rpc_addr, 2s) {
       Ok(conn) => {
         defer { conn.close() }
         let req = sandboxproto.SandboxReq{op: "wait_ready"}
@@ -674,7 +675,12 @@ pub fn sandbox_rpc_wait_ready(os: Os, rpc_addr: Str, timeout_sec: Int) -> () ! V
       }
       Err(_) => {}
     }
-    os.clock.sleep(100ms)
+    if let Some(c) = child {
+      if let Ok(Some(code)) = c.try_wait() {
+        return Err(VmErr.Io(msg: "sandbox process ended while starting (exit code ${code})"))
+      }
+    }
+    clock.sleep(100ms)
   }
   Err(VmErr.Io(msg: "timed out waiting for sandbox guest daemon (${timeout_sec}s)"))
 }

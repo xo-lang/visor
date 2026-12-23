@@ -1,0 +1,67 @@
+// Tests for the disk part of snapshots (ADR 0035).
+
+fn snap_tmp(fs: Fs, tmp: Str, tag: Str, pid: Int) -> Str uses fs {
+  let d = "${tmp}/visor-devsnap-${tag}-${pid}"
+  fs.remove_all(d).ignore_err("clean")
+  fs.create_dir_all("${d}/snap").ignore_err("mkdir")
+  d
+}
+
+fn text_at(fs: Fs, p: Str) -> Str uses fs.read {
+  (fs.read(p) ?? _ => "<none>".bytes()).to_str_lossy()
+}
+
+test "a restore brings back both disks and keeps the data disk that was there" uses (env, fs, proc, ffi) {
+  let d = snap_tmp(os.fs, temp_dir(os.env), "both", os.proc.pid())
+  defer { os.fs.remove_all(d).ignore_err("clean") }
+  os.fs.write("${d}/root.raw", "root old".bytes())?
+  os.fs.write("${d}/real.raw", "data old".bytes())?
+  os.fs.symlink("real.raw", "${d}/work.raw")?
+  let note = save_snapshot_disks(os.fs, "${d}/snap", "${d}/root.raw", "${d}/work.raw")
+  expect(note.is_ok())
+
+  os.fs.write("${d}/root.raw", "root new".bytes())?
+  os.fs.write("${d}/real.raw", "data new".bytes())?
+  expect(restore_snapshot_disks(os.fs, "${d}/snap", "${d}/root.raw", "${d}/work.raw", "1").is_ok())
+  expect(text_at(os.fs, "${d}/root.raw")) == "root old"
+  expect(text_at(os.fs, "${d}/work.raw")) == "data old"
+  expect(text_at(os.fs, "${d}/real.raw")) == "data old"
+  expect(text_at(os.fs, "${d}/real.raw.before-restore-1")) == "data new"
+
+  // Writing to the restored disk leaves the snapshot alone.
+  os.fs.write("${d}/real.raw", "data newer".bytes())?
+  expect(text_at(os.fs, "${d}/snap/${SNAP_DATA_DISK}")) == "data old"
+}
+
+test "a restore without the snapshot's data disk changes nothing" uses (env, fs, proc, ffi) {
+  let d = snap_tmp(os.fs, temp_dir(os.env), "missing", os.proc.pid())
+  defer { os.fs.remove_all(d).ignore_err("clean") }
+  os.fs.write("${d}/root.raw", "root new".bytes())?
+  os.fs.write("${d}/work.raw", "data new".bytes())?
+  os.fs.write("${d}/snap/${SNAP_DISK}", "root old".bytes())?
+  expect(restore_snapshot_disks(os.fs, "${d}/snap", "${d}/root.raw", "${d}/work.raw", "1").is_err())
+  expect(text_at(os.fs, "${d}/root.raw")) == "root new"
+  expect(text_at(os.fs, "${d}/work.raw")) == "data new"
+  expect(os.fs.exists("${d}/work.raw.before-restore-1")?) == false
+}
+
+test "a snapshot resumes only in a VM with the same disks" {
+  expect(devsnap_fits(DEVSNAP_VERSION, false, false).is_ok())
+  expect(devsnap_fits(DEVSNAP_VERSION_DATA, true, true).is_ok())
+  expect(devsnap_fits(DEVSNAP_VERSION, false, true).is_err())
+  expect(devsnap_fits(DEVSNAP_VERSION_DATA, true, false).is_err())
+  expect(devsnap_fits(3, false, false).is_err())
+}
+
+test "a sandbox process that ended while starting is reported with its reason or exit code" {
+  expect(sandbox_exit_msg(1, "port 80 in use")) == "sandbox failed to start: port 80 in use"
+  expect(sandbox_exit_msg(134, "")) == "sandbox process ended while starting (exit code 134)"
+}
+
+test "waiting for a sandbox ends when its process has ended" uses (proc, net, clock) {
+  let c = os.proc.cmd("/usr/bin/false", []).spawn()?
+  let t0 = os.clock.now().unix_millis()
+  let r = sandbox_rpc_wait_ready(os.net, os.clock, "127.0.0.1:1", 20, Some(c))
+  expect(r.is_err())
+  expect(os.clock.now().unix_millis() - t0 < 10000)
+}

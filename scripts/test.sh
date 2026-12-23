@@ -16,7 +16,7 @@ xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest
 xo test ./mcp ./cmd/visor
 
 echo "==> Effectful tests (real processes, files, clocks: guest exec/put/get, guest ops tracker, ephemeral clones)"
-xo test --real ./guest/agentops ./vmm
+xo test --real ./guest/agentops ./vmm ./storage
 
 if [ -f "$root/work/virgl/lib/libvirglrenderer.1.dylib" ]; then
   echo "==> 3D renderer tests (VirGL ANGLE Metal, Venus KosmicKrisp, Neptune DXMT, pixel verify, leak check)"

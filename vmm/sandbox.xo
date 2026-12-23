@@ -690,7 +690,8 @@ pub fn prepare_sandbox_instance(
     if cfg.ram_mb < 4096 {
       cfg.ram_mb = if vm_cfg.ram_mb >= 4096 { vm_cfg.ram_mb } else { 4096 }
     }
-    if cfg.snapshot_dir == "" {
+    // The warm snapshot of a template has no data disk, so it cannot resume next to one.
+    if cfg.snapshot_dir == "" && cfg.data_disk_path == "" {
       let auto_snap = "${bundle_dir}/sandbox-ready.snap"
       if os.fs.exists(auto_snap) ?? _ => false {
         cfg.snapshot_dir = auto_snap
@@ -757,6 +758,9 @@ pub fn prepare_sandbox_instance(
 
   // Persistent sparse VirtIO-BLK data disk (--data-disk PATH[:MOUNT]).
   if cfg.data_disk_path != "" {
+    if cfg.snapshot_dir != "" {
+      return Err(VmErr.Io(msg: "--snapshot cannot be combined with --data-disk: every start would set the data disk back to the snapshot's"))
+    }
     if cfg.data_disk_mount == "" { cfg.data_disk_mount = DEFAULT_DATA_DISK_MOUNT }
     if !sandbox_mount_path_ok(cfg.data_disk_mount) {
       return Err(VmErr.Io(msg: "invalid --data-disk mount point: '${cfg.data_disk_mount}'"))
@@ -1238,6 +1242,11 @@ pub fn spawn_sandbox_daemon(
       }
       Err(_) => {}
     }
+    // Looked at after serve-error, which says more; a crash leaves no such file.
+    if let Ok(Some(code)) = child.try_wait() {
+      let why = os.fs.read(err_path) ?? _ => "".bytes()
+      return Err(VmErr.Io(msg: sandbox_exit_msg(code, why.to_str_lossy().trim())))
+    }
     os.clock.sleep(50ms)
   }
   if rpc_addr == "" {
@@ -1250,14 +1259,24 @@ pub fn spawn_sandbox_daemon(
     Ok(c) => if c.root_mode == "windows" && timeout_sec < 120 { 120 } else { timeout_sec }
     Err(_) => timeout_sec
   }
-  match sandbox_rpc_wait_ready(os, rpc_addr, wait_sec) {
+  match sandbox_rpc_wait_ready(os.net, os.clock, rpc_addr, wait_sec, Some(child)) {
     Ok(_) => Ok((child, rpc_addr))
     Err(e) => {
+      if let Ok(Some(code)) = child.try_wait() {
+        let why = os.fs.read(err_path) ?? _ => "".bytes()
+        return Err(VmErr.Io(msg: sandbox_exit_msg(code, why.to_str_lossy().trim())))
+      }
       child.kill()
       child.wait().ignore_err("reap unready sandbox")
       Err(e)
     }
   }
+}
+
+// What to say about a sandbox process that ended while it was starting. `why` is its
+// serve-error, "" when it left none.
+fn sandbox_exit_msg(code: Int, why: Str) -> Str {
+  if why != "" { "sandbox failed to start: ${why}" } else { "sandbox process ended while starting (exit code ${code})" }
 }
 
 // How long a sandbox gets to write its data out and power off (its `sync` can take a while).

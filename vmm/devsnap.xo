@@ -15,6 +15,11 @@ use github.com/xo-lang/visor/usb
 
 pub const DEVSNAP_VERSION: Int = 1
 pub const DEVSNAP_FILE: Str = "devices.json"
+// Written when the VM has a data disk, so that a Visor that does not know data-disk.img
+// refuses the snapshot instead of resuming next to a newer disk (ADR 0035).
+pub const DEVSNAP_VERSION_DATA: Int = 2
+const SNAP_DISK: Str = "disk.img"
+const SNAP_DATA_DISK: Str = "data-disk.img"
 
 struct DeviceSnapshot {
   version: Int
@@ -48,14 +53,13 @@ struct DeviceSnapshot {
   snd: virtio.VirtioSnd
   // Absent in snapshots taken before the agent console port existed (ADR 0016).
   console: virtio.VirtioConsole? = None
+  // The --data-disk device; None when the VM had none (ADR 0035).
+  data_blk: virtio.VirtioBlk? = None
 } derive Json
 
 // Reasons this VM's device state cannot be captured, empty when it can.
 fn devsnap_unsupported(deps: MachineDeps) -> List[Str] uses sync {
   var out: List[Str] = []
-  if deps.data_blk_disk.is_some() {
-    out.push("a data disk is not part of a snapshot yet, and restoring memory next to a newer data disk would damage its filesystem")
-  }
   if deps.has_fs {
     out.push("virtio-fs keeps open host file handles that cannot be re-opened yet (ADR 0014 phase 2)")
   }
@@ -77,7 +81,7 @@ fn devsnap_quiesce(deps: MachineDeps, os: Os, timeout_ms: Int) -> () ! Str uses 
   // moment later.
   var quiet = 0
   while true {
-    let blk_busy = deps.blk_mu.with_read(fn(b) { b.inflight })
+    let blk_busy = deps.blk_mu.with_read(fn(b) { b.inflight }) + deps.data_blk_mu.with_read(fn(b) { b.inflight })
     let fences = deps.gpu_io_mu.with_read(fn(io) { io.pending_fences.len() + io.vblank_fences.len() })
     let ctrl = deps.gpu_io_mu.with_read(fn(io) { io.ctrl_kicked })
     if blk_busy == 0 && fences == 0 && !ctrl {
@@ -105,7 +109,7 @@ fn capture_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus]) -> DeviceSnapsh
   let tpm_st = deps.tpm_backend.save_state()
   Ok(bus_mu.with_read(fn(st) {
     DeviceSnapshot{
-      version: DEVSNAP_VERSION,
+      version: if deps.has_data_blk { DEVSNAP_VERSION_DATA } else { DEVSNAP_VERSION },
       pcie: deps.pcie_mu.with_read(fn(p) { p }),
       msix: msix,
       spi_high: spi,
@@ -135,6 +139,7 @@ fn capture_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus]) -> DeviceSnapsh
       rng: st.rng_dev,
       snd: st.snd_dev,
       console: Some(st.console),
+      data_blk: if deps.has_data_blk { Some(deps.data_blk_mu.with_read(fn(b) { b })) } else { None },
     }
   }))
 }
@@ -143,9 +148,7 @@ fn capture_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus]) -> DeviceSnapsh
 // (GPU 2D surfaces are refilled from guest backing). Interrupt lines are re-driven to the
 // saved levels; the GIC's own state comes from gic.bin.
 fn apply_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus], snap: DeviceSnapshot) -> () ! Str uses (sync, ffi) {
-  if snap.version != DEVSNAP_VERSION {
-    return Err("devices.json version ${snap.version} is not supported (want ${DEVSNAP_VERSION})")
-  }
+  devsnap_fits(snap.version, snap.data_blk.is_some(), deps.has_data_blk)?
   if snap.msix.len() != deps.msix.len() || snap.spi_high.len() != deps.spi_high.len() {
     return Err("devices.json was taken from a VM with a different PCIe layout")
   }
@@ -180,6 +183,14 @@ fn apply_devices(deps: MachineDeps, bus_mu: Mutex[MachineBus], snap: DeviceSnaps
     b.pci_slot = keep_slot
     b.inflight = 0
   })
+  if let Some(d) = snap.data_blk {
+    deps.data_blk_mu.with(fn(var b) {
+      let keep_slot = b.pci_slot
+      b = d
+      b.pci_slot = keep_slot
+      b.inflight = 0
+    })
+  }
   deps.net_mu.with(fn(var n) { n = snap.net })
   deps.gpu_mu.with(fn(var g) { g.load_state(snap.gpu, deps.gmem) })
   deps.gpu_io_mu.with(fn(var io) { io = snap.gpu_io })
@@ -268,19 +279,61 @@ fn write_live_snapshot(os: Os, deps: MachineDeps, bus_mu: Mutex[MachineBus], cpu
   let dsnap = capture_devices(deps, bus_mu)?
   let sv = storage.save_vm_snapshot(os.fs, part, deps.ram, cpus, hv.page_size()).map_err(fn(e) { "save snapshot: ${e.display()}" })?
   write_device_snapshot(os, part, dsnap)?
-  var disk_note = ""
-  if deps.ucfg.disk_path != "" {
-    match storage.clone_disk_cow(os.fs, deps.ucfg.disk_path, "${part}/disk.img") {
-      Ok(method) => disk_note = ", disk ${method.label()}"
-      Err(e) => return Err("clone disk into snapshot: ${e.display()}")
-    }
-  }
+  let disk_note = save_snapshot_disks(os.fs, part, deps.ucfg.disk_path, deps.ucfg.data_disk_path)?
   Ok("saved snapshot to ${dir} (${sv.saved_pages}/${sv.total_pages} pages, gic=${sv.gic_bytes} B, devices${disk_note})")
 }
 
+// Clones the VM's disks ("" = it has none) into the snapshot `dir`. Returns a note for the log.
+fn save_snapshot_disks(fs: Fs, dir: Str, disk: Str, data_disk: Str) -> Str ! Str uses (ffi, fs) {
+  var note = ""
+  for (what, src, name) in [("disk", disk, SNAP_DISK), ("data disk", data_disk, SNAP_DATA_DISK)] {
+    if src == "" { continue }
+    let dst = "${dir}/${name}"
+    if fs.exists(dst) ?? _ => false { fs.remove(dst).ignore_err("overwrite snapshot disk") }
+    match storage.clone_disk_cow(fs, storage.follow_links(fs, src), dst) {
+      Ok(method) => note = "${note}, ${what} ${method.label()}"
+      Err(e) => return Err("clone ${what} into snapshot: ${e.display()}")
+    }
+  }
+  Ok(note)
+}
+
+// Puts the snapshot's disks in the place of the VM's. The data disk outlives its VMs, so the
+// one that was there stays, renamed with `stamp`. Returns lines for the log.
+fn restore_snapshot_disks(fs: Fs, dir: Str, disk: Str, data_disk: Str, stamp: Str) -> List[Str] ! Str uses (ffi, fs) {
+  var log: List[Str] = []
+  // The data disk first: if it fails, nothing has changed yet.
+  if data_disk != "" {
+    let path = storage.follow_links(fs, data_disk)
+    let keep = "${path}.before-restore-${stamp}"
+    match storage.replace_disk(fs, "${dir}/${SNAP_DATA_DISK}", path, keep) {
+      Ok(m) => log.push("restored data disk ${path} (${m.label()}); the one that was there is now ${keep}")
+      Err(e) => return Err("restore snapshot data disk: ${e.display()}")
+    }
+  }
+  let snap_disk = "${dir}/${SNAP_DISK}"
+  if disk != "" && (fs.exists(snap_disk) ?? _ => false) {
+    match storage.replace_disk(fs, snap_disk, storage.follow_links(fs, disk)) {
+      Ok(m) => log.push("restored disk from ${snap_disk} (${m.label()})")
+      Err(e) => return Err("restore snapshot disk: ${e.display()}")
+    }
+  }
+  Ok(log)
+}
+
+// Whether a snapshot of `version`, with or without a data disk, can resume in this VM.
+fn devsnap_fits(version: Int, snap_has_data: Bool, vm_has_data: Bool) -> () ! Str {
+  if version != DEVSNAP_VERSION && version != DEVSNAP_VERSION_DATA {
+    return Err("${DEVSNAP_FILE} version ${version} is not supported")
+  }
+  if snap_has_data && !vm_has_data { return Err("the snapshot has a data disk and this VM has none") }
+  if vm_has_data && !snap_has_data { return Err("this VM has a data disk and the snapshot has none") }
+  Ok(())
+}
+
 // Verifies `dir` is a complete snapshot this build can restore, before the running
-// machine is torn down for it.
-fn snapshot_restore_check(os: Os, dir: Str) -> () ! Str uses fs.read {
+// machine is torn down for it, or any disk is replaced.
+fn snapshot_restore_check(os: Os, dir: Str, vm_has_data: Bool) -> () ! Str uses fs.read {
   for f in ["ram.vsnap", "vcpus.bin", "gic.bin", DEVSNAP_FILE] {
     if !(os.fs.exists("${dir}/${f}") ?? _ => false) {
       return Err("${dir} is not a complete snapshot (missing ${f})")
@@ -288,7 +341,10 @@ fn snapshot_restore_check(os: Os, dir: Str) -> () ! Str uses fs.read {
   }
   match read_device_snapshot(os, dir)? {
     Some(s) => {
-      if s.version != DEVSNAP_VERSION { return Err("${dir}/${DEVSNAP_FILE} version ${s.version} is not supported") }
+      devsnap_fits(s.version, s.data_blk.is_some(), vm_has_data)?
+      if vm_has_data && !(os.fs.exists("${dir}/${SNAP_DATA_DISK}") ?? _ => false) {
+        return Err("${dir} is not a complete snapshot (missing ${SNAP_DATA_DISK})")
+      }
       Ok(())
     }
     None => Err("${dir} has no ${DEVSNAP_FILE}")

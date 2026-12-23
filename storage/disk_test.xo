@@ -1,0 +1,19 @@
+test "copy_sparse copies a file larger than one piece and keeps its size" uses (env, fs, proc) {
+  let dir = "${os.env.get("TMPDIR") ?? "/tmp"}/visor-copy-sparse-${os.proc.pid()}"
+  os.fs.create_dir_all(dir)?
+  defer { os.fs.remove_all(dir).ignore_err("clean") }
+  // Data at the start and in the third piece; a hole between, and a short hole at the end.
+  let size = 2 * COPY_CHUNK + 12345
+  let f = os.fs.create("${dir}/a")?
+  f.write_at(0, "start".bytes())?
+  f.write_at(2 * COPY_CHUNK + 7, "end".bytes())?
+  f.truncate(size)?
+  f.close()?
+  expect(copy_sparse(os.fs, "${dir}/a", "${dir}/b").is_ok())
+  let a = os.fs.read("${dir}/a")?
+  let b = os.fs.read("${dir}/b")?
+  expect(b.len()) == size
+  expect(a == b)
+  expect(copy_sparse(os.fs, "${dir}/none", "${dir}/c").is_err())
+  expect(os.fs.exists("${dir}/c")?) == false
+}

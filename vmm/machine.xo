@@ -2120,15 +2120,15 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var blk = virtio.virtio_blk_new_mq(1, 0, true, 1)
   var blk_disk_opt: hv.FileDisk? = None
   var blk_direct_opt: File? = None
-  if ucfg.disk_path != "" && ucfg.restore_snapshot_dir != "" {
-    let snap_disk = "${ucfg.restore_snapshot_dir}/disk.img"
-    if os.fs.exists(snap_disk) ?? _ => false {
-      let _ = os.fs.remove(ucfg.disk_path).ignore_err("replace disk with snapshot disk")
-      match storage.clone_disk_cow(os.fs, snap_disk, ucfg.disk_path) {
-        Ok(method) => os.stdio.eprintln("visor: restored disk from ${snap_disk} (${method.label()})")
-        Err(e) => return Err(VmErr.Io(msg: "restore snapshot disk: ${e.display()}"))
-      }
+  if ucfg.restore_snapshot_dir != "" {
+    let dir = ucfg.restore_snapshot_dir
+    // A snapshot from before ADR 0014 has no devices.json; it can still be tried.
+    if ucfg.data_disk_path != "" || (os.fs.exists("${dir}/${DEVSNAP_FILE}") ?? _ => false) {
+      snapshot_restore_check(os, dir, ucfg.data_disk_path != "").map_err(fn(e) { VmErr.Io(msg: "restore snapshot: ${e}") })?
     }
+    let lines = restore_snapshot_disks(os.fs, dir, ucfg.disk_path, ucfg.data_disk_path, "${os.clock.now().unix()}")
+      .map_err(fn(e) { VmErr.Io(msg: e) })?
+    for l in lines { os.stdio.eprintln("visor: ${l}") }
   }
   if ucfg.disk_path != "" {
     let fd = hv.disk_open(ucfg.disk_path, ucfg.disk_ro)
@@ -3854,7 +3854,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 req.reply_ch.send(reply)
               }
               ControlCmd.RestoreSnapshot(dir) => {
-                match snapshot_restore_check(os, dir) {
+                match snapshot_restore_check(os, dir, deps.has_data_blk) {
                   Ok(()) => {
                     restore_request = dir
                     bus_mu.with(fn(var st) { st.stop_reason = "snapshot restore" })
@@ -4054,7 +4054,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
             last_active_ms.set(os.clock.now().unix_millis())
             gate.reopen(wake_chs)
           } else if ev.code == ui.MENU_RESTORE_SNAP && ev.path != "" {
-            match snapshot_restore_check(os, ev.path) {
+            match snapshot_restore_check(os, ev.path, deps.has_data_blk) {
               Ok(()) => {
                 restore_request = ev.path
                 bus_mu.with(fn(var st) { st.stop_reason = "snapshot restore" })
@@ -4723,13 +4723,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       Ok(dsnap) => write_device_snapshot(os, ucfg.save_snapshot_dir, dsnap).ignore_err("write device snapshot")
       Err(e) => os.stdio.eprintln("visor: warning: device state not saved: ${e}")
     }
-    if ucfg.disk_path != "" {
-      let snap_disk = "${ucfg.save_snapshot_dir}/disk.img"
-      let _ = os.fs.remove(snap_disk).ignore_err("overwrite snapshot disk")
-      match storage.clone_disk_cow(os.fs, ucfg.disk_path, snap_disk) {
-        Ok(method) => os.stdio.eprintln("visor: cloned disk snapshot ${snap_disk} (${method.label()})")
-        Err(e) => os.stdio.eprintln("visor: warning: disk clone skipped: ${e.display()}")
-      }
+    match save_snapshot_disks(os.fs, ucfg.save_snapshot_dir, ucfg.disk_path, ucfg.data_disk_path) {
+      Ok(note) => { if note != "" { os.stdio.eprintln("visor: cloned into the snapshot${note.trim_prefix(",")}") } }
+      Err(e) => os.stdio.eprintln("visor: warning: ${e}")
     }
   }
 

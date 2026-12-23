@@ -13,7 +13,7 @@
 3. **`sandbox stop`** waits 30 s for the guest, then uses `ForceOff`, and fails if the process still runs, so that nothing deletes or images a disk in use.
 4. **One gate for the vCPUs (`VcpuGate`):** idle, paused and snapshot are separate reasons to stand still. A device event clears only `idle`.
 5. **A snapshot** waits until every vCPU has parked, with the result of its last exit written into its registers, and until the devices were idle for 10 looks in a row. Network frames that arrive meanwhile wait. It is written to `DIR.partial` and renamed, so a failure keeps the older one. Restore clears the memory pages the snapshot left out as zero.
-6. A VM with a **data disk** cannot be snapshotted (refused with the reason) until the data disk is part of the snapshot.
+6. A VM with a **data disk** cannot be snapshotted (refused with the reason) until the data disk is part of the snapshot. *Superseded by [ADR 0035](0035-data-disks-in-snapshots.md): it is part of it now.*
 7. A vCPU that turns itself off (`CPU_OFF`) can be turned on again.
 
 ## Consequences

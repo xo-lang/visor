@@ -156,7 +156,7 @@ For each item, record:
    - *Symptom:* A parent polling for a child's ready file cannot tell that the child has already exited, so failures surfaced only at the timeout.
    - *Current Workaround:* The child writes `serve-error` and the parent polls for it.
    - *Proposed Xo Addition:* `Child.try_wait() -> Int?`, or `wait` with a deadline.
-   - *Resolved 2026-12-23 (Xo 0.65.3):* `Child.try_wait() -> Int?`. Visor still polls for `serve-error`.
+   - *Resolved 2026-12-23 (Xo 0.65.3):* `Child.try_wait() -> Int?`. `spawn_sandbox_daemon` uses it, so a sandbox process that ends without a `serve-error` (a crash) is reported at once.
 
 21. **Xo 0.64.1 and later, native backend: undefined local symbol (Observed 2026-12-21):**
    - *Area:* Compiler

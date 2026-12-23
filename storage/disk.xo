@@ -19,9 +19,80 @@ pub fn clone_disk_cow(fs: Fs, src: Str, dst: Str) -> CloneMethod ! SnapshotErr u
   match hv.apfs_clonefile(src, dst) {
     Ok(_) => Ok(CloneMethod.ApfsClonefile)
     Err(_) => {
-      let data = fs.read(src).map_err(fn(e) { SnapshotErr.Io(msg: "read ${src}: ${e.display()}") })?
-      fs.write(dst, data).map_err(fn(e) { SnapshotErr.Io(msg: "write ${dst}: ${e.display()}") })?
+      copy_sparse(fs, src, dst)?
       Ok(CloneMethod.CopyFallback)
     }
   }
+}
+
+const COPY_CHUNK: Int = 8 * 1024 * 1024
+
+// Copies `src` to `dst` in pieces (a disk can be larger than one Bytes can hold), leaving
+// all-zero pieces as holes. A failure removes the incomplete `dst`.
+pub fn copy_sparse(fs: Fs, src: Str, dst: Str) -> () ! SnapshotErr uses fs {
+  let done = copy_sparse_into(fs, src, dst)
+  if done.is_err() { fs.remove(dst).ignore_err("remove incomplete copy") }
+  done
+}
+
+fn copy_sparse_into(fs: Fs, src: Str, dst: Str) -> () ! SnapshotErr uses fs {
+  let r_err = fn(e: FsErr) -> SnapshotErr { SnapshotErr.Io(msg: "read ${src}: ${e.display()}") }
+  let w_err = fn(e: FsErr) -> SnapshotErr { SnapshotErr.Io(msg: "write ${dst}: ${e.display()}") }
+  let r = fs.open(src).map_err(r_err)?
+  defer { r.close().ignore_err("close copy source") }
+  let size = r.stat().map_err(r_err)?.size
+  let w = fs.create(dst).map_err(w_err)?
+  defer { w.close().ignore_err("close copy") }
+  w.truncate(size).map_err(w_err)?
+  let zero = Bytes.zeroed(COPY_CHUNK)
+  var at = 0
+  while at < size {
+    let want = if size - at < COPY_CHUNK { size - at } else { COPY_CHUNK }
+    let piece = r.read_at(at, want).map_err(r_err)? ?? "".bytes()
+    if piece.len() == 0 { return Err(SnapshotErr.Io(msg: "read ${src}: ends early at ${at} of ${size}")) }
+    if piece != zero[0..piece.len()].clone() { w.write_at(at, piece).map_err(w_err)? }
+    at = at + piece.len()
+  }
+  Ok(())
+}
+
+// The file a path names once its symbolic links are followed (up to 16 of them).
+pub fn follow_links(fs: Fs, path: Str) -> Str uses fs.read {
+  var cur = path
+  for _ in 0..16 {
+    match fs.read_link(cur) {
+      Ok(Some(to)) => {
+        if to.starts_with("/") {
+          cur = to
+        } else {
+          let parts = cur.split("/")
+          cur = if parts.len() > 1 { "${parts[0..(parts.len() - 1)].clone().join("/")}/${to}" } else { to }
+        }
+      }
+      _ => return cur
+    }
+  }
+  cur
+}
+
+// Puts a clone of `src` in the place of the disk at `path`. With `keep_as`, the disk that was
+// there gets that name. The clone is complete before the old disk is touched, so a failure
+// leaves the old one where it was.
+pub fn replace_disk(fs: Fs, src: Str, path: Str, keep_as: Str = "") -> CloneMethod ! SnapshotErr uses (ffi, fs) {
+  let part = "${path}.restoring"
+  if fs.exists(part) ?? _ => false { fs.remove(part).ignore_err("remove old partial disk") }
+  let method = clone_disk_cow(fs, src, part)?
+  let kept = keep_as != "" && (fs.exists(path) ?? _ => false)
+  if kept {
+    if let Err(e) = fs.rename(path, keep_as) {
+      fs.remove(part).ignore_err("remove partial disk")
+      return Err(SnapshotErr.Io(msg: "keep ${path} as ${keep_as}: ${e.display()}"))
+    }
+  }
+  if let Err(e) = fs.rename(part, path) {
+    if kept { fs.rename(keep_as, path).ignore_err("put the disk back") }
+    fs.remove(part).ignore_err("remove partial disk")
+    return Err(SnapshotErr.Io(msg: "put ${path} in place: ${e.display()}"))
+  }
+  Ok(method)
 }
