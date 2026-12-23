@@ -5,7 +5,13 @@
 
 pub interface PageReclaimer {
   fn reclaim_range(self, gpa: UInt64, len: UInt64) -> Bool uses ffi
+  // Whether the 4 KiB guest page at `gpa` is RAM.
+  fn is_ram(self, gpa: UInt64) -> Bool uses ffi
 }
+
+// Most bytes of page numbers in one request (256 Ki pages = 1 GiB of guest RAM). Linux sends
+// 1 KiB and Windows 4 KiB.
+const BALLOON_MAX_PFN_BYTES: Int = 1024 * 1024
 
 pub struct VirtioBalloon {
   pub pci_slot: Int
@@ -74,11 +80,10 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
   var completed = false
 
   while let Some(head) = q.pop_avail(mem) {
-    var idx = head
-    var guard = 0
-    while guard < 256 {
-      guard = guard + 1
-      let d = q.read_desc(mem, idx)
+    let chain = q.read_chain(mem, head)
+    let descs = if chain_len(chain, false) <= BALLOON_MAX_PFN_BYTES { chain } else { [] }
+    for d in descs {
+      if (d.flags & VRING_DESC_F_WRITE) != 0 { continue }
       let count = Int(d.len) / 4
       let fast_win = if count > 0 && (d.addr & 3) == 0 { mem.mut_bytes_opt(d.addr, count * 4) } else { None }
       match fast_win {
@@ -86,6 +91,7 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
           for i in 0..count {
             let pfn = UInt64(w.load_relaxed_u32(i * 4))
             if inflate {
+              if !reclaimer.is_ram(pfn * 4096) { continue }
               b.inflated_4k.add(pfn)
               // Apple Silicon host pages are 16 KiB (= four contiguous 4 KiB guest PFNs).
               // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
@@ -108,6 +114,7 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
           for i in 0..count {
             let pfn = UInt64(mem.read_u32(d.addr + UInt64(i * 4)))
             if inflate {
+              if !reclaimer.is_ram(pfn * 4096) { continue }
               b.inflated_4k.add(pfn)
               // Apple Silicon host pages are 16 KiB (= four contiguous 4 KiB guest PFNs).
               // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
@@ -127,8 +134,6 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
           }
         }
       }
-      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-      idx = d.next
     }
     q.push_used(mem, head, 0)
     completed = true
@@ -151,11 +156,7 @@ fn (var b: VirtioBalloon) process_reporting_queue(mem: GuestMem, reclaimer: Page
 
   while let Some(head) = q.pop_avail(mem) {
     var ranges: List[(UInt64, UInt64)] = []
-    var idx = head
-    var guard = 0
-    while guard < 512 {
-      guard = guard + 1
-      let d = q.read_desc(mem, idx)
+    for d in q.read_chain(mem, head) {
       if d.len >= 16384 {
         let start = (d.addr + 16383) & host_mask
         let end = (d.addr + UInt64(d.len)) & host_mask
@@ -163,8 +164,6 @@ fn (var b: VirtioBalloon) process_reporting_queue(mem: GuestMem, reclaimer: Page
           ranges.push((start, end))
         }
       }
-      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-      idx = d.next
     }
     // Sort and coalesce contiguous reported ranges in this batch so adjacent 2 MiB
     // pageblocks turn into a single hv_vm_unmap + MADV_ZERO + hv_vm_map call.

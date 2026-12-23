@@ -128,24 +128,16 @@ fn (var c: VirtioConsole) reset_session() {
   c.session = c.session + 1
 }
 
+// Most bytes of one guest write; a full queue of them still fits in memory. The Linux driver
+// sends up to 32 KiB at a time.
+const CONSOLE_MAX_CHAIN_BYTES: Int = 16 * 1024 * 1024
+
 // Reads one device-readable descriptor chain from queue qidx; None when the ring is empty.
 fn console_pop_readable(var q: VirtQueue, mem: GuestMem) -> (UInt16, Bytes)? uses ffi {
   match q.pop_avail(mem) {
     None => None
     Some(head) => {
-      var b = BytesBuilder.new()
-      var idx = head
-      var guard = 0
-      while guard < 64 {
-        guard = guard + 1
-        let d = q.read_desc(mem, idx)
-        if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
-          b.write(mem.read_bytes(d.addr, Int(d.len)))
-        }
-        if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-        idx = d.next
-      }
-      Some((head, b.freeze()))
+      Some((head, read_chain_bytes(q.read_chain(mem, head), mem, CONSOLE_MAX_CHAIN_BYTES) ?? "".bytes()))
     }
   }
 }

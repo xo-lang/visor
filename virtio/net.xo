@@ -87,12 +87,15 @@ fn read_tx_chain(q: VirtQueue, mem: GuestMem, head: UInt16) -> Bytes uses ffi {
     let d = q.read_desc(mem, cur)
     if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
       let chunk_len = Int(d.len).min(65568)
+      // No frame is this long, so the chain is broken; the caller drops an empty one.
+      if b.len() + chunk_len > 2 * 65568 { return "".bytes() }
       b.write(mem.read_bytes(d.addr, chunk_len))
     }
-    if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
+    if (d.flags & VRING_DESC_F_NEXT) == 0 { return b.freeze() }
     cur = d.next
   }
-  b.freeze()
+  // No end after 64 descriptors: a chain that goes in circles.
+  "".bytes()
 }
 
 fn write_rx_chain(q: VirtQueue, mem: GuestMem, head: UInt16, pkt: Bytes) -> Int uses ffi {

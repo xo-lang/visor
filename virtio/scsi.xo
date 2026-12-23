@@ -265,6 +265,30 @@ fn (var s: VirtioScsi) drain_trivial_queue(qidx: Int, mem: GuestMem) -> Bool use
   done
 }
 
+// Most bytes one READ returns: what the disk layer reads at once, and far above the
+// max_sectors in the device config.
+const SCSI_MAX_READ_BYTES: Int = 4 * 1024 * 1024
+
+// Reads `cnt` blocks. A range that is not on the medium, or data that could not be read, is an
+// error for the guest, never a success without data.
+fn scsi_read(backends: ScsiBackendMap, target_id: Int, lba: UInt64, cnt: Int, block_size: Int, num_blocks: UInt64) -> (Bytes, Bytes) uses ffi {
+  let none = "".bytes()
+  let good = build_scsi_resp(SCSI_S_OK, SAM_STAT_GOOD, 0, 0)
+  if lba > num_blocks || UInt64(cnt) > num_blocks - lba {
+    return (build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x05, 0x21), none) // LBA OUT OF RANGE
+  }
+  if cnt == 0 { return (good, none) }
+  let nbytes = cnt * block_size
+  if nbytes > SCSI_MAX_READ_BYTES {
+    return (build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x05, 0x24), none) // INVALID FIELD IN CDB
+  }
+  let data = backends.read_target(target_id, lba * UInt64(block_size), nbytes)
+  if data.len() != nbytes {
+    return (build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x03, 0x11), none) // UNRECOVERED READ ERROR
+  }
+  (good, data)
+}
+
 fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> Bool uses ffi {
   var q = s.transport.queues[2]
   var completed = false
@@ -273,29 +297,14 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
     match q.pop_avail(mem) {
       None => break
       Some(head) => {
-        var descs: List[VringDesc] = []
-        var idx = head
-        var guard = 0
-        while guard < 512 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          descs.push(d)
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
-        }
-
         // Split descriptors into device-readable (out: req_hdr + optional data_out)
         // and device-writable (in: resp_hdr + optional data_in).
-        var out_b = BytesBuilder.new()
+        let descs = q.read_chain(mem, head)
         var in_descs: List[VringDesc] = []
         for d in descs {
-          if (d.flags & VRING_DESC_F_WRITE) != 0 {
-            in_descs.push(d)
-          } else if d.len > 0 {
-            out_b.write(mem.read_bytes(d.addr, Int(d.len)))
-          }
+          if (d.flags & VRING_DESC_F_WRITE) != 0 { in_descs.push(d) }
         }
-        let out_bytes = out_b.freeze()
+        let out_bytes = read_chain_bytes(descs, mem) ?? "".bytes()
         if out_bytes.len() < 51 || in_descs.len() == 0 {
           q.push_used(mem, head, 0)
           completed = true
@@ -431,32 +440,23 @@ fn (var s: VirtioScsi) process_reqq(mem: GuestMem, backends: ScsiBackendMap) -> 
                 for _ in 12..32 { b.write_byte(0) }
                 data_in = b.freeze()
               } else if op == CDB_READ_10 {
-                let lba = UInt64(scsi_be32(cdb, 2))
-                let cnt = Int(scsi_be16(cdb, 7))
-                let nbytes = cnt * tgt.block_size
-                if nbytes > 0 {
-                  data_in = backends.read_target(target_id, lba * bsz, nbytes)
-                }
+                let (hdr, data) = scsi_read(backends, target_id, UInt64(scsi_be32(cdb, 2)), Int(scsi_be16(cdb, 7)), tgt.block_size, num_blocks)
+                resp_hdr = hdr
+                data_in = data
               } else if op == CDB_READ_12 {
-                let lba = UInt64(scsi_be32(cdb, 2))
-                let cnt = Int(scsi_be32(cdb, 6))
-                let nbytes = cnt * tgt.block_size
-                if nbytes > 0 {
-                  data_in = backends.read_target(target_id, lba * bsz, nbytes)
-                }
+                let (hdr, data) = scsi_read(backends, target_id, UInt64(scsi_be32(cdb, 2)), Int(scsi_be32(cdb, 6)), tgt.block_size, num_blocks)
+                resp_hdr = hdr
+                data_in = data
               } else if op == CDB_READ_16 {
-                let lba = scsi_be64(cdb, 2)
-                let cnt = Int(scsi_be32(cdb, 10))
-                let nbytes = cnt * tgt.block_size
-                if nbytes > 0 {
-                  data_in = backends.read_target(target_id, lba * bsz, nbytes)
-                }
+                let (hdr, data) = scsi_read(backends, target_id, scsi_be64(cdb, 2), Int(scsi_be32(cdb, 10)), tgt.block_size, num_blocks)
+                resp_hdr = hdr
+                data_in = data
               } else if op == CDB_WRITE_10 || op == CDB_WRITE_16 {
                 if tgt.read_only {
                   resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x07, 0x27) // DATA PROTECT
                 } else {
                   let lba = if op == CDB_WRITE_10 { UInt64(scsi_be32(cdb, 2)) } else { scsi_be64(cdb, 2) }
-                  if !backends.write_target(target_id, lba * bsz, data_out) {
+                  if lba >= num_blocks || !backends.write_target(target_id, lba * bsz, data_out) {
                     resp_hdr = build_scsi_resp(SCSI_S_OK, SAM_STAT_CHECK_CONDITION, 0x03, 0x0c) // WRITE ERROR
                   }
                 }

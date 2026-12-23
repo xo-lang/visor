@@ -133,12 +133,12 @@ pub fn virtio_blk_new_mq(pci_slot: Int, size_bytes: UInt64, read_only: Bool, num
   cbytes.put_le(0x00, Int(sectors & 0xffffffff), 4)
   cbytes.put_le(0x04, Int((sectors >> 32) & 0xffffffff), 4)
   cbytes.put_le(0x08, 0x100000, 4) // size_max = 1 MiB
-  cbytes.put_le(0x0c, 128, 4)      // seg_max = 128
+  cbytes.put_le(0x0c, BLK_QUEUE_SIZE - 2, 4) // seg_max: header and status need an entry each
   cbytes.put_le(0x14, 512, 4)      // blk_size = 512
   cbytes.put_le(0x22, nq, 2)       // num_queues
   if !read_only {
     cbytes.put_le(0x24, 0x00200000, 4) // max_discard_sectors = 1 GiB
-    cbytes.put_le(0x28, 128, 4)        // max_discard_seg
+    cbytes.put_le(0x28, BLK_MAX_DISCARD_SEGS, 4) // max_discard_seg
     cbytes.put_le(0x2c, 8, 4)          // discard_sector_alignment = 4 KiB
   }
 
@@ -146,7 +146,7 @@ pub fn virtio_blk_new_mq(pci_slot: Int, size_bytes: UInt64, read_only: Bool, num
     pci_slot: pci_slot,
     read_only: read_only,
     capacity_sectors: sectors,
-    transport: transport_new(feats, nq, 128),
+    transport: transport_new(feats, nq, UInt16(BLK_QUEUE_SIZE)),
     config: cbytes,
     zero_copy_reads: 0,
   }
@@ -191,18 +191,16 @@ pub fn (var b: VirtioBlk) mmio_write_direct(
   }
 }
 
-fn collect_blk_descs(q: VirtQueue, mem: GuestMem, head: UInt16) -> List[VringDesc] uses ffi {
-  var descs: List[VringDesc] = []
-  var idx = head
-  var guard = 0
-  while guard < 256 {
-    guard = guard + 1
-    let d = q.read_desc(mem, idx)
-    descs.push(d)
-    if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-    idx = d.next
-  }
-  descs
+const BLK_QUEUE_SIZE: Int = 128
+const BLK_MAX_DISCARD_SEGS: Int = 128
+// Most bytes one request may move; seg_max * size_max is 126 MiB.
+const BLK_MAX_REQ_BYTES: Int = 256 * 1024 * 1024
+
+// Whether a request's sector and size make sense. The start must be on the disk; each piece
+// is checked against the end when it is moved.
+fn blk_req_ok(req_type: UInt32, sector: UInt64, descs: List[VringDesc], disk_sz: UInt64) -> Bool {
+  if req_type != VIRTIO_BLK_T_IN && req_type != VIRTIO_BLK_T_OUT { return true }
+  sector <= disk_sz / 512 && chain_len(descs, true) + chain_len(descs, false) <= BLK_MAX_REQ_BYTES
 }
 
 fn read_blk_fallback(mem: GuestMem, disk: BlockBackend, sector: UInt64, descs: List[VringDesc]) -> (UInt8, UInt32) uses ffi {
@@ -247,7 +245,7 @@ pub fn (var b: VirtioBlk) pop_pending_reqs_q(qidx: Int, mem: GuestMem) -> List[B
   var q = b.transport.queues[qidx]
   var out: List[BlkPendingReq] = []
   while let Some(head) = q.pop_avail(mem) {
-    let descs = collect_blk_descs(q, mem, head)
+    let descs = q.read_chain(mem, head)
     if descs.len() < 2 {
       q.push_used(mem, head, 0)
       continue
@@ -281,6 +279,9 @@ pub fn execute_blk_req(
   var written: UInt32 = 1
   var used_zc = false
 
+  if !blk_req_ok(req.req_type, req.sector, req.descs, disk.size_bytes()) {
+    return (req.head, status_desc.addr, VIRTIO_BLK_S_IOERR, 1, false)
+  }
   if req.req_type == VIRTIO_BLK_T_IN {
     // Prefer Stage-1-fault-free mach_vm_write DMA directly into guest RAM so host disk reads
     // do not double-count guest RAM in XNU's phys_footprint/RSS ledger.
@@ -367,6 +368,9 @@ pub fn execute_blk_req_backend(
   let status_desc = req.descs[req.descs.len() - 1]
   var status: UInt8 = VIRTIO_BLK_S_OK
   var written: UInt32 = 1
+  if !blk_req_ok(req.req_type, req.sector, req.descs, disk.size_bytes()) {
+    return (req.head, status_desc.addr, VIRTIO_BLK_S_IOERR, 1, false)
+  }
   if req.req_type == VIRTIO_BLK_T_IN {
     let (fb_st, fb_wr) = read_blk_fallback(mem, disk, req.sector, req.descs)
     status = fb_st
@@ -445,7 +449,7 @@ fn handle_blk_non_read_ro(
       for i in 1..(descs.len() - 1) {
         let d = descs[i]
         let n = Int(d.len)
-        if n < 16 || (n & 15) != 0 {
+        if n < 16 || (n & 15) != 0 || n > BLK_MAX_DISCARD_SEGS * 16 {
           status = VIRTIO_BLK_S_IOERR
           break
         }
@@ -454,9 +458,13 @@ fn handle_blk_non_read_ro(
           let seg_addr = d.addr + UInt64(off)
           let seg_sector = mem.read_u64(seg_addr)
           let seg_num = UInt64(mem.read_u32(seg_addr + 8))
-          let byte_off = seg_sector * 512
           let byte_len = seg_num * 512
-          if byte_off > disk_sz || byte_len > disk_sz - byte_off {
+          if seg_sector > disk_sz / 512 {
+            status = VIRTIO_BLK_S_IOERR
+            break
+          }
+          let byte_off = seg_sector * 512
+          if byte_len > disk_sz - byte_off {
             status = VIRTIO_BLK_S_IOERR
             break
           }
@@ -491,7 +499,7 @@ fn (var b: VirtioBlk) process_queue_idx(qidx: Int, mem: GuestMem, disk: BlockBac
   var q = b.transport.queues[qidx]
   var completed = false
   while let Some(head) = q.pop_avail(mem) {
-    let descs = collect_blk_descs(q, mem, head)
+    let descs = q.read_chain(mem, head)
     if descs.len() < 2 {
       q.push_used(mem, head, 0)
       completed = true
@@ -501,7 +509,9 @@ fn (var b: VirtioBlk) process_queue_idx(qidx: Int, mem: GuestMem, disk: BlockBac
     let req_type = mem.read_u32(hdr_addr)
     let sector = mem.read_u64(hdr_addr + 8)
     let status_desc = descs[descs.len() - 1]
-    let (status, written) = if req_type == VIRTIO_BLK_T_IN {
+    let (status, written) = if !blk_req_ok(req_type, sector, descs, disk.size_bytes()) {
+      (VIRTIO_BLK_S_IOERR, UInt32(1))
+    } else if req_type == VIRTIO_BLK_T_IN {
       read_blk_fallback(mem, disk, sector, descs)
     } else {
       handle_blk_non_read(b, mem, disk, req_type, sector, descs)
@@ -528,7 +538,7 @@ fn (var b: VirtioBlk) process_queue_direct_idx(
   var q = b.transport.queues[qidx]
   var completed = false
   while let Some(head) = q.pop_avail(mem) {
-    let descs = collect_blk_descs(q, mem, head)
+    let descs = q.read_chain(mem, head)
     if descs.len() < 2 {
       q.push_used(mem, head, 0)
       completed = true
@@ -541,7 +551,9 @@ fn (var b: VirtioBlk) process_queue_direct_idx(
     var status: UInt8 = VIRTIO_BLK_S_OK
     var written: UInt32 = 1
 
-    if req_type == VIRTIO_BLK_T_IN {
+    if !blk_req_ok(req_type, sector, descs, disk.size_bytes()) {
+      status = VIRTIO_BLK_S_IOERR
+    } else if req_type == VIRTIO_BLK_T_IN {
       let disk_sz = disk.size_bytes()
       var byte_off = sector * 512
       var reqs: List[ReadReq] = []

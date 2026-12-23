@@ -292,6 +292,10 @@ fn (r: HvPageReclaimer) reclaim_range(gpa: UInt64, len: UInt64) -> Bool uses ffi
   }
 }
 
+fn (r: HvPageReclaimer) is_ram(gpa: UInt64) -> Bool uses ffi {
+  gpa >= r.ram.ipa && gpa - r.ram.ipa < r.ram.size
+}
+
 struct HvScsiBackends {
   cdrom: hv.FileDisk?
   virtio_iso: hv.FileDisk?

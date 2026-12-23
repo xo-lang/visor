@@ -40,6 +40,8 @@ const FUSE_MAX_PAGES: UInt32 = 1 << 22
 // Maximum single FUSE_WRITE payload (1 MiB = 256 x 4 KiB pages).
 const FUSE_MAX_WRITE_BYTES: Int = 1048576
 const FUSE_MAX_PAGES_COUNT: Int = 256
+// Past any file APFS can hold (8 EiB), with room to add a size.
+const FUSE_MAX_OFFSET: UInt64 = UInt64(1) << 62
 
 const FUSE_ROOT_ID: UInt64 = 1
 
@@ -670,7 +672,7 @@ fn read_request_chain(descs: List[VringDesc], mem: GuestMem) -> Bytes uses ffi {
       in_count = in_count + 1
     }
   }
-  if total_in <= 0 { return "".bytes() }
+  if total_in <= 0 || total_in > CHAIN_MAX_BYTES { return "".bytes() }
   if in_count >= 4 {
     var eb = BytesBuilder.with_capacity(in_count * 16)
     for d in descs {
@@ -707,20 +709,6 @@ fn write_reply_chain(descs: List[VringDesc], mem: GuestMem, reply: Bytes) -> UIn
     }
   }
   UInt32(pos)
-}
-
-fn pop_chain(var q: VirtQueue, mem: GuestMem, head: UInt16) -> List[VringDesc] uses ffi {
-  var descs: List[VringDesc] = []
-  var idx = head
-  var guard = 0
-  while guard < 512 {
-    guard = guard + 1
-    let d = q.read_desc(mem, idx)
-    descs.push(d)
-    if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-    idx = d.next
-  }
-  descs
 }
 
 fn (var v: VirtioFs) process_hiprio(mem: GuestMem) -> Bool uses ffi {
@@ -928,9 +916,11 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     if req.len() < 80 { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
     let fh = fs_u64(req, 40)
     let offset = fs_u64(req, 48)
-    let size = fs_u32(req, 56)
+    // Never more than FUSE_INIT allowed (256 pages), whatever the guest asks for.
+    let size = Int(fs_u32(req, 56)).min(FUSE_MAX_WRITE_BYTES)
+    if offset > FUSE_MAX_OFFSET { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
     let bfh = v.fh_backend.get(fh) ?? UInt64(0)
-    match backend.read_handle(bfh, dir_or_path, Int(offset), Int(size)) {
+    match backend.read_handle(bfh, dir_or_path, Int(offset), size) {
       Ok(data) => return Some(fuse_ok_reply(unique, data))
       Err(e) => return Some(fuse_error_reply(unique, fs_err_to_errno(e)))
     }
@@ -942,6 +932,7 @@ fn (var v: VirtioFs) handle_fuse_req(req: Bytes, backend: FsBackend) -> Bytes? u
     let fh = fs_u64(req, 40)
     let offset = fs_u64(req, 48)
     let size = Int(fs_u32(req, 56))
+    if offset > FUSE_MAX_OFFSET { return Some(fuse_error_reply(unique, LINUX_EINVAL)) }
     let avail = req.len() - 80
     let take = if size < avail { size } else { avail }
     let payload = if take > 0 { req[80..80 + take] } else { "".bytes() }
@@ -1143,7 +1134,7 @@ fn (var v: VirtioFs) process_requests(mem: GuestMem, backend: FsBackend) -> Bool
   var q = v.transport.queues[1]
   var completed = false
   while let Some(head) = q.pop_avail(mem) {
-    let descs = pop_chain(q, mem, head)
+    let descs = q.read_chain(mem, head)
     let req = read_request_chain(descs, mem)
     let op = if req.len() >= 8 { Int(fs_u32(req, 4)) } else { 0 }
     let uniq = if req.len() >= 16 { fs_u64(req, 8) } else { UInt64(0) }

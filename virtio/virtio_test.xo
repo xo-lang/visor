@@ -13,6 +13,9 @@ fn fake_mem_new(size: Int) -> FakeMem {
 }
 
 fn (m: FakeMem) read_bytes(ipa: UInt64, n: Int) -> Bytes uses ffi {
+  // Like the real one: nothing where there is no memory.
+  let size = m.buf.with_read(fn(b) { b.len() })
+  if ipa > UInt64(size) || n < 0 || n > size - Int(ipa) { return "".bytes() }
   let off = Int(ipa)
   m.buf.with_read(fn(b) { b[off..(off + n)].clone() })
 }
@@ -68,6 +71,7 @@ fn (m: FakeMem) surf_has_nonzero(surf_id: Int, sx: Int, sy: Int, sw: Int, sh: In
 }
 
 fn (m: FakeMem) write_bytes(ipa: UInt64, data: Bytes) -> Bool uses ffi {
+  if m.read_bytes(ipa, data.len()).len() != data.len() { return false }
   let off = Int(ipa)
   m.buf.with(fn(var b) { b.put(off, data) })
   true
@@ -90,11 +94,13 @@ fn (m: FakeMem) mut_bytes_opt(ipa: UInt64, n: Int) -> MutBytes? uses ffi {
 }
 
 fn (m: FakeMem) read_u16(ipa: UInt64) -> UInt16 uses ffi {
+  if m.read_bytes(ipa, 2).len() == 0 { return 0 }
   let off = Int(ipa)
   m.buf.with_read(fn(b) { UInt16(b[off]) | (UInt16(b[off + 1]) << 8) })
 }
 
 fn (m: FakeMem) read_u32(ipa: UInt64) -> UInt32 uses ffi {
+  if m.read_bytes(ipa, 4).len() == 0 { return 0 }
   let off = Int(ipa)
   m.buf.with_read(fn(b) {
     UInt32(b[off]) | (UInt32(b[off + 1]) << 8) | (UInt32(b[off + 2]) << 16) | (UInt32(b[off + 3]) << 24)
@@ -106,18 +112,21 @@ fn (m: FakeMem) read_u64(ipa: UInt64) -> UInt64 uses ffi {
 }
 
 fn (m: FakeMem) write_u8(ipa: UInt64, val: UInt8) -> Bool uses ffi {
+  if m.read_bytes(ipa, 1).len() == 0 { return false }
   let off = Int(ipa)
   m.buf.with(fn(var b) { b.put_le(off, Int(val), 1) })
   true
 }
 
 fn (m: FakeMem) write_u16(ipa: UInt64, val: UInt16) -> Bool uses ffi {
+  if m.read_bytes(ipa, 2).len() == 0 { return false }
   let off = Int(ipa)
   m.buf.with(fn(var b) { b.put_le(off, Int(val), 2) })
   true
 }
 
 fn (m: FakeMem) write_u32(ipa: UInt64, val: UInt32) -> Bool uses ffi {
+  if m.read_bytes(ipa, 4).len() == 0 { return false }
   let off = Int(ipa)
   m.buf.with(fn(var b) { b.put_le(off, Int(val), 4) })
   true
@@ -281,6 +290,9 @@ test "virtio-gpu 2d display info resource transfer and flush" {
 struct FakeReclaimer {
   reclaimed: Mutex[List[UInt64]]
 }
+
+fn (r: FakeReclaimer) is_ram(gpa: UInt64) -> Bool uses ffi { gpa < 0x1_0000_0000 }
+fn (r: RangeReclaimer) is_ram(gpa: UInt64) -> Bool uses ffi { gpa < 0x1_0000_0000 }
 
 fn (r: FakeReclaimer) reclaim_range(gpa: UInt64, len: UInt64) -> Bool uses ffi {
   let _ = len

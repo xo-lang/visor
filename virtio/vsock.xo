@@ -243,18 +243,8 @@ fn (v: VirtioVsock) write_rx_pkt(var q: VirtQueue, mem: GuestMem, pkt: VsockPack
   match q.pop_avail(mem) {
     None => (false, None)
     Some(head) => {
-      var descs: List[VringDesc] = []
-      var idx = head
-      var guard = 0
-      var total_cap = 0
-      while guard < 64 {
-        guard = guard + 1
-        let d = q.read_desc(mem, idx)
-        descs.push(d)
-        total_cap = total_cap + Int(d.len)
-        if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-        idx = d.next
-      }
+      let descs = q.read_chain(mem, head)
+      let total_cap = chain_len(descs, true) + chain_len(descs, false)
       var send_pkt = pkt
       var remainder: VsockPacket? = None
       if pkt.op == VSOCK_OP_RW && total_cap > VSOCK_HDR_LEN && VSOCK_HDR_LEN + pkt.payload.len() > total_cap {
@@ -397,6 +387,9 @@ pub fn (var v: VirtioVsock) flush_rx(mem: GuestMem) -> Bool uses ffi {
   delivered
 }
 
+// Most bytes of one packet, header included. Drivers send up to 64 KiB.
+const VSOCK_MAX_TX_BYTES: Int = 4 * 1024 * 1024
+
 fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
   var q = v.transport.queues[1]
   var completed = false
@@ -405,19 +398,7 @@ fn (var v: VirtioVsock) process_tx(mem: GuestMem) -> Bool uses ffi {
     match q.pop_avail(mem) {
       None => break
       Some(head) => {
-        var raw_b = BytesBuilder.new()
-        var idx = head
-        var guard = 0
-        while guard < 64 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          if d.len > 0 {
-            raw_b.write(mem.read_bytes(d.addr, Int(d.len)))
-          }
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
-        }
-        let raw = raw_b.freeze()
+        let raw = read_chain_bytes(q.read_chain(mem, head), mem, VSOCK_MAX_TX_BYTES) ?? "".bytes()
         if raw.len() >= VSOCK_HDR_LEN {
           let src_cid = vsock_u64(raw, 0)
           let dst_cid = vsock_u64(raw, 8)

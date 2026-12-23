@@ -1,0 +1,210 @@
+// A guest that breaks the rules: chains that go in circles, sizes and addresses at the top of
+// their range. A device must answer or drop such a request, not end the VM or do endless work.
+const H_DESC: UInt64 = 0x1000
+const H_AVAIL: UInt64 = 0x2000
+const H_USED: UInt64 = 0x3000
+const TOP: UInt64 = 0xffff_ffff_ffff_ffff
+const NEXT: UInt16 = 1
+const WRITE: UInt16 = 2
+
+fn h_desc(mem: FakeMem, i: Int, addr: UInt64, len: UInt32, flags: UInt16, next: Int) uses ffi {
+  let at = H_DESC + UInt64(i) * 16
+  let _ = mem.write_u32(at, UInt32(addr & 0xffffffff))
+  let _ = mem.write_u32(at + 4, UInt32(addr >> 32))
+  let _ = mem.write_u32(at + 8, len)
+  let _ = mem.write_u16(at + 12, flags)
+  let _ = mem.write_u16(at + 14, UInt16(next))
+}
+
+// A queue whose ring holds one chain that starts at descriptor 0.
+fn h_queue(mem: FakeMem) -> VirtQueue uses ffi {
+  let _ = mem.write_u16(H_AVAIL + 4, 0)
+  let _ = mem.write_u16(H_AVAIL + 2, 1)
+  let _ = mem.write_u16(H_USED + 2, 0)
+  var q = virtqueue_new(16)
+  q.ready = true
+  q.desc_addr = H_DESC
+  q.avail_addr = H_AVAIL
+  q.used_addr = H_USED
+  q
+}
+
+fn h_used(mem: FakeMem) -> UInt16 uses ffi { mem.read_u16(H_USED + 2) }
+
+fn h_le(var b: BytesBuilder, v: UInt64) {
+  b.write_le(Int(v & 0xffffffff), 4)
+  b.write_le(Int(v >> 32), 4)
+}
+
+fn h_blk_hdr(req_type: Int, sector: UInt64) -> Bytes {
+  var b = BytesBuilder.new()
+  b.write_le(req_type, 4)
+  b.write_le(0, 4)
+  h_le(b, sector)
+  b.freeze()
+}
+
+test "a descriptor chain that goes in circles is dropped, and a full one is not" {
+  let mem = fake_mem_new(0x10000)
+  let q = h_queue(mem)
+  h_desc(mem, 0, 0x4000, 64, NEXT, 1)
+  h_desc(mem, 1, 0x4000, 64, NEXT, 0)
+  expect(q.read_chain(mem, 0).len()) == 0
+  for i in 0..16 { h_desc(mem, i, 0x4000, 64, if i < 15 { NEXT } else { 0 }, i + 1) }
+  expect(q.read_chain(mem, 0).len()) == 16
+}
+
+test "a chain of more bytes than a device takes is refused before anything is copied" {
+  let mem = fake_mem_new(0x10000)
+  let q = h_queue(mem)
+  for i in 0..4 { h_desc(mem, i, 0x4000, 0xffff_ffff, if i < 3 { NEXT } else { 0 }, i + 1) }
+  let descs = q.read_chain(mem, 0)
+  expect(chain_len(descs, false)) == 4 * 0xffff_ffff
+  expect(read_chain_bytes(descs, mem).is_none())
+  expect((read_chain_bytes([VringDesc{addr: 0x4000, len: 8, flags: 0, next: 0}], mem) ?? "".bytes()).len()) == 8
+}
+
+test "queue addresses, descriptor addresses and ring indexes at the top of their range are harmless" {
+  let mem = fake_mem_new(0x10000)
+  var t = transport_new(0, 1, 16)
+  for reg in [UInt64(0x20), 0x24, 0x28, 0x2c, 0x30, 0x34] { let _ = t.write_common_or_notify(reg, 0xffffffff) }
+  let _ = t.write_common_or_notify(0x1c, 1)
+  t.queues[0].push_used(mem, 0, 0)
+  let bad_used = t.queues[0].used_idx
+  expect(bad_used) == 1
+  expect(t.queues[0].read_desc(mem, 15).len) == 0
+  expect(t.queues[0].pop_avail(mem).is_none())
+
+  var q = h_queue(mem)
+  h_desc(mem, 0, TOP, 0xffff_ffff, 0, 0)
+  let d = q.read_desc(mem, 0)
+  expect(d.addr + UInt64(d.len) > d.addr)
+  let _ = mem.write_u16(H_AVAIL + 2, 17)
+  expect(q.pop_avail(mem).is_none())
+  let _ = mem.write_u16(H_AVAIL + 2, 16)
+  expect(q.pop_avail(mem).is_some())
+}
+
+test "virtio-blk answers a sector or size beyond all bounds with an error" {
+  let mem = fake_mem_new(0x10000)
+  let disk = mem_disk_new(Bytes.zeroed(8192), false)
+  for (kind, sector, len) in [
+    (0, TOP, UInt32(512)), (1, TOP, 512), (0, UInt64(17), 512), (1, UInt64(16), 512),
+    (0, UInt64(0), 0xffff_ffff), (1, UInt64(0), 0xffff_ffff),
+  ] {
+    var blk = virtio_blk_new(1, 8192, false)
+    let _ = mem.write_bytes(0x4000, h_blk_hdr(kind, sector))
+    let _ = mem.write_u8(0x6000, 0xff)
+    h_desc(mem, 0, 0x4000, 16, NEXT, 1)
+    h_desc(mem, 1, 0x5000, len, NEXT | (if kind == 0 { WRITE } else { UInt16(0) }), 2)
+    h_desc(mem, 2, 0x5000, len, NEXT | (if kind == 0 { WRITE } else { UInt16(0) }), 3)
+    h_desc(mem, 3, 0x6000, 1, WRITE, 0)
+    blk.transport.queues[0] = h_queue(mem)
+    let reqs = blk.pop_pending_reqs(mem)
+    expect(reqs.len()) == 1
+    let r = execute_blk_req_backend(reqs[0], false, mem, disk)
+    let _ = blk.complete_reqs(mem, [r])
+    expect(mem.read_bytes(0x6000, 1)[0]) == VIRTIO_BLK_S_IOERR
+  }
+}
+
+test "virtio-blk refuses a discard beyond all bounds" {
+  let mem = fake_mem_new(0x10000)
+  let disk = mem_disk_new(Bytes.zeroed(8192), false)
+  var seg = BytesBuilder.new()
+  h_le(seg, TOP)
+  h_le(seg, 0xffff_ffff)
+  let _ = mem.write_bytes(0x5000, seg.freeze())
+  for len in [UInt32(16), 0xffff_fff0] {
+    let descs = [
+      VringDesc{addr: 0x4000, len: 16, flags: NEXT, next: 1},
+      VringDesc{addr: 0x5000, len: len, flags: NEXT, next: 2},
+      VringDesc{addr: 0x6000, len: 1, flags: WRITE, next: 0},
+    ]
+    let (st, _) = handle_blk_non_read_ro(false, mem, disk, VIRTIO_BLK_T_DISCARD, 0, descs)
+    expect(st) == VIRTIO_BLK_S_IOERR
+  }
+}
+
+test "virtio-blk offers no more segments than its queue can carry" {
+  let blk = virtio_blk_new(1, 8192, false)
+  let seg_max = Int(blk.config[0x0c]) | (Int(blk.config[0x0d]) << 8)
+  expect(seg_max + 2 <= Int(blk.transport.queues[0].max_size))
+}
+
+test "virtio-scsi reports a read that is off the medium, too large or fails" {
+  let mem = fake_mem_new(0x10000)
+  let map = SingleTargetScsiMap{disk: mem_disk_new(Bytes.zeroed(8192), true)}
+  let key = fn(r: (Bytes, Bytes)) -> Int { Int(r.0[10]) }
+  expect(key(scsi_read(map, 1, 1, 1, 2048, 4))) == 0
+  expect(scsi_read(map, 1, 1, 1, 2048, 4).1.len()) == 2048
+  expect(key(scsi_read(map, 1, 4, 1, 2048, 4))) == 2
+  expect(key(scsi_read(map, 1, TOP, 0xffff_ffff, 2048, 4))) == 2
+  expect(key(scsi_read(map, 1, 0, 0xffff_ffff, 2048, 1 << 40))) == 2
+  // The medium says 100 blocks, the file behind it has 4.
+  expect(key(scsi_read(map, 1, 50, 1, 2048, 100))) == 2
+
+  var s = virtio_scsi_new(3)
+  s.transport.queues[2] = h_queue(mem)
+  h_desc(mem, 0, 0x4000, 51, NEXT, 0)
+  expect(s.process_reqq(mem, map))
+  expect(h_used(mem)) == 1
+}
+
+test "virtio-balloon ignores page numbers that are not RAM and lists that are too long" {
+  let mem = fake_mem_new(0x10000)
+  let rec = FakeReclaimer{reclaimed: Mutex.new([])}
+  var bal = virtio_balloon_new(3)
+  let _ = mem.write_u32(0x4000, 0xffff_ffff)
+  let _ = mem.write_u32(0x4004, 0x40000)
+  h_desc(mem, 0, 0x4000, 8, 0, 0)
+  bal.transport.queues[0] = h_queue(mem)
+  expect(bal.process_queue(0, true, mem, rec))
+  expect(bal.inflated_4k.len()) == 1
+  h_desc(mem, 0, 0x4000, 0xffff_ffff, 0, 0)
+  bal.transport.queues[0] = h_queue(mem)
+  expect(bal.process_queue(0, true, mem, rec))
+  expect(bal.inflated_4k.len()) == 1
+  h_desc(mem, 0, TOP, 0xffff_ffff, 0, 0)
+  bal.transport.queues[2] = h_queue(mem)
+  expect(bal.process_reporting_queue(mem, rec))
+}
+
+test "console, vsock, sound, GPU and network drop circling and oversized chains" {
+  let mem = fake_mem_new(0x10000)
+  for circle in [true, false] {
+    let prep = fn() -> VirtQueue uses (ffi, sync) {
+      if circle {
+        h_desc(mem, 0, 0x4000, 64, NEXT, 0)
+      } else {
+        for i in 0..4 { h_desc(mem, i, 0x4000, 0xffff_ffff, if i < 3 { NEXT } else { UInt16(0) }, i + 1) }
+      }
+      h_queue(mem)
+    }
+    var c = virtio_console_new(13, "p")
+    c.transport.queues[CONSOLE_Q_TX] = prep()
+    let _ = c.process_tx(mem)
+    expect(h_used(mem)) == 1
+    expect(c.tx_in.len()) == 0
+
+    var v = virtio_vsock_new(6, VSOCK_CID_GUEST)
+    v.transport.queues[1] = prep()
+    let _ = v.process_tx(mem)
+    expect(h_used(mem)) == 1
+
+    var snd = virtio_snd_new(11)
+    let sink = FakeAudioSink{st: Mutex.new(FakeAudioState{opened_rate: 0, opened_ch: 0, pcm_bytes: 0, closed: false})}
+    snd.transport.queues[2] = prep()
+    let _ = snd.process_txq(mem, sink)
+    expect(h_used(mem)) == 1
+
+    var io = virtio_gpu_io_from(virtio_gpu_new(2, 640, 480))
+    io.transport.queues[0] = prep()
+    expect((io.pop_ctrl_req(mem) ?? GpuCtrlReq{head: 9, req: "x".bytes(), resp_descs: []}).req.len()) == 0
+
+    var net = virtio_net_new(10, default_guest_mac(), true)
+    net.transport.queues[NET_Q_TX] = prep()
+    expect(net.process_txq(mem).len()) == 0
+    expect(h_used(mem)) == 1
+  }
+}

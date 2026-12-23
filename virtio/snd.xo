@@ -197,22 +197,12 @@ fn (var s: VirtioSnd) process_ctrlq(mem: GuestMem, sink: AudioSink) -> Bool uses
   var completed = false
 
   while let Some(head) = q.pop_avail(mem) {
-    var req_b = BytesBuilder.new()
+    let descs = q.read_chain(mem, head)
     var writable: List[VringDesc] = []
-    var idx = head
-    var guard = 0
-    while guard < 64 {
-      guard = guard + 1
-      let d = q.read_desc(mem, idx)
-      if (d.flags & VRING_DESC_F_WRITE) != 0 {
-        writable.push(d)
-      } else if d.len > 0 {
-        req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-      }
-      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-      idx = d.next
+    for d in descs {
+      if (d.flags & VRING_DESC_F_WRITE) != 0 { writable.push(d) }
     }
-    let resp = s.handle_ctrl_cmd(req_b.freeze(), sink)
+    let resp = s.handle_ctrl_cmd(read_chain_bytes(descs, mem) ?? "".bytes(), sink)
     let written = snd_write_resp(mem, writable, resp)
     q.push_used(mem, head, written)
     completed = true
@@ -228,22 +218,12 @@ fn (var s: VirtioSnd) process_txq(mem: GuestMem, sink: AudioSink) -> Bool uses f
   var completed = false
 
   while let Some(head) = q.pop_avail(mem) {
-    var raw_b = BytesBuilder.new()
+    let descs = q.read_chain(mem, head)
     var writable: List[VringDesc] = []
-    var idx = head
-    var guard = 0
-    while guard < 64 {
-      guard = guard + 1
-      let d = q.read_desc(mem, idx)
-      if (d.flags & VRING_DESC_F_WRITE) != 0 {
-        writable.push(d)
-      } else if d.len > 0 {
-        raw_b.write(mem.read_bytes(d.addr, Int(d.len)))
-      }
-      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-      idx = d.next
+    for d in descs {
+      if (d.flags & VRING_DESC_F_WRITE) != 0 { writable.push(d) }
     }
-    let raw = raw_b.freeze()
+    let raw = read_chain_bytes(descs, mem) ?? "".bytes()
     var status = SND_S_OK
     if raw.len() < 8 {
       status = SND_S_BAD_MSG

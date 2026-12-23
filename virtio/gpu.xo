@@ -310,19 +310,7 @@ pub fn (var io: VirtioGpuIo) mmio_write_fast(bar_off: UInt64, val: UInt64, mem: 
         var q = io.transport.queues[1]
         var completed = false
         while let Some(head) = q.pop_avail(mem) {
-          var req_b = BytesBuilder.new()
-          var idx = head
-          var guard = 0
-          while guard < 16 {
-            guard = guard + 1
-            let d = q.read_desc(mem, idx)
-            if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
-              req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-            }
-            if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-            idx = d.next
-          }
-          let req = req_b.freeze()
+          let req = read_chain_bytes(q.read_chain(mem, head), mem) ?? "".bytes()
           if req.len() >= 44 {
             let cmd_type = read_u32_le(req, 0)
             let cx = Int(read_u32_le(req, 28))
@@ -369,30 +357,20 @@ pub fn (var io: VirtioGpuIo) pop_ctrl_req(mem: GuestMem) -> GpuCtrlReq? uses ffi
       None
     }
     Some(head) => {
-      var descs: List[VringDesc] = []
-      var idx = head
-      var guard = 0
-      while guard < 256 {
-        guard = guard + 1
-        let d = q.read_desc(mem, idx)
-        descs.push(d)
-        if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-        idx = d.next
-      }
-      var req_b = BytesBuilder.new()
+      let descs = q.read_chain(mem, head)
       var resp_descs: List[VringDesc] = []
       for d in descs {
-        if (d.flags & VRING_DESC_F_WRITE) != 0 {
-          resp_descs.push(d)
-        } else if d.len > 0 {
-          req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-        }
+        if (d.flags & VRING_DESC_F_WRITE) != 0 { resp_descs.push(d) }
       }
+      let req = read_chain_bytes(descs, mem) ?? "".bytes()
       io.transport.queues[0] = q
-      Some(GpuCtrlReq{head: head, req: req_b.freeze(), resp_descs: resp_descs})
+      Some(GpuCtrlReq{head: head, req: req, resp_descs: resp_descs})
     }
   }
 }
+
+// Most pixels in a direction that a scanout can have; 8K is 7680.
+const GPU_MAX_DIM: Int = 16384
 
 fn write_gpu_resp_descs(mem: GuestMem, resp_descs: List[VringDesc], resp: Bytes) -> UInt32 uses ffi {
   var written: UInt32 = 0
@@ -1438,7 +1416,7 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
     let res_id = read_u32_le(req, 24)
     let blob_mem = read_u32_le(req, 28)
     let blob_flags = read_u32_le(req, 32)
-    let nr_entries = Int(read_u32_le(req, 36))
+    let nr_entries = Int(read_u32_le(req, 36)).min(req.len() / 16)
     let blob_id = read_u64_le(req, 40)
     let blob_size = read_u64_le(req, 48)
     if !use_3d || !g.is_blob_active() || res_id == 0 || blob_size == 0 {
@@ -1449,7 +1427,7 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
       for i in 0..nr_entries {
         let eo = 56 + i * 16
         if eo + 12 <= req.len() {
-          let eaddr = read_u64_le(req, eo)
+          let eaddr = guest_addr(read_u64_le(req, eo))
           let elen = read_u32_le(req, eo + 8)
           let ecnt = entries.len()
           if ecnt > 0 && elen > 0 {
@@ -1521,7 +1499,7 @@ fn (var g: VirtioGpu) handle_ctrl_3d(cmd_type: UInt32, req: Bytes, resp_flags: U
     if !g.activate_resource(res_id) || !g.active_res.is_blob {
       return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_RESOURCE_ID, resp_flags, fence_id, ctx_id, ring_idx))
     }
-    if offset + g.active_res.blob_size > g.shm_bar_size {
+    if g.active_res.blob_size > g.shm_bar_size - offset {
       return Some(make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx))
     }
     let ipa = g.shm_bar_base + offset
@@ -1797,7 +1775,9 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
           let sh = Int(read_u32_le(req, 36))
           let scanout_id = read_u32_le(req, 40)
           let res_id = read_u32_le(req, 44)
-          if scanout_id == 0 {
+          if sx > GPU_MAX_DIM || sy > GPU_MAX_DIM || sw > GPU_MAX_DIM || sh > GPU_MAX_DIM {
+            resp = make_ctrl_hdr(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id)
+          } else if scanout_id == 0 {
             let changed = g.scanout_res_id != res_id || g.scanout_x != sx || g.scanout_y != sy || g.scanout_w != sw || g.scanout_h != sh
             if changed {
               g.scanout_synced_res = 0
@@ -1824,7 +1804,10 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
           let bfmt = read_u32_le(req, 56)
           let bstride = Int(read_u32_le(req, 64))
           let boffset = Int(read_u32_le(req, 80))
-          if scanout_id == 0 {
+          if sx > GPU_MAX_DIM || sy > GPU_MAX_DIM || sw > GPU_MAX_DIM || sh > GPU_MAX_DIM ||
+            bw > GPU_MAX_DIM || bh > GPU_MAX_DIM || bstride > GPU_MAX_DIM * 16 {
+            resp = make_ctrl_hdr_ring(GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id, ctx_id, ring_idx)
+          } else if scanout_id == 0 {
             if res_id == 0 {
               g.scanout_res_id = 0
               g.scanout_x = 0
@@ -1852,13 +1835,13 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
           }
         } else if cmd_type == GPU_CMD_RESOURCE_ATTACH_BACKING {
           let res_id = read_u32_le(req, 24)
-          let nr_entries = Int(read_u32_le(req, 28))
+          let nr_entries = Int(read_u32_le(req, 28)).min(req.len() / 16)
           if g.activate_resource(res_id) {
             var entries: List[GpuMemEntry] = []
             for i in 0..nr_entries {
               let eo = 32 + i * 16
               if eo + 12 <= req.len() {
-                let eaddr = read_u64_le(req, eo)
+                let eaddr = guest_addr(read_u64_le(req, eo))
                 let elen = read_u32_le(req, eo + 8)
                 // Coalesce adjacent physically contiguous scatter-gather pages into single spans.
                 let ecnt = entries.len()
@@ -1898,7 +1881,7 @@ pub fn (var g: VirtioGpu) exec_ctrl_req(
           let ry = Int(read_u32_le(req, 28))
           let rw = Int(read_u32_le(req, 32))
           let rh = Int(read_u32_le(req, 36))
-          let offset = read_u64_le(req, 40)
+          let offset = guest_addr(read_u64_le(req, 40))
           let res_id = read_u32_le(req, 48)
           // Mutate g.active_res in place so full_frame keeps refcount == 1 (zero 4 MiB CoW copies!).
           if g.activate_resource(res_id) {
@@ -2158,26 +2141,13 @@ fn (var g: VirtioGpu) process_ctrlq(mem: GuestMem, sink: ScanoutSink, virgl: Vir
     match q.pop_avail(mem) {
       None => break
       Some(head) => {
-        var descs: List[VringDesc] = []
-        var idx = head
-        var guard = 0
-        while guard < 256 {
-          guard = guard + 1
-          let d = q.read_desc(mem, idx)
-          descs.push(d)
-          if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-          idx = d.next
-        }
-        var req_b = BytesBuilder.new()
+        let descs = q.read_chain(mem, head)
         var resp_descs: List[VringDesc] = []
         for d in descs {
-          if (d.flags & VRING_DESC_F_WRITE) != 0 {
-            resp_descs.push(d)
-          } else if d.len > 0 {
-            req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-          }
+          if (d.flags & VRING_DESC_F_WRITE) != 0 { resp_descs.push(d) }
         }
-        let out = g.exec_ctrl_req(GpuCtrlReq{head: head, req: req_b.freeze(), resp_descs: resp_descs}, feats, mem, sink, virgl)
+        let req = read_chain_bytes(descs, mem) ?? "".bytes()
+        let out = g.exec_ctrl_req(GpuCtrlReq{head: head, req: req, resp_descs: resp_descs}, feats, mem, sink, virgl)
         if out.flushed { flushed = true }
         if out.destroy_ctx_id != 0 && g.pending_fences.len() > 0 {
           var remaining: List[PendingGpuFence] = []
@@ -2260,19 +2230,7 @@ fn (var g: VirtioGpu) process_cursorq(mem: GuestMem) -> Bool uses ffi {
   var completed = false
   var dirty = false
   while let Some(head) = q.pop_avail(mem) {
-    var req_b = BytesBuilder.new()
-    var idx = head
-    var guard = 0
-    while guard < 16 {
-      guard = guard + 1
-      let d = q.read_desc(mem, idx)
-      if (d.flags & VRING_DESC_F_WRITE) == 0 && d.len > 0 {
-        req_b.write(mem.read_bytes(d.addr, Int(d.len)))
-      }
-      if (d.flags & VRING_DESC_F_NEXT) == 0 { break }
-      idx = d.next
-    }
-    let req = req_b.freeze()
+    let req = read_chain_bytes(q.read_chain(mem, head), mem) ?? "".bytes()
     if req.len() >= 44 {
       let cmd_type = read_u32_le(req, 0)
       let cx = Int(read_u32_le(req, 28))
