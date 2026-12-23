@@ -1428,7 +1428,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     // Ephemeral non-interactive one-shot command over UART1 RPC.
     vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
   }
-  vmm.sandbox_rpc_shutdown(os, rpc_addr)
+  vmm.sandbox_rpc_shutdown(os.net, os.clock, rpc_addr)
   vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop ephemeral sandbox")
   child.wait().ignore_err("reap ephemeral sandbox")
   os.fs.remove_all(inst_dir).ignore_err("cleanup ephemeral sandbox")

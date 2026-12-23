@@ -1,0 +1,23 @@
+test "a command's window holds back output until it is confirmed or given up" {
+  let rooms_mu: Mutex[Map[Int, Chan[()]]] = Mutex.new({})
+  expect(open_window(rooms_mu, 1, 0).is_none())
+  match open_window(rooms_mu, 2, 4) {
+    None => expect(false)
+    Some(room) => {
+      for _ in 0..4 { expect(room.try_recv().is_some()) }
+      expect(room.try_recv().is_none())
+      confirm_output(rooms_mu, 2, 2)
+      expect(room.len()) == 2
+      // More than was sent, or for another command: no more room than the window.
+      confirm_output(rooms_mu, 2, 100)
+      confirm_output(rooms_mu, 9, 1)
+      expect(room.len()) == 4
+      for _ in 0..4 { let _ = room.recv() }
+      // The client is gone: nothing waits any more.
+      confirm_output(rooms_mu, 2, 0)
+      expect(room.recv().is_none())
+      confirm_output(rooms_mu, 2, 1)
+      close_window(rooms_mu, 2)
+    }
+  }
+}

@@ -1,14 +1,21 @@
 // Shared typed RPC protocol between the macOS Visor host (`vmm/sandbox_host.xo`)
 // and the statically linked Linux ARM64 guest daemon (`guest/sandboxd/main.xo`).
 // Framed as ASCII `VSRPC:<json>\n` lines with base64-encoded stdout/stderr/stdin
-// payloads over the dedicated sandbox UART (`/dev/ttyAMA1`, PL011 @ 0x09040000).
+// payloads over the sandbox's virtio-console port, or the UART in older snapshots (ADR 0037).
+//
+// Flow control (ADR 0038): an "exec" with a window may have that many output events out that
+// the host has not confirmed. Such events have `ack` set, and the host confirms them with
+// "ack" once the client has taken them. A daemon without this sets no `ack` and gets none.
 use std/json
 
 pub const RPC_PREFIX: Str = "VSRPC:"
 
+// Unconfirmed output events per command: 2 MiB of output.
+pub const OUTPUT_WINDOW: Int = 64
+
 pub struct SandboxReq {
   pub id: Int = 0
-  pub op: Str = ""             // "ping" | "exec" | "stdin" | "resize" | "kill" | "shutdown" (host-only: "wait_ready" | "idle")
+  pub op: Str = ""             // "ping" | "exec" | "stdin" | "resize" | "kill" | "ack" | "shutdown" (host-only: "wait_ready" | "idle")
   pub cmd: List[Str] = []      // argv: [prog, arg1, ...]
   pub cwd: Str = "/workspace"
   pub env: List[Str] = []      // "KEY=VALUE" pairs
@@ -16,6 +23,8 @@ pub struct SandboxReq {
   pub tty: Bool = false        // allocate real Linux PTY (/dev/pts/N)
   pub cols: Int = 0            // terminal columns (initial or resize)
   pub rows: Int = 0            // terminal rows (initial or resize)
+  pub window: Int = 0          // exec: most unconfirmed output events; 0 = no limit
+  pub count: Int = 0           // ack: events confirmed; 0 = the client is gone, stop waiting
   pub user: Str = ""           // host-only: run exec as this guest user ("" = sandbox default, ADR 0026)
 } derive Json
 
@@ -25,6 +34,7 @@ pub struct SandboxEvent {
   pub data_b64: Str = ""       // base64-encoded output chunk
   pub code: Int = 0            // exit code (for kind == "exit")
   pub msg: Str = ""            // status or error text
+  pub ack: Bool = false        // the daemon waits for this event to be confirmed
 } derive Json
 
 pub fn encode_req(req: SandboxReq) -> Str {

@@ -373,6 +373,7 @@ test "guest output is split into events wherever the port cuts it" {
     addr: "",
     ready: Atomic.new(false),
     uart1_tx_req: Chan.new(1),
+    closing: Atomic.new(false),
     state_mu: Mutex.new(SandboxBridgeState{
       next_id: 8,
       line_buf: BytesBuilder.new(),
@@ -400,5 +401,100 @@ test "guest output is split into events wherever the port cuts it" {
       }
     }
     expect(ev_ch.try_recv() == None)
+  }
+}
+
+test "output is confirmed as the client takes it, and given up when the client is gone" {
+  let out = sandboxproto.SandboxEvent{id: 3, kind: "stdout", ack: true}
+  let old = sandboxproto.SandboxEvent{id: 3, kind: "stdout"}
+  let end = sandboxproto.SandboxEvent{id: 3, kind: "exit"}
+  // (events before the last one, how many the client takes, the confirmations)
+  for (ev, n, takes, want) in [
+    (out, 40, 100, [16, 16]),
+    (out, 40, 20, [16, 0]),
+    (out, 40, 0, [0]),
+    (old, 40, 100, []),
+    (old, 40, 0, []),
+  ] {
+    let ch: Chan[sandboxproto.SandboxEvent] = Chan.new(64)
+    for _ in 0..n { ch.send(ev) }
+    ch.send(end)
+    let sent = Atomic.new(0)
+    let acks: Mutex[List[Int]] = Mutex.new([])
+    relay_events(
+      ch,
+      fn(_raw) {
+        sent.set(sent.get() + 1)
+        sent.get() <= takes
+      },
+      fn(count) { acks.with(fn(var a) { a.push(count) }) },
+    )
+    expect(acks.with_read(fn(a) { a })) == want
+  }
+}
+
+test "asking a guest that hangs to power off does not wait forever" uses (net, clock) {
+  match os.net.listen("127.0.0.1:0") {
+    Ok(silent) => {
+      defer { silent.close() }
+      let start = os.clock.now().unix_millis()
+      sandbox_rpc_shutdown(os.net, os.clock, silent.addr(), 200ms)
+      let took = os.clock.now().unix_millis() - start
+      expect(took >= 150 && took < 2000)
+    }
+    Err(_) => expect(false)
+  }
+}
+
+test "after a power-off request a full queue does not hold up the guest" {
+  let ev_ch: Chan[sandboxproto.SandboxEvent] = Chan.new(2)
+  let b = SandboxHostBridge{
+    active: true,
+    addr: "",
+    ready: Atomic.new(true),
+    uart1_tx_req: Chan.new(1),
+    closing: Atomic.new(true),
+    state_mu: Mutex.new(SandboxBridgeState{
+      next_id: 8,
+      line_buf: BytesBuilder.new(),
+      waiters: {7: SandboxClientWaiter{ev_ch: ev_ch}},
+      ready_waiters: [],
+    }),
+  }
+  let line = sandboxproto.encode_event(sandboxproto.SandboxEvent{id: 7, kind: "stdout"}).bytes()
+  for _ in 0..5 { b.on_guest_tx(line) }
+  expect(ev_ch.len()) == 2
+  make_room(ev_ch)
+  expect(ev_ch.len()) == 0
+}
+
+test "output of a command without a client is given up, not held" {
+  let to_guest: Chan[Bytes] = Chan.new(4)
+  let b = SandboxHostBridge{
+    active: true,
+    addr: "",
+    ready: Atomic.new(true),
+    uart1_tx_req: to_guest,
+    closing: Atomic.new(false),
+    state_mu: Mutex.new(SandboxBridgeState{
+      next_id: 8,
+      line_buf: BytesBuilder.new(),
+      waiters: {},
+      ready_waiters: [],
+    }),
+  }
+  b.on_guest_tx(sandboxproto.encode_event(sandboxproto.SandboxEvent{id: 7, kind: "stdout"}).bytes())
+  expect(to_guest.len()) == 0
+  b.on_guest_tx(sandboxproto.encode_event(sandboxproto.SandboxEvent{id: 7, kind: "stdout", ack: true}).bytes())
+  match to_guest.try_recv() {
+    Some(raw) => match sandboxproto.decode_req_line(raw.to_str_lossy()) {
+      Some(req) => {
+        expect(req.op) == "ack"
+        expect(req.id) == 7
+        expect(req.count) == 0
+      }
+      None => expect(false)
+    }
+    None => expect(false)
   }
 }

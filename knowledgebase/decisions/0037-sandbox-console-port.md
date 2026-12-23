@@ -26,7 +26,7 @@ Measured on 2026-12-23 on an Apple Silicon Mac, `yes | head -c N` through `visor
 | `exec -- true`, median of 40, three rounds, Debian and Alpine | 10.5 to 14.9 ms | 8.5 to 8.9 ms |
 | Start | 0.39 to 0.48 s | 0.39 to 0.48 s |
 
-- One line of events still serves all commands of a sandbox: a client that stops reading holds up the others once 256 of its events wait, as before.
+- One port still serves all commands of a sandbox. ADR 0038 keeps a client that stops reading from holding up the others.
 
 ## Alternatives
 

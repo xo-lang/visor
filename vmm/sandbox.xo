@@ -941,7 +941,7 @@ fn sandbox_self_stop(
     .ignore_err("write stop reason")
   os.stdio.eprintln("visor: stopping sandbox '${name}': ${reason}")
   let (_, _, ctl, rpc) = probe_sandbox_running(os.fs, inst_dir)
-  sandbox_rpc_shutdown(os, rpc)
+  sandbox_rpc_shutdown(os.net, os.clock, rpc)
   for _ in 0..(SANDBOX_STOP_GRACE_MS / 100) {
     if vm_done.get() { return }
     os.clock.sleep(100ms)
@@ -1311,7 +1311,7 @@ pub fn stop_sandbox_instance(os: Os, inst_dir: Str) -> () ! VmErr uses (fs, net,
     send_vm_control_cmd(os, ctl, "{\"cmd\":\"Resume\"}").ignore_err("resume before stop")
   }
   if rpc != "" {
-    sandbox_rpc_shutdown(os, rpc)
+    sandbox_rpc_shutdown(os.net, os.clock, rpc)
   } else if ctl != "" {
     send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}").ignore_err("ctl shutdown")
   } else if pid > 0 {
@@ -1320,6 +1320,11 @@ pub fn stop_sandbox_instance(os: Os, inst_dir: Str) -> () ! VmErr uses (fs, net,
   if wait_sandbox_stopped(os, inst_dir, SANDBOX_STOP_GRACE_MS) { return Ok(()) }
   force_vm_off(os, ctl)
   if wait_sandbox_stopped(os, inst_dir, 10000) { return Ok(()) }
+  if pid > 0 {
+    // The VM process does not get its CPUs to stop: end the process (sandbox_self_stop).
+    os.proc.kill(pid, "TERM").ignore_err("term sandbox")
+    if wait_sandbox_stopped(os, inst_dir, SANDBOX_STOP_GRACE_MS + 10000) { return Ok(()) }
+  }
   Err(VmErr.Io(msg: "the sandbox did not stop (pid ${pid}); its files were left alone"))
 }
 

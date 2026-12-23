@@ -11,8 +11,8 @@ file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
 file ./bin/visor-agent-linux | grep -q "ELF 64-bit.*ARM aarch64"
 file ./bin/visor-sandboxd | grep -q "ELF 64-bit.*ARM aarch64"
 
-echo "==> Unit tests (board, vmm, mcp, virtio, tpm, usb, net, storage, guest/agent, guest/agent-linux, guest/agentops, guest/sandboxproto)"
-xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/agentops ./guest/sandboxproto
+echo "==> Unit tests (board, vmm, mcp, virtio, tpm, usb, net, storage, guest/agent, guest/agent-linux, guest/agentops, guest/sandboxproto, guest/sandboxd)"
+xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/agentops ./guest/sandboxproto ./guest/sandboxd
 xo test ./mcp ./cmd/visor
 
 echo "==> Effectful tests (real processes, files, clocks: guest exec/put/get, guest ops tracker, ephemeral clones)"

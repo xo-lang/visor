@@ -28,6 +28,9 @@ pub struct SandboxHostBridge {
   pub addr: Str
   pub ready: Atomic[Bool]
   uart1_tx_req: Chan[Bytes]
+  // A power-off was asked for: output that a client does not take is dropped, so that it
+  // cannot keep a guest CPU waiting (only a daemon from before ADR 0038 can fill a queue).
+  closing: Atomic[Bool]
   state_mu: Mutex[SandboxBridgeState]
 }
 
@@ -37,6 +40,7 @@ pub fn sandbox_bridge_inactive() -> SandboxHostBridge {
     addr: "",
     ready: Atomic.new(false),
     uart1_tx_req: Chan.new(1),
+    closing: Atomic.new(false),
     state_mu: Mutex.new(SandboxBridgeState{
       next_id: 1,
       line_buf: BytesBuilder.new(),
@@ -80,8 +84,10 @@ pub fn sandbox_bridge_start(
   let bound = listener.addr()
   let req_ch: Chan[Bytes] = Chan.new(256)
   let ready_flag = Atomic.new(false)
+  let closing = Atomic.new(false)
   let state_mu = Mutex.new(SandboxBridgeState{
-    next_id: 1,
+    // Not 1: a command from before a snapshot restore may still use a small number.
+    next_id: os.clock.now().unix_millis(),
     line_buf: BytesBuilder.new(),
     waiters: {},
     ready_waiters: [],
@@ -176,11 +182,21 @@ pub fn sandbox_bridge_start(
                       req.env = base_env + req_in.env
                     }
                     if req.op == "exec" {
+                      req.window = sandboxproto.OUTPUT_WINDOW
                       let user = if req_in.user != "" { req_in.user } else { default_user }
                       req.cmd = sandbox_user_argv(user, req_in.cmd)
                       req.user = ""
                     }
                     req_ch.send(sandboxproto.encode_req(req).bytes())
+                    if req.op == "shutdown" {
+                      closing.set(true)
+                      let queues = state_mu.with_read(fn(s) -> List[Chan[sandboxproto.SandboxEvent]] {
+                        var out: List[Chan[sandboxproto.SandboxEvent]] = []
+                        for (_, w) in s.waiters { out.push(w.ev_ch) }
+                        out
+                      })
+                      for q in queues { make_room(q) }
+                    }
 
                     let session_done = Atomic.new(false)
                     if req_in.tty {
@@ -212,19 +228,21 @@ pub fn sandbox_bridge_start(
                       })
                     }
 
-                    while let Some(ev) = ev_ch.recv() {
-                      let wres = conn.write("${json.encode_str(ev)}\n".bytes())
-                      if wres.is_err() { break }
-                      if ev.kind == "exit" || ev.kind == "pong" || ev.kind == "err" {
-                        break
-                      }
-                    }
+                    relay_events(
+                      ev_ch,
+                      fn(raw) uses net { conn.write(raw).is_ok() },
+                      fn(count) uses sync {
+                        let ack = sandboxproto.SandboxReq{id: assigned_id, op: "ack", count: count}
+                        req_ch.send(sandboxproto.encode_req(ack).bytes())
+                      },
+                    )
                     session_done.set(true)
 
                     state_mu.with(fn(var s) {
                       // xo:allow XO0804 assigned_id is unique immutable key owned by this connection
                       let _ = s.waiters.remove(assigned_id)
                     })
+                    make_room(ev_ch)
                   }
                 }
               }
@@ -242,6 +260,7 @@ pub fn sandbox_bridge_start(
     addr: bound,
     ready: ready_flag,
     uart1_tx_req: req_ch,
+    closing: closing,
     state_mu: state_mu,
   })
 }
@@ -589,8 +608,38 @@ pub fn sandbox_windows_bridge_start(
     addr: bound,
     ready: ready_flag,
     uart1_tx_req: Chan.new(1),
+    closing: Atomic.new(false),
     state_mu: state_mu,
   })
+}
+
+// Empties a full queue that a guest CPU may be waiting to put an event into.
+fn make_room(ch: Chan[sandboxproto.SandboxEvent]) uses sync {
+  while ch.try_recv().is_some() {}
+}
+
+// Hands a command's events to its client until the last one, and confirms output in groups,
+// well before the window is used up (ADR 0038). When the client is gone the command goes on
+// and its output is dropped: ack(0).
+fn relay_events(
+  ev_ch: Chan[sandboxproto.SandboxEvent],
+  send: fn(Bytes) -> Bool uses (net, sync),
+  ack: fn(Int) uses sync,
+) uses (net, sync) {
+  var taken = 0
+  while let Some(ev) = ev_ch.recv() {
+    if !send("${json.encode_str(ev)}\n".bytes()) {
+      if ev.ack { ack(0) }
+      return
+    }
+    if ev.kind == "exit" || ev.kind == "pong" || ev.kind == "err" { return }
+    if !ev.ack { continue }
+    taken = taken + 1
+    if taken == sandboxproto.OUTPUT_WINDOW / 4 {
+      ack(taken)
+      taken = 0
+    }
+  }
 }
 
 // Called with what visor-sandboxd wrote to its port: the virtio-console port, or UART1
@@ -636,8 +685,16 @@ pub fn (b: SandboxHostBridge) on_guest_tx(chunk: Bytes) uses sync {
             }
           })
           match target_opt {
-            Some(ch) => ch.send(ev)
-            None => {}
+            Some(ch) => {
+              if b.closing.get() { let _ = ch.try_send(ev) } else { ch.send(ev) }
+            }
+            None => {
+              // Its client is gone, for example in a restored guest: let the command go on.
+              if ev.ack {
+                let gone = sandboxproto.SandboxReq{id: ev.id, op: "ack"}
+                let _ = b.uart1_tx_req.try_send(sandboxproto.encode_req(gone).bytes())
+              }
+            }
           }
         }
       }
@@ -1050,11 +1107,14 @@ pub fn sandbox_rpc_idle_ms(os: Os, rpc_addr: Str) -> Int? uses net {
   }
 }
 
-pub fn sandbox_rpc_shutdown(os: Os, rpc_addr: Str) uses net {
+// Asks the guest to power off. Waits a moment for its answer, not longer: a guest that hangs
+// does not give one, and the caller then cuts the power.
+pub fn sandbox_rpc_shutdown(net: Net, clock: Clock, rpc_addr: Str, wait: Duration = 3s) uses (net, clock) {
   if rpc_addr == "" { return }
-  match os.net.dial_timeout(rpc_addr, 2s) {
+  match net.dial_timeout(rpc_addr, 2s) {
     Ok(conn) => {
       defer { conn.close() }
+      conn.set_deadline(clock, Some(clock.now() + wait))
       let req = sandboxproto.SandboxReq{op: "shutdown"}
       conn.write("${json.encode_str(req)}\n".bytes()).ignore_err("send shutdown")
       conn.read(1024).ignore_err("read shutdown reply")

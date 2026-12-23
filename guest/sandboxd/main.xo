@@ -24,6 +24,21 @@ fn write_event(w_mu: Mutex[File], ev: sandboxproto.SandboxEvent) uses (fs.write,
   })
 }
 
+// Sends one piece of output, after waiting for room in the command's window.
+fn write_output(w_mu: Mutex[File], room: Chan[()]?, id: Int, kind: Str, chunk: Bytes) uses (fs.write, sync) {
+  // A closed channel gives None at once: nobody confirms any more, so nothing waits.
+  let confirm = match room {
+    Some(ch) => ch.recv().is_some()
+    None => false
+  }
+  write_event(w_mu, sandboxproto.SandboxEvent{
+    id: id,
+    kind: kind,
+    data_b64: base64.encode(chunk),
+    ack: confirm,
+  })
+}
+
 fn split_env_kv(pair: Str) -> (Str, Str)? {
   let b = pair.bytes()
   for i in 0..b.len() {
@@ -40,6 +55,7 @@ fn split_env_kv(pair: Str) -> (Str, Str)? {
 fn run_exec_request(
   os: Os,
   w_mu: Mutex[File],
+  room: Chan[()]?,
   req: sandboxproto.SandboxReq,
 ) uses (fs, proc, sync) {
   if req.cmd.len() == 0 {
@@ -109,11 +125,7 @@ fn run_exec_request(
       match child.read(OUTPUT_CHUNK) {
         Ok(Some(chunk)) => {
           if chunk.len() > 0 {
-            write_event(w_mu, sandboxproto.SandboxEvent{
-              id: req_id,
-              kind: "stdout",
-              data_b64: base64.encode(chunk),
-            })
+            write_output(w_mu, room, req_id, "stdout", chunk)
           }
         }
         Ok(None) | Err(_) => break
@@ -126,11 +138,7 @@ fn run_exec_request(
       match child.read_err(OUTPUT_CHUNK) {
         Ok(Some(chunk)) => {
           if chunk.len() > 0 {
-            write_event(w_mu, sandboxproto.SandboxEvent{
-              id: req_id,
-              kind: "stderr",
-              data_b64: base64.encode(chunk),
-            })
+            write_output(w_mu, room, req_id, "stderr", chunk)
           }
         }
         Ok(None) | Err(_) => break
@@ -166,6 +174,7 @@ fn run_pty_exec_request(
   os: Os,
   w_mu: Mutex[File],
   pty_mu: Mutex[Map[Int, PtySession]],
+  room: Chan[()]?,
   req: sandboxproto.SandboxReq,
 ) uses (fs, proc, sync) {
   if req.cmd.len() == 0 {
@@ -258,11 +267,7 @@ fn run_pty_exec_request(
     match p.read(4096) {
       Ok(Some(chunk)) => {
         if chunk.len() > 0 {
-          write_event(w_mu, sandboxproto.SandboxEvent{
-            id: req_id,
-            kind: "stdout",
-            data_b64: base64.encode(chunk),
-          })
+          write_output(w_mu, room, req_id, "stdout", chunk)
         }
       }
       Ok(None) | Err(_) => break
@@ -285,6 +290,37 @@ fn run_pty_exec_request(
   })
 }
 
+// The room of a command's output window, as a channel that holds one item per event that may
+// still be sent. None: the host set no window.
+fn open_window(rooms_mu: Mutex[Map[Int, Chan[()]]], id: Int, window: Int) -> Chan[()]? uses sync {
+  if window <= 0 { return None }
+  let ch: Chan[()] = Chan.new(window)
+  for _ in 0..window { ch.send(()) }
+  rooms_mu.with(fn(var m) { m.put(id, ch) })
+  Some(ch)
+}
+
+fn confirm_output(rooms_mu: Mutex[Map[Int, Chan[()]]], id: Int, count: Int) uses sync {
+  if count <= 0 {
+    close_window(rooms_mu, id)
+    return
+  }
+  match rooms_mu.with_read(fn(m) -> Chan[()]? { m.get(id) }) {
+    Some(ch) => {
+      for _ in 0..count { let _ = ch.try_send(()) }
+    }
+    None => {}
+  }
+}
+
+// Lets output that waits for room go on, now and later.
+fn close_window(rooms_mu: Mutex[Map[Int, Chan[()]]], id: Int) uses sync {
+  match rooms_mu.with(fn(var m) -> Chan[()]? { m.remove(id) }) {
+    Some(ch) => ch.close()
+    None => {}
+  }
+}
+
 fn main(os: Os) ! {
   let args = os.env.args()
   let dev = if args.len() >= 1 && args[0] != "" { args[0] } else { "/dev/ttyAMA1" }
@@ -301,6 +337,7 @@ fn main(os: Os) ! {
   defer { rf.close().ignore_err("close rf") }
   let w_mu = Mutex.new(wf)
   let pty_mu: Mutex[Map[Int, PtySession]] = Mutex.new({})
+  let rooms_mu: Mutex[Map[Int, Chan[()]]] = Mutex.new({})
 
   let host_seen = Atomic.new(false)
   let stopping = Atomic.new(false)
@@ -341,15 +378,17 @@ fn main(os: Os) ! {
               os.proc.cmd("poweroff", ["-f"]).run().ignore_err("poweroff")
               break
             } else if req.op == "exec" {
-              if req.tty {
-                let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
-                  run_pty_exec_request(os, w_mu, pty_mu, req)
-                })
-              } else {
-                let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
-                  run_exec_request(os, w_mu, req)
-                })
-              }
+              let room = open_window(rooms_mu, req.id, req.window)
+              let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
+                if req.tty {
+                  run_pty_exec_request(os, w_mu, pty_mu, room, req)
+                } else {
+                  run_exec_request(os, w_mu, room, req)
+                }
+                close_window(rooms_mu, req.id)
+              })
+            } else if req.op == "ack" {
+              confirm_output(rooms_mu, req.id, req.count)
             } else if req.op == "stdin" {
               let sess_opt = pty_mu.with_read(fn(m) -> PtySession? { m.get(req.id) })
               match sess_opt {
@@ -386,6 +425,7 @@ fn main(os: Os) ! {
                 }
                 None => {}
               }
+              close_window(rooms_mu, req.id)
             } else {
               write_event(w_mu, sandboxproto.SandboxEvent{
                 id: req.id,
