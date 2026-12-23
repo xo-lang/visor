@@ -984,7 +984,11 @@ int64_t vhv_disk_flush(int64_t handle) {
     pthread_rwlock_unlock(&g_disks_rwlock);
     return -1;
   }
-  int rc = fsync(d->fd);
+  // On macOS fsync leaves the data in the drive's cache, which may write it out in any order:
+  // after a power loss a guest's journal could be newer than the data it describes. The barrier
+  // keeps the order (ADR 0036). File systems other than APFS and HFS+ do not have it.
+  int rc = fcntl(d->fd, F_BARRIERFSYNC);
+  if (rc != 0) rc = fsync(d->fd);
   if (rc != 0) set_errno_err("fsync", errno);
   pthread_rwlock_unlock(&g_disks_rwlock);
   return rc == 0 ? 0 : -1;
