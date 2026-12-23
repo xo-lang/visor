@@ -17,4 +17,4 @@ Devices check sectors, block ranges, offsets and sizes before they multiply. `vi
 
 **When you write device code:** compare before you compute (`n > size - off`, not `off + n > size`), and never size a buffer or a loop by a guest's number without a limit.
 
-**Found on the way:** the virtio-blk config said 128 segments per request on a queue of 128, but a request needs two entries more. It says 126 now. It has had no effect so far, because `VIRTIO_BLK_F_SEG_MAX` is not offered: Linux then uses one segment per request (`/sys/block/vda/queue/max_segments` is 1). A SCSI read that failed or was off the medium reported success without data.
+**Found on the way:** the virtio-blk config said 128 segments per request on a queue of 128, but a request needs two entries more. It says 126 now. The value had no effect until `VIRTIO_BLK_F_SEG_MAX` was offered: see [linux-disk-requests-of-one-segment.md](linux-disk-requests-of-one-segment.md). A SCSI read that failed or was off the medium reported success without data.

@@ -1,6 +1,8 @@
 // Modern VirtIO Block Device (virtio-blk, Device ID 2) in pure Xo.
 // Spec: OASIS VirtIO 1.2, Section 5.2 (Block Device).
 
+const VIRTIO_BLK_F_SIZE_MAX: UInt64 = UInt64(1) << 1
+const VIRTIO_BLK_F_SEG_MAX: UInt64 = UInt64(1) << 2
 const VIRTIO_BLK_F_RO: UInt64 = UInt64(1) << 5
 const VIRTIO_BLK_F_BLK_SIZE: UInt64 = UInt64(1) << 6
 const VIRTIO_BLK_F_FLUSH: UInt64 = UInt64(1) << 9
@@ -110,7 +112,8 @@ pub fn virtio_blk_new(pci_slot: Int, size_bytes: UInt64, read_only: Bool) -> Vir
 pub fn virtio_blk_new_mq(pci_slot: Int, size_bytes: UInt64, read_only: Bool, num_queues: Int) -> VirtioBlk {
   let nq = if num_queues < 1 { 1 } else if num_queues > 8 { 8 } else { num_queues }
   let sectors = size_bytes / 512
-  var feats = VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH
+  // Without SEG_MAX a Linux guest sends one segment per request.
+  var feats = VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH
   if read_only {
     feats = feats | VIRTIO_BLK_F_RO
   } else {

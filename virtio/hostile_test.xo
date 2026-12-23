@@ -132,6 +132,30 @@ test "virtio-blk offers no more segments than its queue can carry" {
   expect(seg_max + 2 <= Int(blk.transport.queues[0].max_size))
 }
 
+test "virtio-blk offers its segment limits and reads a request of the most segments" {
+  let mem = fake_mem_new(0x40000)
+  var raw = BytesBuilder.new()
+  for i in 0..126 { for _ in 0..512 { raw.write_byte(UInt8(i + 1)) } }
+  let disk = mem_disk_new(raw.freeze(), false)
+  var blk = virtio_blk_new(1, 126 * 512, false)
+  // Without these bits a guest ignores the limits and sends one segment per request.
+  expect(blk.transport.device_features & 6) == 6
+  let _ = mem.write_bytes(0x4000, h_blk_hdr(0, 0))
+  h_desc(mem, 0, 0x4000, 16, NEXT, 1)
+  for i in 1..127 { h_desc(mem, i, UInt64(0x10000 + i * 0x400), 512, NEXT | WRITE, i + 1) }
+  h_desc(mem, 127, 0x6000, 1, WRITE, 0)
+  let _ = mem.write_u8(0x6000, 0xff)
+  var q = h_queue(mem)
+  q.size = 128
+  blk.transport.queues[0] = q
+  let reqs = blk.pop_pending_reqs(mem)
+  expect(reqs.len()) == 1
+  let r = execute_blk_req_backend(reqs[0], false, mem, disk)
+  let _ = blk.complete_reqs(mem, [r])
+  expect(mem.read_bytes(0x6000, 1)[0]) == VIRTIO_BLK_S_OK
+  for i in 1..127 { expect(mem.read_bytes(UInt64(0x10000 + i * 0x400 + 511), 1)[0]) == UInt8(i) }
+}
+
 test "virtio-scsi reports a read that is off the medium, too large or fails" {
   let mem = fake_mem_new(0x10000)
   let map = SingleTargetScsiMap{disk: mem_disk_new(Bytes.zeroed(8192), true)}
