@@ -1,39 +1,64 @@
 // Unit tests for sparse RAM & vCPU state snapshot encoding/decoding.
 
-test "sparse RAM snapshot skips zero pages and preserves non-zero pages cleanly" {
-  var zero_page_b = BytesBuilder.with_capacity(4096)
-  for _ in 0..4096 { zero_page_b.write_byte(0) }
-  let zpage = zero_page_b.freeze()
+// Stand-in for guest RAM: pages by number, absent = all zero.
+struct FakeRam {
+  ps: Int
+  pages: Mutex[Map[Int, Bytes]]
+}
 
-  var nz_b = BytesBuilder.with_capacity(4096)
-  nz_b.write_str("VISOR_PAGE_1")
-  for _ in 12..4096 { nz_b.write_byte(0) }
-  let nzpage = nz_b.freeze()
+fn (r: FakeRam) is_zero_at(off: UInt64, n: Int) -> Bool {
+  let _ = n
+  !r.pages.with_read(fn(m) { m.contains(Int(off) / r.ps) })
+}
 
-  let blob = encode_sparse_ram(0x40000000, 0x4000, 4096, [
-    (UInt64(0x0000), zpage),
-    (UInt64(0x1000), nzpage),
-    (UInt64(0x2000), zpage),
-    (UInt64(0x3000), nzpage),
-  ])
-  // Only 2 non-zero pages should be serialized (32B header + 2 * (8 + 4096)).
-  expect(blob.len() == 32 + 2 * (8 + 4096))
+fn (r: FakeRam) read_at(off: UInt64, n: Int) -> Bytes {
+  r.pages.with_read(fn(m) { m.get(Int(off) / r.ps) ?? Bytes.zeroed(n) })
+}
 
-  match decode_sparse_ram(blob) {
-    Ok(img) => {
-      expect(img.ram_base == 0x40000000)
-      expect(img.ram_size == 0x4000)
-      expect(img.page_size == 4096)
-      expect(img.pages.len() == 2)
-      let (off0, d0) = img.pages[0]
-      let (off1, d1) = img.pages[1]
-      expect(off0 == 0x1000)
-      expect(off1 == 0x3000)
-      expect(d0[0..12].clone().to_str_lossy() == "VISOR_PAGE_1")
-      expect(d1[0..12].clone().to_str_lossy() == "VISOR_PAGE_1")
-    }
-    Err(_) => expect(false)
-  }
+fn (r: FakeRam) write_at(off: UInt64, data: Bytes) -> () ! SnapshotErr {
+  let zero = data == Bytes.zeroed(data.len())
+  r.pages.with(fn(var m) { if zero { let _ = m.remove(Int(off) / r.ps) } else { m[Int(off) / r.ps] = data } })
+  Ok(())
+}
+
+fn fake_page(n: Int, ps: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(ps)
+  b.write_le(n + 1, 8)
+  b.write(Bytes.zeroed(ps - 8))
+  b.freeze()
+}
+
+test "a RAM image larger than one write round-trips, and pages it leaves out are cleared" {
+  let ps = 16384
+  let total = 2000 // 32 MiB of RAM: several RAM_IO_BYTES
+  let size = UInt64(total * ps)
+  var src: Map[Int, Bytes] = {}
+  for p in 0..total { if p % 7 != 3 { src[p] = fake_page(p, ps) } }
+  let want = src
+  let ram = FakeRam{ps: ps, pages: Mutex.new(src)}
+  let n = write_sparse_ram(os.fs, "/ram.vsnap", ram, 0x40000000, size, ps).or_fault("test io")
+  expect(n == want.len())
+  expect(os.fs.stat("/ram.vsnap").or_fault("stat").or_fault("exists").size == 32 + n * (8 + ps))
+
+  // The machine that restores has written to pages 0 and 3 before.
+  let to = FakeRam{ps: ps, pages: Mutex.new({0: fake_page(90, ps), 3: fake_page(91, ps)})}
+  let (got_ps, got_n) = read_sparse_ram(os.fs, "/ram.vsnap", to, size).or_fault("test io")
+  expect(got_ps == ps && got_n == n)
+  let got = to.pages.with_read(fn(m) { m })
+  expect(got.len() == want.len())
+  for (p, d) in want { expect(got.get(p) == Some(d)) }
+}
+
+test "a RAM image that is cut short or for another size is refused" {
+  let ps = 16384
+  let ram = FakeRam{ps: ps, pages: Mutex.new({1: fake_page(1, ps), 2: fake_page(2, ps)})}
+  let _ = write_sparse_ram(os.fs, "/ram.vsnap", ram, 0x40000000, UInt64(4 * ps), ps).or_fault("test io")
+  let full = os.fs.read("/ram.vsnap").or_fault("test io")
+  expect(read_sparse_ram(os.fs, "/ram.vsnap", ram, UInt64(8 * ps)).is_err())
+  os.fs.write("/ram.vsnap", full[0..(full.len() - 1)].clone()).or_fault("test io")
+  expect(read_sparse_ram(os.fs, "/ram.vsnap", ram, UInt64(4 * ps)).is_err())
+  os.fs.write("/ram.vsnap", full[0..20].clone()).or_fault("test io")
+  expect(read_sparse_ram(os.fs, "/ram.vsnap", ram, UInt64(4 * ps)).is_err())
 }
 
 test "vCPU register state encodes and decodes GPRs and system registers round-trip" {

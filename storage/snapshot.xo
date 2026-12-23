@@ -42,13 +42,6 @@ fn write_u64(var b: BytesBuilder, v: UInt64) {
   b.write_le(Int(v >> 32), 4)
 }
 
-pub struct SparseRamImage {
-  pub ram_base: UInt64
-  pub ram_size: UInt64
-  pub page_size: Int
-  pub pages: List[(UInt64, Bytes)]
-}
-
 pub struct SnapshotStats {
   pub total_pages: Int
   pub saved_pages: Int
@@ -63,67 +56,123 @@ fn read_le_u64(b: Bytes, at: Int) -> UInt64 {
   UInt64(read_le_u32(b, at)) | (UInt64(read_le_u32(b, at + 4)) << 32)
 }
 
-pub fn is_all_zero(b: Bytes) -> Bool {
-  for byte in b {
-    if byte != 0 { return false }
-  }
-  true
+// Pages are gathered up to this many bytes per write or read. The image never sits in one
+// Bytes: those end at 4 GiB, and a guest's RAM does not.
+const RAM_IO_BYTES: Int = 8 * 1024 * 1024
+const RAM_HDR_LEN: Int = 32
+
+// Guest RAM as the image code needs it, so that tests can stand in for it.
+pub interface SnapRam {
+  fn is_zero_at(self, off: UInt64, n: Int) -> Bool uses ffi
+  fn read_at(self, off: UInt64, n: Int) -> Bytes uses ffi
+  fn write_at(self, off: UInt64, data: Bytes) -> () ! SnapshotErr uses ffi
 }
 
-// Encodes non-zero guest RAM pages cleanly; all-zero pages are omitted so freshly
-// allocated sparse mmap memory starts uncommitted on restore.
-pub fn encode_sparse_ram(ram_base: UInt64, ram_size: UInt64, page_size: Int, pages: List[(UInt64, Bytes)]) -> Bytes {
-  var non_zero: List[(UInt64, Bytes)] = []
-  for (off, data) in pages {
-    if data.len() == page_size && !is_all_zero(data) {
-      non_zero.push((off, data))
-    }
-  }
-  var b = BytesBuilder.with_capacity(32 + non_zero.len() * (8 + page_size))
+pub struct RegionRam {
+  pub region: hv.MemRegion
+}
+
+pub fn (r: RegionRam) is_zero_at(off: UInt64, n: Int) -> Bool uses ffi { r.region.is_zero(off, UInt64(n)) }
+pub fn (r: RegionRam) read_at(off: UInt64, n: Int) -> Bytes uses ffi { r.region.read_bytes(off, n) }
+pub fn (r: RegionRam) write_at(off: UInt64, data: Bytes) -> () ! SnapshotErr uses ffi {
+  r.region.write_bytes(off, data).map_err(fn(e) { SnapshotErr.Hv(err: e) })
+}
+
+fn ram_header(ram_base: UInt64, ram_size: UInt64, page_size: Int, count: Int) -> Bytes {
+  var b = BytesBuilder.with_capacity(RAM_HDR_LEN)
   b.write_str(VSNP_MAGIC)
   b.write_le(SNAP_VERSION, 4)
   b.write_le(Int(ram_base), 8)
   b.write_le(Int(ram_size), 8)
   b.write_le(page_size, 4)
-  b.write_le(non_zero.len(), 4)
-  for (off, data) in non_zero {
-    b.write_le(Int(off), 8)
-    b.write(data)
-  }
+  b.write_le(count, 4)
   b.freeze()
 }
 
-pub fn decode_sparse_ram(blob: Bytes) -> SparseRamImage ! SnapshotErr {
-  if blob.len() < 32 {
-    return Err(SnapshotErr.Invalid(msg: "truncated ram header"))
+// Writes the non-zero pages of `ram` to `path` in ascending order; all-zero pages are left
+// out so that a fresh sparse mapping stays uncommitted on restore. Returns their number.
+pub fn write_sparse_ram(fs: Fs, path: Str, ram: SnapRam, ram_base: UInt64, ram_size: UInt64, page_size: Int) -> Int ! SnapshotErr uses (ffi, fs) {
+  let io_err = fn(e: FsErr) -> SnapshotErr { SnapshotErr.Io(msg: e.display()) }
+  let f = fs.create(path).map_err(io_err)?
+  defer { f.close().ignore_err("close ram image") }
+  f.write(ram_header(ram_base, ram_size, page_size, 0)).map_err(io_err)?
+  var count = 0
+  var b = BytesBuilder.with_capacity(RAM_IO_BYTES + page_size + 8)
+  for p in 0..Int(ram_size / UInt64(page_size)) {
+    let off = UInt64(p * page_size)
+    if ram.is_zero_at(off, page_size) { continue }
+    b.write_le(Int(off), 8)
+    b.write(ram.read_at(off, page_size))
+    count = count + 1
+    if b.len() >= RAM_IO_BYTES {
+      f.write(b.freeze()).map_err(io_err)?
+      b = BytesBuilder.with_capacity(RAM_IO_BYTES + page_size + 8)
+    }
   }
-  if blob[0..4].clone().to_str_lossy() != VSNP_MAGIC {
-    return Err(SnapshotErr.Invalid(msg: "bad ram magic"))
-  }
-  let ver = Int(read_le_u32(blob, 4))
-  if ver != SNAP_VERSION {
-    return Err(SnapshotErr.Invalid(msg: "unsupported version ${ver}"))
-  }
-  let ram_base = read_le_u64(blob, 8)
-  let ram_size = read_le_u64(blob, 16)
-  let page_size = Int(read_le_u32(blob, 24))
-  let count = Int(read_le_u32(blob, 28))
-  if page_size <= 0 || count < 0 {
-    return Err(SnapshotErr.Invalid(msg: "invalid page geometry"))
-  }
-  let expected = 32 + count * (8 + page_size)
-  if blob.len() != expected {
+  if b.len() > 0 { f.write(b.freeze()).map_err(io_err)? }
+  // The number of pages is known only now.
+  f.write_at(0, ram_header(ram_base, ram_size, page_size, count)).map_err(io_err)?
+  Ok(count)
+}
+
+// Fills `ram` from an image of write_sparse_ram and clears the pages it leaves out: this
+// machine may have written there already (its firmware, or a kernel it loaded before the
+// restore). Returns (page size, pages read).
+pub fn read_sparse_ram(fs: Fs, path: Str, ram: SnapRam, ram_size: UInt64) -> (Int, Int) ! SnapshotErr uses (ffi, fs.read) {
+  let io_err = fn(e: FsErr) -> SnapshotErr { SnapshotErr.Io(msg: e.display()) }
+  let f = fs.open(path).map_err(io_err)?
+  defer { f.close().ignore_err("close ram image") }
+  let hdr = f.read_at(0, RAM_HDR_LEN).map_err(io_err)? ?? "".bytes()
+  if hdr.len() < RAM_HDR_LEN { return Err(SnapshotErr.Invalid(msg: "truncated ram header")) }
+  if hdr[0..4].clone().to_str_lossy() != VSNP_MAGIC { return Err(SnapshotErr.Invalid(msg: "bad ram magic")) }
+  let ver = Int(read_le_u32(hdr, 4))
+  if ver != SNAP_VERSION { return Err(SnapshotErr.Invalid(msg: "unsupported version ${ver}")) }
+  let img_size = read_le_u64(hdr, 16)
+  if img_size != ram_size { return Err(SnapshotErr.Invalid(msg: "ram size mismatch (${img_size} vs ${ram_size})")) }
+  let ps = Int(read_le_u32(hdr, 24))
+  let count = Int(read_le_u32(hdr, 28))
+  if ps <= 0 || ps > RAM_IO_BYTES || ps % 4096 != 0 { return Err(SnapshotErr.Invalid(msg: "invalid page geometry")) }
+  let rec = 8 + ps
+  if f.stat().map_err(io_err)?.size != RAM_HDR_LEN + count * rec {
     return Err(SnapshotErr.Invalid(msg: "ram payload length mismatch"))
   }
-  var out_pages: List[(UInt64, Bytes)] = []
-  var pos = 32
-  for _ in 0..count {
-    let off = read_le_u64(blob, pos)
-    let page_bytes = blob[(pos + 8)..(pos + 8 + page_size)].clone()
-    out_pages.push((off, page_bytes))
-    pos = pos + 8 + page_size
+  let zero = Bytes.zeroed(ps)
+  let total = Int(ram_size / UInt64(ps))
+  let per_read = RAM_IO_BYTES / rec + 1
+  var next = 0 // the first page not settled yet
+  var done = 0
+  while done < count {
+    let n = if count - done < per_read { count - done } else { per_read }
+    let at = RAM_HDR_LEN + done * rec
+    var buf = f.read_at(at, n * rec).map_err(io_err)? ?? "".bytes()
+    while buf.len() < n * rec {
+      match f.read_at(at + buf.len(), n * rec - buf.len()).map_err(io_err)? {
+        Some(more) => { if more.len() == 0 { return Err(SnapshotErr.Io(msg: "ram image ends early")) }; buf = buf + more }
+        None => return Err(SnapshotErr.Io(msg: "ram image ends early"))
+      }
+    }
+    for i in 0..n {
+      let off = read_le_u64(buf, i * rec)
+      if off >= ram_size || off % UInt64(ps) != 0 || Int(off / UInt64(ps)) < next {
+        return Err(SnapshotErr.Invalid(msg: "snapshot page out of place at 0x${off:x}"))
+      }
+      let page = Int(off / UInt64(ps))
+      if page >= total { return Err(SnapshotErr.Invalid(msg: "snapshot page out of bounds at 0x${off:x}")) }
+      clear_pages(ram, zero, next, page, ps)?
+      ram.write_at(off, buf[(i * rec + 8)..(i * rec + rec)].clone())?
+      next = page + 1
+    }
+    done = done + n
   }
-  Ok(SparseRamImage{ram_base: ram_base, ram_size: ram_size, page_size: page_size, pages: out_pages})
+  clear_pages(ram, zero, next, total, ps)?
+  Ok((ps, count))
+}
+
+fn clear_pages(ram: SnapRam, zero: Bytes, from: Int, to: Int, ps: Int) -> () ! SnapshotErr uses ffi {
+  for p in from..to {
+    if !ram.is_zero_at(UInt64(p * ps), ps) { ram.write_at(UInt64(p * ps), zero)? }
+  }
+  Ok(())
 }
 
 pub fn encode_vcpus(states: List[VcpuRegState]) -> Bytes {
@@ -326,15 +375,7 @@ pub fn save_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vcpu]
   fs.create_dir_all(dir).map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
   let ps = if page_size > 0 { page_size } else { 16384 }
   let total_pages = Int(ram.size / UInt64(ps))
-  var non_zero_pages: List[(UInt64, Bytes)] = []
-  for p in 0..total_pages {
-    let off = UInt64(p * ps)
-    if !ram.is_zero(off, UInt64(ps)) {
-      non_zero_pages.push((off, ram.read_bytes(off, ps)))
-    }
-  }
-  let ram_blob = encode_sparse_ram(ram.ipa, ram.size, ps, non_zero_pages)
-  fs.write("${dir}/ram.vsnap", ram_blob).map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
+  let saved_pages = write_sparse_ram(fs, "${dir}/ram.vsnap", RegionRam{region: ram}, ram.ipa, ram.size, ps)?
 
   var cpu_states: List[VcpuRegState] = []
   for c in cpus {
@@ -347,43 +388,13 @@ pub fn save_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vcpu]
 
   Ok(SnapshotStats{
     total_pages: total_pages,
-    saved_pages: non_zero_pages.len(),
+    saved_pages: saved_pages,
     gic_bytes: gic_blob.len(),
   })
 }
 
 pub fn restore_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vcpu]) -> SnapshotStats ! SnapshotErr uses (ffi, fs.read) {
-  let ram_blob = fs.read("${dir}/ram.vsnap").map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
-  let img = decode_sparse_ram(ram_blob)?
-  if img.ram_size != ram.size {
-    return Err(SnapshotErr.Invalid(msg: "ram size mismatch (${img.ram_size} vs ${ram.size})"))
-  }
-  let ram_view = ram.mut_bytes(0, Int(ram.size))
-  if ram_view.len() != Int(ram.size) {
-    return Err(SnapshotErr.Hv(err: hv.HvErr.Failed(msg: "restore snapshot: unable to map ram window")))
-  }
-  // Zero pages are left out of the file, but this machine may have written there already
-  // (its firmware, or a kernel it loaded before the restore).
-  let ps = img.page_size
-  if ps > 0 {
-    var saved: Set[UInt64] = #{}
-    for (off, _) in img.pages { saved.add(off) }
-    let zero = Bytes.zeroed(ps)
-    for p in 0..Int(ram.size / UInt64(ps)) {
-      let off = UInt64(p * ps)
-      if !saved.contains(off) && !ram.is_zero(off, UInt64(ps)) {
-        let _ = ram_view.slice(Int(off), ps).copy_from(zero)
-      }
-    }
-  }
-  for (off, data) in img.pages {
-    let end = off + UInt64(data.len())
-    if end > ram.size {
-      return Err(SnapshotErr.Invalid(msg: "snapshot page out of bounds at 0x${off:x}"))
-    }
-    let dst = ram_view.slice(Int(off), data.len())
-    let _ = dst.copy_from(data)
-  }
+  let (ps, saved_pages) = read_sparse_ram(fs, "${dir}/ram.vsnap", RegionRam{region: ram}, ram.size)?
 
   let gic_blob = fs.read("${dir}/gic.bin").map_err(fn(e) { SnapshotErr.Io(msg: e.display()) })?
   hv.gic_restore_state(gic_blob).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
@@ -398,10 +409,10 @@ pub fn restore_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vc
     restore_vcpu_icc(cpus[i], cpu_states[i])?
   }
 
-  let total_pages = Int(img.ram_size / UInt64(img.page_size))
+  let total_pages = Int(ram.size / UInt64(ps))
   Ok(SnapshotStats{
     total_pages: total_pages,
-    saved_pages: img.pages.len(),
+    saved_pages: saved_pages,
     gic_bytes: gic_blob.len(),
   })
 }
