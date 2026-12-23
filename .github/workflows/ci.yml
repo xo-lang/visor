@@ -1,7 +1,9 @@
 name: CI
 
 on:
-  # Temporarily disabled on automatic push/PR until CI is updated for Xo 0.61+ & 3D deps.
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -16,7 +18,7 @@ env:
 
 jobs:
   macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,13 +45,14 @@ jobs:
 
       - name: Run Xo unit tests
         run: |
-          xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/sandboxproto
-          xo test ./mcp
+          xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/agentops ./guest/sandboxproto ./guest/sandboxd
+          xo test ./mcp ./cmd/visor
+          xo test --real ./guest/agentops ./vmm ./storage
 
       - name: Validate FDT, HostNat, sparse/CoW disk, and .visorvm CLI lifecycle
         run: |
           set -euo pipefail
-          # Note: GitHub-hosted macos-15 VMs do not expose nested Hypervisor.framework
+          # Note: GitHub-hosted macOS VMs do not expose nested Hypervisor.framework
           # (hv_vm_create returns HV_UNSUPPORTED), so EL1/SMP/UEFI probes run on bare-metal
           # Apple Silicon via ./scripts/test.sh. Everything else runs here on every commit.
           DTC_ERR=$(./bin/visor fdt | dtc -I dtb -O dts -o /dev/null 2>&1)

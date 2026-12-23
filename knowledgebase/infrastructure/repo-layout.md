@@ -19,6 +19,6 @@ Planned package layout for `github.com/xo-lang/visor`:
 | `guest/sandboxproto/` | Xo (`darwin/arm64` + `linux/arm64`) | 3 | Shared typed `VSRPC` JSON/base64 protocol for host ↔ Linux sandbox exec/streaming over dedicated UART1. |
 | `guest/sandboxd/` | Xo (`linux/arm64` static ELF) | 3 | Zero-dependency statically linked Linux ARM64 sandbox daemon (`visor-sandboxd`) injected via pure-Xo CPIO initramfs overlay. |
 | `scripts/` | Shell | 1–3 | Build (`build.sh`), relocatable `Visor.app` packaging (`package-app.sh`), Developer ID signing & notarization (`sign-macos.sh`), release (`release.sh`), and end-to-end test (`test.sh`). |
-| `.github/workflows/` | YAML | 3 | `ci.yml` (`macos-15` Apple Silicon unit tests, builds, FDT/NAT/bundle checks, `Visor.app` packaging) and `release.yml` (tag-triggered signed/notarized `Visor.app` + CLI tarball + `SHA256SUMS`). |
+| `.github/workflows/` | YAML | 3 | `ci.yml` (`macos-26` Apple Silicon unit tests, builds, FDT/NAT/bundle checks, `Visor.app` packaging) and `release.yml` (tag-triggered signed/notarized `Visor.app` + CLI tarball + `SHA256SUMS`). |
 | `knowledgebase/` | Markdown | 1–3 | Durable ADRs (`decisions/`), traps (`gotchas/`), and infra/language-gap notes (`infrastructure/`). |
 | `work/` | Gitignored | 1–3 | Local EDK2 binaries, Windows ISOs, `virtio-win` ISOs, disk images, and test snapshots (never committed). |
