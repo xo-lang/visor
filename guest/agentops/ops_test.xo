@@ -1,3 +1,4 @@
+use std/base64
 use github.com/xo-lang/visor/guest/proto
 
 test "agent caps advertise exec and file transfer only when allowed" {
@@ -312,4 +313,25 @@ test "a put that failed or came up short leaves the target as it was" uses (env,
     _ => expect(false)
   }
   expect((os.fs.read_text(dest) ?? _ => "") == "new")
+}
+
+test "run_exec sends a large input exactly once, and a command may ignore it" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  var b = BytesBuilder.new()
+  for i in 0..75000 { b.write_le(i, 4) }
+  let data = b.freeze()
+  let input = base64.encode(data)
+  let path = "/tmp/visor-agentops-input-${os.proc.pid()}"
+  defer { os.fs.remove(path).ignore_err("cleanup") }
+  for _ in 0..60 {
+    let r = collect_exec(os, "/bin/sh", ["-c", "cat > ${path}"], "", [], input, 20000)
+    expect(r != None)
+    let got = os.fs.read(path) ?? _ => "".bytes()
+    expect(got.len()) == data.len()
+    expect(got == data)
+  }
+  match collect_exec(os, "/bin/sh", ["-c", "exit 4"], "", [], input, 20000) {
+    Some(proto.AgentMsg.ExecResp(_, code, _, _, _, _)) => expect(code) == 4
+    _ => expect(false)
+  }
 }

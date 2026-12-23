@@ -135,12 +135,11 @@ pub fn run_exec(
       None => {}
     }
   }
-  var has_stdin = false
+  var stdin_data: Bytes? = None
   if stdin_b64 != "" {
     match base64.decode(stdin_b64) {
       Ok(raw) => {
-        cmd = cmd.stdin(raw)
-        has_stdin = true
+        stdin_data = Some(raw)
       }
       Err(_) => {
         let _ = send(exec_err(id, 127, "stdin is not valid base64"))
@@ -155,8 +154,16 @@ pub fn run_exec(
       return
     }
   }
-  if !has_stdin {
-    child.close_stdin()
+  // One task writes the input. `cmd.stdin(data)` would leave it to the two tasks that read
+  // the output, which can send a block twice (gotcha child-input-sent-twice).
+  match stdin_data {
+    Some(data) => {
+      let _ = tasks.spawn_background(fn() uses proc {
+        child.write(data).ignore_err("the command stopped reading its input")
+        child.close_stdin()
+      })
+    }
+    None => child.close_stdin()
   }
 
   let done = Atomic.new(false)

@@ -3,11 +3,14 @@
 // Debian (glibc), Alpine (musl), Ubuntu, Fedora, BusyBox, or any custom ARM64 Linux
 // rootfs with zero runtime dependencies.
 //
-// Communicates with the Visor host over `/dev/ttyAMA1` (works 100% airgapped even
-// with `--net none`) using newline-delimited `VSRPC:<json>\n` frames.
+// Communicates with the Visor host over a virtio-console port, or `/dev/ttyAMA1` where that is
+// missing (both work 100% airgapped, even with `--net none`), using newline-delimited `VSRPC:<json>\n` frames.
 use std/base64
 use std/pty
 use github.com/xo-lang/visor/guest/sandboxproto
+
+// Most bytes of command output in one event.
+const OUTPUT_CHUNK: Int = 32768
 
 struct PtySession {
   p: pty.Pty
@@ -82,12 +85,6 @@ fn run_exec_request(
       None => {}
     }
   }
-  if req.data_b64 != "" {
-    match base64.decode(req.data_b64) {
-      Ok(raw_in) => { cmd = cmd.stdin(raw_in) }
-      Err(_) => {}
-    }
-  }
 
   let child = match cmd.spawn() {
     Ok(c) => c
@@ -109,7 +106,7 @@ fn run_exec_request(
   let req_id = req.id
   let out_task = os.tasks.spawn(fn() uses (fs.write, proc, sync) {
     while true {
-      match child.read(4096) {
+      match child.read(OUTPUT_CHUNK) {
         Ok(Some(chunk)) => {
           if chunk.len() > 0 {
             write_event(w_mu, sandboxproto.SandboxEvent{
@@ -126,7 +123,7 @@ fn run_exec_request(
 
   let err_task = os.tasks.spawn(fn() uses (fs.write, proc, sync) {
     while true {
-      match child.read_err(4096) {
+      match child.read_err(OUTPUT_CHUNK) {
         Ok(Some(chunk)) => {
           if chunk.len() > 0 {
             write_event(w_mu, sandboxproto.SandboxEvent{
@@ -141,10 +138,15 @@ fn run_exec_request(
     }
   })
 
-  // Close stdin if caller didn't pre-supply stdin bytes so non-interactive commands don't hang.
-  if req.data_b64 == "" {
+  // One task writes the input. `cmd.stdin(data)` would leave it to the two tasks that read
+  // the output, which can send a block twice (gotcha child-input-sent-twice). Without input it
+  // is closed at once, so that commands do not wait for it.
+  let _ = os.tasks.spawn_background(fn() uses proc {
+    if let Ok(raw_in) = base64.decode(req.data_b64) {
+      if raw_in.len() > 0 { child.write(raw_in).ignore_err("the command stopped reading its input") }
+    }
     child.close_stdin()
-  }
+  })
 
   out_task.await
   err_task.await
@@ -287,12 +289,16 @@ fn main(os: Os) ! {
   let args = os.env.args()
   let dev = if args.len() >= 1 && args[0] != "" { args[0] } else { "/dev/ttyAMA1" }
 
-  // Best-effort raw mode so Linux's tty discipline never echoes requests back onto ttyAMA1.
-  os.proc.cmd("stty", ["-F", dev, "raw", "-echo", "-onlcr"]).run().ignore_err("stty raw")
+  let is_tty = dev.starts_with("/dev/tty")
+  if is_tty {
+    // Best-effort raw mode so Linux's tty discipline never echoes requests back onto ttyAMA1.
+    os.proc.cmd("stty", ["-F", dev, "raw", "-echo", "-onlcr"]).run().ignore_err("stty raw")
+  }
 
-  let rf = os.fs.open(dev)?
-  defer { rf.close().ignore_err("close rf") }
   let wf = os.fs.open_rw(dev)?
+  // A virtio-console port can be open only once, so it is read and written through one handle.
+  let rf = if is_tty { os.fs.open(dev)? } else { wf }
+  defer { rf.close().ignore_err("close rf") }
   let w_mu = Mutex.new(wf)
   let pty_mu: Mutex[Map[Int, PtySession]] = Mutex.new({})
 
