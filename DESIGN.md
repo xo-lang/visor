@@ -138,7 +138,7 @@ See [knowledgebase/infrastructure/releases-and-signing.md](knowledgebase/infrast
 
 - **Relocatable `Visor.app` & CLI Tarball (`scripts/package-app.sh`, `scripts/release.sh`):** Rewrites dylib install names to `@executable_path/../Frameworks/libvisor*.dylib` so the exact same Developer ID signed binaries run inside both `Visor.app` and the standalone CLI tarball.
 - **Signing & Notarization (`scripts/sign-macos.sh`):** Inside-out Developer ID + Hardened Runtime + Apple secure timestamp signing with `entitlements.plist` (`com.apple.security.hypervisor`) and optional `notarytool` notarization + stapling.
-- **CI (`.github/workflows/ci.yml`):** Runs on `macos-26` (Apple Silicon) for every push and PR (3-target build, full Xo unit test suite, FDT `dtc` check, `net-probe`, sparse/CoW disks, `.visorvm` CRUD, and `Visor.app` packaging/linkage check).
+- **CI (`.github/workflows/ci.yml`):** Runs `scripts/test-linux.sh` on Linux ARM for every push to `main` and every PR (guest agent builds, unit tests). `mac.yml`, started by hand, runs the Mac part on `macos-26` (host build, FDT `dtc` check, `net-probe`, disks, `.visorvm` CRUD, `Visor.app` packaging). VMs start only in `scripts/test.sh` on a real Mac.
 
 ---
 

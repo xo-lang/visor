@@ -1,0 +1,84 @@
+name: Mac
+
+on:
+  # By hand: GitHub often has no free ARM Mac, and the job then fails after 15 minutes.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  XO_VERSION: v0.65.3
+
+jobs:
+  macos-arm64:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Xo (${{ env.XO_VERSION }})
+        run: |
+          set -euo pipefail
+          url="https://github.com/xo-lang/xo/releases/download/${XO_VERSION}/xo-${XO_VERSION}-darwin-arm64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/xo"
+          curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP/xo"
+          xo_bin=$(find "$RUNNER_TEMP/xo" -type f -name xo -perm +111 | head -n 1)
+          test -n "$xo_bin"
+          echo "$(dirname "$xo_bin")" >> "$GITHUB_PATH"
+          "$xo_bin" version
+
+      - name: Install dtc
+        run: brew install dtc
+
+      - name: Build Visor (darwin/arm64 + windows/arm64 + linux/arm64)
+        run: |
+          ./scripts/build.sh
+          file ./bin/visor-agent.exe | grep -q "Aarch64, for MS Windows"
+          file ./bin/visor-sandboxd | grep -q "ELF 64-bit.*ARM aarch64"
+
+      - name: Run Xo unit tests
+        run: |
+          xo test ./board ./vmm ./virtio ./tpm ./usb ./net ./storage ./guest/agent ./guest/agent-linux ./guest/agentops ./guest/sandboxproto ./guest/sandboxd
+          xo test ./mcp ./cmd/visor
+          xo test --real ./guest/agentops ./vmm ./storage
+
+      - name: Validate FDT, HostNat, sparse/CoW disk, and .visorvm CLI lifecycle
+        run: |
+          set -euo pipefail
+          # Note: GitHub-hosted macOS VMs do not expose nested Hypervisor.framework
+          # (hv_vm_create returns HV_UNSUPPORTED), so EL1/SMP/UEFI probes run on bare-metal
+          # Apple Silicon via ./scripts/test.sh. Everything else runs here on every commit.
+          DTC_ERR=$(./bin/visor fdt | dtc -I dtb -O dts -o /dev/null 2>&1)
+          if [ -n "$DTC_ERR" ]; then
+            echo "$DTC_ERR"
+            exit 1
+          fi
+          echo "dtc validation OK (0 warnings)"
+
+          ./bin/visor net-probe
+
+          mkdir -p work
+          ./bin/visor create-disk work/ci-sparse.img 64
+          ./bin/visor clone-disk work/ci-sparse.img work/ci-clone.img
+          test -f work/ci-clone.img
+          rm -f work/ci-sparse.img work/ci-clone.img
+
+          ./bin/visor vm create "CI Linux" --dir work/ci-lib --preset linux-direct --cpus 2 --ram-mb 512 --disk-gb 2 --headless --no-gpu
+          ./bin/visor vm list --dir work/ci-lib | grep -q "CI Linux"
+          ./bin/visor vm clone "CI Linux" "CI Clone" --dir work/ci-lib
+          ./bin/visor vm list --dir work/ci-lib | grep -q "CI Clone"
+          ./bin/visor vm delete "CI Linux" --dir work/ci-lib
+          ./bin/visor vm delete "CI Clone" --dir work/ci-lib
+          rm -rf work/ci-lib
+
+      - name: Package relocatable Visor.app and verify dylib linkage
+        run: |
+          ./scripts/package-app.sh --version 0.0.0-ci
+          ./build/Visor.app/Contents/MacOS/visor help | grep -q "Visor"
+          ./build/Visor.app/Contents/MacOS/visor net-probe
+          codesign --verify --deep --strict --verbose=2 ./build/Visor.app
