@@ -3700,7 +3700,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 let lui = last_user_input_ms.get()
                 let user_idle = if lui == 0 { -1 } else { now_s - lui }
                 // Append the agent session and screen fields before the closing brace.
-                req.reply_ch.send("${base[0..(base.len() - 1)]}${guest_ops.stats_json_fields(now_s)},\"guest_exec\":${ucfg.guest_exec},\"display_seq\":${screen_seq},\"screen_still_ms\":${now_s - screen_last_change_ms},\"user_idle_ms\":${user_idle}}")
+                req.reply_ch.send("${base[0..(base.len() - 1)]}${guest_ops.stats_json_fields(now_s)},\"guest_exec\":${ucfg.guest_exec},\"exec_stdin_b64\":true,\"display_seq\":${screen_seq},\"screen_still_ms\":${now_s - screen_last_change_ms},\"user_idle_ms\":${user_idle}}")
               }
               ControlCmd.WaitReady(timeout_ms) => {
                 let now_w = os.clock.now().unix_millis()
@@ -3709,27 +3709,27 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 // The reply needs a fresh frame from the agent: wake an idle-frozen guest.
                 wake_vcpus(gate, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait", os)
               }
-              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent) => {
+              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent, stdin_raw) => {
                 let now_pc = os.clock.now().unix_millis()
                 let old_ok = allow_old_agent ?? false
                 let pre = match guest_op_precheck(ucfg.guest_exec, agent_ch.is_connected(), guest_ops, proto.CAP_EXEC, now_pc, old_ok) {
                   Some(e) => Some(e)
-                  None => if guest_ops.is_old_agent(now_pc) && (cwd != None || env != None || stdin != None) {
+                  None => if guest_ops.is_old_agent(now_pc) && (cwd != None || env != None || stdin != None || stdin_raw != None) {
                     Some("visor-agent in the guest predates Visor 0.3.71 and would ignore cwd, env and stdin; update it with `visor vm update-agent VM`")
                   } else {
                     None
                   }
                 }
-                match pre {
-                  Some(e) => req.reply_ch.send(control_err_json(e))
-                  None => {
+                let input: Result[Str?, Str] = match pre {
+                  Some(e) => Err(e)
+                  None => exec_stdin_b64(stdin, stdin_raw)
+                }
+                match input {
+                  Err(e) => req.reply_ch.send(control_err_json(e))
+                  Ok(stdin_b64) => {
                     let now_x = os.clock.now().unix_millis()
                     let t_ms = timeout_ms ?? DEFAULT_GUEST_EXEC_MS
                     let xid = host_xfer_id.add(1)
-                    let stdin_b64: Str? = match stdin {
-                      Some(t) => Some(base64.encode(t.bytes()))
-                      None => None
-                    }
                     let sent = agent_ch.send_msg(proto.AgentMsg.ExecReq(
                       id: xid,
                       cmd: program,

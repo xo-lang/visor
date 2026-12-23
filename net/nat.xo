@@ -1113,7 +1113,14 @@ fn (var n: NatSwitch) handle_tcp(src_ip: UInt32, dst_ip: UInt32, seg: Bytes) -> 
     Some(id) => id
     None => {
       if !is_rst {
-        let rst = build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, payload.len()), 0x14, "".bytes())
+        // An open connection (the guest hibernated or was restored, and this process does not know
+        // the flow) accepts a reset only with the sequence number it expects: its own ACK (RFC 9293
+        // 3.10.7.1).
+        let rst = if is_ack {
+          build_tcp_segment(dst_ip, src_ip, dport, sport, be32(seg, 8), 0, 0x04, "".bytes())
+        } else {
+          build_tcp_segment(dst_ip, src_ip, dport, sport, 0, u32_wrap_add(seq, payload.len()), 0x14, "".bytes())
+        }
         actions.push(NatAction.SendRx(frame: n.wrap_ipv4(n.guest_mac, dst_ip, src_ip, IP_PROTO_TCP, rst)))
       }
       return actions

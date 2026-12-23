@@ -513,7 +513,15 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
   var stdin_part = ""
   if stdin_file != "" {
     let raw = os.fs.read(stdin_file).map_err(fn(e) { vmm.VmErr.Io(msg: "read ${stdin_file}: ${e.display()}") })?
-    stdin_part = ",\"stdin\":${json.encode_str(raw.to_str_lossy())}"
+    stdin_part = vmm.exec_stdin_json(raw)
+    if stdin_part.starts_with(",\"stdin_b64\"") {
+      // A VM started by Visor 0.3.82 or older would run the command without its input.
+      let stats = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Stats\"}", wait)?
+      if !stats.contains("\"exec_stdin_b64\":true") {
+        os.stdio.eprintln("visor vm exec: this VM was started by an older Visor, which cannot pass on binary input; restart the VM, or copy the file with `visor vm put`")
+        os.proc.exit(1)
+      }
+    }
   }
   let cwd_part = if cwd != "" { ",\"cwd\":${json.encode_str(cwd)}" } else { "" }
   let env_part = if env.len() > 0 { ",\"env\":${json.encode_str(env)}" } else { "" }

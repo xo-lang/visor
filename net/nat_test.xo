@@ -863,6 +863,16 @@ test "a lost host FIN is sent again, and a guest that never answers is given up"
   expect(sw.dead_flows() == [fid])
 }
 
+test "data on a connection from before a restart gets a reset the guest accepts" {
+  var sw = nat_switch_new(default_nat_policy(true))
+  let acts = without_logs(sw.handle_tx(seg_to(50123, UInt32(0x5db8d822), 7000, UInt32(0x41000abc), 0x18, "still there?".bytes())))
+  expect(acts.len() == 1)
+  let rst = expect_send_rx(acts[0])
+  // An open connection ignores a reset whose sequence number is not the one it expects next.
+  expect(Int(rst[14 + 20 + 13]) == 0x04)
+  expect(be32(rst, 14 + 24) == UInt32(0x41000abc))
+}
+
 test "a repeated SYN does not dial again" {
   var sw = nat_switch_new(default_nat_policy(true))
   expect(dials_of(sw.handle_tx(syn_to(41000, 0x5db8d822))).len() == 1)

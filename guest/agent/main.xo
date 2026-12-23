@@ -183,8 +183,11 @@ pub fn clip_helper_ps1_script() -> Str {
   "    try { this.BeginInvoke((Action)(() => SignalQuit())); } catch {}\r\n" +
   "  }\r\n" +
   "  protected override void WndProc(ref Message m) {\r\n" +
-  "    if (m.Msg == WM_QUERYENDSESSION) { m.Result = (IntPtr)1; SignalQuit(); return; }\r\n" +
-  "    if (m.Msg == WM_ENDSESSION) { SignalQuit(); return; }\r\n" +
+  // Only WM_ENDSESSION with wParam set ends the session: after WM_QUERYENDSESSION Windows can
+  // still call it off (another program refuses, or the VM hibernates), and nothing would
+  // start the agent again (gotcha windows-stop-hibernates-and-agent-gone).
+  "    if (m.Msg == WM_QUERYENDSESSION) { m.Result = (IntPtr)1; return; }\r\n" +
+  "    if (m.Msg == WM_ENDSESSION) { if (m.WParam != IntPtr.Zero) SignalQuit(); return; }\r\n" +
   "    if (m.Msg == WM_CLIPBOARDUPDATE && !quitting) {\r\n" +
   "      try {\r\n" +
   "        if (Clipboard.ContainsFileDropList()) {\r\n" +
@@ -871,13 +874,11 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                     }
                     proto.AgentMsg.PowerAction(action) => {
                       if action == "shutdown" {
-                        shutting_down.set(true)
+                        // The end of the session ends the agent (WM_ENDSESSION), if it comes to that.
                         os.proc.cmd("shutdown.exe", ["/s", "/t", "0"]).spawn().ignore_err("agent shutdown")
-                        os.proc.exit(0)
                       } else if action == "restart" {
-                        shutting_down.set(true)
+                        // The end of the session ends the agent (WM_ENDSESSION), if it comes to that.
                         os.proc.cmd("shutdown.exe", ["/r", "/t", "0"]).spawn().ignore_err("agent restart")
-                        os.proc.exit(0)
                       }
                     }
                     proto.AgentMsg.Ping(_) => {

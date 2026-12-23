@@ -43,6 +43,13 @@ test "agent safe URL validation" {
   expect(!proto.is_safe_open_url("https://bad\nnewline"))
 }
 
+test "the agent's helper quits when the session ends, not when Windows asks whether it may" {
+  let src = clip_helper_ps1_script()
+  let ask = "if (m.Msg == WM_QUERYENDSESSION) { m.Result = (IntPtr)1; return; }"
+  expect(src.contains(ask))
+  expect(src.contains("if (m.Msg == WM_ENDSESSION) { if (m.WParam != IntPtr.Zero) SignalQuit(); return; }"))
+}
+
 test "agent clipboard helper handles WM_QUERYENDSESSION and WM_CLIPBOARDUPDATE" {
   let ps1 = clip_helper_ps1_script()
   expect(ps1.contains("WM_QUERYENDSESSION"))

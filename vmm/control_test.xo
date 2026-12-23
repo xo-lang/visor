@@ -1,3 +1,4 @@
+use std/base64
 use std/json
 test "control server JSON command decoding and ASCII key expansion" {
   match decode_control_cmd("{\"cmd\":\"Screenshot\",\"path\":\"work/s.png\"}") {
@@ -32,7 +33,7 @@ test "control server JSON command decoding and ASCII key expansion" {
 
 test "new control commands decode with their optional fields left out or given" {
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"whoami\"}") {
-    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, _)) => {
+    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, _, _)) => {
       expect(program == "whoami")
       expect(args == None)
       expect(cwd == None)
@@ -43,7 +44,7 @@ test "new control commands decode with their optional fields left out or given" 
     _ => expect(false)
   }
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cmd.exe\",\"args\":[\"/c\",\"ver\"],\"cwd\":\"C:\\\\\",\"timeout_ms\":5000}") {
-    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms, _)) => {
+    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms, _, _)) => {
       expect((args ?? []).len() == 2)
       expect(cwd == Some("C:\\"))
       expect(timeout_ms == Some(5000))
@@ -69,6 +70,25 @@ test "new control commands decode with their optional fields left out or given" 
     Ok(ControlCmd.MouseClick(_, _, _, units)) => expect(units == Some("px"))
     _ => expect(false)
   }
+}
+
+test "a command's input reaches the guest byte for byte, text or not" {
+  var bb = BytesBuilder.new()
+  for i in 0..256 { bb.write_byte(UInt8(i)) }
+  let every_byte = bb.freeze()
+  for data in ["plain \"text\"\n".bytes(), "".bytes(), every_byte] {
+    match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cat\"${exec_stdin_json(data)}}") {
+      Ok(ControlCmd.GuestExec(_, _, _, _, stdin, _, _, stdin_b64)) => {
+        match exec_stdin_b64(stdin, stdin_b64) {
+          Ok(Some(b)) => expect(base64.decode(b) == Ok(data))
+          _ => expect(false)
+        }
+      }
+      _ => expect(false)
+    }
+  }
+  expect(exec_stdin_b64(None, None) == Ok(None))
+  expect(exec_stdin_b64(Some("a"), Some("YQ==")) == Err("give stdin or stdin_b64, not both"))
 }
 
 test "decode errors come back as valid JSON even when the message has quotes" {
