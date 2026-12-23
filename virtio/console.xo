@@ -13,6 +13,8 @@
 pub const VIRTIO_ID_CONSOLE: Int = 3
 pub const CONSOLE_F_MULTIPORT: UInt64 = 1 << 1
 pub const CONSOLE_AGENT_PORT_NAME: Str = "org.visor.agent.0"
+// The same device in a Linux sandbox, for visor-sandboxd instead of the desktop agent.
+pub const CONSOLE_SANDBOX_PORT_NAME: Str = "org.visor.sandbox.0"
 
 // struct virtio_console_control events (VirtIO 1.2 section 5.3.6.2).
 pub const CONSOLE_DEVICE_READY: Int = 0

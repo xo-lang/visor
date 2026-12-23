@@ -2,6 +2,7 @@ use std/base64
 use std/compress
 use std/json
 use github.com/xo-lang/visor/guest/sandboxproto
+use github.com/xo-lang/visor/virtio
 
 test "build_cpio_newc and build_initramfs_overlay emit valid SVR4 newc archive" {
   let entries = [
@@ -48,7 +49,9 @@ test "SandboxConfig JSON defaults and init script invariants" {
   expect(init.contains("visor.root=disk"))
   expect(init.contains("visor.root=alpine"))
   expect(init.contains("mount -t virtiofs"))
-  expect(init.contains("/run/visor-sandboxd /dev/ttyAMA1"))
+  expect(init.contains("RPC_DEV=/dev/ttyAMA1"))
+  expect(init.contains("= ${virtio.CONSOLE_SANDBOX_PORT_NAME} ]"))
+  expect(init.contains("exec /run/visor-sandboxd \"$RPC_DEV\""))
 }
 
 test "sandbox lease args round-trip through the _serve parser" {
@@ -360,5 +363,42 @@ test "SandboxConfig persists Windows sandbox firmware, vars, and snapshot fields
       expect(dec.ram_mb == 4096)
     }
     Err(_) => expect(false)
+  }
+}
+
+test "guest output is split into events wherever the port cuts it" {
+  let ev_ch: Chan[sandboxproto.SandboxEvent] = Chan.new(8)
+  let b = SandboxHostBridge{
+    active: true,
+    addr: "",
+    ready: Atomic.new(false),
+    uart1_tx_req: Chan.new(1),
+    state_mu: Mutex.new(SandboxBridgeState{
+      next_id: 8,
+      line_buf: BytesBuilder.new(),
+      waiters: {7: SandboxClientWaiter{ev_ch: ev_ch}},
+      ready_waiters: [],
+    }),
+  }
+  var all = BytesBuilder.new()
+  all.write("boot noise\r\n".bytes())
+  for text in ["one", "two", "three"] {
+    all.write(sandboxproto.encode_event(sandboxproto.SandboxEvent{id: 7, kind: "stdout", data_b64: base64.encode(text.bytes())}).bytes())
+  }
+  let raw = all.freeze()
+  for step in [1, 7, raw.len()] {
+    var off = 0
+    while off < raw.len() {
+      let end = if off + step < raw.len() { off + step } else { raw.len() }
+      b.on_guest_tx(raw[off..end].clone())
+      off = end
+    }
+    for want in ["one", "two", "three"] {
+      match ev_ch.try_recv() {
+        Some(ev) => expect(ev.data_b64) == base64.encode(want.bytes())
+        None => expect("no event with pieces of ${step}") == want
+      }
+    }
+    expect(ev_ch.try_recv() == None)
   }
 }

@@ -525,7 +525,7 @@ The CLI wraps these: `visor vm update-agent VM`, `visor vm wait VM`, `visor vm e
 - **Airgapped by default (`--net none`):** No network interface is attached unless you pass `--host-forward` (enables `host-only` mode: blocks all DNS and external internet traffic while allowing only the listed `10.0.2.2:<guest_port>` forwards), `--net-allow <domains>` (enables filtered NAT strictly for the listed hosts/wildcards), or `--net nat`. Private networks (your LAN, a VPN) stay closed unless you add `--net-lan` or name the address in `--net-allow`; the Mac's own loopback is always closed. Host desktop bridges (`10.0.2.2:5500` clipboard/OpenURL and `10.0.2.2:5501` WebDAV) are disabled inside sandboxes.
 - **Scoped workspace (`/workspace`):** Mounts only `--dir` (default: current directory) via VirtIO-FS. Use `--ro` for read-only access, `--copy` for an instant APFS CoW disposable copy that never touches your host folder, or `--no-dir` to mount nothing.
 - **Images (`~/Visor/sandboxes/images/`):** Supports `debian` (default — Debian 12 glibc ARM64, `~0.73 s` mean cached cold boot, for full compatibility with Node, Python wheels, Go, Rust, and CLI agents), `alpine` (Alpine 3.25 musl, `~0.48 s` mean cached cold boot, `~1.6 s` mean full ISO login), or any custom ARM64 Linux ext4 disk image (`--image /path/to/rootfs.raw`) and/or `--kernel`/`--initrd`. See [knowledgebase/infrastructure/sandbox-benchmarks.md](knowledgebase/infrastructure/sandbox-benchmarks.md) for the test machine, exact commands, and per-run timings.
-- **Interactive PTY & Secret Forwarding:** Pass `--tty` (`-t`, `-it`) on `exec` or ephemeral runs (automatic for `sandbox shell` and zero-command `visor sandbox`) to allocate a real Linux `/dev/pts/*` PTY with macOS raw mode and live `SIGWINCH` window resizing. Pass `--env VAR_NAME` (without `=VAL`) to forward a host environment variable into the guest over UART1 RPC without persisting it to disk. See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) for end-to-end Claude Code and local-model agent recipes.
+- **Interactive PTY & Secret Forwarding:** Pass `--tty` (`-t`, `-it`) on `exec` or ephemeral runs (automatic for `sandbox shell` and zero-command `visor sandbox`) to allocate a real Linux `/dev/pts/*` PTY with macOS raw mode and live `SIGWINCH` window resizing. Pass `--env VAR_NAME` (without `=VAL`) to forward a host environment variable into the guest over the sandbox RPC without persisting it to disk. See [AGENT_WORKFLOWS.md](AGENT_WORKFLOWS.md) for end-to-end Claude Code and local-model agent recipes.
 
 ### Ephemeral One-Shot & Interactive Modes
 
@@ -706,7 +706,7 @@ You can run headless Windows 11 ARM64 sandboxes using the same `visor sandbox` C
 # Start a persistent sandbox with an LLM allowlist and a scoped host messaging bridge
 ./bin/visor sandbox start dev --image debian --dir ./my-repo --net-allow api.anthropic.com --host-forward 5700:127.0.0.1:5700
 
-# Run fast commands repeatedly (~15 ms round-trip over dedicated UART1 RPC)
+# Run fast commands repeatedly (~10 ms round-trip over a dedicated virtio-console port)
 ./bin/visor sandbox exec dev -- /bin/bash -c "uname -a && ls /workspace"
 ./bin/visor sandbox exec dev --cwd /workspace --env CI=1 -- make test
 

@@ -559,6 +559,10 @@ struct MachineDeps {
   has_gpu: Bool
   has_fs: Bool
   has_console: Bool
+  // The console port belongs to visor-sandboxd (ADR 0037), not to the desktop agent.
+  sandbox_console: Bool
+  // Held while port bytes are taken and handed on, so two CPUs cannot swap them.
+  sandbox_tx_mu: Mutex[Int]
   fs_backend: virtio.FsBackend
   has_net: Bool
   nat: vnet.HostNat
@@ -1159,6 +1163,9 @@ fn find_pcie_bar(deps: MachineDeps, pa: UInt64) -> board.BarHit? uses sync {
 
 // Dispatches an MMIO write to the target device's own mutex (zero cross-device lock contention).
 // Returns (gpu_dirty, uart_tx_bytes).
+// PCI slot of the virtio-console device, for the agent or for visor-sandboxd.
+const CONSOLE_SLOT: Int = 13
+
 fn dispatch_mmio_write(
   bus_mu: Mutex[MachineBus],
   deps: MachineDeps,
@@ -1337,6 +1344,12 @@ fn dispatch_mmio_write(
           let _ = ui.set_cdrom_state(drive, "")
           os.stdio.eprintln("visor: guest ejected media from VirtIO-SCSI CD-ROM Drive ${drive}")
         }
+        if deps.sandbox_console && hit.slot == CONSOLE_SLOT {
+          deps.sandbox_tx_mu.with(fn(var _n) {
+            let tx = bus_mu.with(fn(var st) -> Bytes { st.console.take_tx() })
+            if tx.len() > 0 { deps.sandbox_bridge.on_guest_tx(tx) }
+          })
+        }
         return (false, "".bytes())
       }
       None => return (false, "".bytes())
@@ -1393,7 +1406,7 @@ fn dispatch_mmio_write(
       out
     })
     if tx.len() > 0 {
-      deps.sandbox_bridge.on_guest_uart1_tx(tx)
+      deps.sandbox_bridge.on_guest_tx(tx)
     }
     return (false, "".bytes())
   }
@@ -2265,14 +2278,17 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   let rng_dev = virtio.virtio_rng_new(12)
   // virtio-console port for the Linux agent (ADR 0016): its first transport, which needs
   // no network. Linux guests only, so Windows VMs see no new PCI device.
-  let has_console = !ucfg.disable_host_agent && (ucfg.guest_os == "linux" || ucfg.kernel_path != "")
+  // A Linux sandbox has the same device for visor-sandboxd (ADR 0037).
+  let sandbox_console = ucfg.sandbox_rpc_addr != "" && ucfg.guest_os != "windows"
+  let has_console = sandbox_console || (!ucfg.disable_host_agent && (ucfg.guest_os == "linux" || ucfg.kernel_path != ""))
+  let console_port_name = if sandbox_console { virtio.CONSOLE_SANDBOX_PORT_NAME } else { virtio.CONSOLE_AGENT_PORT_NAME }
   if has_console {
-    pcie.add_virtio_pci(13, virtio.VIRTIO_ID_CONSOLE, 0x078000)
+    pcie.add_virtio_pci(CONSOLE_SLOT, virtio.VIRTIO_ID_CONSOLE, 0x078000)
     if !ucfg.quiet_serial {
-      os.stdio.eprintln("visor: attached virtio-console agent port at PCI 00:0d.0 (/dev/virtio-ports/${virtio.CONSOLE_AGENT_PORT_NAME})")
+      os.stdio.eprintln("visor: attached virtio-console agent port at PCI 00:0d.0 (/dev/virtio-ports/${console_port_name})")
     }
   }
-  let console_dev = virtio.virtio_console_new(13, virtio.CONSOLE_AGENT_PORT_NAME)
+  let console_dev = virtio.virtio_console_new(CONSOLE_SLOT, console_port_name)
   var xhci = usb.xhci_new(9)
   if !has_scsi {
     match cdrom_opt {
@@ -2550,18 +2566,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   let uart1_mu = Mutex.new(board.pl011_new())
   let uart1_irq_high = Atomic.new(false)
   let ged_mu = Mutex.new(0)
+  let sandbox_rx_ch: Chan[Bytes] = Chan.new(256)
   let sandbox_bridge = if ucfg.sandbox_rpc_addr != "" && ucfg.guest_os != "windows" {
     let sb = sandbox_bridge_start(os, ucfg.sandbox_rpc_addr, ucfg.sandbox_env, ucfg.sandbox_user, fn(raw: Bytes) uses (ffi, sync) {
-      uart1_mu.with(fn(var u) {
-        for i in 0..raw.len() {
-          u.push_rx(raw[i])
-        }
-        let lvl = u.irq_level()
-        if lvl != uart1_irq_high.get() {
-          uart1_irq_high.set(lvl)
-          hv.gic_set_spi(board.PL011_1_SPI_INTID, lvl).ignore_err("uart1 rx irq")
-        }
-      })
+      sandbox_rx_ch.send(raw)
     })?
     if !ucfg.quiet_serial {
       os.stdio.eprintln("visor: sandbox RPC listening on ${sb.addr}")
@@ -2636,6 +2644,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     has_gpu: has_gpu,
     has_fs: has_fs,
     has_console: has_console,
+    sandbox_console: sandbox_console,
+    sandbox_tx_mu: Mutex.new(0),
     fs_backend: fs_backend,
     has_net: has_net,
     nat: nat_router,
@@ -2682,6 +2692,33 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   }
   let stopped = Atomic.new(false)
   let shutdown_requested = Atomic.new(false)
+  if sandbox_console {
+    // Requests for visor-sandboxd go to the port it has open: the console port, or the
+    // serial port in a guest resumed from a snapshot of before ADR 0037.
+    let _ = os.tasks.spawn_background(fn() uses (ffi, sync) {
+      while let Some(raw) = sandbox_rx_ch.recv() {
+        if stopped.get() { break }
+        let sent = bus_mu.with(fn(var st) -> Bool {
+          if !st.console.host_send(raw) { return false }
+          if st.console.flush(deps.gmem) {
+            deliver_virtio_irq(deps, st.console.pci_slot, st.console.transport)
+          }
+          true
+        })
+        if sent { continue }
+        uart1_mu.with(fn(var u) {
+          for i in 0..raw.len() {
+            u.push_rx(raw[i])
+          }
+          let lvl = u.irq_level()
+          if lvl != uart1_irq_high.get() {
+            uart1_irq_high.set(lvl)
+            hv.gic_set_spi(board.PL011_1_SPI_INTID, lvl).ignore_err("uart1 rx irq")
+          }
+        })
+      }
+    })
+  }
   // Set by a snapshot restore request: the machine stops and boot_uefi's loop re-creates
   // it from this snapshot directory.
   var restore_request = ""
@@ -4242,7 +4279,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     }
     // virtio-console agent port (ADR 0016): drain host frames into the device while its
     // backlog is small, then decode what the guest wrote.
-    if has_console {
+    if has_console && !sandbox_console {
       var con_frames: List[Bytes] = []
       if console_rx_backlog(bus_mu) < virtio.CONSOLE_RX_HIGH_WATER {
         while con_frames.len() < 16 {

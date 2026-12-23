@@ -344,14 +344,22 @@ pub fn build_sandbox_init_script() -> Str {
   "fi\n" +
   "# /workspace files are reported as root's; let git use them as any user.\n" +
   "grep -qs 'directory = \\*' /etc/gitconfig || printf '[safe]\\n\\tdirectory = *\\n' >> /etc/gitconfig\n" +
+  "# The Mac talks to visor-sandboxd over a virtio-console port, else over the serial port.\n" +
+  "RPC_DEV=/dev/ttyAMA1\n" +
+  "for _ in $(seq 50); do\n" +
+  "  for p in /sys/class/virtio-ports/*; do\n" +
+  "    if [ \"$(cat \"$p/name\" 2>/dev/null)\" = org.visor.sandbox.0 ] && [ -c \"/dev/\${p##*/}\" ]; then RPC_DEV=\"/dev/\${p##*/}\"; break 2; fi\n" +
+  "  done\n" +
+  "  sleep 0.02\n" +
+  "done\n" +
   "if grep -q 'visor.shell=1' /proc/cmdline; then\n" +
-  "  /run/visor-sandboxd /dev/ttyAMA1 &\n" +
+  "  /run/visor-sandboxd \"$RPC_DEV\" &\n" +
   "  cd /workspace 2>/dev/null || cd /root\n" +
   "  if [ -x /bin/bash ]; then /bin/bash -i; else /bin/sh -i; fi\n" +
   "  sync\n" +
   "  poweroff -f\n" +
   "else\n" +
-  "  exec /run/visor-sandboxd /dev/ttyAMA1\n" +
+  "  exec /run/visor-sandboxd \"$RPC_DEV\"\n" +
   "fi\n" +
   "STAGE2\n" +
   "chmod 0755 /newroot/run/visor-stage2.sh\n" +

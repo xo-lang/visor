@@ -1,5 +1,6 @@
 // Host-side Sandbox RPC bridge in pure Xo.
-// Connects the guest's `visor-sandboxd` on UART1 (`/dev/ttyAMA1`, PL011 @ 0x09040000)
+// Connects the guest's `visor-sandboxd`, on a virtio-console port (ADR 0037) or on UART1
+// (`/dev/ttyAMA1`, PL011 @ 0x09040000) in guests resumed from an older snapshot,
 // to local loopback TCP clients (`visor sandbox -- <cmd>`, `visor sandbox exec <name> -- <cmd>`).
 // Works 100% airgapped even when the sandbox has `--net none`.
 use std/base64
@@ -72,7 +73,7 @@ pub fn sandbox_bridge_start(
   bind_addr: Str,
   base_env: List[Str],
   default_user: Str,
-  uart1_push: fn(Bytes) uses (ffi, sync),
+  guest_push: fn(Bytes) uses (ffi, sync),
 ) -> SandboxHostBridge ! VmErr uses (net, sync, ffi, clock) {
   let listener = os.net.listen(bind_addr)
     .map_err(fn(e) { VmErr.Io(msg: "sandbox rpc listen ${bind_addr}: ${e.display()}") })?
@@ -88,10 +89,10 @@ pub fn sandbox_bridge_start(
     last_activity_ms: os.clock.now().unix_millis(),
   })
 
-  // Outbound UART1 feeder fiber: pushes serialized VSRPC requests into guest UART1 RX.
+  // Outbound feeder fiber: hands serialized VSRPC requests to the guest's port.
   let _ = os.tasks.spawn_background(fn() uses (ffi, sync) {
     while let Some(raw) = req_ch.recv() {
-      uart1_push(raw)
+      guest_push(raw)
     }
   })
 
@@ -592,21 +593,22 @@ pub fn sandbox_windows_bridge_start(
   })
 }
 
-// Called whenever guest writes TX bytes to UART1 (`/dev/ttyAMA1`).
-pub fn (b: SandboxHostBridge) on_guest_uart1_tx(chunk: Bytes) uses sync {
+// Called with what visor-sandboxd wrote to its port: the virtio-console port, or UART1
+// (`/dev/ttyAMA1`) in a guest resumed from an older snapshot.
+pub fn (b: SandboxHostBridge) on_guest_tx(chunk: Bytes) uses sync {
   if !b.active || chunk.len() == 0 { return }
   let completed_lines = b.state_mu.with(fn(var s) -> List[Str] {
     var out: List[Str] = []
+    var start = 0
     for i in 0..chunk.len() {
-      let ch = chunk[i]
-      if ch == 0x0a { // '\n'
-        let line = s.line_buf.freeze().to_str_lossy()
-        s.line_buf = BytesBuilder.new()
-        out.push(line)
-      } else if ch != 0x0d { // ignore '\r'
-        s.line_buf.write_byte(ch)
-      }
+      if chunk[i] != 0x0a { continue }
+      s.line_buf.write(chunk[start..i].clone())
+      let line = s.line_buf.freeze().to_str_lossy()
+      s.line_buf = BytesBuilder.new()
+      out.push(if line.ends_with("\r") { line[0..line.len() - 1] } else { line })
+      start = i + 1
     }
+    if start < chunk.len() { s.line_buf.write(chunk[start..chunk.len()].clone()) }
     out
   })
 

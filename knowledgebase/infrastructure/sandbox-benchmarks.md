@@ -33,7 +33,7 @@ Base images were pre-cached once before timing (first-run downloads are network-
    ```sh
    ./bin/visor sandbox --root work/sb-bench --image debian --no-dir -- /bin/sh -c 'echo debian-ok'
    ```
-3. **Persistent named Alpine sandbox `exec` round-trip (dedicated PL011 UART1 RPC):**
+3. **Persistent named Alpine sandbox `exec` round-trip (virtio-console RPC since ADR 0037):**
    ```sh
    ./bin/visor sandbox start bench --root work/sb-bench --image alpine --no-dir
    ./bin/visor sandbox exec bench --root work/sb-bench -- /bin/sh -c 'echo exec-ok'
