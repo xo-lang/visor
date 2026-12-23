@@ -6,8 +6,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 export MACOSX_DEPLOYMENT_TARGET=15.0
 
 # Xo 0.64.1 to 0.65.2 cannot build cmd/visor with the native backend (an undefined block
-# label), and before 0.63.0 the Linux agent's vsock dial fails at run time.
-min_xo=0.65.3
+# label), before 0.63.0 the Linux agent's vsock dial fails at run time, and before 0.66.0
+# clearing an empty list can crash a program (SIGBUS).
+min_xo=0.66.0
 have_xo=$(xo version 2>/dev/null | awk '{print $2}')
 if [ -z "$have_xo" ] || [ "$(printf '%s\n%s\n' "$min_xo" "$have_xo" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" != "$min_xo" ]; then
   echo "build.sh: need xo $min_xo or newer on PATH (found: ${have_xo:-none})" >&2

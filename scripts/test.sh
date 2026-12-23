@@ -78,6 +78,7 @@ if [ -n "$FW" ]; then
   hdiutil makehybrid -udf -iso -joliet -default-volume-name VISORCD -o work/test-cd.iso work/cd_src >/dev/null 2>&1
 
   OUT=$(./bin/visor uefi --cpus 4 --audio --fw "$FW" ${VARS:+--vars "$VARS"} --disk work/test-fat.img --cdrom work/test-cd.iso --share work/share_src:visor:ro --screenshot work/uefi-screen.png --width 1024 --height 768 --timeout-ms 25000 --send "$(printf 'dmem\rtype fs0:\\HELLO.TXT\rtype fs1:\\CDROM.TXT\rtype fs2:\\HOST.TXT\rreset -s\r')" 2>&1)
+  echo "$OUT" | grep -q "PSCI SYSTEM_OFF" || { echo "$OUT" | tail -40; echo "UEFI: the guest did not finish within the time limit"; exit 1; }
   echo "$OUT" | grep -q "CPUs=4"
   echo "$OUT" | grep -q "UEFI Interactive Shell"
   echo "$OUT" | grep -qE "ACPI 2\.0 Table[[:space:]]+00000000[1-9A-Fa-f]"
