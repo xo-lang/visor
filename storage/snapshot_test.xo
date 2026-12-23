@@ -108,3 +108,19 @@ test "vcpu snapshot v2 round-trips kernel-range registers, SIMD and the guest co
   expect(back[0].simd == st.simd)
   expect(back[0].guest_cnt == st.guest_cnt)
 }
+
+test "all CPUs of a restored guest get one counter offset, also after the Mac restarted" {
+  let cpu = fn(cnt: UInt64) -> VcpuRegState { VcpuRegState{gprs: [], sysregs: [], simd: [], guest_cnt: cnt, icc: []} }
+  // Read one after the other when saved: the latest one counts, so no CPU goes back.
+  expect(shared_vtimer_offset(10_000, [cpu(4_000), cpu(4_120), cpu(4_050)])) == Some(5_880)
+  // Snapshots without a counter leave the offsets alone.
+  expect(shared_vtimer_offset(10_000, [cpu(0), cpu(0)]) == None)
+  // The Mac's counter is behind the guest's: now - offset still gives the saved count.
+  match shared_vtimer_offset(100, [cpu(4_120)]) {
+    Some(offset) => {
+      expect(counter_diff(100, offset)) == 4_120
+      expect(counter_diff(600, offset)) == 4_620
+    }
+    None => expect(false)
+  }
+}

@@ -322,7 +322,7 @@ pub fn capture_vcpu_state(cpu: hv.Vcpu) -> VcpuRegState uses ffi {
     simd.push(cpu.get_simd_reg(UInt32(q)))
   }
   let guest_cnt = match cpu.get_vtimer_offset() {
-    Ok(off) => hv.host_abs_time() - off
+    Ok(off) => counter_diff(hv.host_abs_time(), off)
     Err(_) => UInt64(0)
   }
   var icc: List[(UInt32, UInt64)] = []
@@ -362,11 +362,25 @@ pub fn restore_vcpu_state(cpu: hv.Vcpu, st: VcpuRegState) -> () ! SnapshotErr us
     let (lo, hi) = st.simd[q]
     cpu.set_simd_reg(UInt32(q), lo, hi).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
   }
-  if st.guest_cnt != 0 {
-    // Resume the guest's virtual counter where it was saved (no backwards time jump).
-    cpu.set_vtimer_offset(hv.host_abs_time() - st.guest_cnt).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
-  }
   Ok(())
+}
+
+// a - b on 64-bit counters that wrap: the Mac's counter starts again when it boots, so it can
+// be behind the guest's.
+pub fn counter_diff(a: UInt64, b: UInt64) -> UInt64 {
+  if a >= b { a - b } else { 0xffff_ffff_ffff_ffff - (b - a) + 1 }
+}
+
+// The one counter offset for all CPUs of a restored guest, so that its time goes on from
+// where it was saved. The CPUs were read one after the other, so their counts differ; with an
+// offset each, a CPU could be behind what the guest had already seen on another one, and
+// Linux programs then read a time minutes ahead (gotcha restored-cpus-disagree-on-time).
+pub fn shared_vtimer_offset(now: UInt64, states: List[VcpuRegState]) -> UInt64? {
+  var latest: UInt64 = 0
+  for st in states {
+    if st.guest_cnt > latest { latest = st.guest_cnt }
+  }
+  if latest == 0 { None } else { Some(counter_diff(now, latest)) }
 }
 
 // Saves a live VM snapshot into `dir` (`ram.vsnap`, `vcpus.bin`, `gic.bin`).
@@ -407,6 +421,11 @@ pub fn restore_vm_snapshot(fs: Fs, dir: Str, ram: hv.MemRegion, cpus: List[hv.Vc
   for i in 0..cpus.len() {
     restore_vcpu_state(cpus[i], cpu_states[i])?
     restore_vcpu_icc(cpus[i], cpu_states[i])?
+  }
+  if let Some(offset) = shared_vtimer_offset(hv.host_abs_time(), cpu_states) {
+    for c in cpus {
+      c.set_vtimer_offset(offset).map_err(fn(e) { SnapshotErr.Hv(err: e) })?
+    }
   }
 
   let total_pages = Int(ram.size / UInt64(ps))
