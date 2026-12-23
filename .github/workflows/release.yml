@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 env:
-  XO_VERSION: v0.60.1
+  XO_VERSION: v0.65.3
 
 jobs:
   release-macos-arm64:

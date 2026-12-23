@@ -123,18 +123,21 @@ For each item, record:
    - *Symptom:* `"received ${sig}"` for a `Signal` from `os.proc.notify` fails with XO0404.
    - *Current Workaround:* A `match` mapping the variants to `"SIGINT"`, `"SIGTERM"`, `"SIGHUP"`.
    - *Proposed Xo Addition:* `derive Display` on `std.Signal` with the conventional `SIGxxx` names.
+   - *Resolved 2026-12-23 (Xo 0.65.3):* `Signal.display()` gives the POSIX name. Visor still uses its own `match`.
 
 16. **`Fs.sub` does not confine symbolic links (Observed 2026-12-17, ADR 0020):**
    - *Area:* Stdlib (security)
    - *Symptom:* `os.fs.sub(dir)` rejects `..` in the text of a path but the OS follows links, so a link inside `dir` reads and writes outside it. Visor's guest shares were built on it and were escapable. There is also no `open` with `O_NOFOLLOW`, no `*at` call and no way to hold a directory descriptor.
    - *Current Workaround:* A C shim (`hv/visor_cfs.c`) with `openat(root, parent, O_NOFOLLOW_ANY)` and `*at` calls on the last name; file contents reach std `File` by reopening `/dev/fd/N`.
    - *Proposed Xo Addition:* Make `Fs.sub` a real root, like Go 1.24's `os.Root` (`openat2 RESOLVE_BENEATH` on Linux, `O_NOFOLLOW_ANY` on macOS), or add `Fs.root(dir)` with that guarantee, plus `Fs.lstat` and an `open_nofollow` option. Document clearly that the current `sub` is textual.
+   - *Resolved 2026-12-23 (Xo 0.65.3):* `Fs.sub` answers `FsErr.Denied` for a link that leaves its folder. Visor keeps `hv/visor_cfs.c`, which also holds the folder open and replaces files by descriptor.
 
 17. **`FileInfo` has no mode, inode or device (Observed 2026-12-17, ADR 0019):**
    - *Area:* Stdlib
    - *Symptom:* Comparing trees needs `fs.mode(path)` as a second call per file, and there is no way to tell that an opened file is the one that was checked (no inode), which is part of why the share fix went to C.
    - *Current Workaround:* A separate `fs.mode` call; C `fstat` for identity.
    - *Proposed Xo Addition:* `FileInfo.mode`, `FileInfo.inode` and `FileInfo.device` (Go's `FileMode` and `Sys()`).
+   - *Resolved 2026-12-23 (Xo 0.65.3):* `FileInfo` has `mode`, `inode` and `device`. Visor does not use them yet.
 
 18. **`walk_dir` reports cleaned paths, not paths built from its argument (Observed 2026-12-17):**
    - *Area:* Stdlib (docs)
@@ -153,14 +156,17 @@ For each item, record:
    - *Symptom:* A parent polling for a child's ready file cannot tell that the child has already exited, so failures surfaced only at the timeout.
    - *Current Workaround:* The child writes `serve-error` and the parent polls for it.
    - *Proposed Xo Addition:* `Child.try_wait() -> Int?`, or `wait` with a deadline.
+   - *Resolved 2026-12-23 (Xo 0.65.3):* `Child.try_wait() -> Int?`. Visor still polls for `serve-error`.
 
 21. **Xo 0.64.1 and later, native backend: undefined local symbol (Observed 2026-12-21):**
    - *Area:* Compiler
    - *Symptom:* `xo build ./cmd/visor` with Xo 0.64.1, 0.65.0 and 0.65.2 fails in the assembler: `local symbol 'LpdPNtZz_f19_b603' not defined` in `prog-darwin.0.s`. 0.63.2 builds the same source.
    - *Current Workaround:* build with 0.63.2, or with `--backend=llvm` on 0.65.2.
    - *Proposed Xo Fix:* emit every block that a branch in the function names.
+   - *Resolved 2026-12-23 (Xo 0.65.3):* `scripts/build.sh` builds with the native backend again and requires 0.65.3.
 
 22. **Xo 0.65: `{}` as the last arm of a `match` that ends a `defer` block (Observed 2026-12-21):**
    - *Area:* Language
    - *Symptom:* `defer { match x { Some(v) => { ... } None => {} } }` fails with `XO0401` since 0.65.0 (0.64.1 accepts it): the empty arm is read as an empty Map.
    - *Current Workaround:* `if let Some(v) = x { ... }`.
+   - *Resolved 2026-12-23 (Xo 0.65.3):* `{}` arms at the end of a `defer` are empty blocks again. The `if let` form stays.
