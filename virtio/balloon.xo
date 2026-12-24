@@ -13,10 +13,18 @@ pub interface PageReclaimer {
 // 1 KiB and Windows 4 KiB.
 const BALLOON_MAX_PFN_BYTES: Int = 1024 * 1024
 
+// How long the guest's driver runs before it is asked for memory. The Windows driver gives
+// memory back as soon as it starts, before its interrupt handler is connected. The device
+// then raises a line that nobody lowers, and Windows hangs in an interrupt storm (gotcha
+// windows-hangs-at-boot-under-memory-pressure).
+pub const BALLOON_SETTLE_MS: Int = 10000
+
 pub struct VirtioBalloon {
   pub pci_slot: Int
-  pub num_pages: UInt32   // Host target (in 4 KiB guest pages)
-  pub actual: UInt32      // Guest-reported inflated 4 KiB pages
+  pub num_pages: UInt32 // Host target (in 4 KiB guest pages) as the guest reads it
+  pub target: UInt32    // What the host wants; settle() passes it on
+  pub ready_ms: Int     // When settle() first saw the driver running; 0: not running
+  pub actual: UInt32    // Guest-reported inflated 4 KiB pages
   pub transport: VirtioTransport
   pub inflated_4k: Set[UInt64]
   pub reclaimed_16k_count: Int
@@ -33,6 +41,8 @@ pub fn virtio_balloon_new(pci_slot: Int) -> VirtioBalloon {
   VirtioBalloon{
     pci_slot: pci_slot,
     num_pages: 0,
+    target: 0,
+    ready_ms: 0,
     actual: 0,
     transport: transport_new(feats, 3, 128),
     inflated_4k: #{},
@@ -42,8 +52,22 @@ pub fn virtio_balloon_new(pci_slot: Int) -> VirtioBalloon {
 }
 
 pub fn (var b: VirtioBalloon) set_target_pages(num_4k_pages: UInt32) {
-  b.num_pages = num_4k_pages
+  b.target = num_4k_pages
+}
+
+// Shows the guest the host's target once its driver has run for BALLOON_SETTLE_MS. True when
+// there is an interrupt to deliver. The VM loop calls it a few times per second.
+pub fn (var b: VirtioBalloon) settle(now_ms: Int) -> Bool {
+  // DRIVER_OK
+  if (b.transport.status & 4) == 0 {
+    b.ready_ms = 0
+    return false
+  }
+  if b.ready_ms == 0 { b.ready_ms = now_ms }
+  if now_ms - b.ready_ms < BALLOON_SETTLE_MS || b.num_pages == b.target { return false }
+  b.num_pages = b.target
   b.transport.raise_config_irq()
+  true
 }
 
 pub fn (var b: VirtioBalloon) mmio_read(bar_off: UInt64) -> UInt64 {
@@ -64,7 +88,13 @@ pub fn (var b: VirtioBalloon) mmio_write(bar_off: UInt64, val: UInt64, mem: Gues
     }
     return false
   }
-  match b.transport.write_common_or_notify(bar_off, val) {
+  let notified = b.transport.write_common_or_notify(bar_off, val)
+  if b.transport.status == 0 {
+    // The driver resets the device when it starts, also after a hibernation: ask again later.
+    b.num_pages = 0
+    b.ready_ms = 0
+  }
+  match notified {
     Some(qidx) => {
       if qidx == 0 { return b.process_queue(0, true, mem, reclaimer) }
       if qidx == 1 { return b.process_queue(1, false, mem, reclaimer) }
@@ -97,9 +127,9 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
               // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
               let base_pfn = pfn & 0xfffffffffffffffc
               if b.inflated_4k.contains(base_pfn) &&
-                 b.inflated_4k.contains(base_pfn + 1) &&
-                 b.inflated_4k.contains(base_pfn + 2) &&
-                 b.inflated_4k.contains(base_pfn + 3) {
+                b.inflated_4k.contains(base_pfn + 1) &&
+                b.inflated_4k.contains(base_pfn + 2) &&
+                b.inflated_4k.contains(base_pfn + 3) {
                 let gpa = base_pfn * 4096
                 if reclaimer.reclaim_range(gpa, 16384) {
                   b.reclaimed_16k_count = b.reclaimed_16k_count + 1
@@ -120,9 +150,9 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
               // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
               let base_pfn = pfn & 0xfffffffffffffffc
               if b.inflated_4k.contains(base_pfn) &&
-                 b.inflated_4k.contains(base_pfn + 1) &&
-                 b.inflated_4k.contains(base_pfn + 2) &&
-                 b.inflated_4k.contains(base_pfn + 3) {
+                b.inflated_4k.contains(base_pfn + 1) &&
+                b.inflated_4k.contains(base_pfn + 2) &&
+                b.inflated_4k.contains(base_pfn + 3) {
                 let gpa = base_pfn * 4096
                 if reclaimer.reclaim_range(gpa, 16384) {
                   b.reclaimed_16k_count = b.reclaimed_16k_count + 1
@@ -235,6 +265,7 @@ pub fn (b: VirtioBalloon) save_state() -> BalloonState {
 
 pub fn (var b: VirtioBalloon) load_state(st: BalloonState) {
   b.num_pages = st.num_pages
+  b.target = st.num_pages
   b.actual = st.actual
   b.transport = st.transport
   var s: Set[UInt64] = #{}

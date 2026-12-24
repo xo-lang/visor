@@ -331,6 +331,34 @@ test "virtio-balloon reclaims aligned 16 KiB Apple Silicon host pages" {
   expect(got[0] == 0x40000000)
 }
 
+test "virtio-balloon asks for memory only after the driver has settled, and again after a reset" {
+  let mem = fake_mem_new(0x10000)
+  let rec = FakeReclaimer{reclaimed: Mutex.new([])}
+  var bal = virtio_balloon_new(3)
+  bal.set_target_pages(4096)
+  // No driver yet: nothing to read, no interrupt.
+  expect(!bal.settle(1000))
+  expect(bal.mmio_read(0x3000) == 0 && !bal.transport.irq_level())
+  let _ = bal.mmio_write(0x14, 15, mem, rec)
+  expect(!bal.settle(2000))
+  expect(!bal.settle(2000 + BALLOON_SETTLE_MS - 1))
+  expect(bal.mmio_read(0x3000) == 0 && !bal.transport.irq_level())
+  expect(bal.settle(2000 + BALLOON_SETTLE_MS))
+  expect(bal.mmio_read(0x3000) == 4096 && bal.transport.irq_level())
+  expect(!bal.settle(2001 + BALLOON_SETTLE_MS))
+  // A target that changes later goes to a running driver at once.
+  bal.set_target_pages(8192)
+  expect(bal.settle(3000 + BALLOON_SETTLE_MS))
+  expect(bal.mmio_read(0x3000) == 8192)
+  // The driver starts again, as after a hibernation, between two calls of settle.
+  let _ = bal.mmio_write(0x14, 0, mem, rec)
+  let _ = bal.mmio_write(0x14, 15, mem, rec)
+  expect(bal.mmio_read(0x3000) == 0 && !bal.transport.irq_level())
+  expect(!bal.settle(60000))
+  expect(bal.settle(60000 + BALLOON_SETTLE_MS))
+  expect(bal.mmio_read(0x3000) == 8192)
+}
+
 struct RangeReclaimer {
   ranges: Mutex[List[(UInt64, UInt64)]]
 }

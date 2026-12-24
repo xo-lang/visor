@@ -797,10 +797,11 @@ fn console_rx_backlog(bus_mu: Mutex[MachineBus]) -> Int uses sync {
   bus_mu.with_read(fn(st) { st.console.rx_backlog() })
 }
 
-fn apply_balloon_target(bus_mu: Mutex[MachineBus], deps: MachineDeps, target_pages: UInt32) uses (ffi, sync) {
+// target_pages: a new target, if there is one. The device passes it on when the driver is ready.
+fn drive_balloon(bus_mu: Mutex[MachineBus], deps: MachineDeps, target_pages: UInt32?, now_ms: Int) uses (ffi, sync) {
   bus_mu.with(fn(var st) {
-    st.balloon.set_target_pages(target_pages)
-    deliver_virtio_irq(deps, st.balloon.pci_slot, st.balloon.transport)
+    if let Some(pages) = target_pages { st.balloon.set_target_pages(pages) }
+    if st.balloon.settle(now_ms) { deliver_virtio_irq(deps, st.balloon.pci_slot, st.balloon.transport) }
   })
 }
 
@@ -4545,15 +4546,11 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       balloon_poll_ctr = (balloon_poll_ctr + 1) % 30
       if balloon_poll_ctr == 1 {
         let lvl = hv.mem_pressure_level()
-        match balloon_pol.update_pressure(lvl) {
-          Some(pages) => {
-            apply_balloon_target(bus_mu, deps, pages)
-            if ucfg.trace_mmio {
-              os.stdio.eprintln("visor: balloon target=${pages} pages (pressure=${lvl})")
-            }
-          }
-          None => {}
+        let new_target = balloon_pol.update_pressure(lvl)
+        if let Some(pages) = new_target {
+          if ucfg.trace_mmio { os.stdio.eprintln("visor: balloon target=${pages} pages (pressure=${lvl})") }
         }
+        drive_balloon(bus_mu, deps, new_target, os.clock.now().unix_millis())
       }
     }
 

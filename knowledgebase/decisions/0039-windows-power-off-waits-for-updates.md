@@ -14,7 +14,7 @@
 The policy is one pure type, `PowerOff` in `vmm/power_off.xo`; the VM loop does what its `step` returns.
 
 1. **The agent is asked first** (`shutdown /s`, a real shutdown). The power button follows only when the agent still answers 40 s later, or when no agent is connected. The menu's Shut Down asks the agent first too.
-2. **After the default grace (120 s) a Windows guest that still works keeps its power.** It counts as working while no agent answers pings (the agent lives in the user's session, so one that answers means that Windows is not shutting down; an open connection does not say that) and its system disk finished a request in the last 5 minutes. The longest wait is 2 hours. While it waits, the power button is pressed every 2 minutes (added 2026-12-24): a guest that installs updates ignores it, and one that called its shutdown off goes off with it.
+2. **After the default grace (120 s) a Windows guest that still works keeps its power.** It counts as working while no agent answers pings (the agent lives in the user's session, so one that answers means that Windows is not shutting down; an open connection does not say that) and its system disk finished a request in the last 5 minutes. The longest wait is 2 hours. While it waits, the power button is pressed every 2 minutes (added 2026-12-24): a guest that installs updates ignores it (15 presses during a 31 minute update, which completed), and one that called its shutdown off goes off with it.
 3. **A `grace_ms` in the request is kept:** the power is cut then in any case. `ForceOff` and `vm stop --force` cut it at once.
 4. `visor vm stop` waits until the VM is off and says after about 2 minutes why it can take long.
 
