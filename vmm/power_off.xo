@@ -1,0 +1,105 @@
+// When a requested power-off asks the guest again, and when it cuts the power (ADR 0039).
+// Pure: the VM loop calls step() and does what it returns.
+
+// How long the guest agent gets to end the session before the power button is pressed too.
+pub const AGENT_POWER_OFF_MS: Int = 40000
+// After the grace, a Windows guest whose disk is in use is still working (it installs
+// updates while it shuts down); it counts as stuck after this long without disk requests.
+pub const POWER_OFF_DISK_IDLE_MS: Int = 5 * 60000
+// The longest a power-off waits for a Windows guest that is still working.
+pub const POWER_OFF_MAX_MS: Int = 2 * 60 * 60000
+
+// How often the agent is pinged during a power-off, and how long its last answer counts.
+pub const POWER_OFF_PING_MS: Int = 3000
+pub const POWER_OFF_ANSWER_MS: Int = 10000
+
+// Whether the agent still runs. A connection alone does not say so: when Windows ends the
+// session, the agent's connection can stay open here with nobody at the other end.
+pub fn agent_answers(connected: Bool, last_rx_ms: Int, started_ms: Int, now_ms: Int) -> Bool {
+  let since = if last_rx_ms > started_ms { last_rx_ms } else { started_ms }
+  connected && now_ms - since < POWER_OFF_ANSWER_MS
+}
+
+pub enum PowerStep {
+  Wait
+  // Move the pointer: Windows ignores its power button while the display sleeps.
+  Nudge
+  // Press the guest's power button (for Linux: its agent or keys do the same).
+  Button
+  AskAgent
+  // The grace is over and the guest still works: said once.
+  StillWorking
+  Cut
+}
+
+pub struct PowerOff {
+  pub windows: Bool
+  // 0: no power-off was requested.
+  pub deadline_ms: Int
+  // The caller named the grace: the power is cut then, whatever the guest does.
+  pub hard: Bool
+  pub started_ms: Int
+  pub ask_again_ms: Int
+  pub nudged: Bool
+  pub agent_asked_ms: Int
+  pub disk_done: Int
+  pub disk_ms: Int
+  pub told: Bool
+  pub pinged_ms: Int
+}
+
+pub fn power_off_new(windows: Bool) -> PowerOff {
+  PowerOff{windows: windows, deadline_ms: 0, hard: false, started_ms: 0, ask_again_ms: 0, nudged: false, agent_asked_ms: 0, disk_done: 0, disk_ms: 0, told: false, pinged_ms: 0}
+}
+
+// A second request asks the guest again, and can only bring the deadline forward.
+pub fn (var p: PowerOff) request(now_ms: Int, grace_ms: Int?) {
+  let at = now_ms + (grace_ms ?? DEFAULT_SHUTDOWN_GRACE_MS)
+  if p.deadline_ms == 0 {
+    p.started_ms = now_ms
+    p.disk_ms = now_ms
+  }
+  if p.deadline_ms == 0 || at < p.deadline_ms || (grace_ms != None && !p.hard) {
+    p.deadline_ms = at
+    p.hard = grace_ms != None
+  }
+  p.ask_again_ms = 0
+  p.nudged = false
+}
+
+// agent: agent_answers. disk_done: a count that grows with every finished disk request.
+pub fn (var p: PowerOff) step(now_ms: Int, agent: Bool, disk_done: Int) -> PowerStep {
+  if p.deadline_ms == 0 { return PowerStep.Wait }
+  if disk_done != p.disk_done {
+    p.disk_done = disk_done
+    p.disk_ms = now_ms
+  }
+  if now_ms >= p.deadline_ms {
+    // The agent lives in the user's session: while it answers, Windows is not shutting down.
+    let working = p.windows && !p.hard && !agent && now_ms - p.disk_ms < POWER_OFF_DISK_IDLE_MS
+    if !working || now_ms - p.started_ms >= POWER_OFF_MAX_MS { return PowerStep.Cut }
+    if !p.told {
+      p.told = true
+      return PowerStep.StillWorking
+    }
+  }
+  if p.windows {
+    // The agent asks for a real shutdown; the button can be set to sleep, which hibernates.
+    if p.agent_asked_ms == 0 && agent {
+      p.agent_asked_ms = now_ms
+      return PowerStep.AskAgent
+    }
+    // Asked, and the session ends or has ended: nothing more to ask.
+    if p.agent_asked_ms > 0 && (!agent || now_ms - p.agent_asked_ms < AGENT_POWER_OFF_MS) { return PowerStep.Wait }
+  }
+  if now_ms < p.ask_again_ms { return PowerStep.Wait }
+  if p.windows && !p.nudged {
+    p.nudged = true
+    p.ask_again_ms = now_ms + 1500
+    return PowerStep.Nudge
+  }
+  // A guest that is still starting up misses the first request.
+  p.nudged = false
+  p.ask_again_ms = now_ms + 13500
+  PowerStep.Button
+}

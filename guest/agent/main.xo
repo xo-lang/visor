@@ -427,7 +427,7 @@ enum AgentConn {
   Vsock(child: Child)
 }
 
-fn (c: AgentConn) read_chunk(n: Int) -> Bytes? uses (net, proc) {
+fn (c: AgentConn) read_chunk(clock: Clock, n: Int) -> Bytes? uses (clock, net, proc) {
   match c {
     AgentConn.Tcp(conn) => {
       match conn.read(n) {
@@ -436,7 +436,7 @@ fn (c: AgentConn) read_chunk(n: Int) -> Bytes? uses (net, proc) {
       }
     }
     AgentConn.Vsock(ch) => {
-      match ch.read(n) {
+      match agentops.read_pipe(clock, ch, n, 10ms) {
         Ok(opt) => opt
         Err(_) => None
       }
@@ -513,6 +513,8 @@ fn dial_vsock(os: Os, port: Int) -> AgentConn? uses (env, fs, proc, stdio) {
     Err(_) => None
   }
 }
+
+const HEARTBEAT_MS: Int = 10000
 
 fn dial_agent(os: Os, explicit_addr: Str) -> AgentConn? uses (env, fs, net, proc, stdio) {
   if explicit_addr != "" {
@@ -644,10 +646,10 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
   // Persistent event-driven clipboard + Windows WM_QUERYENDSESSION watcher.
   match helper_opt {
     Some(helper) => {
-      let _ = os.tasks.spawn_background(fn() uses (proc, sync) {
+      let _ = os.tasks.spawn_background(fn() uses (clock, proc, sync) {
         var line_buf = ""
         while !shutting_down.get() {
-          match helper.read(4096) {
+          match agentops.read_pipe(os.clock, helper, 4096, 60ms) {
             Ok(Some(chunk)) => {
               line_buf = "${line_buf}${chunk.to_str_lossy()}"
               while true {
@@ -758,7 +760,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
           }
           var stream = proto.frame_stream_new()
           while alive.get() && !shutting_down.get() {
-            match conn.read_chunk(65536) {
+            match conn.read_chunk(os.clock, 65536) {
               Some(chunk) => {
                 if chunk.len() == 0 { break }
                 let msgs = stream.push(chunk)
@@ -937,8 +939,19 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
         })
 
         // Forward event-driven guest text and file clipboard changes to macOS host (0% idle CPU).
+        var last_beat_ms = os.clock.now().unix_millis()
         while alive.get() && !shutting_down.get() {
           var did_work = false
+          // A host that restarted (the guest hibernated) does not know this connection. Only
+          // sending on it brings the reset that ends it, and then the agent connects again.
+          let now_ms = os.clock.now().unix_millis()
+          if now_ms - last_beat_ms >= HEARTBEAT_MS || now_ms < last_beat_ms {
+            last_beat_ms = now_ms
+            if !send_frame_locked(conn, write_mu, proto.AgentMsg.Pong(seq: 0)) {
+              alive.set(false)
+              break
+            }
+          }
           match clip_out_ch.try_recv() {
             Some(txt) => {
               did_work = true

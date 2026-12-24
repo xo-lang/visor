@@ -1929,13 +1929,20 @@ fn run_cli(os: Os) ! {
               os.stdio.println("cut the power of '${cfg.name}' (pid ${pid})")
             } else {
               let _ = vmm.send_vm_control_cmd(os, ctl, "{\"cmd\":\"Shutdown\"}")?
-              os.stdio.println("asked '${cfg.name}' to shut down (pid ${pid}); its power is cut after ${vmm.DEFAULT_SHUTDOWN_GRACE_MS / 1000}s")
+              os.stdio.println("asked '${cfg.name}' to shut down (pid ${pid}); waiting until it is off")
             }
-            for _ in 0..(vmm.DEFAULT_SHUTDOWN_GRACE_MS / 100 + 100) {
+            // The VM process decides when to cut the power (ADR 0039); this only waits for it.
+            let t0 = os.clock.now().unix_millis()
+            var told = false
+            while os.clock.now().unix_millis() - t0 < vmm.POWER_OFF_MAX_MS + 60000 {
               let (still, _, _) = vmm.probe_bundle_running(os.fs, bdir)
               if !still {
                 os.stdio.println("'${cfg.name}' is off")
                 return Ok(())
+              }
+              if !told && os.clock.now().unix_millis() - t0 > vmm.DEFAULT_SHUTDOWN_GRACE_MS + 5000 {
+                told = true
+                os.stdio.println("'${cfg.name}' is still shutting down; Windows may be installing updates, which can take half an hour or more (Ctrl-C ends only this wait; `visor vm stop --force` cuts the power, which can damage Windows)")
               }
               os.clock.sleep(100ms)
             }

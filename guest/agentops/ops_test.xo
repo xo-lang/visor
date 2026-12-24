@@ -335,3 +335,11 @@ test "run_exec sends a large input exactly once, and a command may ignore it" us
     _ => expect(false)
   }
 }
+
+test "read_pipe returns late output, then the end" uses (clock, proc) {
+  let ch = os.proc.cmd("/bin/sh", ["-c", "sleep 0.2; printf late"]).spawn().or_fault("spawn sh")
+  let got = read_pipe(os.clock, ch, 100, 10ms).or_fault("read") ?? "".bytes()
+  expect(got.to_str_lossy() == "late")
+  expect(read_pipe(os.clock, ch, 100, 10ms).or_fault("read the end") == None)
+  let _ = ch.wait().or_fault("wait")
+}

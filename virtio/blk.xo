@@ -103,6 +103,8 @@ pub struct VirtioBlk {
   // Requests popped from a queue and not yet completed (executed outside blk_mu).
   // A device-state snapshot waits for this to reach 0.
   pub inflight: Int = 0
+  // Requests completed since the VM started (a power-off looks whether the disk is in use).
+  pub completed: Int = 0
 } derive Json
 
 pub fn virtio_blk_new(pci_slot: Int, size_bytes: UInt64, read_only: Bool) -> VirtioBlk {
@@ -391,6 +393,7 @@ pub fn execute_blk_req_backend(
 pub fn (var b: VirtioBlk) complete_reqs_q(qidx: Int, mem: GuestMem, results: List[(UInt16, UInt64, UInt8, UInt32, Bool)]) -> Bool uses ffi {
   if results.len() == 0 || qidx < 0 || qidx >= b.transport.queues.len() { return false }
   b.inflight = if b.inflight > results.len() { b.inflight - results.len() } else { 0 }
+  b.completed = b.completed + results.len()
   var q = b.transport.queues[qidx]
   for (head, status_addr, status, written, used_zc) in results {
     if used_zc { b.zero_copy_reads = b.zero_copy_reads + 1 }

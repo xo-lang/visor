@@ -97,6 +97,27 @@ pub fn exec_err(id: Int, code: Int, msg: Str) -> proto.AgentMsg {
   proto.AgentMsg.ExecResp(id: id, exit_code: code, stdout: "", stderr: text, timed_out: Some(false), truncated: Some(false))
 }
 
+fn read_stream(ch: Child, n: Int, err: Bool) -> Bytes? ! ProcErr uses proc {
+  if err { ch.read_err(n) } else { ch.read(n) }
+}
+
+// Reads a child's output without keeping a CPU busy. On Windows, Xo 0.66.0 looks at a child's
+// pipe again every millisecond, and its event loop spins through waits that short, so a
+// plain read of a quiet child uses a whole CPU (gotcha windows-agent-used-a-whole-cpu).
+// The deadline belongs to the child: every read of the same child has to come through here.
+pub fn read_pipe(clock: Clock, ch: Child, n: Int, nap: Duration, err: Bool = false) -> Bytes? ! ProcErr uses (clock, proc) {
+  if target.os != TargetOs.Windows { return read_stream(ch, n, err) }
+  while true {
+    ch.set_read_deadline(clock, Some(clock.now() + 2ms))
+    match read_stream(ch, n, err) {
+      Err(ProcErr.Timeout) => clock.sleep(nap)
+      Err(e) => return Err(e)
+      Ok(got) => return Ok(got)
+    }
+  }
+  Ok(None)
+}
+
 // Runs one ExecReq to completion and sends its ExecResp. Call it on its own task: it
 // blocks until the process exits or `timeout_ms` (when > 0) kills it.
 pub fn run_exec(
@@ -182,11 +203,11 @@ pub fn run_exec(
     })
   }
 
-  let out_task = tasks.spawn(fn() -> CapturedOutput uses (proc, sync) {
+  let out_task = tasks.spawn(fn() -> CapturedOutput uses (clock, proc, sync) {
     var b = BytesBuilder.new()
     var trunc = false
     while true {
-      match child.read(65536) {
+      match read_pipe(clock, child, 65536, 10ms) {
         Ok(Some(chunk)) => {
           if append_capped(b, chunk, proto.MAX_EXEC_OUTPUT_BYTES) { trunc = true }
         }
@@ -195,11 +216,11 @@ pub fn run_exec(
     }
     CapturedOutput{data: b.freeze(), truncated: trunc}
   })
-  let err_task = tasks.spawn(fn() -> CapturedOutput uses (proc, sync) {
+  let err_task = tasks.spawn(fn() -> CapturedOutput uses (clock, proc, sync) {
     var b = BytesBuilder.new()
     var trunc = false
     while true {
-      match child.read_err(65536) {
+      match read_pipe(clock, child, 65536, 10ms, err: true) {
         Ok(Some(chunk)) => {
           if append_capped(b, chunk, proto.MAX_EXEC_OUTPUT_BYTES) { trunc = true }
         }

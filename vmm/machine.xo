@@ -2793,10 +2793,9 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var pending_key_head = 0
   var pending_click_up: Int? = None
   var power_off_req = false
-  var power_deadline_ms = 0
-  var power_ask_again_ms = 0
-  var power_nudged = false
-  var power_agent_asked = false
+  // The next power-off request goes to the guest agent, not to the power button.
+  var power_via_agent = false
+  var power = power_off_new(ucfg.guest_os == "windows")
   // Running totals for TypeText {"wait": true}: a wait completes once delivered >= its target.
   var keys_enqueued = 0
   var keys_delivered = 0
@@ -3925,12 +3924,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 req.reply_ch.send("{\"ok\":true}")
               }
               ControlCmd.Shutdown(grace_ms) => {
-                let now_s = os.clock.now().unix_millis()
-                let grace = grace_ms ?? DEFAULT_SHUTDOWN_GRACE_MS
-                // A second request can only bring the deadline forward.
-                if power_deadline_ms == 0 || now_s + grace < power_deadline_ms { power_deadline_ms = now_s + grace }
-                power_ask_again_ms = 0
-                power_nudged = false
+                power.request(os.clock.now().unix_millis(), grace_ms)
                 req.reply_ch.send("{\"ok\":true}")
               }
               ControlCmd.ForceOff => {
@@ -4051,6 +4045,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
             power_off_req = true
+            power_via_agent = true
           } else if ev.code == ui.MENU_RESTART {
             shutdown_requested.set(false)
             if agent_ch.is_connected() {
@@ -4483,8 +4478,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         if ucfg.gui { ui.set_title(win_title) }
       }
       shutdown_requested.set(true)
-      if ucfg.guest_os == "linux" && agent_ch.is_connected() {
-        os.stdio.eprintln("visor: requesting graceful Linux shutdown via Visor Guest Agent")
+      let via_agent = power_via_agent || ucfg.guest_os == "linux"
+      power_via_agent = false
+      if via_agent && agent_ch.is_connected() {
+        os.stdio.eprintln("visor: asking the guest agent to shut down")
         let _ = agent_ch.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
       } else if is_direct_linux {
         os.stdio.eprintln("visor: requesting graceful Linux shutdown (KEY_POWER + Ctrl+Alt+Del)")
@@ -4512,36 +4509,35 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       }
       wake_vcpus(gate, last_active_ms, wake_chs, os.clock.now().unix_millis(), ucfg.trace_mmio, "power-off", os)
     }
-    if power_deadline_ms > 0 {
+    if power.deadline_ms > 0 {
       let now_p = os.clock.now().unix_millis()
-      // A guest that is still starting up misses the first request.
-      if now_p >= power_ask_again_ms {
-        if ucfg.guest_os == "windows" && !power_nudged {
-          // Windows ignores its power button while the display sleeps, as it does after it
-          // resumes from Fast Startup. Moving the pointer wakes the display.
-          power_nudged = true
-          power_ask_again_ms = now_p + 1500
+      let disk_done = deps.blk_mu.with_read(fn(b) { b.completed })
+      let agent_up = agent_ch.is_connected()
+      if agent_up && now_p - power.pinged_ms >= POWER_OFF_PING_MS {
+        power.pinged_ms = now_p
+        let _ = agent_ch.send_msg(proto.AgentMsg.Ping(seq: 3))
+      }
+      match power.step(now_p, agent_answers(agent_up, guest_ops.last_rx_ms, power.started_ms, now_p), disk_done) {
+        PowerStep.Wait => {}
+        PowerStep.Nudge => {
           inject_pointer_move(bus_mu, deps, 16000, 16000)
           inject_pointer_move(bus_mu, deps, 16400, 16400)
           wake_vcpus(gate, last_active_ms, wake_chs, now_p, ucfg.trace_mmio, "power-off", os)
-        } else {
-          power_nudged = false
-          power_ask_again_ms = now_p + 13500
-          power_off_req = true
         }
-      }
-      // An OS that ignores its power button (a setting in Windows) gets asked by its agent.
-      if !power_agent_asked && ucfg.guest_os == "windows" && now_p > power_deadline_ms - DEFAULT_SHUTDOWN_GRACE_MS * 2 / 3 && agent_ch.is_connected() {
-        power_agent_asked = true
-        os.stdio.eprintln("visor: asking the guest agent to shut down")
-        let _ = agent_ch.send_msg(proto.AgentMsg.PowerAction(action: "shutdown"))
-        wake_vcpus(gate, last_active_ms, wake_chs, now_p, ucfg.trace_mmio, "power-off", os)
-      }
-      if now_p >= power_deadline_ms {
-        os.stdio.eprintln("visor: the guest did not power off in time; cutting its power")
-        bus_mu.with(fn(var st) { st.stop_reason = "control shutdown (the guest did not power off)" })
-        stopped.set(true)
-        break
+        PowerStep.Button => { power_off_req = true }
+        PowerStep.AskAgent => {
+          power_off_req = true
+          power_via_agent = true
+        }
+        PowerStep.StillWorking => {
+          os.stdio.eprintln("visor: the guest is still shutting down and uses its disk (Windows may be installing updates); its power stays on")
+        }
+        PowerStep.Cut => {
+          os.stdio.eprintln("visor: the guest did not power off in time; cutting its power")
+          bus_mu.with(fn(var st) { st.stop_reason = "control shutdown (the guest did not power off)" })
+          stopped.set(true)
+          break
+        }
       }
     }
 

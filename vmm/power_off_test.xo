@@ -1,0 +1,100 @@
+// Tests of the power-off policy (ADR 0039).
+
+fn step_name(s: PowerStep) -> Str {
+  match s {
+    PowerStep.Wait => "wait"
+    PowerStep.Nudge => "nudge"
+    PowerStep.Button => "button"
+    PowerStep.AskAgent => "agent"
+    PowerStep.StillWorking => "working"
+    PowerStep.Cut => "cut"
+  }
+}
+
+test "nothing happens before a power-off is requested" {
+  var p = power_off_new(true)
+  expect(step_name(p.step(1000, true, 1)) == "wait")
+}
+
+test "Windows with an agent gets a real shutdown, and no power button while it ends the session" {
+  var p = power_off_new(true)
+  p.request(1000, None)
+  expect(step_name(p.step(1000, true, 1)) == "agent")
+  expect(step_name(p.step(30000, true, 2)) == "wait")
+  // The session ended (the agent is gone): no button, however long it takes.
+  expect(step_name(p.step(60000, false, 3)) == "wait")
+  expect(step_name(p.step(120000, false, 4)) == "wait")
+}
+
+test "Windows that ignores its agent gets the power button, and is cut after the grace" {
+  var p = power_off_new(true)
+  p.request(1000, None)
+  expect(step_name(p.step(1000, true, 1)) == "agent")
+  expect(step_name(p.step(41000, true, 2)) == "nudge")
+  expect(step_name(p.step(42500, true, 3)) == "button")
+  expect(step_name(p.step(42600, true, 3)) == "wait")
+  expect(step_name(p.step(121000, true, 4)) == "cut")
+}
+
+test "Windows that installs updates keeps its power until its disk is quiet for five minutes" {
+  var p = power_off_new(true)
+  p.request(0, None)
+  expect(step_name(p.step(1, true, 1)) == "agent")
+  expect(step_name(p.step(120000, false, 2)) == "working")
+  var t = 120000
+  var disk = 2
+  // 30 minutes of updates.
+  while t < 1800000 {
+    t = t + 60000
+    disk = disk + 1
+    expect(step_name(p.step(t, false, disk)) == "wait")
+  }
+  expect(step_name(p.step(t + POWER_OFF_DISK_IDLE_MS - 1, false, disk)) == "wait")
+  expect(step_name(p.step(t + POWER_OFF_DISK_IDLE_MS, false, disk)) == "cut")
+}
+
+test "a Windows guest that never stops working is cut after the longest wait" {
+  var p = power_off_new(true)
+  p.request(0, None)
+  let _ = p.step(1, true, 1)
+  expect(step_name(p.step(POWER_OFF_MAX_MS - 1, false, 2)) == "working")
+  expect(step_name(p.step(POWER_OFF_MAX_MS, false, 3)) == "cut")
+}
+
+test "a grace the caller named is kept, also when it comes second" {
+  var p = power_off_new(true)
+  p.request(0, Some(80000))
+  let _ = p.step(1, true, 1)
+  expect(step_name(p.step(80000, false, 2)) == "cut")
+  var q = power_off_new(true)
+  q.request(0, None)
+  let _ = q.step(1, true, 1)
+  expect(step_name(q.step(130000, false, 2)) == "working")
+  q.request(130000, Some(5000))
+  expect(step_name(q.step(135000, false, 3)) == "cut")
+}
+
+test "a later request without a grace does not move a deadline back" {
+  var p = power_off_new(true)
+  p.request(0, Some(5000))
+  p.request(4000, None)
+  expect(step_name(p.step(5000, false, 1)) == "cut")
+}
+
+test "Linux gets its request again every 13.5 s and is cut after the grace" {
+  var p = power_off_new(false)
+  p.request(0, None)
+  expect(step_name(p.step(0, true, 1)) == "button")
+  expect(step_name(p.step(13000, true, 2)) == "wait")
+  expect(step_name(p.step(13500, false, 3)) == "button")
+  expect(step_name(p.step(120000, false, 4)) == "cut")
+}
+
+test "an agent whose connection is open but which stopped answering does not count" {
+  expect(agent_answers(true, 5000, 1000, 14999))
+  expect(!agent_answers(true, 5000, 1000, 15000))
+  // Its last frame came long before the request: it gets the time to answer the first ping.
+  expect(agent_answers(true, -1, 100000, 100500))
+  expect(!agent_answers(true, -1, 100000, 110000))
+  expect(!agent_answers(false, 5000, 1000, 5001))
+}
