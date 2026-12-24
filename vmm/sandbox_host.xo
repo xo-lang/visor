@@ -72,6 +72,40 @@ fn read_server_line(conn: ServerConn) -> Str? uses net {
   Some(b.freeze().to_str_lossy())
 }
 
+// Passes a client's stdin/resize/kill frames on to its command in the guest. When the client goes
+// away first, a TTY session ends with it; another command only gets the end of its input.
+fn forward_client_frames(
+  read: fn() -> Bytes? uses (net, sync),
+  id: Int,
+  tty: Bool,
+  session_done: Atomic[Bool],
+  push: fn(Bytes) uses sync,
+) uses (net, sync) {
+  var lines = sandboxproto.line_buf_new()
+  // A line over 1 MiB is not a frame.
+  while lines.waiting() <= 1024 * 1024 {
+    let chunk = match read() {
+      Some(c) => c
+      None => break
+    }
+    for line in lines.take(chunk) {
+      if session_done.get() { return }
+      if let Ok(sub_in) = json.decode_str[sandboxproto.SandboxReq](line) {
+        var sub = sub_in
+        sub.id = id
+        push(sandboxproto.encode_req(sub).bytes())
+      }
+    }
+  }
+  if session_done.get() { return }
+  let last = if tty {
+    sandboxproto.SandboxReq{id: id, op: "kill"}
+  } else {
+    sandboxproto.SandboxReq{id: id, op: "stdin", eof: true}
+  }
+  push(sandboxproto.encode_req(last).bytes())
+}
+
 pub fn sandbox_bridge_start(
   os: Os,
   bind_addr: Str,
@@ -199,32 +233,16 @@ pub fn sandbox_bridge_start(
                     }
 
                     let session_done = Atomic.new(false)
-                    if req_in.tty {
-                      // Full-duplex reader: forward stdin/resize/kill frames from this TCP client to UART1.
+                    if req_in.tty || req_in.stdin {
+                      // Full-duplex reader: forward this client's stdin/resize/kill frames to the guest.
                       let _ = os.tasks.spawn_background(fn() uses (net, sync) {
-                        while !session_done.get() {
-                          match read_server_line(conn) {
-                            Some(sub_line) => {
-                              let st = sub_line.trim()
-                              if st == "" { continue }
-                              match json.decode_str[sandboxproto.SandboxReq](st) {
-                                Ok(sub_in) => {
-                                  var sub = sub_in
-                                  sub.id = assigned_id
-                                  req_ch.send(sandboxproto.encode_req(sub).bytes())
-                                }
-                                Err(_) => {}
-                              }
-                            }
-                            None => {
-                              if !session_done.get() {
-                                let kreq = sandboxproto.SandboxReq{id: assigned_id, op: "kill"}
-                                req_ch.send(sandboxproto.encode_req(kreq).bytes())
-                              }
-                              break
-                            }
-                          }
-                        }
+                        forward_client_frames(
+                          fn() uses net { conn.read(65536) ?? _ => None },
+                          assigned_id,
+                          req_in.tty,
+                          session_done,
+                          fn(raw) uses sync { req_ch.send(raw) },
+                        )
                       })
                     }
 
@@ -744,30 +762,49 @@ pub fn sandbox_rpc_wait_ready(net: Net, clock: Clock, rpc_addr: Str, timeout_sec
   Err(VmErr.Io(msg: "timed out waiting for sandbox guest daemon (${timeout_sec}s)"))
 }
 
+// Runs a command and passes its output on. With `forward_input` it also gets this program's
+// standard input, unless that is a terminal (that needs a TTY session).
 pub fn sandbox_rpc_exec(
   os: Os,
   rpc_addr: Str,
   cmd: List[Str],
   cwd: Str,
   env: List[Str],
-  stdin_bytes: Bytes,
+  forward_input: Bool,
   user: Str = "",
-) -> Int ! VmErr uses (net, stdio) {
+) -> Int ! VmErr uses (net, stdio, ffi, sync) {
   let conn = os.net.dial_timeout(rpc_addr, 5s)
     .map_err(fn(e) { VmErr.Io(msg: "connect sandbox rpc ${rpc_addr}: ${e.display()}") })?
   defer { conn.close() }
 
+  let has_input = forward_input && !os.stdio.stdin_is_tty()
   let req = sandboxproto.SandboxReq{
     op: "exec",
     user: user,
     cmd: cmd,
     cwd: cwd,
     env: env,
-    data_b64: if stdin_bytes.len() > 0 { base64.encode(stdin_bytes) } else { "" },
+    stdin: has_input,
   }
   conn.write("${json.encode_str(req)}\n".bytes())
     .map_err(fn(e) { VmErr.Io(msg: "send exec request: ${e.display()}") })?
 
+  // Input frames the guest has asked for (ADR 0040). The task that sends them may still wait for
+  // this program's input when the command has ended, so nothing waits for that task.
+  let wanted: Chan[()] = Chan.new(sandboxproto.INPUT_WINDOW)
+  defer { wanted.close() }
+  if has_input {
+    let _ = os.tasks.spawn_background(fn() uses (net, stdio, sync) {
+      send_input(
+        wanted,
+        fn() uses stdio { os.stdio.read_bytes(sandboxproto.INPUT_CHUNK) ?? _ => None },
+        fn(raw) uses net { conn.write(raw).is_ok() },
+      )
+    })
+  }
+
+  var asked = false
+  var failed = false
   var exit_code = 1
   var done = false
   var line_buf = BytesBuilder.new()
@@ -793,7 +830,11 @@ pub fn sandbox_rpc_exec(
                     Ok(raw) => { os.stdio.eprint(raw.to_str_lossy()) }
                     Err(_) => {}
                   }
+                } else if ev.kind == "input" {
+                  asked = true
+                  for _ in 0..ev.code { let _ = wanted.try_send(()) }
                 } else if ev.kind == "err" {
+                  failed = true
                   os.stdio.eprintln("visor sandbox error: ${ev.msg}")
                 } else if ev.kind == "exit" {
                   exit_code = ev.code
@@ -811,7 +852,32 @@ pub fn sandbox_rpc_exec(
       Ok(None) | Err(_) => break
     }
   }
+  if has_input && done && !asked && !failed && hv.tty_poll_stdin(0) == 1 {
+    let lost = os.stdio.read_bytes(1) ?? _ => None
+    if let Some(b) = lost {
+      if b.len() > 0 { os.stdio.eprintln(INPUT_NOT_TAKEN) }
+    }
+  }
   Ok(exit_code)
+}
+
+pub const INPUT_NOT_TAKEN: Str = "visor: warning: the command did not get this input. Windows sandboxes do not take piped input yet, and a sandbox started by Visor v0.3.84 or older must be stopped and started again."
+
+// Sends input to a command, one frame each time the guest wants one. `read` gives None at the end.
+fn send_input(
+  wanted: Chan[()],
+  read: fn() -> Bytes? uses (stdio, sync),
+  send: fn(Bytes) -> Bool uses (net, sync),
+) uses (net, stdio, sync) {
+  while wanted.recv().is_some() {
+    let part = read()
+    let req = sandboxproto.SandboxReq{
+      op: "stdin",
+      data_b64: base64.encode(part ?? "".bytes()),
+      eof: part.is_none(),
+    }
+    if !send("${json.encode_str(req)}\n".bytes()) || part.is_none() { return }
+  }
 }
 
 pub struct SandboxExecResult {

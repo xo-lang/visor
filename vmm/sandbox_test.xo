@@ -498,3 +498,48 @@ test "output of a command without a client is given up, not held" {
     None => expect(false)
   }
 }
+
+test "input is sent only when the guest wants it, and ends with eof" uses (net, stdio) {
+  let wanted: Chan[()] = Chan.new(8)
+  for _ in 0..3 { wanted.send(()) }
+  let left: Mutex[List[Str]] = Mutex.new(["b", "a"])
+  let sent: Mutex[List[Str]] = Mutex.new([])
+  send_input(
+    wanted,
+    fn() uses (stdio, sync) { left.with(fn(var l) -> Bytes? { l.pop().map(fn(s) { s.bytes() }) }) },
+    fn(raw) uses (net, sync) {
+      let req = json.decode_str[sandboxproto.SandboxReq](raw.to_str_lossy()) ?? _ => sandboxproto.SandboxReq{}
+      sent.with(fn(var s) { s.push("${req.op}:${req.data_b64}:${req.eof}") })
+      true
+    },
+  )
+  expect(sent.with_read(fn(s) { s })) == ["stdin:YQ==:false", "stdin:Yg==:false", "stdin::true"]
+}
+
+test "a command's input reaches the guest under its id, and ends when the client goes away" uses (net, sync) {
+  for (tty, done, last) in [(false, false, "stdin:true"), (true, false, "kill:false"), (false, true, "")] {
+    let line = "${json.encode_str(sandboxproto.SandboxReq{op: "stdin", data_b64: "eQ=="})}\n"
+    // Two frames, cut in the middle of the second one.
+    let raw = "${line}${line}".bytes()
+    let cut = line.len() + 5
+    let left: Mutex[List[Bytes]] = Mutex.new([raw[cut..raw.len()].clone(), raw[0..cut].clone()])
+    let session_done = Atomic.new(false)
+    let got: Mutex[List[Str]] = Mutex.new([])
+    forward_client_frames(
+      fn() uses (net, sync) {
+        let part = left.with(fn(var l) -> Bytes? { l.pop() })
+        if part.is_none() && done { session_done.set(true) }
+        part
+      },
+      42,
+      tty,
+      session_done,
+      fn(frame) uses sync {
+        let req = sandboxproto.decode_req_line(frame.to_str_lossy()) ?? sandboxproto.SandboxReq{}
+        expect(req.id) == 42
+        got.with(fn(var g) { g.push(if req.data_b64 != "" { req.data_b64 } else { "${req.op}:${req.eof}" }) })
+      },
+    )
+    expect(got.with_read(fn(g) { g })) == if last == "" { ["eQ==", "eQ=="] } else { ["eQ==", "eQ==", last] }
+  }
+}

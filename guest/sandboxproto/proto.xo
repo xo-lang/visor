@@ -6,12 +6,19 @@
 // Flow control (ADR 0038): an "exec" with a window may have that many output events out that
 // the host has not confirmed. Such events have `ack` set, and the host confirms them with
 // "ack" once the client has taken them. A daemon without this sets no `ack` and gets none.
+//
+// Input (ADR 0040): an "exec" with `stdin` gets its input as "stdin" frames, the last one with
+// `eof`. The daemon asks for them: each "input" event says how many more frames it takes.
 use std/json
 
 pub const RPC_PREFIX: Str = "VSRPC:"
 
 // Unconfirmed output events per command: 2 MiB of output.
 pub const OUTPUT_WINDOW: Int = 64
+
+// Input frames a command may have waiting in the guest, and the most bytes in one: 512 KiB.
+pub const INPUT_WINDOW: Int = 16
+pub const INPUT_CHUNK: Int = 32768
 
 pub struct SandboxReq {
   pub id: Int = 0
@@ -25,14 +32,16 @@ pub struct SandboxReq {
   pub rows: Int = 0            // terminal rows (initial or resize)
   pub window: Int = 0          // exec: most unconfirmed output events; 0 = no limit
   pub count: Int = 0           // ack: events confirmed; 0 = the client is gone, stop waiting
+  pub stdin: Bool = false      // exec without tty: input follows in "stdin" frames
+  pub eof: Bool = false        // stdin: the input ends here
   pub user: Str = ""           // host-only: run exec as this guest user ("" = sandbox default, ADR 0026)
 } derive Json
 
 pub struct SandboxEvent {
   pub id: Int = 0
-  pub kind: Str = ""           // "ready" | "pong" | "stdout" | "stderr" | "exit" | "err"
+  pub kind: Str = ""           // "ready" | "pong" | "stdout" | "stderr" | "input" | "exit" | "err"
   pub data_b64: Str = ""       // base64-encoded output chunk
-  pub code: Int = 0            // exit code (for kind == "exit")
+  pub code: Int = 0            // exit: exit code; input: "stdin" frames that may be sent now
   pub msg: Str = ""            // status or error text
   pub ack: Bool = false        // the daemon waits for this event to be confirmed
 } derive Json
@@ -63,4 +72,30 @@ pub fn decode_event_line(raw: Str) -> SandboxEvent? {
     Ok(ev) => Some(ev)
     Err(_) => None
   }
+}
+
+// Cuts a stream into lines. A line that is not complete stays until the rest arrives.
+pub struct LineBuf {
+  part: BytesBuilder
+}
+
+pub fn line_buf_new() -> LineBuf {
+  LineBuf{part: BytesBuilder.new()}
+}
+
+pub fn (b: LineBuf) waiting() -> Int { b.part.len() }
+
+// The lines that `chunk` completes, without their "\n".
+pub fn (var b: LineBuf) take(chunk: Bytes) -> List[Str] {
+  var out: List[Str] = []
+  var start = 0
+  for i in 0..chunk.len() {
+    if chunk[i] != 0x0a { continue }
+    b.part.write(chunk[start..i].clone())
+    out.push(b.part.freeze().to_str_lossy())
+    b.part = BytesBuilder.new()
+    start = i + 1
+  }
+  if start < chunk.len() { b.part.write(chunk[start..chunk.len()].clone()) }
+  out
 }

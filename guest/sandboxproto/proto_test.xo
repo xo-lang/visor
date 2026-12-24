@@ -72,3 +72,19 @@ test "sandboxproto VSRPC request and event JSON framing" {
     None => expect(false)
   }
 }
+
+test "a stream is cut into lines wherever its pieces end" {
+  let raw = "one\n\ntwo\r\nthree".bytes()
+  for size in 1..raw.len() + 1 {
+    var b = line_buf_new()
+    var got: List[Str] = []
+    var off = 0
+    while off < raw.len() {
+      let end = if off + size < raw.len() { off + size } else { raw.len() }
+      got = got + b.take(raw[off..end].clone())
+      off = end
+    }
+    expect(got) == ["one", "", "two\r"]
+    expect(b.waiting()) == 5
+  }
+}

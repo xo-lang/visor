@@ -1,3 +1,6 @@
+use std/base64
+use github.com/xo-lang/visor/guest/sandboxproto
+
 test "a command's window holds back output until it is confirmed or given up" {
   let rooms_mu: Mutex[Map[Int, Chan[()]]] = Mutex.new({})
   expect(open_window(rooms_mu, 1, 0).is_none())
@@ -20,4 +23,68 @@ test "a command's window holds back output until it is confirmed or given up" {
       close_window(rooms_mu, 2)
     }
   }
+}
+
+test "a command's input arrives in order, is asked for frame by frame, and ends" uses (fs.write, proc, sync) {
+  let inputs_mu: Mutex[Map[Int, Chan[Bytes]]] = Mutex.new({})
+  expect(open_input(inputs_mu, sandboxproto.SandboxReq{id: 1, op: "exec"}).is_none())
+  expect(open_input(inputs_mu, sandboxproto.SandboxReq{id: 1, op: "exec", stdin: true, tty: true}).is_none())
+  match open_input(inputs_mu, sandboxproto.SandboxReq{id: 2, op: "exec", stdin: true}) {
+    None => expect(false)
+    Some(ch) => {
+      for part in ["one ", "two ", "three"] {
+        queue_input(inputs_mu, sandboxproto.SandboxReq{id: 2, op: "stdin", data_b64: base64.encode(part.bytes())})
+      }
+      // For another command: ignored.
+      queue_input(inputs_mu, sandboxproto.SandboxReq{id: 9, op: "stdin", data_b64: base64.encode("x".bytes())})
+      queue_input(inputs_mu, sandboxproto.SandboxReq{id: 2, op: "stdin", eof: true})
+      let got: Mutex[Str] = Mutex.new("")
+      let asked: Mutex[List[Int]] = Mutex.new([])
+      feed_input(
+        ch,
+        fn(raw) uses (proc, sync) {
+          got.with(fn(var g) { g = g + raw.to_str_lossy() })
+          true
+        },
+        fn(n) uses (fs.write, sync) { asked.with(fn(var a) { a.push(n) }) },
+      )
+      expect(got.with_read(fn(g) { g })) == "one two three"
+      expect(asked.with_read(fn(a) { a })) == [sandboxproto.INPUT_WINDOW, 1, 1, 1]
+    }
+  }
+}
+
+test "input that nobody asked for never blocks the daemon" {
+  let inputs_mu: Mutex[Map[Int, Chan[Bytes]]] = Mutex.new({})
+  match open_input(inputs_mu, sandboxproto.SandboxReq{id: 3, op: "exec", stdin: true}) {
+    None => expect(false)
+    Some(ch) => {
+      let frame = sandboxproto.SandboxReq{id: 3, op: "stdin", data_b64: base64.encode("x".bytes())}
+      for _ in 0..sandboxproto.INPUT_WINDOW + 5 { queue_input(inputs_mu, frame) }
+      expect(ch.len()) == sandboxproto.INPUT_WINDOW
+      expect(inputs_mu.with_read(fn(m) { m.len() })) == 0
+    }
+  }
+}
+
+test "what is typed while a terminal session starts reaches it, in order" uses (proc, sync) {
+  let early_mu: Mutex[Map[Int, List[sandboxproto.SandboxReq]]] = Mutex.new({})
+  early_mu.with(fn(var m) { m.put(5, []) })
+  expect(!hold_early(early_mu, sandboxproto.SandboxReq{id: 6, op: "stdin", data_b64: "x"}))
+  for t in ["a", "b"] { expect(hold_early(early_mu, sandboxproto.SandboxReq{id: 5, op: "stdin", data_b64: t})) }
+  let log: Mutex[List[Str]] = Mutex.new([])
+  take_early(
+    early_mu,
+    5,
+    fn(req) uses (proc, sync) {
+      log.with(fn(var l) { l.push(req.data_b64) })
+      // One more arrives while the first ones are handed on.
+      if req.data_b64 == "a" {
+        expect(hold_early(early_mu, sandboxproto.SandboxReq{id: 5, op: "stdin", data_b64: "c"}))
+      }
+    },
+    fn() uses sync { log.with(fn(var l) { l.push("ready") }) },
+  )
+  expect(log.with_read(fn(l) { l })) == ["a", "b", "c", "ready"]
+  expect(!hold_early(early_mu, sandboxproto.SandboxReq{id: 5, op: "stdin", data_b64: "d"}))
 }

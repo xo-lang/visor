@@ -1172,7 +1172,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     for cmd in runs {
       step = step + 1
       os.stdio.eprintln("visor: [${step}/${runs.len()}] ${labels[step - 1]}")
-      let code = vmm.sandbox_rpc_exec(os, rpc_addr, ["/bin/sh", "-c", cmd], "/root", parsed.env_vars, "".bytes()) ?? e => {
+      let code = vmm.sandbox_rpc_exec(os, rpc_addr, ["/bin/sh", "-c", cmd], "/root", parsed.env_vars, false) ?? e => {
         failed = "step ${step} could not run: ${e.display()}"
         break
       }
@@ -1307,7 +1307,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     let code = if parsed.tty {
       vmm.sandbox_rpc_exec_tty(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, parsed.cfg.user)?
     } else {
-      vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes(), parsed.cfg.user)?
+      vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, true, parsed.cfg.user)?
     }
     if code != 0 {
       os.proc.exit(code)
@@ -1426,7 +1426,7 @@ fn handle_sandbox_cmd(os: Os, args: List[Str]) -> () ! vmm.VmErr uses (ffi, fs, 
     vmm.sandbox_rpc_exec_tty(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars)?
   } else {
     // Ephemeral non-interactive one-shot command over UART1 RPC.
-    vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, "".bytes())?
+    vmm.sandbox_rpc_exec(os, rpc_addr, parsed.cmd, parsed.cwd, parsed.env_vars, true)?
   }
   vmm.sandbox_rpc_shutdown(os.net, os.clock, rpc_addr)
   vmm.stop_sandbox_instance(os, inst_dir).ignore_err("stop ephemeral sandbox")

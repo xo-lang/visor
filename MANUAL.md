@@ -710,6 +710,9 @@ You can run headless Windows 11 ARM64 sandboxes using the same `visor sandbox` C
 ./bin/visor sandbox exec dev -- /bin/bash -c "uname -a && ls /workspace"
 ./bin/visor sandbox exec dev --cwd /workspace --env CI=1 -- make test
 
+# Pipe data in and out, also binary. In a shell loop add < /dev/null, or the command may read the loop's input
+tar cf - src | ./bin/visor sandbox exec dev -- tar xf - -C /tmp
+
 # Run an interactive full-screen TUI inside the persistent sandbox (raw PTY + SIGWINCH)
 ./bin/visor sandbox exec dev --tty --env ANTHROPIC_API_KEY -- claude
 

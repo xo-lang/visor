@@ -56,6 +56,7 @@ fn run_exec_request(
   os: Os,
   w_mu: Mutex[File],
   room: Chan[()]?,
+  input: Chan[Bytes]?,
   req: sandboxproto.SandboxReq,
 ) uses (fs, proc, sync) {
   if req.cmd.len() == 0 {
@@ -149,9 +150,18 @@ fn run_exec_request(
   // One task writes the input. `cmd.stdin(data)` would leave it to the two tasks that read
   // the output, which can send a block twice (gotcha child-input-sent-twice). Without input it
   // is closed at once, so that commands do not wait for it.
-  let _ = os.tasks.spawn_background(fn() uses proc {
+  let _ = os.tasks.spawn_background(fn() uses (fs.write, proc, sync) {
     if let Ok(raw_in) = base64.decode(req.data_b64) {
       if raw_in.len() > 0 { child.write(raw_in).ignore_err("the command stopped reading its input") }
+    }
+    if let Some(ch) = input {
+      feed_input(
+        ch,
+        fn(raw) uses proc { child.write(raw).is_ok() },
+        fn(frames) uses (fs.write, sync) {
+          write_event(w_mu, sandboxproto.SandboxEvent{id: req_id, kind: "input", code: frames})
+        },
+      )
     }
     child.close_stdin()
   })
@@ -174,6 +184,7 @@ fn run_pty_exec_request(
   os: Os,
   w_mu: Mutex[File],
   pty_mu: Mutex[Map[Int, PtySession]],
+  early_mu: Mutex[Map[Int, List[sandboxproto.SandboxReq]]],
   room: Chan[()]?,
   req: sandboxproto.SandboxReq,
 ) uses (fs, proc, sync) {
@@ -248,10 +259,6 @@ fn run_pty_exec_request(
   }
 
   let req_id = req.id
-  pty_mu.with(fn(var m) {
-    m.put(req_id, PtySession{p: p, child: child})
-  })
-
   if req.data_b64 != "" {
     match base64.decode(req.data_b64) {
       Ok(raw_in) => {
@@ -262,6 +269,13 @@ fn run_pty_exec_request(
       Err(_) => {}
     }
   }
+  let sess = PtySession{p: p, child: child}
+  take_early(
+    early_mu,
+    req_id,
+    fn(early) uses (proc, sync) { apply_to_pty(sess, early) },
+    fn() uses sync { pty_mu.with(fn(var m) { m.put(req_id, sess) }) },
+  )
 
   while true {
     match p.read(4096) {
@@ -321,6 +335,101 @@ fn close_window(rooms_mu: Mutex[Map[Int, Chan[()]]], id: Int) uses sync {
   }
 }
 
+fn apply_to_pty(sess: PtySession, req: sandboxproto.SandboxReq) uses proc {
+  if req.op == "stdin" {
+    let raw_in = base64.decode(req.data_b64) ?? _ => "".bytes()
+    if raw_in.len() > 0 { sess.p.write(raw_in).ignore_err("pty stdin write") }
+  } else if req.op == "resize" {
+    if req.rows > 0 && req.cols > 0 {
+      sess.p.set_size(pty.Size{rows: req.rows, cols: req.cols}).ignore_err("pty resize")
+    }
+  } else if req.op == "kill" {
+    sess.p.close()
+    sess.child.kill_group().ignore_err("kill pty group")
+  }
+}
+
+// Keeps a frame for a terminal session that is still starting; false when it is not starting.
+fn hold_early(early_mu: Mutex[Map[Int, List[sandboxproto.SandboxReq]]], req: sandboxproto.SandboxReq) -> Bool uses sync {
+  early_mu.with(fn(var m) -> Bool {
+    match m.get(req.id) {
+      Some(held) => {
+        m.put(req.id, held + [req])
+        true
+      }
+      None => false
+    }
+  })
+}
+
+// Hands on the frames that came while a terminal session was starting, in order, and calls
+// `ready` at the moment there are no more, so that a later frame cannot overtake them.
+fn take_early(
+  early_mu: Mutex[Map[Int, List[sandboxproto.SandboxReq]]],
+  id: Int,
+  apply: fn(sandboxproto.SandboxReq) uses (proc, sync),
+  ready: fn() uses sync,
+) uses (proc, sync) {
+  while true {
+    let held = early_mu.with(fn(var m) -> List[sandboxproto.SandboxReq] {
+      let frames = m.get(id) ?? []
+      if frames.len() == 0 {
+        let _ = m.remove(id)
+        ready()
+      } else {
+        m.put(id, [])
+      }
+      frames
+    })
+    if held.len() == 0 { return }
+    for req in held { apply(req) }
+  }
+}
+
+// Gives a command the input that its client sends, until the client ends it or the command has
+// stopped reading. Asks for one more frame after each one the command has taken.
+fn feed_input(
+  ch: Chan[Bytes],
+  give: fn(Bytes) -> Bool uses (proc, sync),
+  ask: fn(Int) uses (fs.write, sync),
+) uses (fs.write, proc, sync) {
+  ask(sandboxproto.INPUT_WINDOW)
+  while let Some(raw) = ch.recv() {
+    if !give(raw) { return }
+    ask(1)
+  }
+}
+
+fn open_input(inputs_mu: Mutex[Map[Int, Chan[Bytes]]], req: sandboxproto.SandboxReq) -> Chan[Bytes]? uses sync {
+  if !req.stdin || req.tty { return None }
+  let ch: Chan[Bytes] = Chan.new(sandboxproto.INPUT_WINDOW)
+  inputs_mu.with(fn(var m) { m.put(req.id, ch) })
+  Some(ch)
+}
+
+// Queues one frame of input for its command. Never waits: this runs in the loop that serves all
+// commands. A client that sends more than it was asked for loses its command's input there, and
+// the command gets the end of its input.
+fn queue_input(inputs_mu: Mutex[Map[Int, Chan[Bytes]]], req: sandboxproto.SandboxReq) uses sync {
+  match inputs_mu.with_read(fn(m) -> Chan[Bytes]? { m.get(req.id) }) {
+    Some(ch) => {
+      let taken = match base64.decode(req.data_b64) {
+        Ok(raw) => raw.len() == 0 || ch.try_send(raw)
+        Err(_) => false
+      }
+      if req.eof || !taken { close_input(inputs_mu, req.id) }
+    }
+    None => {}
+  }
+}
+
+fn close_input(inputs_mu: Mutex[Map[Int, Chan[Bytes]]], id: Int) uses sync {
+  match inputs_mu.with(fn(var m) -> Chan[Bytes]? { m.remove(id) }) {
+    Some(ch) => ch.close()
+    None => {}
+  }
+}
+
 fn main(os: Os) ! {
   let args = os.env.args()
   let dev = if args.len() >= 1 && args[0] != "" { args[0] } else { "/dev/ttyAMA1" }
@@ -338,6 +447,8 @@ fn main(os: Os) ! {
   let w_mu = Mutex.new(wf)
   let pty_mu: Mutex[Map[Int, PtySession]] = Mutex.new({})
   let rooms_mu: Mutex[Map[Int, Chan[()]]] = Mutex.new({})
+  let inputs_mu: Mutex[Map[Int, Chan[Bytes]]] = Mutex.new({})
+  let early_mu: Mutex[Map[Int, List[sandboxproto.SandboxReq]]] = Mutex.new({})
 
   let host_seen = Atomic.new(false)
   let stopping = Atomic.new(false)
@@ -354,93 +465,87 @@ fn main(os: Os) ! {
     }
   })
 
+  // Not read_line: on a handle that is open for writing too, it makes one system call per byte.
+  var lines = sandboxproto.line_buf_new()
+  var ready: List[Str] = []
+  var next = 0
   while !stopping.get() {
-    match rf.read_line() {
-      Ok(Some(line)) => {
-        match sandboxproto.decode_req_line(line) {
-          None => continue
-          Some(req) => {
-            host_seen.set(true)
-            if req.op == "ping" {
-              write_event(w_mu, sandboxproto.SandboxEvent{
-                id: req.id,
-                kind: "pong",
-              })
-            } else if req.op == "shutdown" {
-              stopping.set(true)
-              write_event(w_mu, sandboxproto.SandboxEvent{
-                id: req.id,
-                kind: "exit",
-                code: 0,
-                msg: "shutting down",
-              })
-              os.proc.cmd("sync", []).run().ignore_err("sync")
-              os.proc.cmd("poweroff", ["-f"]).run().ignore_err("poweroff")
-              break
-            } else if req.op == "exec" {
-              let room = open_window(rooms_mu, req.id, req.window)
-              let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
-                if req.tty {
-                  run_pty_exec_request(os, w_mu, pty_mu, room, req)
-                } else {
-                  run_exec_request(os, w_mu, room, req)
-                }
-                close_window(rooms_mu, req.id)
-              })
-            } else if req.op == "ack" {
-              confirm_output(rooms_mu, req.id, req.count)
-            } else if req.op == "stdin" {
-              let sess_opt = pty_mu.with_read(fn(m) -> PtySession? { m.get(req.id) })
-              match sess_opt {
-                Some(sess) => {
-                  if req.data_b64 != "" {
-                    match base64.decode(req.data_b64) {
-                      Ok(raw_in) => {
-                        if raw_in.len() > 0 {
-                          sess.p.write(raw_in).ignore_err("pty stdin write")
-                        }
-                      }
-                      Err(_) => {}
-                    }
-                  }
-                }
-                None => {}
-              }
-            } else if req.op == "resize" {
-              let sess_opt = pty_mu.with_read(fn(m) -> PtySession? { m.get(req.id) })
-              match sess_opt {
-                Some(sess) => {
-                  if req.rows > 0 && req.cols > 0 {
-                    sess.p.set_size(pty.Size{rows: req.rows, cols: req.cols}).ignore_err("pty resize")
-                  }
-                }
-                None => {}
-              }
-            } else if req.op == "kill" {
-              let sess_opt = pty_mu.with(fn(var m) -> PtySession? { m.remove(req.id) })
-              match sess_opt {
-                Some(sess) => {
-                  sess.p.close()
-                  sess.child.kill_group().ignore_err("kill pty group")
-                }
-                None => {}
-              }
-              close_window(rooms_mu, req.id)
+    if next == ready.len() {
+      match rf.read(65536) {
+        Ok(Some(chunk)) => {
+          ready = lines.take(chunk)
+          next = 0
+        }
+        Ok(None) => os.clock.sleep(20ms)
+        Err(_) => os.clock.sleep(50ms)
+      }
+      continue
+    }
+    let line = ready[next]
+    next = next + 1
+    match sandboxproto.decode_req_line(line) {
+      None => continue
+      Some(req) => {
+        host_seen.set(true)
+        if req.op == "ping" {
+          write_event(w_mu, sandboxproto.SandboxEvent{
+            id: req.id,
+            kind: "pong",
+          })
+        } else if req.op == "shutdown" {
+          stopping.set(true)
+          write_event(w_mu, sandboxproto.SandboxEvent{
+            id: req.id,
+            kind: "exit",
+            code: 0,
+            msg: "shutting down",
+          })
+          os.proc.cmd("sync", []).run().ignore_err("sync")
+          os.proc.cmd("poweroff", ["-f"]).run().ignore_err("poweroff")
+          break
+        } else if req.op == "exec" {
+          let room = open_window(rooms_mu, req.id, req.window)
+          let input = open_input(inputs_mu, req)
+          if req.tty { early_mu.with(fn(var m) { m.put(req.id, []) }) }
+          let _ = os.tasks.spawn_background(fn() uses (fs, proc, sync) {
+            if req.tty {
+              run_pty_exec_request(os, w_mu, pty_mu, early_mu, room, req)
             } else {
-              write_event(w_mu, sandboxproto.SandboxEvent{
-                id: req.id,
-                kind: "err",
-                msg: "unknown op: ${req.op}",
-              })
+              run_exec_request(os, w_mu, room, input, req)
+            }
+            close_window(rooms_mu, req.id)
+            close_input(inputs_mu, req.id)
+            early_mu.with(fn(var m) { let _ = m.remove(req.id) })
+          })
+        } else if req.op == "ack" {
+          confirm_output(rooms_mu, req.id, req.count)
+        } else if req.op == "stdin" {
+          queue_input(inputs_mu, req)
+          if !hold_early(early_mu, req) {
+            if let Some(sess) = pty_mu.with_read(fn(m) -> PtySession? { m.get(req.id) }) {
+              apply_to_pty(sess, req)
             }
           }
+        } else if req.op == "resize" {
+          if !hold_early(early_mu, req) {
+            if let Some(sess) = pty_mu.with_read(fn(m) -> PtySession? { m.get(req.id) }) {
+              apply_to_pty(sess, req)
+            }
+          }
+        } else if req.op == "kill" {
+          if !hold_early(early_mu, req) {
+            if let Some(sess) = pty_mu.with(fn(var m) -> PtySession? { m.remove(req.id) }) {
+              apply_to_pty(sess, req)
+            }
+          }
+          close_window(rooms_mu, req.id)
+        } else {
+          write_event(w_mu, sandboxproto.SandboxEvent{
+            id: req.id,
+            kind: "err",
+            msg: "unknown op: ${req.op}",
+          })
         }
-      }
-      Ok(None) => {
-        os.clock.sleep(20ms)
-      }
-      Err(_) => {
-        os.clock.sleep(50ms)
       }
     }
   }
