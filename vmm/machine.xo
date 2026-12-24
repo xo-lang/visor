@@ -3607,7 +3607,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
           None => break
         }
       }
-      guest_ops.expire(now_ops, os.fs)
+      guest_ops.expire(now_ops, os.fs, !gate.closed())
       // An agent restored from a snapshot can sit quiet; a Ping makes it answer so
       // WaitReady completes, and makes a current agent re-send its AgentHello.
       if guest_ops.should_ping(now_ops) {
@@ -3742,7 +3742,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                       output_id: output_id,
                     ))
                     if sent {
-                      guest_ops.add_exec(xid, req.reply_ch, now_x, now_x + t_ms + GUEST_EXEC_GRACE_MS)
+                      guest_ops.add_exec(xid, req.reply_ch, now_x, if t_ms > 0 { now_x + t_ms + GUEST_EXEC_GRACE_MS } else { 0 })
                       wake_vcpus(gate, last_active_ms, wake_chs, now_x, ucfg.trace_mmio, "ctl-exec", os)
                     } else {
                       req.reply_ch.send(control_err_json("could not queue the request to the guest agent"))

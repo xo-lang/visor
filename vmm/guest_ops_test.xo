@@ -298,3 +298,48 @@ test "a get that lost data keeps the old file and says so" uses (env, fs, proc, 
   expect((os.fs.read_text(dest) ?? _ => "") == "old")
   expect(!(os.fs.exists("${dest}.visor-part") ?? _ => true))
 }
+
+test "a command without a limit runs on while the agent answers, and ends when it is gone" uses (fs, sync) {
+  var g = guest_ops_new()
+  g.set_connected(true, os.fs)
+  let ch: Chan[Str] = Chan.new(1)
+  let beat = proto.AgentMsg.Pong(seq: 0)
+  let hello = proto.AgentMsg.AgentHello(version: "2", os: "windows", caps: [proto.CAP_EXEC], pid: Some(10))
+  let _ = g.on_agent_msg(hello, 0, os.fs)
+  g.expire(0, os.fs)
+  g.add_exec(1, ch, 0, 0)
+  var now = 0
+  // Two hours with a heartbeat every 10 s.
+  while now < 7200000 {
+    now = now + 500
+    if now % 10000 == 0 { let _ = g.on_agent_msg(beat, now, os.fs) }
+    g.expire(now, os.fs)
+  }
+  expect(take(ch)) == ""
+  // The Mac sleeps for a day, then the guest is paused for an hour.
+  now = now + 86400000
+  g.expire(now, os.fs)
+  for _ in 0..7200 {
+    now = now + 500
+    g.expire(now, os.fs, false)
+  }
+  expect(take(ch)) == ""
+  expect(!g.should_ping(now))
+  // A quiet agent is asked, and one that stays silent is given up.
+  for _ in 0..70 {
+    now = now + 500
+    g.expire(now, os.fs)
+  }
+  expect(g.should_ping(now))
+  expect(take(ch)) == ""
+  for _ in 0..600 {
+    now = now + 500
+    g.expire(now, os.fs)
+  }
+  expect(take(ch).contains("has not answered for 5 minutes"))
+  // The next command gets its own time.
+  g.add_exec(2, ch, now, 0)
+  now = now + 500
+  g.expire(now, os.fs)
+  expect(take(ch)) == ""
+}

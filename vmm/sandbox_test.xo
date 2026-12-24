@@ -344,7 +344,8 @@ test "build_windows_guest_exec_json translates SandboxReq and strips Linux defau
   }
   expect(build_windows_guest_exec_json(sandboxproto.SandboxReq{op: "exec"}, []).is_err())
   match decode_control_cmd(build_windows_guest_exec_json(req_win_cwd, [], Some(77), Some(78)) ?? _ => "") {
-    Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, input_id, output_id)) => {
+    Ok(ControlCmd.GuestExec(_, _, _, _, _, limit, _, _, input_id, output_id)) => {
+      expect(limit) == Some(0)
       expect(input_id == Some(77))
       expect(output_id == Some(78))
     }
@@ -509,11 +510,10 @@ test "output of a Windows command is confirmed as the client takes it, and given
   }
 }
 
-test "a Windows command that hit a limit says so" {
+test "output that an older Windows agent cut off is reported" {
   expect(windows_exec_notes(GuestExecReply{ok: true}, false)) == ""
-  expect(windows_exec_notes(GuestExecReply{ok: true, timed_out: true}, true).contains("5 minutes"))
   expect(windows_exec_notes(GuestExecReply{ok: true, truncated: true}, false).contains("3 MiB"))
-  expect(!windows_exec_notes(GuestExecReply{ok: true, truncated: true}, true).contains("3 MiB"))
+  expect(windows_exec_notes(GuestExecReply{ok: true, truncated: true}, true)) == ""
 }
 
 test "SandboxConfig persists Windows sandbox firmware, vars, and snapshot fields" {

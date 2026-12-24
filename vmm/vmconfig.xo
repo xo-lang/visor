@@ -561,7 +561,7 @@ pub fn send_vm_control_cmd(os: Os, control_addr: Str, cmd_json: Str, wait: Durat
   let conn = os.net.dial_timeout(control_addr, 3s)
     .map_err(fn(e) { VmErr.Io(msg: "connect control ${control_addr}: ${e.display()}") })?
   defer { conn.close() }
-  conn.set_read_deadline(os.clock, Some(os.clock.now() + wait))
+  if wait > 0s { conn.set_read_deadline(os.clock, Some(os.clock.now() + wait)) }
   conn.write("${cmd_json}\n".bytes())
     .map_err(fn(e) { VmErr.Io(msg: "send control cmd: ${e.display()}") })?
   var buf = BytesBuilder.new()

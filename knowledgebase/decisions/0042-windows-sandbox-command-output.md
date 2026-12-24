@@ -18,7 +18,7 @@ The output of a Windows command came in one piece when the command had ended: no
 
 - The template needs the new agent: `visor vm update-agent VM`, then a clean `visor vm stop VM`.
 - Measured on 2026-12-24 with a Windows 11 sandbox: 50 MB with the right checksum in 1.2 s, five at once in 3.4 s. While a client does not read, three other commands take 0.19 s together and the agent uses under 1% of a CPU and 15 MB of memory.
-- Commands still have a limit of 5 minutes. A command that waits for a client that does not read is stopped then too, and `visor` says that the end of the output is missing.
+- Commands still have a limit of 5 minutes. Removed in [ADR 0043](0043-windows-sandbox-commands-without-time-limit.md).
 - `visor vm exec` and `GuestExec` still answer in one piece, as text, with 3 MiB per stream.
 
 ## Alternatives

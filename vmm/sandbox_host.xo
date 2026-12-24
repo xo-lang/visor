@@ -300,6 +300,8 @@ pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: Lis
     "\"cmd\":\"GuestExec\"",
     "\"program\":${json.encode_str(program)}",
     "\"args\":${json.encode_str(prog_args)}",
+    // As in a Linux sandbox, a command runs until it ends.
+    "\"timeout_ms\":0",
   ]
   if req.cwd != "" && req.cwd != "/workspace" && req.cwd != "/" {
     parts.push("\"cwd\":${json.encode_str(req.cwd)}")
@@ -324,18 +326,10 @@ pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: Lis
   Ok(out + "}")
 }
 
-// What the user has to know about a finished Windows command besides its own output. `streamed`:
-// the output came while the command ran (ADR 0042), so there was no limit for its size.
+// What the user has to know when an agent from before ADR 0042 answered in one piece.
 fn windows_exec_notes(r: GuestExecReply, streamed: Bool) -> Str {
-  let late = if r.timed_out { "visor: the command was stopped after ${DEFAULT_GUEST_EXEC_MS / 60000} minutes, the limit in a Windows sandbox\n" } else { "" }
-  let cut = if !r.truncated {
-    ""
-  } else if streamed {
-    "visor: the end of the output is missing: nothing read it before the command was stopped\n"
-  } else {
-    "visor: the output was cut off after ${proto.MAX_EXEC_OUTPUT_BYTES / 1048576} MiB; the visor-agent of Visor v0.3.87 or newer has no such limit (`visor vm update-agent`)\n"
-  }
-  late + cut
+  if streamed || !r.truncated { return "" }
+  "visor: the output was cut off after ${proto.MAX_EXEC_OUTPUT_BYTES / 1048576} MiB; the visor-agent of Visor v0.3.87 or newer has no such limit (`visor vm update-agent`)\n"
 }
 
 // Routes PtyData / PtyExit frames from visor-agent.exe to active Windows sandbox --tty / shell
@@ -628,7 +622,6 @@ pub fn sandbox_windows_bridge_start(
                           return
                         }
                       }
-                      let t_ms = DEFAULT_GUEST_EXEC_MS
                       let input_done = Atomic.new(false)
                       if req_in.stdin {
                         let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
@@ -655,7 +648,7 @@ pub fn sandbox_windows_bridge_start(
                           },
                         )
                       })
-                      let res = send_vm_control_cmd(os, ctl_addr, ctl_req, Duration.from_millis(t_ms + 30000))
+                      let res = send_vm_control_cmd(os, ctl_addr, ctl_req, 0s)
                       input_done.set(true)
                       // Only one task at a time writes to the client.
                       // The agent's reply comes after all the output, so all of it is in the queue now.
@@ -688,7 +681,7 @@ pub fn sandbox_windows_bridge_start(
                                 let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stderr", data_b64: base64.encode(err_text.bytes())}
                                 conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write stderr")
                               }
-                              let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "exit", code: if gr.timed_out { 124 } else { gr.exit_code }}
+                              let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "exit", code: gr.exit_code}
                               conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write exit")
                             }
                           }

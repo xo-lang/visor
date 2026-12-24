@@ -70,6 +70,9 @@ pub struct GuestOps {
   // completes only on a frame received after it was asked, so a dead agent whose
   // connection has not closed yet is never reported ready.
   pub last_rx_ms: Int
+  // How long the agent has sent nothing while the guest could run (see expire).
+  silent_ms: Int
+  last_pass_ms: Int
 }
 
 pub fn guest_ops_new() -> GuestOps {
@@ -90,6 +93,8 @@ pub fn guest_ops_new() -> GuestOps {
     answered_ms: 0,
     hello_pid: 0,
     last_rx_ms: -1,
+    silent_ms: 0,
+    last_pass_ms: 0,
   }
 }
 
@@ -144,6 +149,7 @@ pub fn (g: GuestOps) should_ping(now_ms: Int) -> Bool {
   if !g.connected { return false }
   let since = now_ms - g.last_probe_ms
   if g.has_stale_wait() { return since >= 1000 }
+  if g.silent_ms >= AGENT_QUIET_MS && g.has_unlimited_exec() { return since >= 10000 }
   if !g.answered { return g.pending_count() > 0 && since >= 1000 }
   g.hello_version == "" && g.hello_probes < HELLO_PROBE_LIMIT && since >= HELLO_PROBE_INTERVAL_MS
 }
@@ -264,7 +270,10 @@ pub fn (var g: GuestOps) add_type_wait(reply_ch: Chan[Str], target: Int, queued:
   g.types.push(PendingType{reply_ch: reply_ch, target: target, queued: queued, untypable: untypable})
 }
 
+// `deadline_ms` 0: no limit. The request then ends with the command, or when the agent is gone.
 pub fn (var g: GuestOps) add_exec(id: Int, reply_ch: Chan[Str], now_ms: Int, deadline_ms: Int) {
+  // An old agent may have been quiet for hours: it gets the whole time to answer this.
+  g.silent_ms = 0
   g.execs.put(id, PendingExec{reply_ch: reply_ch, start_ms: now_ms, deadline_ms: deadline_ms})
 }
 
@@ -297,6 +306,7 @@ pub fn (g: GuestOps) owns_get(id: Int) -> Bool {
 // here (the VM loop then skips its own handling of it).
 pub fn (var g: GuestOps) on_agent_msg(m: proto.AgentMsg, now_ms: Int, fs: Fs) -> Bool uses (fs, sync) {
   g.last_rx_ms = now_ms
+  g.silent_ms = 0
   if !g.answered {
     g.answered = true
     g.answered_ms = now_ms
@@ -459,8 +469,25 @@ pub fn (var g: GuestOps) on_keys_delivered(total: Int) uses sync {
   g.types = keep
 }
 
-// Times out requests past their deadline. Called once per VM-loop pass.
-pub fn (var g: GuestOps) expire(now_ms: Int, fs: Fs) uses (fs, sync) {
+// An agent sends a heartbeat every 10 s. After this long without a frame it is taken for dead,
+// even when its connection is still open (gotcha dead-agent-connection-stays-open).
+pub const AGENT_SILENT_MS: Int = 300000
+// A quiet agent is asked for an answer after this long: old agents have no heartbeat.
+const AGENT_QUIET_MS: Int = 30000
+
+fn (g: GuestOps) has_unlimited_exec() -> Bool {
+  for (_, p) in g.execs {
+    if p.deadline_ms == 0 { return true }
+  }
+  false
+}
+
+// Times out requests past their deadline. Called once per VM-loop pass. `running`: the guest's
+// CPUs may run. Time in which the guest is paused or the Mac sleeps is no silence of the agent.
+pub fn (var g: GuestOps) expire(now_ms: Int, fs: Fs, running: Bool = true) uses (fs, sync) {
+  let pass_ms = now_ms - g.last_pass_ms
+  g.last_pass_ms = now_ms
+  if running && pass_ms > 0 { g.silent_ms = g.silent_ms + if pass_ms > 1000 { 1000 } else { pass_ms } }
   g.flush_waits(now_ms)
   if g.waits.len() > 0 {
     var keep: List[PendingWait] = []
@@ -476,7 +503,12 @@ pub fn (var g: GuestOps) expire(now_ms: Int, fs: Fs) uses (fs, sync) {
   }
   var dead: List[Int] = []
   for (id, p) in g.execs {
-    if now_ms >= p.deadline_ms {
+    if p.deadline_ms == 0 {
+      if g.silent_ms >= AGENT_SILENT_MS {
+        p.reply_ch.send(control_err_json("the guest agent has not answered for ${g.silent_ms / 60000} minutes; the command may still be running"))
+        dead.push(id)
+      }
+    } else if now_ms >= p.deadline_ms {
       p.reply_ch.send(control_err_json("guest exec timed out after ${now_ms - p.start_ms} ms with no reply from the agent"))
       dead.push(id)
     }
