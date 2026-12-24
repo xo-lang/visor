@@ -8,4 +8,4 @@
 
 **Fix:** `guest/sandboxd/main.xo` and `guest/agentops/ops.xo` write the input with `child.write` in a task of its own and then close it. The test in `guest/agentops/ops_test.xo` fails with `cmd.stdin`.
 
-**When you write code that runs commands:** do not use `cmd.stdin(data)` together with `spawn` and two reading tasks until Xo fixes this. `run`, `output` and one reading task are fine.
+**When you write code that runs commands:** do not use `cmd.stdin(data)` together with `spawn` and two reading tasks with Xo older than 0.66.1, which fixes it (one task at a time feeds the input there). `run`, `output` and one reading task were always fine. `scripts/build.sh` still accepts 0.66.0, so the code keeps its own writing task.

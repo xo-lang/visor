@@ -10,4 +10,4 @@
 
 **Measuring it:** not with `vm exec`: with an older agent the measuring command's own pipe makes the agent spin. Start a detached process that writes the result to a file.
 
-**When Xo fixes its runtime:** replace `read_pipe` by plain reads and check the agent's CPU time.
+**When Xo fixes its runtime** (0.66.1 does not): replace `read_pipe` by plain reads and check the agent's CPU time.
