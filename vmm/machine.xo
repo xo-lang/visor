@@ -2741,14 +2741,14 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     control_server_none()
   }
   defer { ctl_srv.close() }
-  let win_pty_router = win_pty_router_new()
+  let win_pty_router = win_pty_router_new(os.clock.now().unix_millis())
   let win_sandbox_addr = if ucfg.sandbox_rpc_addr != "" && ucfg.guest_os == "windows" && ctl_srv.addr != "" {
     let wsb = sandbox_windows_bridge_start(
       os,
       ucfg.sandbox_rpc_addr,
       ctl_srv.addr,
       ucfg.sandbox_env,
-      fn(m: proto.AgentMsg) -> Bool uses (ffi, net, sync) { agent_ch.send_msg(m) },
+      fn(m: proto.AgentMsg) -> Bool uses (clock, ffi, net, sync) { agent_ch.send_msg_blocking(os, m) },
       win_pty_router,
     )?
     if !ucfg.quiet_serial {
@@ -3709,7 +3709,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 // The reply needs a fresh frame from the agent: wake an idle-frozen guest.
                 wake_vcpus(gate, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait", os)
               }
-              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent, stdin_raw) => {
+              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent, stdin_raw, input_id) => {
                 let now_pc = os.clock.now().unix_millis()
                 let old_ok = allow_old_agent ?? false
                 let pre = match guest_op_precheck(ucfg.guest_exec, agent_ch.is_connected(), guest_ops, proto.CAP_EXEC, now_pc, old_ok) {
@@ -3738,6 +3738,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                       env: env,
                       stdin_b64: stdin_b64,
                       timeout_ms: Some(t_ms),
+                      input_id: input_id,
                     ))
                     if sent {
                       guest_ops.add_exec(xid, req.reply_ch, now_x, now_x + t_ms + GUEST_EXEC_GRACE_MS)
@@ -4314,7 +4315,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         proto.AgentMsg.ExecResp(id, exit_code, _, _, _, _) => {
           if ucfg.trace_mmio { os.stdio.eprintln("visor: guest agent exec #${id} exit=${exit_code}") }
         }
-        proto.AgentMsg.PtyData(_, _) | proto.AgentMsg.PtyExit(_, _, _) => {
+        proto.AgentMsg.PtyData(_, _) | proto.AgentMsg.PtyExit(_, _, _) | proto.AgentMsg.ExecInputWant(_, _) => {
           win_pty_router.deliver(m)
         }
         proto.AgentMsg.SetClipboard(text) => {

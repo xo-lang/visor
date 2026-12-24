@@ -10,4 +10,8 @@
 
 **Measuring it:** not with `vm exec`: with an older agent the measuring command's own pipe makes the agent spin. Start a detached process that writes the result to a file.
 
-**When Xo fixes its runtime** (0.66.1 does not): replace `read_pipe` by plain reads and check the agent's CPU time.
+**Xo 0.66.2 fixes the spinning** and waits longer and longer, up to 50 ms, between two looks at a pipe. `read_pipe` stays: its pause of 10 ms lets short commands end sooner.
+
+**Observed 2026-12-24, a second cause:** the agent used 15% (built with Xo 0.66.2) to 40% (0.66.1) of a CPU while a command did not read its piped input. A write that waits for room in the pipe also obeys the child's read deadline (`step_wait`), and once that has passed it tries again without a pause. `read_pipe` now clears the deadline before it sleeps. With 0.66.1 that makes the other stream's read spin, so Visor needs 0.66.2.
+
+**Trap when measuring:** `powershell -Command` reads its piped input by itself, into `$input`. Use a program that never reads, such as `ping -n 20 127.0.0.1`.

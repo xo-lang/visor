@@ -1,6 +1,7 @@
 use std/base64
 use std/compress
 use std/json
+use github.com/xo-lang/visor/guest/proto
 use github.com/xo-lang/visor/guest/sandboxproto
 use github.com/xo-lang/visor/virtio
 
@@ -342,6 +343,86 @@ test "build_windows_guest_exec_json translates SandboxReq and strips Linux defau
     Err(_) => expect(false)
   }
   expect(build_windows_guest_exec_json(sandboxproto.SandboxReq{op: "exec"}, []).is_err())
+  match decode_control_cmd(build_windows_guest_exec_json(req_win_cwd, [], Some(77)) ?? _ => "") {
+    Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, input_id)) => expect(input_id == Some(77))
+    _ => expect(false)
+  }
+}
+
+// ADR 0041. The far end plays the VM's control server and the agent of the Windows guest.
+fn next_event(conn: Conn) -> sandboxproto.SandboxEvent ! Error uses net {
+  var line = BytesBuilder.new()
+  while let Some(b) = conn.read(1)? {
+    if b[0] == 0x0a { break }
+    line.write(b)
+  }
+  Ok(json.decode_str[sandboxproto.SandboxEvent](line.freeze().to_str_lossy())?)
+}
+
+fn windows_input_session(os: Os) -> () ! Error {
+  let router = win_pty_router_new(1000)
+  let sent: Chan[proto.AgentMsg] = Chan.new(16)
+  let ctl = os.net.listen("127.0.0.1:0")?
+  let bridge = sandbox_windows_bridge_start(
+    os,
+    "127.0.0.1:0",
+    ctl.addr(),
+    [],
+    fn(m) uses (clock, ffi, net, sync) { sent.try_send(m) },
+    router,
+  )?
+  let guest = os.tasks.spawn(fn() -> Str uses (net, sync) {
+    let c = match ctl.accept() {
+      Ok(x) => x
+      Err(_) => return "no control connection"
+    }
+    defer { c.close() }
+    let line = read_server_line(c) ?? ""
+    let id = match decode_control_cmd(line) {
+      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, Some(i))) => i
+      _ => return "no input_id: ${line}"
+    }
+    router.deliver(proto.AgentMsg.ExecInputWant(id: id, count: 2))
+    var got = ""
+    while let Some(m) = sent.recv() {
+      if let proto.AgentMsg.ExecInput(i, data, eof) = m {
+        if i != id { return "wrong id" }
+        got = got + (base64.decode(data) ?? _ => "".bytes()).to_str_lossy()
+        if eof { break }
+      }
+    }
+    c.write("${guest_exec_reply_json(5, got, "", false, false, 1)}\n".bytes()).ignore_err("reply")
+    got
+  })
+  let conn = os.net.dial_timeout(bridge.addr, 5s)?
+  defer { conn.close() }
+  let start = sandboxproto.SandboxReq{op: "exec", cmd: ["more"], stdin: true}
+  conn.write("${json.encode_str(start)}\n".bytes())?
+  let ask = next_event(conn)?
+  expect(ask.kind) == "input"
+  expect(ask.code) == 2
+  for (text, eof) in [("one ", false), ("two", true)] {
+    let frame = sandboxproto.SandboxReq{op: "stdin", data_b64: base64.encode(text.bytes()), eof: eof}
+    conn.write("${json.encode_str(frame)}\n".bytes())?
+  }
+  expect(guest.await) == "one two"
+  let out = next_event(conn)?
+  expect(out.kind) == "stdout"
+  let end = next_event(conn)?
+  expect(end.kind) == "exit"
+  expect(end.code) == 5
+  Ok(())
+}
+
+test "a Windows command gets its piped input while it runs" {
+  let r = testing.run_main(fn(o: Os) -> () ! Error { windows_input_session(o) }, os)
+  expect(r) == 0
+}
+
+test "a Windows command that hit a limit says so" {
+  expect(windows_exec_notes(GuestExecReply{ok: true})) == ""
+  expect(windows_exec_notes(GuestExecReply{ok: true, timed_out: true}).contains("5 minutes"))
+  expect(windows_exec_notes(GuestExecReply{ok: true, truncated: true}).contains("3 MiB"))
 }
 
 test "SandboxConfig persists Windows sandbox firmware, vars, and snapshot fields" {
@@ -534,8 +615,7 @@ test "a command's input reaches the guest under its id, and ends when the client
       42,
       tty,
       session_done,
-      fn(frame) uses sync {
-        let req = sandboxproto.decode_req_line(frame.to_str_lossy()) ?? sandboxproto.SandboxReq{}
+      fn(req) uses sync {
         expect(req.id) == 42
         got.with(fn(var g) { g.push(if req.data_b64 != "" { req.data_b64 } else { "${req.op}:${req.eof}" }) })
       },

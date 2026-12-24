@@ -40,7 +40,7 @@ pub const TRANSFER_DISABLED_MSG: Str = "file transfer disabled (start visor-agen
 pub fn inline_reply(msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.AgentMsg? {
   match msg {
     proto.AgentMsg.Ping(seq) => Some(proto.AgentMsg.Pong(seq: seq))
-    proto.AgentMsg.ExecReq(id, _, _, _, _, _, _) => {
+    proto.AgentMsg.ExecReq(id, _, _, _, _, _, _, _) => {
       if allow_exec { None } else { Some(exec_disabled_resp(id)) }
     }
     proto.AgentMsg.FileGet(id, _) => {
@@ -101,21 +101,74 @@ fn read_stream(ch: Child, n: Int, err: Bool) -> Bytes? ! ProcErr uses proc {
   if err { ch.read_err(n) } else { ch.read(n) }
 }
 
-// Reads a child's output without keeping a CPU busy. On Windows, Xo 0.66.0 looks at a child's
-// pipe again every millisecond, and its event loop spins through waits that short, so a
-// plain read of a quiet child uses a whole CPU (gotcha windows-agent-used-a-whole-cpu).
+// Reads a child's output without keeping a CPU busy, and sees its end within about `nap`. On
+// Windows, Xo polls a child's pipe: before 0.66.2 it spun, and since then it pauses up to 50 ms
+// (gotcha windows-agent-used-a-whole-cpu).
 // The deadline belongs to the child: every read of the same child has to come through here.
 pub fn read_pipe(clock: Clock, ch: Child, n: Int, nap: Duration, err: Bool = false) -> Bytes? ! ProcErr uses (clock, proc) {
   if target.os != TargetOs.Windows { return read_stream(ch, n, err) }
   while true {
     ch.set_read_deadline(clock, Some(clock.now() + 2ms))
     match read_stream(ch, n, err) {
-      Err(ProcErr.Timeout) => clock.sleep(nap)
+      Err(ProcErr.Timeout) => {
+        // A write to the same child that waits for room obeys this deadline too: once it has
+        // passed, Xo 0.66.2 tries again without a pause.
+        ch.set_read_deadline(clock, None)
+        clock.sleep(nap)
+      }
       Err(e) => return Err(e)
       Ok(got) => return Ok(got)
     }
   }
   Ok(None)
+}
+
+// Input queues of running commands, by the `input_id` of their ExecReq (ADR 0041).
+pub struct ExecInputs {
+  open: Mutex[Map[Int, Chan[Bytes]]]
+}
+
+pub fn exec_inputs_new() -> ExecInputs {
+  ExecInputs{open: Mutex.new({})}
+}
+
+fn (q: ExecInputs) start(id: Int) -> Chan[Bytes] uses sync {
+  let ch: Chan[Bytes] = Chan.new(proto.EXEC_INPUT_WINDOW)
+  q.open.with(fn(var m) { m.put(id, ch) })
+  ch
+}
+
+// Queues one frame. Never waits: the agent's read loop calls it. A host that sends more than it
+// was asked for ends the command's input there.
+pub fn (q: ExecInputs) push(id: Int, data_b64: Str, eof: Bool) uses sync {
+  match q.open.with_read(fn(m) -> Chan[Bytes]? { m.get(id) }) {
+    Some(ch) => {
+      let taken = match base64.decode(data_b64) {
+        Ok(raw) => raw.len() == 0 || ch.try_send(raw)
+        Err(_) => false
+      }
+      if eof || !taken { q.end(id) }
+    }
+    None => {}
+  }
+}
+
+// The command still gets what is queued, and then the end of its input.
+fn (q: ExecInputs) end(id: Int) uses sync {
+  match q.open.with(fn(var m) -> Chan[Bytes]? { m.remove(id) }) {
+    Some(ch) => ch.close()
+    None => {}
+  }
+}
+
+// The host is gone: every command gets the end of its input.
+pub fn (q: ExecInputs) end_all() uses sync {
+  let ids = q.open.with_read(fn(m) -> List[Int] {
+    var out: List[Int] = []
+    for (id, _) in m { out.push(id) }
+    out
+  })
+  for id in ids { q.end(id) }
 }
 
 // Runs one ExecReq to completion and sends its ExecResp. Call it on its own task: it
@@ -133,6 +186,8 @@ pub fn run_exec(
   stdin_b64: Str,
   timeout_ms: Int,
   send: SendFn,
+  inputs: ExecInputs? = None,
+  input_id: Int? = None,
 ) uses (clock, fs, net, proc, sync) {
   if prog == "" {
     let _ = send(exec_err(id, 127, "empty command"))
@@ -177,6 +232,10 @@ pub fn run_exec(
   }
   // One task writes the input. `cmd.stdin(data)` would leave it to the two tasks that read
   // the output, which can send a block twice (gotcha child-input-sent-twice).
+  let live: (ExecInputs, Int)? = match (inputs, input_id) {
+    (Some(q), Some(iid)) => Some((q, iid))
+    _ => None
+  }
   match stdin_data {
     Some(data) => {
       let _ = tasks.spawn_background(fn() uses proc {
@@ -184,7 +243,20 @@ pub fn run_exec(
         child.close_stdin()
       })
     }
-    None => child.close_stdin()
+    None => match live {
+      Some((q, iid)) => {
+        let ch = q.start(iid)
+        let _ = tasks.spawn_background(fn() uses (fs.write, net, proc, sync) {
+          let _ = send(proto.AgentMsg.ExecInputWant(id: iid, count: proto.EXEC_INPUT_WINDOW))
+          while let Some(raw) = ch.recv() {
+            if child.write(raw).is_err() { break }
+            let _ = send(proto.AgentMsg.ExecInputWant(id: iid, count: 1))
+          }
+          child.close_stdin()
+        })
+      }
+      None => child.close_stdin()
+    }
   }
 
   let done = Atomic.new(false)
@@ -236,6 +308,7 @@ pub fn run_exec(
     Err(_) => -1
   }
   done.set(true)
+  if let Some((q, iid)) = live { q.end(iid) }
   let _ = send(proto.AgentMsg.ExecResp(
     id: id,
     exit_code: code,

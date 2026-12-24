@@ -79,8 +79,8 @@ fn forward_client_frames(
   id: Int,
   tty: Bool,
   session_done: Atomic[Bool],
-  push: fn(Bytes) uses sync,
-) uses (net, sync) {
+  push: fn(sandboxproto.SandboxReq) uses (clock, ffi, net, sync),
+) uses (clock, ffi, net, sync) {
   var lines = sandboxproto.line_buf_new()
   // A line over 1 MiB is not a frame.
   while lines.waiting() <= 1024 * 1024 {
@@ -93,7 +93,7 @@ fn forward_client_frames(
       if let Ok(sub_in) = json.decode_str[sandboxproto.SandboxReq](line) {
         var sub = sub_in
         sub.id = id
-        push(sandboxproto.encode_req(sub).bytes())
+        push(sub)
       }
     }
   }
@@ -103,7 +103,7 @@ fn forward_client_frames(
   } else {
     sandboxproto.SandboxReq{id: id, op: "stdin", eof: true}
   }
-  push(sandboxproto.encode_req(last).bytes())
+  push(last)
 }
 
 pub fn sandbox_bridge_start(
@@ -112,7 +112,7 @@ pub fn sandbox_bridge_start(
   base_env: List[Str],
   default_user: Str,
   guest_push: fn(Bytes) uses (ffi, sync),
-) -> SandboxHostBridge ! VmErr uses (net, sync, ffi, clock) {
+) -> SandboxHostBridge ! VmErr uses (clock, ffi, net, sync) {
   let listener = os.net.listen(bind_addr)
     .map_err(fn(e) { VmErr.Io(msg: "sandbox rpc listen ${bind_addr}: ${e.display()}") })?
   let bound = listener.addr()
@@ -138,11 +138,11 @@ pub fn sandbox_bridge_start(
 
   // Loopback TCP accept loop: each client sends 1 JSON SandboxReq line and receives
   // streamed JSON SandboxEvent lines until "exit" / "pong" / "ready" / "err".
-  let _ = os.tasks.spawn_background(fn() uses (net, sync, clock) {
+  let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
     while true {
       match listener.accept() {
         Ok(conn) => {
-          let _ = os.tasks.spawn_background(fn() uses (net, sync, clock) {
+          let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
             defer { conn.close() }
             match read_server_line(conn) {
               Some(line) => {
@@ -235,13 +235,13 @@ pub fn sandbox_bridge_start(
                     let session_done = Atomic.new(false)
                     if req_in.tty || req_in.stdin {
                       // Full-duplex reader: forward this client's stdin/resize/kill frames to the guest.
-                      let _ = os.tasks.spawn_background(fn() uses (net, sync) {
+                      let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
                         forward_client_frames(
                           fn() uses net { conn.read(65536) ?? _ => None },
                           assigned_id,
                           req_in.tty,
                           session_done,
-                          fn(raw) uses sync { req_ch.send(raw) },
+                          fn(sub) uses sync { req_ch.send(sandboxproto.encode_req(sub).bytes()) },
                         )
                       })
                     }
@@ -286,7 +286,8 @@ pub fn sandbox_bridge_start(
 // Builds a ControlCmd.GuestExec JSON payload from a SandboxReq for Windows sandboxes.
 // Drops the Linux-default "/workspace" cwd so Windows runs in its own working directory
 // unless the caller explicitly passed a Windows path (e.g. "C:\\work").
-pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: List[Str]) -> Str ! Str {
+// `input_id`: the command's input follows under this id.
+pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: List[Str], input_id: Int? = None) -> Str ! Str {
   if req.cmd.len() == 0 {
     return Err("windows sandbox exec requires a command (e.g. cmd.exe /c ...)")
   }
@@ -307,6 +308,7 @@ pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: Lis
   if merged_env.len() > 0 {
     parts.push("\"env\":${json.encode_str(merged_env)}")
   }
+  if let Some(id) = input_id { parts.push("\"input_id\":${id}") }
   if req.data_b64 != "" {
     let raw_in = base64.decode(req.data_b64) ?? _ => "".bytes()
     if raw_in.len() > 0 {
@@ -321,15 +323,23 @@ pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: Lis
   Ok(out + "}")
 }
 
-// Routes streaming PtyData / PtyExit frames from visor-agent.exe to active
-// Windows sandbox --tty / shell sessions.
+// What the user has to know about a finished Windows command besides its own output.
+fn windows_exec_notes(r: GuestExecReply) -> Str {
+  let late = if r.timed_out { "visor: the command was stopped after ${DEFAULT_GUEST_EXEC_MS / 60000} minutes, the limit in a Windows sandbox\n" } else { "" }
+  let cut = if r.truncated { "visor: the output was cut off after ${proto.MAX_EXEC_OUTPUT_BYTES / 1048576} MiB, the limit in a Windows sandbox\n" } else { "" }
+  late + cut
+}
+
+// Routes PtyData / PtyExit frames from visor-agent.exe to active Windows sandbox --tty / shell
+// sessions, and ExecInputWant frames to commands that get piped input.
 pub struct WinPtyRouter {
   next_id: Atomic[Int]
   waiters: Mutex[Map[Int, Chan[proto.AgentMsg]]]
 }
 
-pub fn win_pty_router_new() -> WinPtyRouter {
-  WinPtyRouter{next_id: Atomic.new(1), waiters: Mutex.new({})}
+// `first_id`: the clock, not 1. A command from before a snapshot restore may still use a small number.
+pub fn win_pty_router_new(first_id: Int) -> WinPtyRouter {
+  WinPtyRouter{next_id: Atomic.new(first_id), waiters: Mutex.new({})}
 }
 
 pub fn (r: WinPtyRouter) register() -> (Int, Chan[proto.AgentMsg]) uses sync {
@@ -347,6 +357,7 @@ pub fn (r: WinPtyRouter) deliver(msg: proto.AgentMsg) uses sync {
   let id = match msg {
     proto.AgentMsg.PtyData(i, _) => i
     proto.AgentMsg.PtyExit(i, _, _) => i
+    proto.AgentMsg.ExecInputWant(i, _) => i
     _ => return
   }
   let ch_opt = r.waiters.with_read(fn(w) -> Chan[proto.AgentMsg]? {
@@ -382,7 +393,7 @@ pub fn sandbox_windows_bridge_start(
   bind_addr: Str,
   ctl_addr: Str,
   base_env: List[Str],
-  send_agent: fn(proto.AgentMsg) -> Bool uses (ffi, net, sync),
+  send_agent: fn(proto.AgentMsg) -> Bool uses (clock, ffi, net, sync),
   pty_router: WinPtyRouter,
 ) -> SandboxHostBridge ! VmErr uses (ffi, net, sync, clock) {
   let listener = os.net.listen(bind_addr)
@@ -507,7 +518,7 @@ pub fn sandbox_windows_bridge_start(
                         return
                       }
                       let session_done = Atomic.new(false)
-                      let _ = os.tasks.spawn_background(fn() uses (ffi, net, sync) {
+                      let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
                         while !session_done.get() {
                           match read_server_line(conn) {
                             Some(sub_line) => {
@@ -563,7 +574,9 @@ pub fn sandbox_windows_bridge_start(
                       return
                     }
                     if req_in.op == "exec" {
-                      let ctl_req = match build_windows_guest_exec_json(req_in, base_env) {
+                      let (input_id, want_ch) = pty_router.register()
+                      defer { pty_router.unregister(input_id) }
+                      let ctl_req = match build_windows_guest_exec_json(req_in, base_env, if req_in.stdin { Some(input_id) } else { None }) {
                         Ok(s) => s
                         Err(msg) => {
                           let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: msg}
@@ -572,7 +585,35 @@ pub fn sandbox_windows_bridge_start(
                         }
                       }
                       let t_ms = DEFAULT_GUEST_EXEC_MS
+                      let input_done = Atomic.new(false)
+                      if req_in.stdin {
+                        let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
+                          forward_client_frames(
+                            fn() uses net { conn.read(65536) ?? _ => None },
+                            input_id,
+                            false,
+                            input_done,
+                            fn(sub) uses (clock, ffi, net, sync) {
+                              if sub.op == "stdin" {
+                                let _ = send_agent(proto.AgentMsg.ExecInput(id: input_id, data_b64: sub.data_b64, eof: sub.eof))
+                              }
+                            },
+                          )
+                        })
+                      }
+                      let asker = os.tasks.spawn(fn() uses (net, sync) {
+                        while let Some(m) = want_ch.recv() {
+                          if let proto.AgentMsg.ExecInputWant(_, count) = m {
+                            let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "input", code: count}
+                            if conn.write("${json.encode_str(ev)}\n".bytes()).is_err() { return }
+                          }
+                        }
+                      })
                       let res = send_vm_control_cmd(os, ctl_addr, ctl_req, Duration.from_millis(t_ms + 30000))
+                      input_done.set(true)
+                      // Only one task at a time writes to the client.
+                      want_ch.close()
+                      asker.await
                       match res {
                         Err(e) => {
                           let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "windows GuestExec failed: ${e.display()}"}
@@ -595,11 +636,12 @@ pub fn sandbox_windows_bridge_start(
                                 let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stdout", data_b64: base64.encode(gr.stdout.bytes())}
                                 conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write stdout")
                               }
-                              if gr.stderr != "" {
-                                let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stderr", data_b64: base64.encode(gr.stderr.bytes())}
+                              let err_text = gr.stderr + windows_exec_notes(gr)
+                              if err_text != "" {
+                                let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stderr", data_b64: base64.encode(err_text.bytes())}
                                 conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write stderr")
                               }
-                              let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "exit", code: gr.exit_code}
+                              let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "exit", code: if gr.timed_out { 124 } else { gr.exit_code }}
                               conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write exit")
                             }
                           }
@@ -861,7 +903,7 @@ pub fn sandbox_rpc_exec(
   Ok(exit_code)
 }
 
-pub const INPUT_NOT_TAKEN: Str = "visor: warning: the command did not get this input. Windows sandboxes do not take piped input yet, and a sandbox started by Visor v0.3.84 or older must be stopped and started again."
+pub const INPUT_NOT_TAKEN: Str = "visor: warning: the command did not get this input. A sandbox started by Visor v0.3.84 or older must be stopped and started again, and a Windows sandbox needs the visor-agent of Visor v0.3.86 or newer in its image (`visor vm update-agent`)."
 
 // Sends input to a command, one frame each time the guest wants one. `read` gives None at the end.
 fn send_input(

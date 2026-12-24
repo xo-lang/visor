@@ -65,12 +65,13 @@ test "ExecReq from an older host decodes with the new optional fields absent" {
   b.write_le(raw.len(), 4)
   b.write(raw.bytes())
   match proto.decode_frame(b.freeze()) {
-    Some(proto.AgentMsg.ExecReq(id, cmd, _, cwd, env, stdin_b64, timeout_ms)) => {
+    Some(proto.AgentMsg.ExecReq(id, cmd, _, cwd, env, stdin_b64, timeout_ms, input_id)) => {
       expect(id == 3)
       expect(cmd == "whoami")
       expect(cwd == None)
       expect(env == None)
       expect(stdin_b64 == None)
+      expect(input_id == None)
       expect(timeout_ms == None)
     }
     _ => expect(false)
@@ -232,7 +233,7 @@ test "stream_file_get reports a missing file or a directory with FileDone" uses 
 }
 
 test "inline_reply refuses exec and file get unless allowed, and answers Ping" {
-  let req = proto.AgentMsg.ExecReq(id: 5, cmd: "echo", args: ["hi"], cwd: None, env: None, stdin_b64: None, timeout_ms: None)
+  let req = proto.AgentMsg.ExecReq(id: 5, cmd: "echo", args: ["hi"], cwd: None, env: None, stdin_b64: None, timeout_ms: None, input_id: None)
   match inline_reply(req) {
     Some(proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr, _, _)) => {
       expect(id == 5)
@@ -342,4 +343,47 @@ test "read_pipe returns late output, then the end" uses (clock, proc) {
   expect(got.to_str_lossy() == "late")
   expect(read_pipe(os.clock, ch, 100, 10ms).or_fault("read the end") == None)
   let _ = ch.wait().or_fault("wait")
+}
+
+// ADR 0041: the command asks for its input while it runs.
+test "run_exec streams input, one frame for each one that was taken" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  let inputs = exec_inputs_new()
+  let asked: Mutex[Int] = Mutex.new(0)
+  let resp: Mutex[List[(Int, Str)]] = Mutex.new([])
+  run_exec(os.proc, os.fs, os.clock, os.tasks, 1, "/bin/sh", ["-c", "cat; exit 4"], "", [], "", 0, fn(m) uses (fs.write, net, proc, sync) {
+    match m {
+      proto.AgentMsg.ExecInputWant(id, count) => {
+        expect(id) == 9
+        let before = asked.with(fn(var a) -> Int { let b = a; a = a + count; b })
+        if before == 0 {
+          for part in ["one ", "two ", "three"] { inputs.push(9, base64.encode(part.bytes()), false) }
+          inputs.push(8, base64.encode("not mine".bytes()), false)
+          inputs.push(9, "", true)
+        }
+      }
+      proto.AgentMsg.ExecResp(_, code, stdout, _, _, _) => resp.with(fn(var r) { r.push((code, stdout)) })
+      _ => expect(false)
+    }
+    true
+  }, Some(inputs), Some(9))
+  expect(resp.with_read(fn(r) { r })) == [(4, "one two three")]
+  expect(asked.with_read(fn(a) { a })) == proto.EXEC_INPUT_WINDOW + 3
+}
+
+test "input that a command does not read never blocks the agent, and ends with it" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  let inputs = exec_inputs_new()
+  let ch = inputs.start(3)
+  for _ in 0..proto.EXEC_INPUT_WINDOW + 5 { inputs.push(3, "eA==", false) }
+  expect(ch.len()) == proto.EXEC_INPUT_WINDOW
+  let codes: Mutex[List[Int]] = Mutex.new([])
+  // The input stays open: the command ends all the same.
+  run_exec(os.proc, os.fs, os.clock, os.tasks, 1, "/bin/sh", ["-c", "exit 6"], "", [], "", 0, fn(m) uses (fs.write, net, proc, sync) {
+    if let proto.AgentMsg.ExecResp(_, code, _, _, _, _) = m { codes.with(fn(var c) { c.push(code) }) }
+    true
+  }, Some(inputs), Some(4))
+  expect(codes.with_read(fn(c) { c })) == [6]
+  inputs.end_all()
+  expect(inputs.open.with_read(fn(m) { m.len() })) == 0
 }

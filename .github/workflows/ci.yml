@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  XO_VERSION: v0.66.1
+  XO_VERSION: v0.66.2
 
 jobs:
   # What needs no Mac. mac.yml and scripts/test.sh cover the rest.

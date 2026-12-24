@@ -3,8 +3,8 @@
 ## Verified Host Environment (2026-12-12)
 
 - **Host OS:** macOS 27.2 (`arm64`, Apple Silicon) — supports macOS 15+ `Hypervisor.framework` hardware GICv3 (`hv_gic_create`).
-- **Xo Toolchain:** `xo 0.66.1 darwin/arm64` (native arm64 backend + `--backend=llvm` + `windows/arm64` cross-compilation).
-- **Minimum Xo for building (2026-12-23):** `xo 0.66.0`: from 0.62.0 on, older releases can crash with SIGBUS on `List.clear()` or `List.truncate()` of an empty list. Releases 0.64.1 to 0.65.2 cannot build `cmd/visor` with the native backend, and those before 0.63.0 lack std/net's `vsock:` dial for the Linux agent. `scripts/build.sh` refuses anything older; CI installs 0.66.1. Verified with the published release (`SHA256SUMS` checked): `scripts/test.sh` and the `--real` unit suites pass.
+- **Xo Toolchain:** `xo 0.66.2 darwin/arm64` (native arm64 backend + `--backend=llvm` + `windows/arm64` cross-compilation).
+- **Minimum Xo for building (2026-12-24):** `xo 0.66.2`: before it, the Windows agent keeps a CPU busy while a command runs. Before 0.66.0, from 0.62.0 on, older releases can crash with SIGBUS on `List.clear()` or `List.truncate()` of an empty list. Releases 0.64.1 to 0.65.2 cannot build `cmd/visor` with the native backend, and those before 0.63.0 lack std/net's `vsock:` dial for the Linux agent. `scripts/build.sh` refuses anything older; CI installs 0.66.1. Verified with the published release (`SHA256SUMS` checked): `scripts/test.sh` and the `--real` unit suites pass.
 - **Apple Frameworks:** `Hypervisor.framework`, `AppKit`, `Metal`, `QuartzCore` (`CAMetalLayer`), `CoreAudio`, and optionally `vmnet.framework` (Stage 3).
 - **C / Objective-C Compiler:** Apple `clang` (via Xcode / Command Line Tools) for building thin shims in `hv/`, `tpm/`, and `ui/`.
 

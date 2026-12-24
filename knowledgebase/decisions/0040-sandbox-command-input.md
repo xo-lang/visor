@@ -25,4 +25,4 @@
 - An option as `docker exec -i`: leaving it out loses the input without a trace, which is the bug.
 - Reading all input first and sending it with the request: no streaming, and all of it in memory.
 - Sending without being asked: a command that does not read would fill the guest's memory, or stop the other commands.
-- Windows sandboxes: `GuestExec` takes the input as one piece, so Visor would have to wait for its end before it starts any command. That needs streaming in the Windows agent.
+- Windows sandboxes: `GuestExec` takes the input as one piece, so Visor would have to wait for its end before it starts any command. That needs streaming in the Windows agent. Done in [ADR 0041](0041-windows-sandbox-command-input.md).

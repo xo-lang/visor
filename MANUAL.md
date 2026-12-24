@@ -712,6 +712,8 @@ You can run headless Windows 11 ARM64 sandboxes using the same `visor sandbox` C
 
 # Pipe data in and out, also binary. In a shell loop add < /dev/null, or the command may read the loop's input
 tar cf - src | ./bin/visor sandbox exec dev -- tar xf - -C /tmp
+# A Windows sandbox takes binary input too, but its output is text, at most 3 MiB, and a command may run 5 minutes
+./bin/visor sandbox exec win-dev -- sort.exe < names.txt
 
 # Run an interactive full-screen TUI inside the persistent sandbox (raw PTY + SIGWINCH)
 ./bin/visor sandbox exec dev --tty --env ANTHROPIC_API_KEY -- claude
