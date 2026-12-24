@@ -21,9 +21,22 @@ test "Windows with an agent gets a real shutdown, and no power button while it e
   p.request(1000, None)
   expect(step_name(p.step(1000, true, 1)) == "agent")
   expect(step_name(p.step(30000, true, 2)) == "wait")
-  // The session ended (the agent is gone): no button, however long it takes.
+  // The session ended (the agent is gone): no button before the grace is over.
   expect(step_name(p.step(60000, false, 3)) == "wait")
   expect(step_name(p.step(120000, false, 4)) == "wait")
+}
+
+test "Windows still on after the grace, with its agent gone, gets the power button every two minutes" {
+  var p = power_off_new(true)
+  p.request(0, None)
+  expect(step_name(p.step(1, true, 1)) == "agent")
+  expect(step_name(p.step(120000, false, 2)) == "working")
+  expect(step_name(p.step(120010, false, 3)) == "nudge")
+  expect(step_name(p.step(121510, false, 4)) == "button")
+  expect(step_name(p.step(135100, false, 5)) == "wait")
+  expect(step_name(p.step(241500, false, 6)) == "wait")
+  expect(step_name(p.step(241510, false, 7)) == "nudge")
+  expect(step_name(p.step(243010, false, 8)) == "button")
 }
 
 test "Windows that ignores its agent gets the power button, and is cut after the grace" {
@@ -47,9 +60,10 @@ test "Windows that installs updates keeps its power until its disk is quiet for 
   while t < 1800000 {
     t = t + 60000
     disk = disk + 1
-    expect(step_name(p.step(t, false, disk)) == "wait")
+    // It may press the button again; it never cuts.
+    expect(step_name(p.step(t, false, disk)) != "cut")
   }
-  expect(step_name(p.step(t + POWER_OFF_DISK_IDLE_MS - 1, false, disk)) == "wait")
+  expect(step_name(p.step(t + POWER_OFF_DISK_IDLE_MS - 1, false, disk)) != "cut")
   expect(step_name(p.step(t + POWER_OFF_DISK_IDLE_MS, false, disk)) == "cut")
 }
 

@@ -9,6 +9,11 @@ pub const POWER_OFF_DISK_IDLE_MS: Int = 5 * 60000
 // The longest a power-off waits for a Windows guest that is still working.
 pub const POWER_OFF_MAX_MS: Int = 2 * 60 * 60000
 
+// After the grace, how often a Windows guest that is still on gets its button pressed. One that
+// installs updates ignores it. One that called its shutdown off (a program refused to close)
+// after its agent had quit goes off with it.
+pub const POWER_OFF_PRESS_AGAIN_MS: Int = 2 * 60000
+
 // How often the agent is pinged during a power-off, and how long its last answer counts.
 pub const POWER_OFF_PING_MS: Int = 3000
 pub const POWER_OFF_ANSWER_MS: Int = 10000
@@ -89,8 +94,9 @@ pub fn (var p: PowerOff) step(now_ms: Int, agent: Bool, disk_done: Int) -> Power
       p.agent_asked_ms = now_ms
       return PowerStep.AskAgent
     }
-    // Asked, and the session ends or has ended: nothing more to ask.
-    if p.agent_asked_ms > 0 && (!agent || now_ms - p.agent_asked_ms < AGENT_POWER_OFF_MS) { return PowerStep.Wait }
+    // Asked, and the session ends: nothing more to ask before the grace is over.
+    let ending = if agent { now_ms - p.agent_asked_ms < AGENT_POWER_OFF_MS } else { now_ms < p.deadline_ms }
+    if p.agent_asked_ms > 0 && ending { return PowerStep.Wait }
   }
   if now_ms < p.ask_again_ms { return PowerStep.Wait }
   if p.windows && !p.nudged {
@@ -100,6 +106,6 @@ pub fn (var p: PowerOff) step(now_ms: Int, agent: Bool, disk_done: Int) -> Power
   }
   // A guest that is still starting up misses the first request.
   p.nudged = false
-  p.ask_again_ms = now_ms + 13500
+  p.ask_again_ms = now_ms + if now_ms >= p.deadline_ms { POWER_OFF_PRESS_AGAIN_MS } else { 13500 }
   PowerStep.Button
 }

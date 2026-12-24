@@ -19,3 +19,5 @@
 Guests need `visor vm update-agent VM`.
 
 **A trap while fixing it:** when Windows ends the session, the agent's connection can stay open on the host with nobody at the other end. The first version of ADR 0039 took "connected" for "Windows is still up" and cut the power after 120 s, during a shutdown. It asks for an answer now (`agent_answers`).
+
+**A second one (2026-12-24, v0.3.83):** with an agent from before v0.3.83 and a program that refuses to close (a terminal window), `vm stop` waited for as long as the disk was in use now and then, up to 2 hours. Windows had called the shutdown off, but the old agent had quit, so nobody answered. `vm stop` presses the power button after 2 minutes now. A black screen in this state is only a sleeping display: move the pointer to see it.
