@@ -286,8 +286,8 @@ pub fn sandbox_bridge_start(
 // Builds a ControlCmd.GuestExec JSON payload from a SandboxReq for Windows sandboxes.
 // Drops the Linux-default "/workspace" cwd so Windows runs in its own working directory
 // unless the caller explicitly passed a Windows path (e.g. "C:\\work").
-// `input_id`: the command's input follows under this id.
-pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: List[Str], input_id: Int? = None) -> Str ! Str {
+// `input_id`: the command's input follows under this id. `output_id`: its output comes under this id.
+pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: List[Str], input_id: Int? = None, output_id: Int? = None) -> Str ! Str {
   if req.cmd.len() == 0 {
     return Err("windows sandbox exec requires a command (e.g. cmd.exe /c ...)")
   }
@@ -309,6 +309,7 @@ pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: Lis
     parts.push("\"env\":${json.encode_str(merged_env)}")
   }
   if let Some(id) = input_id { parts.push("\"input_id\":${id}") }
+  if let Some(id) = output_id { parts.push("\"output_id\":${id}") }
   if req.data_b64 != "" {
     let raw_in = base64.decode(req.data_b64) ?? _ => "".bytes()
     if raw_in.len() > 0 {
@@ -323,15 +324,22 @@ pub fn build_windows_guest_exec_json(req: sandboxproto.SandboxReq, base_env: Lis
   Ok(out + "}")
 }
 
-// What the user has to know about a finished Windows command besides its own output.
-fn windows_exec_notes(r: GuestExecReply) -> Str {
+// What the user has to know about a finished Windows command besides its own output. `streamed`:
+// the output came while the command ran (ADR 0042), so there was no limit for its size.
+fn windows_exec_notes(r: GuestExecReply, streamed: Bool) -> Str {
   let late = if r.timed_out { "visor: the command was stopped after ${DEFAULT_GUEST_EXEC_MS / 60000} minutes, the limit in a Windows sandbox\n" } else { "" }
-  let cut = if r.truncated { "visor: the output was cut off after ${proto.MAX_EXEC_OUTPUT_BYTES / 1048576} MiB, the limit in a Windows sandbox\n" } else { "" }
+  let cut = if !r.truncated {
+    ""
+  } else if streamed {
+    "visor: the end of the output is missing: nothing read it before the command was stopped\n"
+  } else {
+    "visor: the output was cut off after ${proto.MAX_EXEC_OUTPUT_BYTES / 1048576} MiB; the visor-agent of Visor v0.3.87 or newer has no such limit (`visor vm update-agent`)\n"
+  }
   late + cut
 }
 
 // Routes PtyData / PtyExit frames from visor-agent.exe to active Windows sandbox --tty / shell
-// sessions, and ExecInputWant frames to commands that get piped input.
+// sessions, and ExecInputWant / ExecOutput frames to the commands they belong to.
 pub struct WinPtyRouter {
   next_id: Atomic[Int]
   waiters: Mutex[Map[Int, Chan[proto.AgentMsg]]]
@@ -353,12 +361,14 @@ pub fn (r: WinPtyRouter) unregister(id: Int) uses sync {
   r.waiters.with(fn(var w) { let _ = w.remove(id) })
 }
 
-pub fn (r: WinPtyRouter) deliver(msg: proto.AgentMsg) uses sync {
+// False when nobody waits for this message.
+pub fn (r: WinPtyRouter) deliver(msg: proto.AgentMsg) -> Bool uses sync {
   let id = match msg {
     proto.AgentMsg.PtyData(i, _) => i
     proto.AgentMsg.PtyExit(i, _, _) => i
     proto.AgentMsg.ExecInputWant(i, _) => i
-    _ => return
+    proto.AgentMsg.ExecOutput(i, _, _) => i
+    _ => return false
   }
   let ch_opt = r.waiters.with_read(fn(w) -> Chan[proto.AgentMsg]? {
     match w.get(id) {
@@ -367,8 +377,8 @@ pub fn (r: WinPtyRouter) deliver(msg: proto.AgentMsg) uses sync {
     }
   })
   match ch_opt {
-    Some(ch) => { let _ = ch.try_send(msg) }
-    None => {}
+    Some(ch) => ch.try_send(msg)
+    None => false
   }
 }
 
@@ -382,6 +392,40 @@ pub fn (r: WinPtyRouter) fail_all(reason: Str) uses sync {
   for (id, ch) in all {
     let _ = ch.try_send(proto.AgentMsg.PtyExit(id: id, exit_code: -1, error: Some(reason)))
   }
+}
+
+// Hands what the agent sends for a running command to its client, until the queue is closed.
+// Confirms output in groups, well before the window is used up. When the client is gone the
+// command goes on and its output is dropped: ack(0). True when the agent sent any output.
+fn relay_windows_exec(
+  req_id: Int,
+  msgs: Chan[proto.AgentMsg],
+  send: fn(Bytes) -> Bool uses (net, sync),
+  ack: fn(Int) uses (clock, ffi, net, sync),
+) -> Bool uses (clock, ffi, net, sync) {
+  var streamed = false
+  var gone = false
+  var taken = 0
+  while let Some(m) = msgs.recv() {
+    let ev = match m {
+      proto.AgentMsg.ExecInputWant(_, count) => sandboxproto.SandboxEvent{id: req_id, kind: "input", code: count}
+      proto.AgentMsg.ExecOutput(_, data_b64, err) => {
+        streamed = true
+        taken = taken + 1
+        sandboxproto.SandboxEvent{id: req_id, kind: if err { "stderr" } else { "stdout" }, data_b64: data_b64}
+      }
+      _ => continue
+    }
+    if gone { continue }
+    if !send("${json.encode_str(ev)}\n".bytes()) {
+      gone = true
+      ack(0)
+    } else if taken == proto.EXEC_OUTPUT_WINDOW / 4 {
+      ack(taken)
+      taken = 0
+    }
+  }
+  streamed
 }
 
 // Host-side Sandbox RPC bridge for headless Windows 11 ARM64 sandboxes (ADR 0031).
@@ -574,9 +618,9 @@ pub fn sandbox_windows_bridge_start(
                       return
                     }
                     if req_in.op == "exec" {
-                      let (input_id, want_ch) = pty_router.register()
-                      defer { pty_router.unregister(input_id) }
-                      let ctl_req = match build_windows_guest_exec_json(req_in, base_env, if req_in.stdin { Some(input_id) } else { None }) {
+                      let (stream_id, agent_msgs) = pty_router.register()
+                      defer { pty_router.unregister(stream_id) }
+                      let ctl_req = match build_windows_guest_exec_json(req_in, base_env, if req_in.stdin { Some(stream_id) } else { None }, Some(stream_id)) {
                         Ok(s) => s
                         Err(msg) => {
                           let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: msg}
@@ -590,30 +634,33 @@ pub fn sandbox_windows_bridge_start(
                         let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
                           forward_client_frames(
                             fn() uses net { conn.read(65536) ?? _ => None },
-                            input_id,
+                            stream_id,
                             false,
                             input_done,
                             fn(sub) uses (clock, ffi, net, sync) {
                               if sub.op == "stdin" {
-                                let _ = send_agent(proto.AgentMsg.ExecInput(id: input_id, data_b64: sub.data_b64, eof: sub.eof))
+                                let _ = send_agent(proto.AgentMsg.ExecInput(id: stream_id, data_b64: sub.data_b64, eof: sub.eof))
                               }
                             },
                           )
                         })
                       }
-                      let asker = os.tasks.spawn(fn() uses (net, sync) {
-                        while let Some(m) = want_ch.recv() {
-                          if let proto.AgentMsg.ExecInputWant(_, count) = m {
-                            let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "input", code: count}
-                            if conn.write("${json.encode_str(ev)}\n".bytes()).is_err() { return }
-                          }
-                        }
+                      let relay = os.tasks.spawn(fn() -> Bool uses (clock, ffi, net, sync) {
+                        relay_windows_exec(
+                          req_in.id,
+                          agent_msgs,
+                          fn(raw) uses net { conn.write(raw).is_ok() },
+                          fn(n) uses (clock, ffi, net, sync) {
+                            let _ = send_agent(proto.AgentMsg.ExecOutputAck(id: stream_id, count: n))
+                          },
+                        )
                       })
                       let res = send_vm_control_cmd(os, ctl_addr, ctl_req, Duration.from_millis(t_ms + 30000))
                       input_done.set(true)
                       // Only one task at a time writes to the client.
-                      want_ch.close()
-                      asker.await
+                      // The agent's reply comes after all the output, so all of it is in the queue now.
+                      agent_msgs.close()
+                      let streamed = relay.await
                       match res {
                         Err(e) => {
                           let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "windows GuestExec failed: ${e.display()}"}
@@ -636,7 +683,7 @@ pub fn sandbox_windows_bridge_start(
                                 let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stdout", data_b64: base64.encode(gr.stdout.bytes())}
                                 conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write stdout")
                               }
-                              let err_text = gr.stderr + windows_exec_notes(gr)
+                              let err_text = gr.stderr + windows_exec_notes(gr, streamed)
                               if err_text != "" {
                                 let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "stderr", data_b64: base64.encode(err_text.bytes())}
                                 conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write stderr")
@@ -804,6 +851,12 @@ pub fn sandbox_rpc_wait_ready(net: Net, clock: Clock, rpc_addr: Str, timeout_sec
   Err(VmErr.Io(msg: "timed out waiting for sandbox guest daemon (${timeout_sec}s)"))
 }
 
+// The exit code and the message when this program's own output cannot be written. A reader that
+// has seen enough (`| head`) is no error: 141, as a shell shows for a program that SIGPIPE ended.
+fn output_lost(why: Str) -> (Int, Str) {
+  if why.to_lower().contains("broken pipe") { (141, "") } else { (1, "visor: cannot write the command's output: ${why}") }
+}
+
 // Runs a command and passes its output on. With `forward_input` it also gets this program's
 // standard input, unless that is a terminal (that needs a TTY session).
 pub fn sandbox_rpc_exec(
@@ -864,12 +917,18 @@ pub fn sandbox_rpc_exec(
               Ok(ev) => {
                 if ev.kind == "stdout" {
                   match base64.decode(ev.data_b64) {
-                    Ok(raw) => { os.stdio.write(raw).ignore_err("stdout") }
+                    Ok(raw) => {
+                      if let Err(e) = os.stdio.write(raw) {
+                        let (code, why) = output_lost(e.display())
+                        if why != "" { os.stdio.eprintln(why) }
+                        return Ok(code)
+                      }
+                    }
                     Err(_) => {}
                   }
                 } else if ev.kind == "stderr" {
                   match base64.decode(ev.data_b64) {
-                    Ok(raw) => { os.stdio.eprint(raw.to_str_lossy()) }
+                    Ok(raw) => hv.write_stderr(raw)
                     Err(_) => {}
                   }
                 } else if ev.kind == "input" {
@@ -1148,7 +1207,7 @@ pub fn sandbox_rpc_exec_tty(
                   }
                 } else if ev.kind == "stderr" {
                   match base64.decode(ev.data_b64) {
-                    Ok(raw) => { os.stdio.eprint(raw.to_str_lossy()) }
+                    Ok(raw) => hv.write_stderr(raw)
                     Err(_) => {}
                   }
                 } else if ev.kind == "err" {

@@ -106,7 +106,7 @@ test "mcp VM tool requests decode as vmm.ControlCmd on the control server" {
     _ => expect(false)
   }
   match vmm.decode_control_cmd(mcp_guest_exec_json("powershell.exe", ["-Command", "Get-Date"], "C:\\", "", 1000)) {
-    Ok(vmm.ControlCmd.GuestExec(p, a, cwd, _, stdin, t, _, _, _)) => {
+    Ok(vmm.ControlCmd.GuestExec(p, a, cwd, _, stdin, t, _, _, _, _)) => {
       expect(p == "powershell.exe")
       expect((a ?? []).len() == 2)
       expect(cwd == Some("C:\\"))

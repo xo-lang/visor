@@ -33,8 +33,9 @@ pub enum ControlCmd {
   // stdin is text; stdin_b64 is any bytes, base64 encoded. Give at most one of them.
   // allow_old_agent: run on an agent from before ADR 0017 (program and args only; used by
   // `visor vm update-agent` to replace that agent).
-  // input_id is for sandbox_windows_bridge_start, which sends the input while the command runs.
-  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?, allow_old_agent: Bool?, stdin_b64: Str?, input_id: Int?)
+  // input_id and output_id are for sandbox_windows_bridge_start, which passes the input and the
+  // output on while the command runs.
+  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?, allow_old_agent: Bool?, stdin_b64: Str?, input_id: Int?, output_id: Int?)
   // Copies host file `src` to absolute guest path `dest`; needs guest_exec.
   GuestPutFile(src: Str, dest: Str, timeout_ms: Int?)
   // Copies guest file `src` to host path `dest`; needs guest_exec.

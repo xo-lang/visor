@@ -343,8 +343,11 @@ test "build_windows_guest_exec_json translates SandboxReq and strips Linux defau
     Err(_) => expect(false)
   }
   expect(build_windows_guest_exec_json(sandboxproto.SandboxReq{op: "exec"}, []).is_err())
-  match decode_control_cmd(build_windows_guest_exec_json(req_win_cwd, [], Some(77)) ?? _ => "") {
-    Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, input_id)) => expect(input_id == Some(77))
+  match decode_control_cmd(build_windows_guest_exec_json(req_win_cwd, [], Some(77), Some(78)) ?? _ => "") {
+    Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, input_id, output_id)) => {
+      expect(input_id == Some(77))
+      expect(output_id == Some(78))
+    }
     _ => expect(false)
   }
 }
@@ -379,10 +382,10 @@ fn windows_input_session(os: Os) -> () ! Error {
     defer { c.close() }
     let line = read_server_line(c) ?? ""
     let id = match decode_control_cmd(line) {
-      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, Some(i))) => i
+      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, Some(i), _)) => i
       _ => return "no input_id: ${line}"
     }
-    router.deliver(proto.AgentMsg.ExecInputWant(id: id, count: 2))
+    let _ = router.deliver(proto.AgentMsg.ExecInputWant(id: id, count: 2))
     var got = ""
     while let Some(m) = sent.recv() {
       if let proto.AgentMsg.ExecInput(i, data, eof) = m {
@@ -419,10 +422,98 @@ test "a Windows command gets its piped input while it runs" {
   expect(r) == 0
 }
 
+// ADR 0042: more frames than the agent may have unconfirmed, with bytes that are not text.
+fn windows_output_session(os: Os) -> () ! Error {
+  let router = win_pty_router_new(1000)
+  let acks: Chan[proto.AgentMsg] = Chan.new(16)
+  let ctl = os.net.listen("127.0.0.1:0")?
+  let bridge = sandbox_windows_bridge_start(
+    os,
+    "127.0.0.1:0",
+    ctl.addr(),
+    [],
+    fn(m) uses (clock, ffi, net, sync) { acks.try_send(m) },
+    router,
+  )?
+  let guest = os.tasks.spawn(fn() -> Str uses (net, sync) {
+    let c = match ctl.accept() {
+      Ok(x) => x
+      Err(_) => return "no control connection"
+    }
+    defer { c.close() }
+    let line = read_server_line(c) ?? ""
+    let id = match decode_control_cmd(line) {
+      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, None, Some(i))) => i
+      _ => return "no output_id: ${line}"
+    }
+    var room = proto.EXEC_OUTPUT_WINDOW
+    for i in 0..100 {
+      if room == 0 {
+        match acks.recv() {
+          Some(proto.AgentMsg.ExecOutputAck(a, n)) => {
+            if a != id || n <= 0 { return "bad ack" }
+            room = room + n
+          }
+          _ => return "no ack"
+        }
+      }
+      room = room - 1
+      let part = Bytes.from_list([UInt8(i), 0xff, 0x00])
+      if !router.deliver(proto.AgentMsg.ExecOutput(id: id, data_b64: base64.encode(part), err: i == 50)) { return "not delivered" }
+    }
+    c.write("${guest_exec_reply_json(3, "", "", false, false, 1)}\n".bytes()).ignore_err("reply")
+    ""
+  })
+  let conn = os.net.dial_timeout(bridge.addr, 5s)?
+  defer { conn.close() }
+  let start = sandboxproto.SandboxReq{op: "exec", cmd: ["type"]}
+  conn.write("${json.encode_str(start)}\n".bytes())?
+  for i in 0..100 {
+    let ev = next_event(conn)?
+    expect(ev.kind) == if i == 50 { "stderr" } else { "stdout" }
+    expect(base64.decode(ev.data_b64) == Ok(Bytes.from_list([UInt8(i), 0xff, 0x00])))
+  }
+  let end = next_event(conn)?
+  expect(end.kind) == "exit"
+  expect(end.code) == 3
+  expect(guest.await) == ""
+  // Output that nobody waits for: the VM loop then tells the agent to stop waiting.
+  expect(!router.deliver(proto.AgentMsg.ExecOutput(id: 1, data_b64: "", err: false)))
+  Ok(())
+}
+
+test "the output of a Windows command arrives while it runs, whole and as bytes" {
+  let r = testing.run_main(fn(o: Os) -> () ! Error { windows_output_session(o) }, os)
+  expect(r) == 0
+}
+
+test "output of a Windows command is confirmed as the client takes it, and given up without one" uses (clock, ffi, net, sync) {
+  // (frames, how many the client takes, the confirmations)
+  for (n, takes, want) in [(40, 100, [16, 16]), (40, 20, [16, 0]), (40, 0, [0]), (0, 0, [])] {
+    let ch: Chan[proto.AgentMsg] = Chan.new(64)
+    for _ in 0..n { ch.send(proto.AgentMsg.ExecOutput(id: 9, data_b64: "eA==", err: false)) }
+    ch.close()
+    let sent = Atomic.new(0)
+    let acks: Mutex[List[Int]] = Mutex.new([])
+    let streamed = relay_windows_exec(
+      3,
+      ch,
+      fn(_raw) {
+        sent.set(sent.get() + 1)
+        sent.get() <= takes
+      },
+      fn(count) { acks.with(fn(var a) { a.push(count) }) },
+    )
+    expect(streamed) == (n > 0)
+    expect(acks.with_read(fn(a) { a })) == want
+  }
+}
+
 test "a Windows command that hit a limit says so" {
-  expect(windows_exec_notes(GuestExecReply{ok: true})) == ""
-  expect(windows_exec_notes(GuestExecReply{ok: true, timed_out: true}).contains("5 minutes"))
-  expect(windows_exec_notes(GuestExecReply{ok: true, truncated: true}).contains("3 MiB"))
+  expect(windows_exec_notes(GuestExecReply{ok: true}, false)) == ""
+  expect(windows_exec_notes(GuestExecReply{ok: true, timed_out: true}, true).contains("5 minutes"))
+  expect(windows_exec_notes(GuestExecReply{ok: true, truncated: true}, false).contains("3 MiB"))
+  expect(!windows_exec_notes(GuestExecReply{ok: true, truncated: true}, true).contains("3 MiB"))
 }
 
 test "SandboxConfig persists Windows sandbox firmware, vars, and snapshot fields" {
@@ -578,6 +669,13 @@ test "output of a command without a client is given up, not held" {
     }
     None => expect(false)
   }
+}
+
+test "a reader that has seen enough ends the client without a message, a full disk with one" {
+  expect(output_lost("write: Broken pipe")) == (141, "")
+  let (code, why) = output_lost("write: No space left on device")
+  expect(code) == 1
+  expect(why.contains("No space left"))
 }
 
 test "input is sent only when the guest wants it, and ends with eof" uses (net, stdio) {

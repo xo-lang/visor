@@ -65,13 +65,14 @@ test "ExecReq from an older host decodes with the new optional fields absent" {
   b.write_le(raw.len(), 4)
   b.write(raw.bytes())
   match proto.decode_frame(b.freeze()) {
-    Some(proto.AgentMsg.ExecReq(id, cmd, _, cwd, env, stdin_b64, timeout_ms, input_id)) => {
+    Some(proto.AgentMsg.ExecReq(id, cmd, _, cwd, env, stdin_b64, timeout_ms, input_id, output_id)) => {
       expect(id == 3)
       expect(cmd == "whoami")
       expect(cwd == None)
       expect(env == None)
       expect(stdin_b64 == None)
       expect(input_id == None)
+      expect(output_id == None)
       expect(timeout_ms == None)
     }
     _ => expect(false)
@@ -233,7 +234,7 @@ test "stream_file_get reports a missing file or a directory with FileDone" uses 
 }
 
 test "inline_reply refuses exec and file get unless allowed, and answers Ping" {
-  let req = proto.AgentMsg.ExecReq(id: 5, cmd: "echo", args: ["hi"], cwd: None, env: None, stdin_b64: None, timeout_ms: None, input_id: None)
+  let req = proto.AgentMsg.ExecReq(id: 5, cmd: "echo", args: ["hi"], cwd: None, env: None, stdin_b64: None, timeout_ms: None, input_id: None, output_id: None)
   match inline_reply(req) {
     Some(proto.AgentMsg.ExecResp(id, exit_code, stdout, stderr, _, _)) => {
       expect(id == 5)
@@ -386,4 +387,79 @@ test "input that a command does not read never blocks the agent, and ends with i
   expect(codes.with_read(fn(c) { c })) == [6]
   inputs.end_all()
   expect(inputs.open.with_read(fn(m) { m.len() })) == 0
+}
+
+// Runs a shell script with live output (ADR 0042). `on_frame(n)` gets the number of each frame.
+fn live_exec(
+  os: testing.TestOs,
+  script: Str,
+  timeout_ms: Int,
+  outputs: ExecOutputs,
+  on_frame: fn(Int) uses sync,
+) -> (Bytes, Bytes, proto.AgentMsg?) uses (clock, fs, net, proc, sync) {
+  let out: Mutex[(BytesBuilder, BytesBuilder)] = Mutex.new((BytesBuilder.new(), BytesBuilder.new()))
+  let frames = Atomic.new(0)
+  let last: Mutex[proto.AgentMsg?] = Mutex.new(None)
+  run_exec(os.proc, os.fs, os.clock, os.tasks, 1, "/bin/sh", ["-c", script], "", [], "", timeout_ms, fn(m) uses (fs.write, net, proc, sync) {
+    match m {
+      proto.AgentMsg.ExecOutput(id, data_b64, err) => {
+        expect(id) == 7
+        expect(last.with_read(fn(l) { l.is_none() }))
+        let raw = base64.decode(data_b64).or_fault("base64")
+        expect(raw.len() <= proto.EXEC_OUTPUT_CHUNK)
+        out.with(fn(var o) { if err { o.1.write(raw) } else { o.0.write(raw) } })
+        on_frame(frames.add(1))
+      }
+      other => last.with(fn(var l) { l = Some(other) })
+    }
+    true
+  }, None, None, Some(outputs), Some(7))
+  expect(outputs.open.with_read(fn(m) { m.len() })) == 0
+  let (o, e) = out.with(fn(var x) -> (Bytes, Bytes) { (x.0.freeze(), x.1.freeze()) })
+  (o, e, last.with_read(fn(l) { l }))
+}
+
+test "run_exec streams more output than one reply can hold, byte for byte" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  let q = exec_outputs_new()
+  let (o, e, last) = live_exec(os, "printf 'a\\377\\000b'; printf 'oops' >&2; head -c 5000000 /dev/zero; exit 4", 20000, q, fn(_n) uses sync { q.ack(7, 1) })
+  expect(o.len()) == 5000004
+  expect(o[0..4] == Bytes.from_list([0x61, 0xff, 0x00, 0x62]))
+  expect(e.to_str_lossy()) == "oops"
+  match last {
+    Some(proto.AgentMsg.ExecResp(_, code, stdout, stderr, _, trunc)) => {
+      expect(code) == 4
+      expect(stdout + stderr) == ""
+      expect(trunc) == Some(false)
+    }
+    _ => expect(false)
+  }
+}
+
+test "a command waits when its output is not taken, until its time is up" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  let q = exec_outputs_new()
+  let frames = Atomic.new(0)
+  let (_, _, last) = live_exec(os, "cat /dev/zero", 1000, q, fn(n) uses sync { frames.set(n) })
+  expect(frames.get()) == proto.EXEC_OUTPUT_WINDOW
+  match last {
+    Some(proto.AgentMsg.ExecResp(_, _, _, _, late, trunc)) => {
+      expect(late) == Some(true)
+      expect(trunc) == Some(true)
+    }
+    _ => expect(false)
+  }
+}
+
+test "a command whose client is gone runs to its end" uses (clock, fs, net, proc, sync) {
+  if target.os == TargetOs.Windows { return }
+  let q = exec_outputs_new()
+  let (_, _, last) = live_exec(os, "head -c 9000000 /dev/zero; exit 5", 20000, q, fn(n) uses sync { if n == 3 { q.ack(7, 0) } })
+  match last {
+    Some(proto.AgentMsg.ExecResp(_, code, _, _, late, _)) => {
+      expect(code) == 5
+      expect(late) == Some(false)
+    }
+    _ => expect(false)
+  }
 }

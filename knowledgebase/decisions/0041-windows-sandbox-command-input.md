@@ -20,7 +20,7 @@
 
 - The template needs the new agent: `visor vm update-agent VM`, then a clean `visor vm stop VM`.
 - Measured on 2026-12-24 with a Windows 11 sandbox: 50 MB with the right checksum in 1.75 s, five commands at once with the right checksum each. While a command ignores its input, three other commands take 0.18 s together and the agent uses 1% of a CPU.
-- The output of a Windows command still comes as text, in one piece, at most 3 MiB. Binary output does not survive.
+- The output of a Windows command still comes as text, in one piece, at most 3 MiB. Binary output does not survive. Changed in [ADR 0042](0042-windows-sandbox-command-output.md).
 
 ## Alternatives
 

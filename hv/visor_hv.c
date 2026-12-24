@@ -1926,6 +1926,22 @@ int64_t vhv_tty_poll_stdin(int64_t timeout_ms) {
   return 0;
 }
 
+int64_t vhv_write_fd(int64_t fd, const unsigned char *data, int64_t n) {
+  while (n > 0) {
+    ssize_t w = write((int)fd, data, (size_t)n);
+    if (w > 0) {
+      data += w;
+      n -= w;
+    } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      struct pollfd pfd = {.fd = (int)fd, .events = POLLOUT, .revents = 0};
+      (void)poll(&pfd, 1, 1000);
+    } else if (w == 0 || errno != EINTR) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
 void vhv_set_thread_qos_interactive(void) {
   (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }

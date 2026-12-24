@@ -435,7 +435,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                       // (it missed the hello, or restored from a snapshot).
                       let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("linux", allow_exec, os.proc.pid()))
                     }
-                    proto.AgentMsg.ExecReq(id, cmd, args, cwd, env, stdin_b64, timeout_ms, _) => {
+                    proto.AgentMsg.ExecReq(id, cmd, args, cwd, env, stdin_b64, timeout_ms, _, _) => {
                       match agentops.inline_reply(m, allow_exec) {
                         Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
                         None => {

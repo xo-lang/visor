@@ -13,6 +13,10 @@ pub const MAX_AUTO_CLIP_FILE_BYTES: Int = 100 * 1024 * 1024
 pub const MAX_EXEC_OUTPUT_BYTES: Int = 3 * 1024 * 1024
 // ExecInput frames that may wait in the guest for one command.
 pub const EXEC_INPUT_WINDOW: Int = 16
+// ExecOutput frames of one command that the host has not confirmed yet, and the most bytes in
+// one: 2 MiB of output.
+pub const EXEC_OUTPUT_WINDOW: Int = 64
+pub const EXEC_OUTPUT_CHUNK: Int = 32768
 pub const AGENT_PROTO_VERSION: Str = "2"
 
 // Capabilities an agent lists in AgentHello.
@@ -38,11 +42,16 @@ pub enum AgentMsg {
   PullDragFile(id: Int, path: Str)
   // Optional fields are absent on the wire from older hosts and agents; Xo decodes a
   // missing optional variant field as None, so both directions stay compatible.
-  ExecReq(id: Int, cmd: Str, args: List[Str], cwd: Str?, env: List[Str]?, stdin_b64: Str?, timeout_ms: Int?, input_id: Int?)
+  ExecReq(id: Int, cmd: Str, args: List[Str], cwd: Str?, env: List[Str]?, stdin_b64: Str?, timeout_ms: Int?, input_id: Int?, output_id: Int?)
   // Input that is sent while the command runs (ADR 0041), under the `input_id` of its ExecReq. The
   // agent asks with ExecInputWant for `count` more frames; the host sends no frame unasked.
   ExecInput(id: Int, data_b64: Str, eof: Bool)
   ExecInputWant(id: Int, count: Int)
+  // Output that is sent while the command runs (ADR 0042), under the `output_id` of its ExecReq.
+  // The host confirms frames with ExecOutputAck; count 0: nobody reads the output any more.
+  // The ExecResp comes after the last frame, with empty stdout and stderr.
+  ExecOutput(id: Int, data_b64: Str, err: Bool)
+  ExecOutputAck(id: Int, count: Int)
   ExecResp(id: Int, exit_code: Int, stdout: Str, stderr: Str, timed_out: Bool?, truncated: Bool?)
   // Agent -> host, sent after the handshake Ping and after every host Ping. `pid` is the
   // agent's guest process id (so the host can see a restart).

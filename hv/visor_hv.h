@@ -160,6 +160,8 @@ void vhv_tty_watch_winch(void);
 int64_t vhv_tty_poll_winch(void);
 // Polls STDIN_FILENO for readability up to timeout_ms: 1 = ready, 0 = timeout, -1 = closed/error.
 int64_t vhv_tty_poll_stdin(int64_t timeout_ms);
+// Writes all n bytes to fd, waiting while it is full. 0, or -1 when it cannot take them.
+int64_t vhv_write_fd(int64_t fd, const unsigned char *data, int64_t n);
 
 // Host CPU brand string (e.g. "Apple M5 Ultra") from sysctlbyname("machdep.cpu.brand_string").
 const char *vhv_host_cpu_brand(void);

@@ -40,7 +40,7 @@ pub const TRANSFER_DISABLED_MSG: Str = "file transfer disabled (start visor-agen
 pub fn inline_reply(msg: proto.AgentMsg, allow_exec: Bool = false) -> proto.AgentMsg? {
   match msg {
     proto.AgentMsg.Ping(seq) => Some(proto.AgentMsg.Pong(seq: seq))
-    proto.AgentMsg.ExecReq(id, _, _, _, _, _, _, _) => {
+    proto.AgentMsg.ExecReq(id, _, _, _, _, _, _, _, _) => {
       if allow_exec { None } else { Some(exec_disabled_resp(id)) }
     }
     proto.AgentMsg.FileGet(id, _) => {
@@ -171,6 +171,82 @@ pub fn (q: ExecInputs) end_all() uses sync {
   for id in ids { q.end(id) }
 }
 
+// Output windows of running commands, by the `output_id` of their ExecReq (ADR 0042). Each value
+// waiting in a channel lets the command send one more frame.
+pub struct ExecOutputs {
+  open: Mutex[Map[Int, Chan[()]]]
+}
+
+pub fn exec_outputs_new() -> ExecOutputs {
+  ExecOutputs{open: Mutex.new({})}
+}
+
+fn (q: ExecOutputs) start(id: Int) -> Chan[()] uses sync {
+  let room: Chan[()] = Chan.new(proto.EXEC_OUTPUT_WINDOW)
+  for _ in 0..proto.EXEC_OUTPUT_WINDOW { let _ = room.try_send(()) }
+  q.open.with(fn(var m) { m.put(id, room) })
+  room
+}
+
+// The host took `count` frames; 0: nobody reads the output any more. Never waits.
+pub fn (q: ExecOutputs) ack(id: Int, count: Int) uses sync {
+  if count <= 0 {
+    q.end(id)
+    return
+  }
+  if let Some(room) = q.open.with_read(fn(m) -> Chan[()]? { m.get(id) }) {
+    for _ in 0..count {
+      if !room.try_send(()) { break }
+    }
+  }
+}
+
+// A command that waits for room goes on, and the output it has no room for is dropped.
+fn (q: ExecOutputs) end(id: Int) uses sync {
+  if let Some(room) = q.open.with(fn(var m) -> Chan[()]? { m.remove(id) }) { room.close() }
+}
+
+// The host is gone: no command waits for it.
+pub fn (q: ExecOutputs) end_all() uses sync {
+  let ids = q.open.with_read(fn(m) -> List[Int] {
+    var out: List[Int] = []
+    for (id, _) in m { out.push(id) }
+    out
+  })
+  for id in ids { q.end(id) }
+}
+
+// Reads one output stream of a command to its end: sends it on frame by frame, or without
+// `live` collects it.
+fn take_output(
+  clock: Clock,
+  child: Child,
+  err: Bool,
+  live: (Chan[()], Int)?,
+  send: SendFn,
+) -> CapturedOutput uses (clock, fs.write, net, proc, sync) {
+  var b = BytesBuilder.new()
+  var trunc = false
+  let most = if live.is_some() { proto.EXEC_OUTPUT_CHUNK } else { 65536 }
+  while true {
+    match read_pipe(clock, child, most, 10ms, err: err) {
+      Ok(Some(chunk)) => match live {
+        Some((room, oid)) => {
+          // Also without a reader the pipe is emptied, so that the command can go on.
+          if chunk.len() > 0 && (room.recv().is_none() || !send(proto.AgentMsg.ExecOutput(id: oid, data_b64: base64.encode(chunk), err: err))) {
+            trunc = true
+          }
+        }
+        None => {
+          if append_capped(b, chunk, proto.MAX_EXEC_OUTPUT_BYTES) { trunc = true }
+        }
+      }
+      Ok(None) | Err(_) => break
+    }
+  }
+  CapturedOutput{data: b.freeze(), truncated: trunc}
+}
+
 // Runs one ExecReq to completion and sends its ExecResp. Call it on its own task: it
 // blocks until the process exits or `timeout_ms` (when > 0) kills it.
 pub fn run_exec(
@@ -188,6 +264,8 @@ pub fn run_exec(
   send: SendFn,
   inputs: ExecInputs? = None,
   input_id: Int? = None,
+  outputs: ExecOutputs? = None,
+  output_id: Int? = None,
 ) uses (clock, fs, net, proc, sync) {
   if prog == "" {
     let _ = send(exec_err(id, 127, "empty command"))
@@ -259,6 +337,14 @@ pub fn run_exec(
     }
   }
 
+  let live_out: (ExecOutputs, Int)? = match (outputs, output_id) {
+    (Some(q), Some(oid)) => Some((q, oid))
+    _ => None
+  }
+  let room: (Chan[()], Int)? = match live_out {
+    Some((q, oid)) => Some((q.start(oid), oid))
+    None => None
+  }
   let done = Atomic.new(false)
   let timed_out = Atomic.new(false)
   if timeout_ms > 0 {
@@ -268,6 +354,8 @@ pub fn run_exec(
         if clock.now().unix_millis() - start_ms >= timeout_ms {
           timed_out.set(true)
           kill_with_descendants(proc, child)
+          // Its output may be waiting for a client that does not read.
+          if let Some((q, oid)) = live_out { q.end(oid) }
           return
         }
         clock.sleep(50ms)
@@ -275,31 +363,11 @@ pub fn run_exec(
     })
   }
 
-  let out_task = tasks.spawn(fn() -> CapturedOutput uses (clock, proc, sync) {
-    var b = BytesBuilder.new()
-    var trunc = false
-    while true {
-      match read_pipe(clock, child, 65536, 10ms) {
-        Ok(Some(chunk)) => {
-          if append_capped(b, chunk, proto.MAX_EXEC_OUTPUT_BYTES) { trunc = true }
-        }
-        Ok(None) | Err(_) => break
-      }
-    }
-    CapturedOutput{data: b.freeze(), truncated: trunc}
+  let out_task = tasks.spawn(fn() -> CapturedOutput uses (clock, fs.write, net, proc, sync) {
+    take_output(clock, child, false, room, send)
   })
-  let err_task = tasks.spawn(fn() -> CapturedOutput uses (clock, proc, sync) {
-    var b = BytesBuilder.new()
-    var trunc = false
-    while true {
-      match read_pipe(clock, child, 65536, 10ms, err: true) {
-        Ok(Some(chunk)) => {
-          if append_capped(b, chunk, proto.MAX_EXEC_OUTPUT_BYTES) { trunc = true }
-        }
-        Ok(None) | Err(_) => break
-      }
-    }
-    CapturedOutput{data: b.freeze(), truncated: trunc}
+  let err_task = tasks.spawn(fn() -> CapturedOutput uses (clock, fs.write, net, proc, sync) {
+    take_output(clock, child, true, room, send)
   })
   let out = out_task.await
   let err = err_task.await
@@ -309,6 +377,7 @@ pub fn run_exec(
   }
   done.set(true)
   if let Some((q, iid)) = live { q.end(iid) }
+  if let Some((q, oid)) = live_out { q.end(oid) }
   let _ = send(proto.AgentMsg.ExecResp(
     id: id,
     exit_code: code,

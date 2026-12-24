@@ -741,6 +741,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
         let write_mu = Mutex.new(0)
         let pty_mgr = agentops.pty_manager_new()
         let exec_inputs = agentops.exec_inputs_new()
+        let exec_outputs = agentops.exec_outputs_new()
         // Initial handshake ping, then the capabilities this agent offers.
         let _ = send_frame_locked(conn, write_mu, proto.AgentMsg.Ping(seq: 1))
         let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("windows", allow_exec, os.proc.pid()))
@@ -757,6 +758,7 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
             }
             pty_mgr.close_all()
             exec_inputs.end_all()
+            exec_outputs.end_all()
             alive.set(false)
             conn.close()
           }
@@ -894,17 +896,18 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                       // (it missed the hello, or restored from a snapshot).
                       let _ = send_frame_locked(conn, write_mu, agentops.agent_hello("windows", allow_exec, os.proc.pid()))
                     }
-                    proto.AgentMsg.ExecReq(id, cmd, args, cwd, env, stdin_b64, timeout_ms, input_id) => {
+                    proto.AgentMsg.ExecReq(id, cmd, args, cwd, env, stdin_b64, timeout_ms, input_id, output_id) => {
                       match agentops.inline_reply(m, allow_exec) {
                         Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
                         None => {
                           let _ = os.tasks.spawn_background(fn() uses (clock, fs, net, proc, sync) {
-                            agentops.run_exec(os.proc, os.fs, os.clock, os.tasks, id, cmd, args, cwd ?? "", env ?? [], stdin_b64 ?? "", timeout_ms ?? 0, send_fn, Some(exec_inputs), input_id)
+                            agentops.run_exec(os.proc, os.fs, os.clock, os.tasks, id, cmd, args, cwd ?? "", env ?? [], stdin_b64 ?? "", timeout_ms ?? 0, send_fn, Some(exec_inputs), input_id, Some(exec_outputs), output_id)
                           })
                         }
                       }
                     }
                     proto.AgentMsg.ExecInput(id, data_b64, eof) => exec_inputs.push(id, data_b64, eof)
+                    proto.AgentMsg.ExecOutputAck(id, count) => exec_outputs.ack(id, count)
                     proto.AgentMsg.FileGet(id, path) => {
                       match agentops.inline_reply(m, allow_exec) {
                         Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
