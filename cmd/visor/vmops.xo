@@ -2,6 +2,7 @@
 // update-agent` (ADR 0017), plus per-command help text.
 use std/json
 use github.com/xo-lang/visor/guest/proto
+use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/net as vnet
 use github.com/xo-lang/visor/vmm
 
@@ -110,13 +111,16 @@ pub fn vm_update_agent_help() -> Str {
   "To update a saved VM for good, run it (not --ephemeral), update, and shut it down.\n"
 }
 
+const EXEC_CUT_OFF: Str = "visor vm exec: the output was cut off after 3 MiB. There is no such limit once the guest has the visor-agent of this Visor (`visor vm update-agent`) and a VM that an older Visor started was shut down and started again."
+
 pub fn vm_exec_help() -> Str {
   "usage: visor vm exec <VM> [--cwd DIR] [--env K=V]... [--stdin-file PATH] [--timeout-ms N] [--json] -- PROGRAM [ARGS...]\n" +
   "       visor vm exec <VM> [flags] --shell \"COMMAND\"\n" +
   "\n" +
   "Runs PROGRAM inside the running guest through visor-agent and exits with its exit code\n" +
-  "(124 on timeout). stdout and stderr are printed as the guest produced them; --json prints\n" +
-  "the whole reply instead. The VM needs \"guest_exec\": true in config.json or a run started\n" +
+  "(124 on timeout). stdout and stderr are passed on while it runs, byte for byte; --json\n" +
+  "prints one reply at the end instead (text, at most 3 MiB per stream). Without --timeout-ms\n" +
+  "PROGRAM is stopped after 5 minutes. The VM needs \"guest_exec\": true in config.json or a run started\n" +
   "with --allow-guest-exec, and the guest needs the current Visor guest tools.\n" +
   "On Windows the command runs as the signed-in user, not elevated.\n"
 }
@@ -389,7 +393,7 @@ fn update_agent(os: Os, cfg: vmm.VmConfig, ctl: Str, timeout_ms: Int) -> () ! vm
 }
 
 // `visor vm wait|exec|put|get|ctl|prune|update-agent`. Returns false when `sub` is not one of them.
-pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! vmm.VmErr uses (clock, env, fs, net, proc, stdio) {
+pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! vmm.VmErr uses (clock, env, ffi, fs, net, proc, stdio, sync) {
   if sub == "prune" {
     let gone = vmm.prune_ephemeral_bundles(os.fs, lib_dir)
     for g in gone { os.stdio.println("deleted ${g}") }
@@ -525,8 +529,33 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
   }
   let cwd_part = if cwd != "" { ",\"cwd\":${json.encode_str(cwd)}" } else { "" }
   let env_part = if env.len() > 0 { ",\"env\":${json.encode_str(env)}" } else { "" }
-  let req = "{\"cmd\":\"GuestExec\",\"program\":${json.encode_str(program)},\"args\":${json.encode_str(prog_args)}${cwd_part}${env_part}${stdin_part}${t_opt}}"
-  let reply = vmm.send_vm_control_cmd(os, ctl, req, wait)?
+  let req = "{\"cmd\":\"GuestExec\",\"program\":${json.encode_str(program)},\"args\":${json.encode_str(prog_args)}${cwd_part}${env_part}${stdin_part}${t_opt}${if as_json { "" } else { ",\"stream\":true" }}}"
+  // A VM started by an older Visor, or an older agent, sends all the output with the reply.
+  let streamed = Atomic.new(false)
+  let lost: Mutex[Str?] = Mutex.new(None)
+  let reply = if as_json {
+    vmm.send_vm_control_cmd(os, ctl, req, wait)?
+  } else {
+    vmm.send_vm_exec_streamed(os, ctl, req, wait, fn(data, err) uses (ffi, stdio, sync) {
+      streamed.set(true)
+      if err {
+        hv.write_stderr(data)
+        return true
+      }
+      match os.stdio.write(data) {
+        Ok(_) => true
+        Err(e) => {
+          lost.with(fn(var l) { l = Some(e.display()) })
+          false
+        }
+      }
+    })?
+  }
+  if let Some(e) = lost.with_read(fn(l) -> Str? { l }) {
+    let (code, why) = vmm.output_lost(e)
+    if why != "" { os.stdio.eprintln(why) }
+    os.proc.exit(code)
+  }
   if as_json {
     os.stdio.println(reply)
   }
@@ -539,7 +568,7 @@ pub fn handle_vm_ops(os: Os, sub: Str, args: List[Str], lib_dir: Str) -> Bool ! 
       if !as_json {
         os.stdio.print(r.stdout)
         os.stdio.eprint(r.stderr)
-        if r.truncated { os.stdio.eprintln("visor vm exec: output truncated in the guest") }
+        if r.truncated && !streamed.get() { os.stdio.eprintln(EXEC_CUT_OFF) }
         if r.timed_out { os.stdio.eprintln("visor vm exec: timed out in the guest") }
       }
       if r.timed_out { os.proc.exit(124) }

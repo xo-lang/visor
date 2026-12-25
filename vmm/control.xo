@@ -4,6 +4,7 @@
 // PL011 serial input, query live VMM statistics, and cleanly shut down the VM.
 use std/base64
 use std/json
+use github.com/xo-lang/visor/guest/proto
 
 // Optional (`T?`) fields may be left out of the JSON; they decode as None, so older
 // scripts that never send them keep working.
@@ -36,7 +37,9 @@ pub enum ControlCmd {
   // timeout_ms 0: no limit. Left out: DEFAULT_GUEST_EXEC_MS.
   // input_id and output_id are for sandbox_windows_bridge_start, which passes the input and the
   // output on while the command runs.
-  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?, allow_old_agent: Bool?, stdin_b64: Str?, input_id: Int?, output_id: Int?)
+  // stream: send the output as it comes, one JSON line {"kind":"stdout"|"stderr","data_b64":...}
+  // per piece, before the reply, whose stdout and stderr are then empty (ADR 0044).
+  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?, allow_old_agent: Bool?, stdin_b64: Str?, input_id: Int?, output_id: Int?, stream: Bool?)
   // Copies host file `src` to absolute guest path `dest`; needs guest_exec.
   GuestPutFile(src: Str, dest: Str, timeout_ms: Int?)
   // Copies guest file `src` to host path `dest`; needs guest_exec.
@@ -313,17 +316,81 @@ pub fn control_line_foreign(line: Str) -> Bool {
   t != "" && !t.starts_with("{")
 }
 
-pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (net.listen, sync) {
+// What the control server needs to send the output of a command on while it runs.
+pub struct ExecStreams {
+  pub router: WinPtyRouter
+  pub send_agent: fn(proto.AgentMsg) -> Bool uses (clock, ffi, net, sync)
+}
+
+// The same command with its output under `id`. None: the client did not ask for a stream.
+fn streamed_exec(cmd: ControlCmd, id: Int) -> ControlCmd? {
+  match cmd {
+    ControlCmd.GuestExec(p, a, cwd, env, si, t, old, sb, input_id, _, Some(true)) => {
+      Some(ControlCmd.GuestExec(
+        program: p,
+        args: a,
+        cwd: cwd,
+        env: env,
+        stdin: si,
+        timeout_ms: t,
+        allow_old_agent: old,
+        stdin_b64: sb,
+        input_id: input_id,
+        output_id: Some(id),
+        stream: Some(true),
+      ))
+    }
+    _ => None
+  }
+}
+
+// Hands one command to the VM loop and waits for its reply.
+fn control_reply(req_ch: Chan[ControlReq], cmd: ControlCmd) -> Str uses sync {
+  let rch: Chan[Str] = Chan.new(1)
+  req_ch.send(ControlReq{cmd: cmd, reply_ch: rch})
+  match rch.recv() {
+    Some(r) => r
+    None => "{\"ok\":false,\"error\":\"vm stopped\"}"
+  }
+}
+
+// Like control_reply, for a command whose output goes to the client while it runs.
+fn control_reply_streamed(
+  os: Os,
+  req_ch: Chan[ControlReq],
+  cmd: ControlCmd,
+  streams: ExecStreams,
+  write: fn(Bytes) -> Bool uses (net, sync),
+) -> Str uses (clock, ffi, net, sync) {
+  let (id, msgs) = streams.router.register()
+  defer { streams.router.unregister(id) }
+  let live = match streamed_exec(cmd, id) {
+    Some(c) => c
+    None => return control_reply(req_ch, cmd)
+  }
+  let relay = os.tasks.spawn(fn() -> Bool uses (clock, ffi, net, sync) {
+    relay_windows_exec(0, msgs, write, fn(n) uses (clock, ffi, net, sync) {
+      let _ = streams.send_agent(proto.AgentMsg.ExecOutputAck(id: id, count: n))
+    })
+  })
+  let reply = control_reply(req_ch, live)
+  // The agent's reply comes after all the output, so all of it is in the queue now.
+  msgs.close()
+  let _ = relay.await
+  reply
+}
+
+pub fn control_server_start(addr: Str, os: Os, streams: ExecStreams? = None) -> ControlServer ! VmErr uses (clock, ffi, net, sync) {
   let listener = os.net.listen(addr).map_err(fn(e) { VmErr.Io(msg: "control listen ${addr}: ${e.display()}") })?
   let bound_addr = listener.addr()
   let req_ch: Chan[ControlReq] = Chan.new(32)
   let closed = Atomic.new(false)
-  let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
+  let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
     while !closed.get() {
       match listener.accept() {
         Err(_) => break
         Ok(conn) => {
-          let _ = os.tasks.spawn_background(fn() uses (net.listen, sync) {
+          let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
             defer { conn.close() }
             var buf = BytesBuilder.new()
             while !closed.get() {
@@ -341,13 +408,9 @@ pub fn control_server_start(addr: Str, os: Os) -> ControlServer ! VmErr uses (ne
                         return
                       }
                       let resp = match decode_control_cmd(line) {
-                        Ok(cmd) => {
-                          let rch: Chan[Str] = Chan.new(1)
-                          req_ch.send(ControlReq{cmd: cmd, reply_ch: rch})
-                          match rch.recv() {
-                            Some(r) => r
-                            None => "{\"ok\":false,\"error\":\"vm stopped\"}"
-                          }
+                        Ok(cmd) => match (streams, streamed_exec(cmd, 0)) {
+                          (Some(st), Some(_)) => control_reply_streamed(os, req_ch, cmd, st, fn(raw) uses net { conn.write(raw).is_ok() })
+                          _ => control_reply(req_ch, cmd)
                         }
                         Err(msg) => control_err_json(msg)
                       }

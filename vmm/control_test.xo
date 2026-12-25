@@ -1,5 +1,7 @@
 use std/base64
 use std/json
+use std/testing
+use github.com/xo-lang/visor/guest/proto
 test "control server JSON command decoding and ASCII key expansion" {
   match decode_control_cmd("{\"cmd\":\"Screenshot\",\"path\":\"work/s.png\"}") {
     Ok(ControlCmd.Screenshot(path)) => expect(path == "work/s.png")
@@ -33,7 +35,7 @@ test "control server JSON command decoding and ASCII key expansion" {
 
 test "new control commands decode with their optional fields left out or given" {
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"whoami\"}") {
-    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, _, _, _, _)) => {
+    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, _, _, _, _, _)) => {
       expect(program == "whoami")
       expect(args == None)
       expect(cwd == None)
@@ -44,7 +46,7 @@ test "new control commands decode with their optional fields left out or given" 
     _ => expect(false)
   }
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cmd.exe\",\"args\":[\"/c\",\"ver\"],\"cwd\":\"C:\\\\\",\"timeout_ms\":5000}") {
-    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms, _, _, _, _)) => {
+    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms, _, _, _, _, _)) => {
       expect((args ?? []).len() == 2)
       expect(cwd == Some("C:\\"))
       expect(timeout_ms == Some(5000))
@@ -78,7 +80,7 @@ test "a command's input reaches the guest byte for byte, text or not" {
   let every_byte = bb.freeze()
   for data in ["plain \"text\"\n".bytes(), "".bytes(), every_byte] {
     match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cat\"${exec_stdin_json(data)}}") {
-      Ok(ControlCmd.GuestExec(_, _, _, _, stdin, _, _, stdin_b64, _, _)) => {
+      Ok(ControlCmd.GuestExec(_, _, _, _, stdin, _, _, stdin_b64, _, _, _)) => {
         match exec_stdin_b64(stdin, stdin_b64) {
           Ok(Some(b)) => expect(base64.decode(b) == Ok(data))
           _ => expect(false)
@@ -195,4 +197,102 @@ test "a device event does not start a paused or held guest" uses sync {
   g.reopen(wake)
   expect(!g.closed())
   expect(wake[0].try_recv().is_some() && wake[1].try_recv().is_some())
+}
+
+test "a line of streamed output is told from the reply" {
+  expect(exec_output_line("{\"kind\":\"stdout\",\"data_b64\":\"/wA=\"}") == Some((Bytes.from_list([0xff, 0x00]), false)))
+  expect(exec_output_line("{\"kind\":\"stderr\",\"data_b64\":\"QQ==\"}") == Some(("A".bytes(), true)))
+  // A command can print what looks like a line of output: in a reply it is only text.
+  expect(exec_output_line(guest_exec_reply_json(0, "{\"kind\":\"stdout\"}", "", false, false, 1)) == None)
+  expect(exec_output_line(control_err_json("no")) == None)
+}
+
+struct StreamedRun {
+  reply: Str = ""
+  got: List[(Bytes, Bool)] = []
+  vm_ok: Bool = false
+}
+
+// Runs one streamed command against a control server whose VM loop is played by the test.
+fn streamed_exec_case(os: Os, frames: Int, reply: Str, take: Int) -> StreamedRun ! Error uses (clock, ffi, net, stdio, sync) {
+  let router = win_pty_router_new(100)
+  let acks: Chan[proto.AgentMsg] = Chan.new(64)
+  let srv = control_server_start("127.0.0.1:0", os, Some(ExecStreams{
+    router: router,
+    send_agent: fn(m) uses (clock, ffi, net, sync) { acks.try_send(m) },
+  }))?
+  defer { srv.close() }
+  let vm = os.tasks.spawn(fn() -> Bool uses (clock, net, sync) {
+    let req = match srv.req_ch.recv() {
+      Some(r) => r
+      None => return false
+    }
+    let id = match req.cmd {
+      ControlCmd.GuestExec(_, _, _, _, _, _, _, _, None, Some(i), Some(true)) => i
+      _ => return false
+    }
+    var room = proto.EXEC_OUTPUT_WINDOW
+    var dropped = false
+    for i in 0..frames {
+      while room == 0 && !dropped {
+        match acks.recv() {
+          Some(proto.AgentMsg.ExecOutputAck(a, n)) => {
+            if a != id { return false }
+            if n == 0 { dropped = true } else { room = room + n }
+          }
+          _ => return false
+        }
+      }
+      if dropped { break }
+      room = room - 1
+      if !router.deliver(proto.AgentMsg.ExecOutput(id: id, data_b64: base64.encode(Bytes.from_list([UInt8(i), 0xff, 0x0a])), err: i == 1)) { return false }
+    }
+    req.reply_ch.send(reply)
+    true
+  })
+  let got: Mutex[List[(Bytes, Bool)]] = Mutex.new([])
+  let out = send_vm_exec_streamed(os, srv.addr, "{\"cmd\":\"GuestExec\",\"program\":\"x\",\"stream\":true}", 10s, fn(data, err) uses (ffi, stdio, sync) {
+    got.with(fn(var g) -> Bool {
+      g.push((data, err))
+      g.len() < take
+    })
+  })?
+  Ok(StreamedRun{reply: out, got: got.with_read(fn(g) { g }), vm_ok: vm.await})
+}
+
+fn streamed_run(os: testing.TestOs, frames: Int, reply: Str, take: Int) -> StreamedRun uses (clock, ffi, net, stdio, sync) {
+  let res = Mutex.new(StreamedRun{})
+  let _ = testing.run_main(fn(o: Os) -> () ! Error {
+    let r = streamed_exec_case(o, frames, reply, take)?
+    res.with(fn(var x) { x = r })
+    Ok(())
+  }, os)
+  res.with_read(fn(x) { x })
+}
+
+test "visor vm exec gets the output while the command runs, byte for byte and in order" {
+  let reply = guest_exec_reply_json(3, "", "", false, false, 1)
+  let r = streamed_run(os, 200, reply, 1000)
+  expect(r.vm_ok)
+  expect(r.reply) == reply
+  expect(r.got.len()) == 200
+  for i in 0..r.got.len() {
+    expect(r.got[i].0 == Bytes.from_list([UInt8(i), 0xff, 0x0a]))
+    expect(r.got[i].1) == (i == 1)
+  }
+}
+
+test "an agent that answers in one piece still answers a streamed command" {
+  let reply = guest_exec_reply_json(0, "all of it", "", false, true, 1)
+  let r = streamed_run(os, 0, reply, 1000)
+  expect(r.vm_ok)
+  expect(r.reply) == reply
+  expect(r.got.len()) == 0
+}
+
+test "a streamed command goes on when its client goes away" {
+  let r = streamed_run(os, 5000, guest_exec_reply_json(0, "", "", false, false, 1), 2)
+  expect(r.vm_ok)
+  expect(r.reply) == ""
+  expect(r.got.len()) == 2
 }

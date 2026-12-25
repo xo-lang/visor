@@ -846,7 +846,7 @@ pub fn sandbox_rpc_wait_ready(net: Net, clock: Clock, rpc_addr: Str, timeout_sec
 
 // The exit code and the message when this program's own output cannot be written. A reader that
 // has seen enough (`| head`) is no error: 141, as a shell shows for a program that SIGPIPE ended.
-fn output_lost(why: Str) -> (Int, Str) {
+pub fn output_lost(why: Str) -> (Int, Str) {
   if why.to_lower().contains("broken pipe") { (141, "") } else { (1, "visor: cannot write the command's output: ${why}") }
 }
 

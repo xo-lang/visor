@@ -2732,23 +2732,27 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   }
   let done_ch: Chan[Str] = Chan.new(ncpus)
 
+  let win_pty_router = win_pty_router_new(os.clock.now().unix_millis())
+  let exec_streams = ExecStreams{
+    router: win_pty_router,
+    send_agent: fn(m: proto.AgentMsg) -> Bool uses (clock, ffi, net, sync) { agent_ch.send_msg_blocking(os, m) },
+  }
   let has_ctl = ucfg.control_addr != ""
   let ctl_srv = if has_ctl {
-    let srv = control_server_start(ucfg.control_addr, os)?
+    let srv = control_server_start(ucfg.control_addr, os, Some(exec_streams))?
     os.stdio.eprintln("visor: control server listening on ${srv.addr}")
     srv
   } else {
     control_server_none()
   }
   defer { ctl_srv.close() }
-  let win_pty_router = win_pty_router_new(os.clock.now().unix_millis())
   let win_sandbox_addr = if ucfg.sandbox_rpc_addr != "" && ucfg.guest_os == "windows" && ctl_srv.addr != "" {
     let wsb = sandbox_windows_bridge_start(
       os,
       ucfg.sandbox_rpc_addr,
       ctl_srv.addr,
       ucfg.sandbox_env,
-      fn(m: proto.AgentMsg) -> Bool uses (clock, ffi, net, sync) { agent_ch.send_msg_blocking(os, m) },
+      exec_streams.send_agent,
       win_pty_router,
     )?
     if !ucfg.quiet_serial {
@@ -3709,7 +3713,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 // The reply needs a fresh frame from the agent: wake an idle-frozen guest.
                 wake_vcpus(gate, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait", os)
               }
-              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent, stdin_raw, input_id, output_id) => {
+              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent, stdin_raw, input_id, output_id, _) => {
                 let now_pc = os.clock.now().unix_millis()
                 let old_ok = allow_old_agent ?? false
                 let pre = match guest_op_precheck(ucfg.guest_exec, agent_ch.is_connected(), guest_ops, proto.CAP_EXEC, now_pc, old_ok) {

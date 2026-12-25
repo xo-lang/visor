@@ -1,6 +1,8 @@
 // Portable `.visorvm` VM bundle format and unified configuration in pure Xo.
 // Every CLI flag maps 1:1 to `VmConfig` stored as `~/Visor/<Name>.visorvm/config.json`.
+use std/base64
 use std/json
+use github.com/xo-lang/visor/guest/sandboxproto
 use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/storage
 
@@ -577,6 +579,59 @@ pub fn send_vm_control_cmd(os: Os, control_addr: Str, cmd_json: Str, wait: Durat
   }
   let reply = buf.freeze().to_str_lossy().trim()
   if reply == "" { Ok("{\"ok\":true}") } else { Ok(reply) }
+}
+
+// Runs a GuestExec request with "stream":true and returns its reply. `on_output` gets each piece
+// of the command's output (true: stderr) as it comes; false from it ends the wait with "".
+// `wait` counts from the last sign of the VM, so a slow reader does not use it up.
+pub fn send_vm_exec_streamed(
+  os: Os,
+  control_addr: Str,
+  cmd_json: Str,
+  wait: Duration,
+  on_output: fn(Bytes, Bool) -> Bool uses (ffi, stdio, sync),
+) -> Str ! VmErr uses (clock, ffi, net.dial, stdio, sync) {
+  let conn = os.net.dial_timeout(control_addr, 3s)
+    .map_err(fn(e) { VmErr.Io(msg: "connect control ${control_addr}: ${e.display()}") })?
+  defer { conn.close() }
+  conn.write("${cmd_json}\n".bytes())
+    .map_err(fn(e) { VmErr.Io(msg: "send control cmd: ${e.display()}") })?
+  var buf = BytesBuilder.new()
+  while true {
+    conn.set_read_deadline(os.clock, Some(os.clock.now() + wait))
+    let chunk = match conn.read(65536) {
+      Ok(Some(b)) => b
+      Ok(None) => return Err(VmErr.Io(msg: "the VM ended before the command did"))
+      Err(e) => return Err(VmErr.Io(msg: "read control reply: ${e.display()}"))
+    }
+    var start = 0
+    for i in 0..chunk.len() {
+      if chunk[i] != 0x0a { continue }
+      buf.write(chunk[start..i])
+      start = i + 1
+      let line = buf.freeze().to_str_lossy()
+      buf = BytesBuilder.new()
+      match exec_output_line(line) {
+        Some((data, err)) => if !on_output(data, err) { return Ok("") }
+        None => return Ok(line)
+      }
+    }
+    if start < chunk.len() { buf.write(chunk[start..chunk.len()]) }
+  }
+  Ok("")
+}
+
+// The bytes in one line of streamed output and whether they are stderr. None: it is the reply.
+pub fn exec_output_line(line: Str) -> (Bytes, Bool)? {
+  let ev = match json.decode_str[sandboxproto.SandboxEvent](line) {
+    Ok(e) => e
+    Err(_) => return None
+  }
+  if ev.kind != "stdout" && ev.kind != "stderr" { return None }
+  match base64.decode(ev.data_b64) {
+    Ok(raw) => Some((raw, ev.kind == "stderr"))
+    Err(_) => None
+  }
 }
 
 // The control server ends every reply with one newline; JSON escapes any inside it.
