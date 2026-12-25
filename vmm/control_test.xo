@@ -245,7 +245,7 @@ fn streamed_exec_case(os: Os, frames: Int, reply: Str, take: Int) -> StreamedRun
       }
       if dropped { break }
       room = room - 1
-      if !router.deliver(proto.AgentMsg.ExecOutput(id: id, data_b64: base64.encode(Bytes.from_list([UInt8(i), 0xff, 0x0a])), err: i == 1)) { return false }
+      if !router.deliver(proto.AgentMsg.ExecOutput(id: id, data_b64: base64.encode(Bytes.from_list([UInt8(i % 256), 0xff, 0x0a])), err: i == 1)) { return false }
     }
     req.reply_ch.send(reply)
     true
