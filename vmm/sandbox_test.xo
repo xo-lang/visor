@@ -344,7 +344,7 @@ test "build_windows_guest_exec_json translates SandboxReq and strips Linux defau
   }
   expect(build_windows_guest_exec_json(sandboxproto.SandboxReq{op: "exec"}, []).is_err())
   match decode_control_cmd(build_windows_guest_exec_json(req_win_cwd, [], Some(77), Some(78)) ?? _ => "") {
-    Ok(ControlCmd.GuestExec(_, _, _, _, _, limit, _, _, input_id, output_id, _)) => {
+    Ok(ControlCmd.GuestExec(_, _, _, _, _, limit, _, _, input_id, output_id, _, _)) => {
       expect(limit) == Some(0)
       expect(input_id == Some(77))
       expect(output_id == Some(78))
@@ -383,7 +383,7 @@ fn windows_input_session(os: Os) -> () ! Error {
     defer { c.close() }
     let line = read_server_line(c) ?? ""
     let id = match decode_control_cmd(line) {
-      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, Some(i), _, _)) => i
+      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, Some(i), _, _, _)) => i
       _ => return "no input_id: ${line}"
     }
     let _ = router.deliver(proto.AgentMsg.ExecInputWant(id: id, count: 2))
@@ -444,7 +444,7 @@ fn windows_output_session(os: Os) -> () ! Error {
     defer { c.close() }
     let line = read_server_line(c) ?? ""
     let id = match decode_control_cmd(line) {
-      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, None, Some(i), _)) => i
+      Ok(ControlCmd.GuestExec(_, _, _, _, _, _, _, _, None, Some(i), _, _)) => i
       _ => return "no output_id: ${line}"
     }
     var room = proto.EXEC_OUTPUT_WINDOW

@@ -3713,7 +3713,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
                 // The reply needs a fresh frame from the agent: wake an idle-frozen guest.
                 wake_vcpus(gate, last_active_ms, wake_chs, now_w, ucfg.trace_mmio, "ctl-wait", os)
               }
-              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent, stdin_raw, input_id, output_id, _) => {
+              ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, allow_old_agent, stdin_raw, input_id, output_id, _, _) => {
                 let now_pc = os.clock.now().unix_millis()
                 let old_ok = allow_old_agent ?? false
                 let pre = match guest_op_precheck(ucfg.guest_exec, agent_ch.is_connected(), guest_ops, proto.CAP_EXEC, now_pc, old_ok) {

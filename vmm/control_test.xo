@@ -35,7 +35,7 @@ test "control server JSON command decoding and ASCII key expansion" {
 
 test "new control commands decode with their optional fields left out or given" {
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"whoami\"}") {
-    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, _, _, _, _, _)) => {
+    Ok(ControlCmd.GuestExec(program, args, cwd, env, stdin, timeout_ms, _, _, _, _, _, _)) => {
       expect(program == "whoami")
       expect(args == None)
       expect(cwd == None)
@@ -46,7 +46,7 @@ test "new control commands decode with their optional fields left out or given" 
     _ => expect(false)
   }
   match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cmd.exe\",\"args\":[\"/c\",\"ver\"],\"cwd\":\"C:\\\\\",\"timeout_ms\":5000}") {
-    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms, _, _, _, _, _)) => {
+    Ok(ControlCmd.GuestExec(_, args, cwd, _, _, timeout_ms, _, _, _, _, _, _)) => {
       expect((args ?? []).len() == 2)
       expect(cwd == Some("C:\\"))
       expect(timeout_ms == Some(5000))
@@ -80,7 +80,7 @@ test "a command's input reaches the guest byte for byte, text or not" {
   let every_byte = bb.freeze()
   for data in ["plain \"text\"\n".bytes(), "".bytes(), every_byte] {
     match decode_control_cmd("{\"cmd\":\"GuestExec\",\"program\":\"cat\"${exec_stdin_json(data)}}") {
-      Ok(ControlCmd.GuestExec(_, _, _, _, stdin, _, _, stdin_b64, _, _, _)) => {
+      Ok(ControlCmd.GuestExec(_, _, _, _, stdin, _, _, stdin_b64, _, _, _, _)) => {
         match exec_stdin_b64(stdin, stdin_b64) {
           Ok(Some(b)) => expect(base64.decode(b) == Ok(data))
           _ => expect(false)
@@ -199,12 +199,21 @@ test "a device event does not start a paused or held guest" uses sync {
   expect(wake[0].try_recv().is_some() && wake[1].try_recv().is_some())
 }
 
-test "a line of streamed output is told from the reply" {
-  expect(exec_output_line("{\"kind\":\"stdout\",\"data_b64\":\"/wA=\"}") == Some((Bytes.from_list([0xff, 0x00]), false)))
-  expect(exec_output_line("{\"kind\":\"stderr\",\"data_b64\":\"QQ==\"}") == Some(("A".bytes(), true)))
+fn exec_line_shown(line: Str) -> Str {
+  match exec_line(line) {
+    ExecLine.Output(data, err) => "${if err { "err" } else { "out" }} ${base64.encode(data)}"
+    ExecLine.Input(n) => "input ${n}"
+    ExecLine.Reply => "reply"
+  }
+}
+
+test "lines of a running command are told from the reply" {
+  expect(exec_line_shown("{\"kind\":\"stdout\",\"data_b64\":\"/wA=\"}")) == "out /wA="
+  expect(exec_line_shown("{\"kind\":\"stderr\",\"data_b64\":\"QQ==\"}")) == "err QQ=="
+  expect(exec_line_shown("{\"kind\":\"input\",\"code\":16}")) == "input 16"
   // A command can print what looks like a line of output: in a reply it is only text.
-  expect(exec_output_line(guest_exec_reply_json(0, "{\"kind\":\"stdout\"}", "", false, false, 1)) == None)
-  expect(exec_output_line(control_err_json("no")) == None)
+  expect(exec_line_shown(guest_exec_reply_json(0, "{\"kind\":\"stdout\"}", "", false, false, 1))) == "reply"
+  expect(exec_line_shown(control_err_json("no"))) == "reply"
 }
 
 struct StreamedRun {
@@ -228,7 +237,7 @@ fn streamed_exec_case(os: Os, frames: Int, reply: Str, take: Int) -> StreamedRun
       None => return false
     }
     let id = match req.cmd {
-      ControlCmd.GuestExec(_, _, _, _, _, _, _, _, None, Some(i), Some(true)) => i
+      ControlCmd.GuestExec(_, _, _, _, _, _, _, _, None, Some(i), Some(true), _) => i
       _ => return false
     }
     var room = proto.EXEC_OUTPUT_WINDOW
@@ -257,7 +266,7 @@ fn streamed_exec_case(os: Os, frames: Int, reply: Str, take: Int) -> StreamedRun
       g.len() < take
     })
   })?
-  Ok(StreamedRun{reply: out, got: got.with_read(fn(g) { g }), vm_ok: vm.await})
+  Ok(StreamedRun{reply: out.reply, got: got.with_read(fn(g) { g }), vm_ok: vm.await})
 }
 
 fn streamed_run(os: testing.TestOs, frames: Int, reply: Str, take: Int) -> StreamedRun uses (clock, ffi, net, stdio, sync) {
@@ -295,4 +304,80 @@ test "a streamed command goes on when its client goes away" {
   expect(r.vm_ok)
   expect(r.reply) == ""
   expect(r.got.len()) == 2
+}
+
+// Input for a streamed command: `pieces` pieces, for a guest that takes `window` at a time and
+// gives the reply once it has the end of the input.
+fn piped_exec_case(os: Os, pieces: Int, asks: Bool) -> (VmExecEnd, List[Bytes], Bool) ! Error uses (clock, ffi, net, stdio, sync) {
+  let router = win_pty_router_new(100)
+  let inputs: Chan[proto.AgentMsg] = Chan.new(64)
+  let srv = control_server_start("127.0.0.1:0", os, Some(ExecStreams{
+    router: router,
+    send_agent: fn(m) uses (clock, ffi, net, sync) { inputs.try_send(m) },
+  }))?
+  defer { srv.close() }
+  let taken: Mutex[List[Bytes]] = Mutex.new([])
+  let vm = os.tasks.spawn(fn() -> Bool uses (clock, net, sync) {
+    let req = match srv.req_ch.recv() {
+      Some(r) => r
+      None => return false
+    }
+    let id = match req.cmd {
+      // The output was not asked for as a stream.
+      ControlCmd.GuestExec(_, _, _, _, _, _, _, _, Some(i), None, _, Some(true)) => i
+      _ => return false
+    }
+    if asks {
+      if !router.deliver(proto.AgentMsg.ExecInputWant(id: id, count: 3)) { return false }
+      while true {
+        match inputs.recv() {
+          Some(proto.AgentMsg.ExecInput(i, data, eof)) => {
+            if i != id { return false }
+            if eof { break }
+            taken.with(fn(var t) { t.push(base64.decode(data) ?? _ => "bad".bytes()) })
+            if !router.deliver(proto.AgentMsg.ExecInputWant(id: id, count: 1)) { return false }
+          }
+          _ => return false
+        }
+      }
+    }
+    req.reply_ch.send(guest_exec_reply_json(4, "whole", "", false, false, 1))
+    true
+  })
+  let given = Atomic.new(0)
+  let end = send_vm_exec_streamed(
+    os,
+    srv.addr,
+    "{\"cmd\":\"GuestExec\",\"program\":\"x\",\"stdin_stream\":true}",
+    0s,
+    fn(_data, _err) uses (ffi, stdio, sync) { true },
+    Some(fn() uses (stdio, sync) {
+      let n = given.add(1) - 1
+      if n < pieces { Some(Bytes.from_list([UInt8(n % 256), 0xff, 0x0a])) } else { None }
+    }),
+  )?
+  Ok((end, taken.with_read(fn(t) { t }), vm.await))
+}
+
+test "visor vm exec passes its input on as the guest asks for it" {
+  let code = testing.run_main(fn(o: Os) -> () ! Error {
+    let (end, taken, vm_ok) = piped_exec_case(o, 300, true)?
+    if !vm_ok || !end.input_asked { return Err(VmErr.Io(msg: "the guest did not get the input")) }
+    if end.reply != guest_exec_reply_json(4, "whole", "", false, false, 1) { return Err(VmErr.Io(msg: "reply: ${end.reply}")) }
+    if taken.len() != 300 { return Err(VmErr.Io(msg: "${taken.len()} pieces")) }
+    for i in 0..300 {
+      if taken[i] != Bytes.from_list([UInt8(i % 256), 0xff, 0x0a]) { return Err(VmErr.Io(msg: "piece ${i}")) }
+    }
+    Ok(())
+  }, os)
+  expect(code) == 0
+}
+
+test "an agent that does not ask for input is noticed" {
+  let code = testing.run_main(fn(o: Os) -> () ! Error {
+    let (end, taken, vm_ok) = piped_exec_case(o, 3, false)?
+    if !vm_ok || end.input_asked || taken.len() != 0 { return Err(VmErr.Io(msg: "asked")) }
+    Ok(())
+  }, os)
+  expect(code) == 0
 }

@@ -581,24 +581,40 @@ pub fn send_vm_control_cmd(os: Os, control_addr: Str, cmd_json: Str, wait: Durat
   if reply == "" { Ok("{\"ok\":true}") } else { Ok(reply) }
 }
 
-// Runs a GuestExec request with "stream":true and returns its reply. `on_output` gets each piece
-// of the command's output (true: stderr) as it comes; false from it ends the wait with "".
-// `wait` counts from the last sign of the VM, so a slow reader does not use it up.
+// The end of a command: its reply, and whether the guest asked for the input that `input` gives.
+pub struct VmExecEnd {
+  pub reply: Str
+  pub input_asked: Bool
+}
+
+// Runs a GuestExec request with "stream" or "stdin_stream" and returns its end. `on_output` gets
+// each piece of the command's output (true: stderr) as it comes; false from it ends the wait with
+// an empty reply. `input` is read as the guest asks for it, on a task that may outlive this call.
+// `wait` counts from the last sign of the VM, so a slow reader does not use it up; 0s: no limit.
 pub fn send_vm_exec_streamed(
   os: Os,
   control_addr: Str,
   cmd_json: Str,
   wait: Duration,
   on_output: fn(Bytes, Bool) -> Bool uses (ffi, stdio, sync),
-) -> Str ! VmErr uses (clock, ffi, net.dial, stdio, sync) {
+  input: (fn() -> Bytes? uses (stdio, sync))? = None,
+) -> VmExecEnd ! VmErr uses (clock, ffi, net, stdio, sync) {
   let conn = os.net.dial_timeout(control_addr, 3s)
     .map_err(fn(e) { VmErr.Io(msg: "connect control ${control_addr}: ${e.display()}") })?
   defer { conn.close() }
   conn.write("${cmd_json}\n".bytes())
     .map_err(fn(e) { VmErr.Io(msg: "send control cmd: ${e.display()}") })?
+  let wanted: Chan[()] = Chan.new(sandboxproto.INPUT_WINDOW)
+  defer { wanted.close() }
+  if let Some(read) = input {
+    let _ = os.tasks.spawn_background(fn() uses (net, stdio, sync) {
+      send_input(wanted, read, fn(raw) uses net { conn.write(raw).is_ok() })
+    })
+  }
+  var asked = false
   var buf = BytesBuilder.new()
   while true {
-    conn.set_read_deadline(os.clock, Some(os.clock.now() + wait))
+    if wait > 0s { conn.set_read_deadline(os.clock, Some(os.clock.now() + wait)) }
     let chunk = match conn.read(65536) {
       Ok(Some(b)) => b
       Ok(None) => return Err(VmErr.Io(msg: "the VM ended before the command did"))
@@ -611,26 +627,39 @@ pub fn send_vm_exec_streamed(
       start = i + 1
       let line = buf.freeze().to_str_lossy()
       buf = BytesBuilder.new()
-      match exec_output_line(line) {
-        Some((data, err)) => if !on_output(data, err) { return Ok("") }
-        None => return Ok(line)
+      match exec_line(line) {
+        ExecLine.Output(data, err) => if !on_output(data, err) { return Ok(VmExecEnd{reply: "", input_asked: asked}) }
+        ExecLine.Input(count) => {
+          asked = true
+          for _ in 0..count { let _ = wanted.try_send(()) }
+        }
+        ExecLine.Reply => return Ok(VmExecEnd{reply: line, input_asked: asked})
       }
     }
     if start < chunk.len() { buf.write(chunk[start..chunk.len()]) }
   }
-  Ok("")
+  Ok(VmExecEnd{reply: "", input_asked: asked})
 }
 
-// The bytes in one line of streamed output and whether they are stderr. None: it is the reply.
-pub fn exec_output_line(line: Str) -> (Bytes, Bool)? {
+// One line from the control server while a command runs.
+enum ExecLine {
+  // A piece of output; true: stderr.
+  Output(data: Bytes, err: Bool)
+  // The guest takes this many more pieces of input.
+  Input(count: Int)
+  Reply
+}
+
+fn exec_line(line: Str) -> ExecLine {
   let ev = match json.decode_str[sandboxproto.SandboxEvent](line) {
     Ok(e) => e
-    Err(_) => return None
+    Err(_) => return ExecLine.Reply
   }
-  if ev.kind != "stdout" && ev.kind != "stderr" { return None }
+  if ev.kind == "input" { return ExecLine.Input(ev.code) }
+  if ev.kind != "stdout" && ev.kind != "stderr" { return ExecLine.Reply }
   match base64.decode(ev.data_b64) {
-    Ok(raw) => Some((raw, ev.kind == "stderr"))
-    Err(_) => None
+    Ok(raw) => ExecLine.Output(data: raw, err: ev.kind == "stderr")
+    Err(_) => ExecLine.Reply
   }
 }
 

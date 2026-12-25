@@ -955,6 +955,9 @@ pub fn sandbox_rpc_exec(
   Ok(exit_code)
 }
 
+// How much input a client reads for one frame.
+pub const EXEC_INPUT_PIECE: Int = sandboxproto.INPUT_CHUNK
+
 pub const INPUT_NOT_TAKEN: Str = "visor: warning: the command did not get this input. A sandbox started by Visor v0.3.84 or older must be stopped and started again, and a Windows sandbox needs the visor-agent of Visor v0.3.86 or newer in its image (`visor vm update-agent`)."
 
 // Sends input to a command, one frame each time the guest wants one. `read` gives None at the end.

@@ -39,7 +39,10 @@ pub enum ControlCmd {
   // output on while the command runs.
   // stream: send the output as it comes, one JSON line {"kind":"stdout"|"stderr","data_b64":...}
   // per piece, before the reply, whose stdout and stderr are then empty (ADR 0044).
-  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?, allow_old_agent: Bool?, stdin_b64: Str?, input_id: Int?, output_id: Int?, stream: Bool?)
+  // stdin_stream: the input follows on the same connection. A line {"kind":"input","code":N}
+  // asks for N lines {"op":"stdin","data_b64":...,"eof":false}; the connection ends with the
+  // reply (ADR 0045).
+  GuestExec(program: Str, args: List[Str]?, cwd: Str?, env: List[Str]?, stdin: Str?, timeout_ms: Int?, allow_old_agent: Bool?, stdin_b64: Str?, input_id: Int?, output_id: Int?, stream: Bool?, stdin_stream: Bool?)
   // Copies host file `src` to absolute guest path `dest`; needs guest_exec.
   GuestPutFile(src: Str, dest: Str, timeout_ms: Int?)
   // Copies guest file `src` to host path `dest`; needs guest_exec.
@@ -316,17 +319,21 @@ pub fn control_line_foreign(line: Str) -> Bool {
   t != "" && !t.starts_with("{")
 }
 
-// What the control server needs to send the output of a command on while it runs.
+// What the control server needs to pass input and output on while a command runs.
 pub struct ExecStreams {
   pub router: WinPtyRouter
   pub send_agent: fn(proto.AgentMsg) -> Bool uses (clock, ffi, net, sync)
 }
 
-// The same command with its output under `id`. None: the client did not ask for a stream.
-fn streamed_exec(cmd: ControlCmd, id: Int) -> ControlCmd? {
+// The same command with its input and output under `id`, as far as the client asked for that,
+// and whether input follows. None: the client asked for neither.
+fn streamed_exec(cmd: ControlCmd, id: Int) -> (ControlCmd, Bool)? {
   match cmd {
-    ControlCmd.GuestExec(p, a, cwd, env, si, t, old, sb, input_id, _, Some(true)) => {
-      Some(ControlCmd.GuestExec(
+    ControlCmd.GuestExec(p, a, cwd, env, si, t, old, sb, input_id, output_id, stream, stdin_stream) => {
+      let out = stream == Some(true)
+      let input = stdin_stream == Some(true)
+      if !out && !input { return None }
+      Some((ControlCmd.GuestExec(
         program: p,
         args: a,
         cwd: cwd,
@@ -335,10 +342,11 @@ fn streamed_exec(cmd: ControlCmd, id: Int) -> ControlCmd? {
         timeout_ms: t,
         allow_old_agent: old,
         stdin_b64: sb,
-        input_id: input_id,
-        output_id: Some(id),
-        stream: Some(true),
-      ))
+        input_id: if input { Some(id) } else { input_id },
+        output_id: if out { Some(id) } else { output_id },
+        stream: stream,
+        stdin_stream: stdin_stream,
+      ), input))
     }
     _ => None
   }
@@ -354,19 +362,31 @@ fn control_reply(req_ch: Chan[ControlReq], cmd: ControlCmd) -> Str uses sync {
   }
 }
 
-// Like control_reply, for a command whose output goes to the client while it runs.
+// Like control_reply, for a command whose input or output passes while it runs. `read` gives
+// what the client sends after its request.
 fn control_reply_streamed(
   os: Os,
   req_ch: Chan[ControlReq],
   cmd: ControlCmd,
   streams: ExecStreams,
+  read: fn() -> Bytes? uses (net, sync),
   write: fn(Bytes) -> Bool uses (net, sync),
 ) -> Str uses (clock, ffi, net, sync) {
   let (id, msgs) = streams.router.register()
   defer { streams.router.unregister(id) }
-  let live = match streamed_exec(cmd, id) {
-    Some(c) => c
+  let (live, has_input) = match streamed_exec(cmd, id) {
+    Some(x) => x
     None => return control_reply(req_ch, cmd)
+  }
+  let input_done = Atomic.new(false)
+  if has_input {
+    let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
+      forward_client_frames(read, id, false, input_done, fn(sub) uses (clock, ffi, net, sync) {
+        if sub.op == "stdin" {
+          let _ = streams.send_agent(proto.AgentMsg.ExecInput(id: id, data_b64: sub.data_b64, eof: sub.eof))
+        }
+      })
+    })
   }
   let relay = os.tasks.spawn(fn() -> Bool uses (clock, ffi, net, sync) {
     relay_windows_exec(0, msgs, write, fn(n) uses (clock, ffi, net, sync) {
@@ -374,6 +394,7 @@ fn control_reply_streamed(
     })
   })
   let reply = control_reply(req_ch, live)
+  input_done.set(true)
   // The agent's reply comes after all the output, so all of it is in the queue now.
   msgs.close()
   let _ = relay.await
@@ -407,14 +428,27 @@ pub fn control_server_start(addr: Str, os: Os, streams: ExecStreams? = None) -> 
                         conn.write("${control_err_json("not a JSON command")}\n".bytes()).ignore_err("ctl write")
                         return
                       }
+                      // A task still reads the rest of this connection as input.
+                      var last = false
                       let resp = match decode_control_cmd(line) {
                         Ok(cmd) => match (streams, streamed_exec(cmd, 0)) {
-                          (Some(st), Some(_)) => control_reply_streamed(os, req_ch, cmd, st, fn(raw) uses net { conn.write(raw).is_ok() })
+                          (Some(st), Some((_, has_input))) => {
+                            last = has_input
+                            control_reply_streamed(
+                              os,
+                              req_ch,
+                              cmd,
+                              st,
+                              fn() uses net { conn.read(65536) ?? _ => None },
+                              fn(raw) uses net { conn.write(raw).is_ok() },
+                            )
+                          }
                           _ => control_reply(req_ch, cmd)
                         }
                         Err(msg) => control_err_json(msg)
                       }
                       conn.write("${resp}\n".bytes()).ignore_err("ctl write")
+                      if last { return }
                     }
                   }
                   buf = BytesBuilder.new()
