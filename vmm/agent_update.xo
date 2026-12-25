@@ -166,7 +166,12 @@ pub fn linux_update_script(new_path: Str, want_sha: Str) -> Str {
   "mkdir -p \"$as\"\n" +
   "printf '[Desktop Entry]\\nType=Application\\nName=Visor Guest Agent\\nComment=Bidirectional Mac <-> Linux clipboard and drag-and-drop bridge\\nExec=%s --allow-exec\\nTerminal=false\\nX-GNOME-Autostart-enabled=true\\n' \"$dir/visor-agent\" > \"$as/visor-agent.desktop\"\n" +
   "sleep 1\n" +
-  "pkill -u \"$(id -u)\" -x visor-agent\n" +
+  // Small systems have no pkill. The old agent keeps its lock, so the new one could not start.
+  "if command -v pkill >/dev/null 2>&1; then pkill -u \"$(id -u)\" -x visor-agent; else\n" +
+  "  for p in /proc/[0-9]*; do\n" +
+  "    if [ -O \"$p\" ] && [ \"$(cat \"$p/comm\" 2>/dev/null)\" = visor-agent ]; then kill \"\${p#/proc/}\"; fi\n" +
+  "  done\n" +
+  "fi\n" +
   "sleep 1\n" +
   "rm -f \"$new\"\n" +
   "(setsid \"$dir/visor-agent\" --allow-exec || \"$dir/visor-agent\" --allow-exec) </dev/null >/dev/null 2>&1 &\n" +

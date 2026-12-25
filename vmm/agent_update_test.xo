@@ -62,6 +62,8 @@ test "update scripts check the checksum and start the agent with --allow-exec" {
   expect(l.contains("'abc123'"))
   expect(l.contains("Exec=%s --allow-exec"))
   expect(l.contains("pkill -u \"$(id -u)\" -x visor-agent"))
+  // A guest without pkill: the old agent is found in /proc.
+  expect(l.contains("kill \"\${p#/proc/}\""))
 }
 
 test "the Windows launcher carries the whole update script" {
