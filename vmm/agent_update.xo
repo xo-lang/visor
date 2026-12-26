@@ -160,11 +160,16 @@ pub fn linux_update_script(new_path: Str, want_sha: Str) -> Str {
   "echo \"$(date) visor-agent update starting\"\n" +
   "got=$(sha256sum \"$new\" | cut -c1-64)\n" +
   "if [ \"$got\" != '${want_sha}' ]; then echo \"checksum mismatch: $got\"; exit 1; fi\n" +
+  // The boot service (ADR 0046) runs the build in this folder, and starts it again by itself.
+  "svc=\"\${VISOR_AGENT_SERVICE:-0}\"\n" +
   "dir=\"\${XDG_DATA_HOME:-$HOME/.local/share}/visor\"\n" +
+  "[ \"$svc\" = 1 ] && dir=\"$HOME/.local/share/visor\"\n" +
   "mkdir -p \"$dir\" && cp \"$new\" \"$dir/visor-agent.new\" && chmod 0755 \"$dir/visor-agent.new\" && mv -f \"$dir/visor-agent.new\" \"$dir/visor-agent\" || { echo 'install failed'; exit 1; }\n" +
+  "if [ \"$svc\" != 1 ]; then\n" +
   "as=\"\${XDG_CONFIG_HOME:-$HOME/.config}/autostart\"\n" +
   "mkdir -p \"$as\"\n" +
   "printf '[Desktop Entry]\\nType=Application\\nName=Visor Guest Agent\\nComment=Bidirectional Mac <-> Linux clipboard and drag-and-drop bridge\\nExec=%s --allow-exec\\nTerminal=false\\nX-GNOME-Autostart-enabled=true\\n' \"$dir/visor-agent\" > \"$as/visor-agent.desktop\"\n" +
+  "fi\n" +
   "sleep 1\n" +
   // Small systems have no pkill. The old agent keeps its lock, so the new one could not start.
   "if command -v pkill >/dev/null 2>&1; then pkill -u \"$(id -u)\" -x visor-agent; else\n" +
@@ -174,6 +179,7 @@ pub fn linux_update_script(new_path: Str, want_sha: Str) -> Str {
   "fi\n" +
   "sleep 1\n" +
   "rm -f \"$new\"\n" +
+  "if [ \"$svc\" = 1 ]; then echo \"$(date) the visor-agent service starts $dir/visor-agent\"; exit 0; fi\n" +
   "(setsid \"$dir/visor-agent\" --allow-exec || \"$dir/visor-agent\" --allow-exec) </dev/null >/dev/null 2>&1 &\n" +
   "echo \"$(date) new agent started from $dir/visor-agent\"\n"
 }

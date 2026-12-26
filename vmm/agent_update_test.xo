@@ -62,6 +62,8 @@ test "update scripts check the checksum and start the agent with --allow-exec" {
   expect(l.contains("'abc123'"))
   expect(l.contains("Exec=%s --allow-exec"))
   expect(l.contains("pkill -u \"$(id -u)\" -x visor-agent"))
+  // The boot service restarts the agent itself; a second start would fight over the lock.
+  expect(l.contains("if [ \"$svc\" = 1 ]; then echo"))
   // A guest without pkill: the old agent is found in /proc.
   expect(l.contains("kill \"\${p#/proc/}\""))
 }

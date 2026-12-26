@@ -138,3 +138,21 @@ test "guest tools start visor-agent with --allow-exec (ADR 0017)" {
   expect(sh.contains("Exec=/usr/local/bin/visor-agent --allow-exec\n"))
   expect(sh.contains("nohup /usr/local/bin/visor-agent --allow-exec "))
 }
+
+test "the Linux agent starts at boot only when asked, as the installing user (ADR 0046)" {
+  let unit = linux_agent_service_unit("joe")
+  expect(unit.contains("\nUser=joe\n"))
+  expect(unit.contains("Environment=VISOR_AGENT_SERVICE=1"))
+  // The update script is a child of the agent it replaces.
+  expect(unit.contains("KillMode=process"))
+  expect(unit.contains("Restart=always"))
+  let sh = linux_guest_tools_install_sh()
+  expect(sh.contains("User=$TARGET_USER\n"))
+  expect(sh.contains("AT_BOOT=0; [ -f \"$UNIT\" ] && AT_BOOT=1"))
+  expect(sh.contains("OWNER="))
+  // Regression: without pkill the old agent kept its lock.
+  expect(!sh.contains("pkill -TERM"))
+  let un = linux_guest_tools_uninstall_sh()
+  expect(un.contains("rm -f /etc/systemd/system/visor-agent.service"))
+  expect(!un.contains("pkill -TERM"))
+}

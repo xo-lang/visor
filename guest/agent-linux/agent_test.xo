@@ -70,3 +70,29 @@ test "agent dials the console port first, then native vsock, then the TCP compat
   // The vsock address names the host (CID 2) and the protocol's agent port.
   expect(AGENT_VSOCK_ADDR == "vsock:2:${proto.AGENT_VSOCK_PORT}")
 }
+
+test "the boot service takes the session from logind and the user's systemd manager" {
+  let props = parse_props("Type=wayland\nDisplay=\nState=active\n")
+  let user_env = parse_props("DISPLAY=:0\nWAYLAND_DISPLAY=wayland-0\nXAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.Z9\nHOME=/home/joe\nPS1=$'a b'\n")
+  expect(user_env.get("PS1") == None)
+  let s = build_boot_session(props, user_env, "/run/user/1000", ["bus", "wayland-0"], "")
+  expect(s.clip.wayland_display == "wayland-0" && s.clip.display == ":0")
+  expect(s.env.contains("XDG_RUNTIME_DIR=/run/user/1000"))
+  expect(s.env.contains("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"))
+  expect(s.env.contains("XDG_SESSION_TYPE=wayland"))
+  expect(!s.env.contains("HOME=/home/joe"))
+  // A desktop that exports nothing: logind's display and the files of the session.
+  let x = build_boot_session(parse_props("Type=x11\nDisplay=:1\nState=active"), {}, "/run/user/1000", ["bus"], "/home/joe/.Xauthority")
+  expect(x.clip.display == ":1" && x.clip.wayland_display == "" && x.clip.xauthority == "/home/joe/.Xauthority")
+}
+
+test "without a graphical session the boot service has no clipboard session" {
+  // The login screen's X server is not the user's; neither is a session that is ending.
+  expect(!is_graphical_session({}))
+  expect(!is_graphical_session(parse_props("Type=tty\nState=active")))
+  expect(!is_graphical_session(parse_props("Type=wayland\nState=closing")))
+  let s = build_boot_session(parse_props("Type=tty\nState=active"), {}, "/run/user/1000", ["bus"], "")
+  expect(s.clip.runtime_dir == "" && s.clip.display == "")
+  expect(s.env.len() == 2)
+  expect(build_boot_session({}, {}, "", [], "").env.len() == 0)
+}

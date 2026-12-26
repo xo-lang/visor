@@ -43,6 +43,7 @@ struct ClipState {
 
 pub struct ClipBridge {
   state: Mutex[ClipState]
+  follows: Bool   // the session comes from follow_session, not from this process's environment
 }
 
 // The first Wayland socket of the runtime directory, as the session's WAYLAND_DISPLAY.
@@ -274,15 +275,17 @@ fn probe_data_control(os: Os, s: ClipSession, t: ClipTools) -> Bool uses proc {
   }
 }
 
-fn detect_clip_state(os: Os, last_text: Str, last_file: Str) -> ClipState uses (env, fs.read, proc) {
-  let s = discover_clip_session(os)
+fn detect_clip_state(os: Os, s: ClipSession, last_text: Str, last_file: Str) -> ClipState uses (env, fs.read, proc) {
   let t = discover_clip_tools(os)
   let mode = choose_clip_mode(s, t, probe_data_control(os, s, t))
   ClipState{session: s, tools: t, mode: mode, last_text: last_text, last_file: last_file}
 }
 
 pub fn clip_bridge_new(os: Os) -> ClipBridge uses (env, fs.read, proc) {
-  ClipBridge{state: Mutex.new(detect_clip_state(os, "", ""))}
+  // The boot service looks for its user's session itself (follow_session).
+  let follows = is_boot_service(os)
+  let s = if follows { ClipSession{runtime_dir: "", wayland_display: "", display: "", xauthority: ""} } else { discover_clip_session(os) }
+  ClipBridge{state: Mutex.new(detect_clip_state(os, s, "", "")), follows: follows}
 }
 
 pub fn clip_mode_name(m: ClipMode) -> Str {
@@ -300,7 +303,8 @@ fn (b: ClipBridge) snapshot_state() -> ClipState uses sync {
 
 fn (b: ClipBridge) redetect(os: Os, force_no_watch: Bool) uses (env, fs.read, proc, sync) {
   let cur = b.snapshot_state()
-  var next = detect_clip_state(os, cur.last_text, cur.last_file)
+  let s = if b.follows { cur.session } else { discover_clip_session(os) }
+  var next = detect_clip_state(os, s, cur.last_text, cur.last_file)
   if force_no_watch {
     next = ClipState{
       session: next.session,
@@ -318,6 +322,21 @@ fn (b: ClipBridge) redetect(os: Os, force_no_watch: Bool) uses (env, fs.read, pr
       last_text: st.last_text,
       last_file: st.last_file,
     }
+  })
+}
+
+// Whether guest copies can be seen now.
+pub fn (b: ClipBridge) is_live() -> Bool uses sync {
+  match b.snapshot_state().mode {
+    ClipMode.WlWatch | ClipMode.XPoll => true
+    ClipMode.WriteOnly | ClipMode.NoClip => false
+  }
+}
+
+pub fn (b: ClipBridge) use_session(os: Os, s: ClipSession) uses (env, fs.read, proc, sync) {
+  let next = detect_clip_state(os, s, "", "")
+  b.state.with(fn(var st) {
+    st = ClipState{session: next.session, tools: next.tools, mode: next.mode, last_text: st.last_text, last_file: st.last_file}
   })
 }
 
@@ -477,7 +496,7 @@ pub fn (b: ClipBridge) watch(os: Os, stop: Atomic[Bool], text_ch: Chan[Str], fil
       ClipMode.WriteOnly | ClipMode.NoClip => {
         // No usable session yet (the agent can start before the compositor): look again.
         os.clock.sleep(2s)
-        b.redetect(os, false)
+        if !b.follows { b.redetect(os, false) }
       }
     }
   }

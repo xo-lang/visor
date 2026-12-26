@@ -348,6 +348,20 @@ With **3D acceleration** on, Linux has two OpenGL drivers: **VirGL** (OpenGL 3.0
 - Check what an app gets with `glxinfo -B` (`zink Vulkan 1.x(Virtio-GPU Venus ...)` vs `virgl (...)`) and `vulkaninfo --summary`. Zink prints a harmless `fillModeNonSolid` warning (wireframe polygon mode is missing on Metal).
 - The agent reaches the Mac over a dedicated virtio-console port (`/dev/virtio-ports/org.visor.agent.0`), which needs no network; the installer adds a udev rule so your desktop user can open it. If the port is missing or busy it uses vsock, then the VM network at `10.0.2.2:5500`. It needs no `python3`. Clipboard sync uses `wl-clipboard` on compositors with data control (KDE, COSMIC, wlroots) and `xclip` on GNOME and X11; the agent logs which (`visor-agent: clipboard via ...`).
 
+### Reaching Linux Before Anyone Logs In
+
+The agent normally starts with the desktop, so `visor vm exec`, `put`, `get` and `wait` need a logged-in user. On a guest with systemd you can start it at boot instead, which also suits servers without a desktop:
+
+```sh
+sudo VISOR_AGENT_AT_BOOT=1 bash install-visor-tools.sh
+```
+
+- **User:** commands run as the user who ran `sudo`, as before, not as root. Use `sudo` in the command for more.
+- **After login** the same agent serves the desktop: clipboard, drag-and-drop, and commands that open windows. Commands started before the login keep running.
+- **Security:** a Mac that may run commands in the VM (`"guest_exec": true` or `--allow-guest-exec`) can then do so without anyone logging in to the guest. This is why it is off by default.
+- `visor vm wait` then returns when the guest has booted, not when a desktop is up.
+- Running the installer again keeps the choice; `VISOR_AGENT_AT_BOOT=0` goes back to starting with the desktop. The log is in `journalctl -u visor-agent`. NixOS and systems without systemd are not supported ([ADR 0046](knowledgebase/decisions/0046-linux-agent-at-boot.md)).
+
 ### Tested Linux Desktops
 
 Tested with 4 vCPUs, 8 GiB RAM, a 64 GiB disk and 3D on, after running the guest tools (December 2026):

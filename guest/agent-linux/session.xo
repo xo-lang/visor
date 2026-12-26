@@ -1,0 +1,143 @@
+// The desktop session seen from the boot service (ADR 0046). An agent started by the desktop
+// inherits the session's environment. The service starts before anyone logs in, so it asks
+// logind whether its user has a graphical session, and the user's systemd manager for the
+// variables the desktop exported there.
+pub const BOOT_SERVICE_ENV: Str = "VISOR_AGENT_SERVICE"
+
+// What a command needs to reach the desktop.
+const SESSION_VARS: List[Str] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS"]
+
+pub struct BootSession {
+  pub clip: ClipSession   // empty without a graphical session
+  pub env: List[Str]      // K=V for commands run from the Mac
+}
+
+pub fn is_boot_service(os: Os) -> Bool uses env {
+  (os.env.get(BOOT_SERVICE_ENV) ?? "") == "1"
+}
+
+// KEY=value lines. A value that systemd printed with shell quoting is left out.
+pub fn parse_props(text: Str) -> Map[Str, Str] {
+  var out: Map[Str, Str] = {}
+  for line in text.lines() {
+    match line.find("=") {
+      Some(i) => {
+        let v = line[(i + 1)..line.len()]
+        if i > 0 && !v.starts_with("$'") { out.put(line[0..i], v) }
+      }
+      None => {}
+    }
+  }
+  out
+}
+
+// logind's word on the session. The X socket of the login screen says nothing: it belongs
+// to another user.
+pub fn is_graphical_session(props: Map[Str, Str]) -> Bool {
+  let kind = props.get("Type") ?? ""
+  (kind == "wayland" || kind == "x11") && (props.get("State") ?? "") != "closing"
+}
+
+pub fn build_boot_session(props: Map[Str, Str], user_env: Map[Str, Str], run_dir: Str, run_names: List[Str], xauth: Str) -> BootSession {
+  var env: List[Str] = []
+  if run_dir != "" { env.push("XDG_RUNTIME_DIR=${run_dir}") }
+  let bus = if run_dir != "" && run_names.contains("bus") { "unix:path=${run_dir}/bus" } else { "" }
+  if !is_graphical_session(props) {
+    if bus != "" { env.push("DBUS_SESSION_BUS_ADDRESS=${bus}") }
+    return BootSession{clip: ClipSession{runtime_dir: "", wayland_display: "", display: "", xauthority: ""}, env: env}
+  }
+  let kind = props.get("Type") ?? ""
+  var vars = user_env
+  let fallbacks = [
+    ("WAYLAND_DISPLAY", if kind == "wayland" { pick_wayland_socket(run_names) } else { "" }),
+    ("DISPLAY", props.get("Display") ?? ""),
+    ("XAUTHORITY", xauth),
+    ("XDG_SESSION_TYPE", kind),
+    ("DBUS_SESSION_BUS_ADDRESS", bus),
+  ]
+  for (k, v) in fallbacks {
+    if (vars.get(k) ?? "") == "" { vars.put(k, v) }
+  }
+  for k in SESSION_VARS {
+    let v = vars.get(k) ?? ""
+    if v != "" { env.push("${k}=${v}") }
+  }
+  BootSession{
+    clip: ClipSession{
+      runtime_dir: run_dir,
+      wayland_display: vars.get("WAYLAND_DISPLAY") ?? "",
+      display: vars.get("DISPLAY") ?? "",
+      xauthority: vars.get("XAUTHORITY") ?? "",
+    },
+    env: env,
+  }
+}
+
+fn props_of(os: Os, run_dir: Str, argv: List[Str]) -> Map[Str, Str] uses proc {
+  var c = os.proc.cmd("timeout", ["3"] + argv)
+  if run_dir != "" { c = c.set_env("XDG_RUNTIME_DIR", run_dir) }
+  match c.output() {
+    Ok(out) => if out.code == 0 { parse_props(out.stdout.to_str_lossy()) } else { {} }
+    Err(_) => {}
+  }
+}
+
+pub fn discover_boot_session(os: Os, uid: Str) -> BootSession uses (env, fs.read, proc) {
+  let wanted = "/run/user/${uid}"
+  let run_dir = if path_exists(os, wanted) { wanted } else { "" }
+  // No runtime directory: the user is not logged in at all.
+  if run_dir == "" { return build_boot_session({}, {}, "", [], "") }
+  let run_names = dir_names(os, run_dir)
+  let sid = props_of(os, "", ["loginctl", "show-user", uid, "--property=Display"]).get("Display") ?? ""
+  let props = if sid != "" {
+    props_of(os, "", ["loginctl", "show-session", sid, "--property=Type", "--property=Display", "--property=State"])
+  } else {
+    {}
+  }
+  if !is_graphical_session(props) { return build_boot_session(props, {}, run_dir, run_names, "") }
+  let user_env = props_of(os, run_dir, ["systemctl", "--user", "show-environment"])
+  var xauth = ""
+  for c in xauthority_candidates(run_names, run_dir, env_val(os, "HOME")) {
+    if path_exists(os, c) {
+      xauth = c
+      break
+    }
+  }
+  build_boot_session(props, user_env, run_dir, run_names, xauth)
+}
+
+// Cheap to read: changes when the user logs in or out, or the compositor starts.
+fn session_hint(os: Os, uid: Str) -> Str uses fs.read {
+  dir_names(os, "/run/user/${uid}").sort().join("\n")
+}
+
+// Service only: keeps the clipboard and the environment of commands on the user's current
+// session, through logins and logouts.
+pub fn follow_session(os: Os, clip: ClipBridge, session_env: Mutex[List[Str]], stop: Atomic[Bool]) uses (clock, env, fs.read, proc, stdio, sync) {
+  let uid = uid_of(os)
+  var hint = ""
+  var idle = 0
+  var first = true
+  var last = ""
+  while !stop.get() {
+    let now_hint = session_hint(os, uid)
+    // Every 10 s also without a change: the desktop exports its variables a little later.
+    if first || now_hint != hint || (now_hint != "" && idle >= 5) {
+      hint = now_hint
+      idle = 0
+      let s = discover_boot_session(os, uid)
+      let key = s.env.join("\n")
+      session_env.with(fn(var cur) { cur = s.env })
+      if key != last || (s.clip.runtime_dir != "" && !clip.is_live()) {
+        let before = clip_mode_name(clip.snapshot_state().mode)
+        clip.use_session(os, s.clip)
+        let after = clip_mode_name(clip.snapshot_state().mode)
+        if after != before { os.stdio.eprintln("visor-agent: clipboard via ${after}") }
+      }
+      last = key
+      first = false
+    }
+    idle = idle + 1
+    os.clock.sleep(2s)
+  }
+}

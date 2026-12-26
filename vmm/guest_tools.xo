@@ -325,6 +325,45 @@ pub fn linux_virgl_compositor_regexp() -> Str {
   "^(gnome-shell.*|mutter.*|gdm.*|Xorg|Xorg\\.bin|Xorg\\.wrap|Xwayland|X|kwin_wayland|kwin_x11|kwin_wayland_wrapper|plasmashell|ksmserver|ksplashqml|kscreenlocker_greet|sddm.*|cosmic-.*|xdg-desktop-portal.*|sway|Hyprland|labwc|wayfire|weston|xfwm4|xfdesktop|lightdm.*|gnome-session.*)$"
 }
 
+// Stops the boot service (ADR 0046), then every other agent. Small systems have neither
+// pkill nor pgrep, so the processes are looked up in /proc.
+fn linux_stop_agents_sh() -> Str {
+  "systemctl stop visor-agent.service 2>/dev/null || true\n" +
+  "agent_pids() {\n" +
+  "  for p in /proc/[0-9]*; do\n" +
+  "    if [ \"$(cat \"$p/comm\" 2>/dev/null)\" = visor-agent ]; then echo \"\${p#/proc/}\"; fi\n" +
+  "  done\n" +
+  "}\n" +
+  "for p in $(agent_pids); do kill -TERM \"$p\" 2>/dev/null || true; done\n" +
+  "for _ in 1 2 3 4 5; do\n" +
+  "  [ -n \"$(agent_pids)\" ] || break\n" +
+  "  sleep 0.2\n" +
+  "done\n" +
+  "for p in $(agent_pids); do kill -KILL \"$p\" 2>/dev/null || true; done\n"
+}
+
+// The boot service (ADR 0046). It runs as the user who installed the guest tools, never as
+// root unless root did. KillMode=process: commands from the Mac, among them the script of
+// `visor vm update-agent`, outlive a restart of the agent. `visor vm update-agent` puts its
+// build in the user's folder, which root's /usr/local/bin cannot take.
+pub fn linux_agent_service_unit(user: Str) -> Str {
+  "[Unit]\n" +
+  "Description=Visor Guest Agent (starts before login)\n" +
+  "Documentation=https://github.com/xo-lang/visor\n" +
+  "After=remote-fs.target nss-user-lookup.target\n" +
+  "StartLimitIntervalSec=0\n\n" +
+  "[Service]\n" +
+  "User=${user}\n" +
+  "WorkingDirectory=~\n" +
+  "Environment=VISOR_AGENT_SERVICE=1\n" +
+  "ExecStart=/bin/sh -c 'a=\"$$HOME/.local/share/visor/visor-agent\"; [ -x \"$$a\" ] || a=/usr/local/bin/visor-agent; exec \"$$a\" --allow-exec'\n" +
+  "KillMode=process\n" +
+  "Restart=always\n" +
+  "RestartSec=1\n\n" +
+  "[Install]\n" +
+  "WantedBy=multi-user.target\n"
+}
+
 pub fn linux_guest_tools_install_sh() -> Str {
   "#!/usr/bin/env bash\n" +
   "set -euo pipefail\n\n" +
@@ -354,23 +393,26 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  rm -f /usr/share/drirc.d/90-visor-zink.conf\n" +
   "  if grep -q 'Installed by Visor Guest Tools' /etc/drirc 2>/dev/null; then rm -f /etc/drirc; fi\n" +
   "}\n\n" +
+  "# VISOR_AGENT_AT_BOOT=1 starts the agent at boot, before anyone logs in (ADR 0046); 0 goes back\n" +
+  "# to starting it with the desktop. Without it an earlier choice stays.\n" +
+  "UNIT=/etc/systemd/system/visor-agent.service\n" +
+  "AT_BOOT=\"\${VISOR_AGENT_AT_BOOT:-}\"\n" +
+  "if [ -z \"$AT_BOOT\" ]; then AT_BOOT=0; [ -f \"$UNIT\" ] && AT_BOOT=1; fi\n" +
+  "if [ \"$AT_BOOT\" = 1 ] && { [ ! -d /run/systemd/system ] || [ \"$NIXOS\" = 1 ]; }; then\n" +
+  "  echo 'ERROR: VISOR_AGENT_AT_BOOT=1 needs systemd with a writable /etc/systemd (not NixOS).'\n" +
+  "  exit 1\n" +
+  "fi\n\n" +
   "echo '[1/5] Installing /usr/local/bin/visor-agent...'\n" +
-  "pkill -TERM -x visor-agent 2>/dev/null || true\n" +
-  "for _ in 1 2 3 4 5; do\n" +
-  "  pgrep -x visor-agent >/dev/null 2>&1 || break\n" +
-  "  sleep 0.2\n" +
-  "done\n" +
-  "if pgrep -x visor-agent >/dev/null 2>&1; then\n" +
-  "  pkill -KILL -x visor-agent 2>/dev/null || true\n" +
-  "  sleep 0.1\n" +
-  "fi\n" +
+  linux_stop_agents_sh() +
   "pkill -f 'visor-clip-helper\\.py' 2>/dev/null || true\n" +
   "if [ ! -f \"$SCRIPT_DIR/visor-agent\" ]; then\n" +
   "  echo 'ERROR: visor-agent binary not found on VISOR_TOOLS disc.'\n" +
   "  exit 1\n" +
   "fi\n" +
   "mkdir -p /usr/local/bin\n" +
-  "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n\n" +
+  "install -m 0755 \"$SCRIPT_DIR/visor-agent\" /usr/local/bin/visor-agent\n" +
+  "# The service prefers a copy from `visor vm update-agent`; this disc's build replaces it.\n" +
+  "rm -f \"$TARGET_HOME/.local/share/visor/visor-agent\"\n\n" +
   "echo '[2/5] Ensuring Wayland/X11 clipboard tools (xclip / wl-clipboard)...'\n" +
   "# visor-agent dials the console port, vsock, then the network (10.0.2.2:5500), all in Xo.\n" +
   "if ! command -v xclip >/dev/null 2>&1 || ! command -v wl-paste >/dev/null 2>&1; then\n" +
@@ -397,8 +439,14 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "if [ \"$NIXOS\" = 1 ] && ! command -v wl-paste >/dev/null 2>&1 && ! command -v xclip >/dev/null 2>&1; then\n" +
   "  echo '  On NixOS add wl-clipboard and xclip to environment.systemPackages for clipboard sync.'\n" +
   "fi\n\n" +
-  "echo '[3/5] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +
   "AUTOSTART_DIR=\"$TARGET_HOME/.config/autostart\"\n" +
+  "if [ \"$AT_BOOT\" = 1 ]; then\n" +
+  "echo '[3/5] Configuring start at boot for '\"$TARGET_USER\"'...'\n" +
+  "rm -f \"$AUTOSTART_DIR/visor-agent.desktop\"\n" +
+  "cat > \"$UNIT\" <<EOF\n" + linux_agent_service_unit("$TARGET_USER").replace("$$", "\\$\\$") + "EOF\n" +
+  "else\n" +
+  "echo '[3/5] Configuring desktop autostart for '\"$TARGET_USER\"'...'\n" +
+  "if [ -f \"$UNIT\" ]; then systemctl disable visor-agent.service 2>/dev/null || true; rm -f \"$UNIT\"; systemctl daemon-reload; fi\n" +
   "mkdir -p \"$AUTOSTART_DIR\"\n" +
   "cat > \"$AUTOSTART_DIR/visor-agent.desktop\" <<'EOF'\n" +
   "[Desktop Entry]\n" +
@@ -410,6 +458,7 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "X-GNOME-Autostart-enabled=true\n" +
   "EOF\n" +
   "chown -R \"$TARGET_USER:$TARGET_GROUP\" \"$TARGET_HOME/.config/autostart\"\n" +
+  "fi\n" +
   "if [ -d /etc/polkit-1/rules.d ]; then\n" +
   "  cat > /etc/polkit-1/rules.d/50-visor-agent.rules <<EOF\n" +
   "polkit.addRule(function(action, subject) {\n" +
@@ -425,8 +474,12 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "# logged-in desktop user an ACL on it (the rule must sort before 73-seat-late.rules).\n" +
   "if [ -d /etc/udev/rules.d ] && [ -w /etc/udev/rules.d ]; then\n" +
   "  echo 'SUBSYSTEM==\"virtio-ports\", ATTR{name}==\"org.visor.agent.0\", TAG+=\"uaccess\"' > /etc/udev/rules.d/70-visor-agent.rules\n" +
+  "  # Before login nobody has that ACL: the boot service's user owns the port instead.\n" +
+  "  if [ \"$AT_BOOT\" = 1 ]; then\n" +
+  "    echo 'SUBSYSTEM==\"virtio-ports\", ATTR{name}==\"org.visor.agent.0\", OWNER=\"'\"$TARGET_USER\"'\"' > /etc/udev/rules.d/70-visor-agent.rules\n" +
+  "  fi\n" +
   "  udevadm control --reload 2>/dev/null || true\n" +
-  "  udevadm trigger --subsystem-match=virtio-ports 2>/dev/null || true\n" +
+  "  udevadm trigger --settle --subsystem-match=virtio-ports 2>/dev/null || udevadm trigger --subsystem-match=virtio-ports 2>/dev/null || true\n" +
   "fi\n\n" +
   "echo '[4/5] Configuring Visor Shared Folder (/mnt/visor)...'\n" +
   "[ -d /mnt/visor ] || mkdir -p /mnt/visor || true\n" +
@@ -496,6 +549,15 @@ pub fn linux_guest_tools_install_sh() -> Str {
   "  remove_visor_drirc\n" +
   "  echo '  No 3D GPU found (enable 3D in Visor Settings and re-run); left OpenGL unchanged.'\n" +
   "fi\n\n" +
+  "if [ \"$AT_BOOT\" = 1 ]; then\n" +
+  "  systemctl daemon-reload\n" +
+  "  systemctl enable --now visor-agent.service\n" +
+  "  echo ''\n" +
+  "  echo \"Done! Visor Guest Agent runs as $TARGET_USER from boot on, also before login.\"\n" +
+  "  echo '  - A Mac that may run commands in this VM (visor vm exec) can do so without a login here.'\n" +
+  "  echo '  - To go back: sudo VISOR_AGENT_AT_BOOT=0 bash install-visor-tools.sh'\n" +
+  "  exit 0\n" +
+  "fi\n\n" +
   "# Start visor-agent immediately in the active desktop session (no reboot required).\n" +
   "RUN_DIR=\"/run/user/$TARGET_UID\"\n" +
   "WL_SOCK=\"\"\n" +
@@ -526,16 +588,14 @@ pub fn linux_guest_tools_uninstall_sh() -> Str {
   "TARGET_USER=\"$" + "{SUDO_USER:-root}\"\n" +
   "TARGET_HOME=\"$(getent passwd \"$TARGET_USER\" | cut -d: -f6)\"\n" +
   "[ -n \"$TARGET_HOME\" ] || TARGET_HOME=\"/root\"\n\n" +
-  "pkill -TERM -x visor-agent 2>/dev/null || true\n" +
-  "for _ in 1 2 3 4 5; do\n" +
-  "  pgrep -x visor-agent >/dev/null 2>&1 || break\n" +
-  "  sleep 0.2\n" +
-  "done\n" +
-  "if pgrep -x visor-agent >/dev/null 2>&1; then\n" +
-  "  pkill -KILL -x visor-agent 2>/dev/null || true\n" +
-  "fi\n" +
+  linux_stop_agents_sh() +
   "pkill -f 'visor-clip-helper\\.py' 2>/dev/null || true\n" +
-  "rm -f /usr/local/bin/visor-agent\n" +
+  "if [ -f /etc/systemd/system/visor-agent.service ]; then\n" +
+  "  systemctl disable visor-agent.service 2>/dev/null || true\n" +
+  "  rm -f /etc/systemd/system/visor-agent.service\n" +
+  "  systemctl daemon-reload\n" +
+  "fi\n" +
+  "rm -f /usr/local/bin/visor-agent \"$TARGET_HOME/.local/share/visor/visor-agent\"\n" +
   "rm -f /etc/polkit-1/rules.d/50-visor-agent.rules\n" +
   "rm -f /etc/udev/rules.d/70-visor-agent.rules\n" +
   "rm -f /etc/environment.d/90-visor-zink.conf /usr/share/drirc.d/90-visor-zink.conf\n" +
@@ -570,6 +630,11 @@ pub fn linux_guest_tools_readme() -> Str {
   "    user. The agent starts with --allow-exec; the Mac still refuses them unless the VM\n" +
   "    allows guest exec (\"guest_exec\": true or `visor run --allow-guest-exec`). Remove\n" +
   "    --allow-exec from ~/.config/autostart/visor-agent.desktop to turn them off here too.\n\n" +
+  "Start before login (systemd only, off by default):\n" +
+  "  sudo VISOR_AGENT_AT_BOOT=1 bash install-visor-tools.sh\n" +
+  "  The agent then runs from boot on as the user who ran sudo, so `visor vm exec|put|get`\n" +
+  "  also work at the login screen and on servers without a desktop. VISOR_AGENT_AT_BOOT=0\n" +
+  "  goes back.\n\n" +
   "Uninstall:\n" +
   "  sudo bash uninstall-visor-tools.sh\n"
 }

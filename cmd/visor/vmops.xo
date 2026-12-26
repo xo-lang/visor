@@ -104,7 +104,7 @@ pub fn vm_update_agent_help() -> Str {
   "  C:\\ProgramData\\Visor (guest-tools installer) and older per-user installs such as\n" +
   "  C:\\Visor\\start-agent.vbs started from the HKCU Run key (rewritten to pass --allow-exec).\n" +
   "On Linux the new agent goes to ~/.local/share/visor/visor-agent and the user's autostart\n" +
-  "entry points there. A log is left in the guest's temp folder (visor-agent-update.log).\n" +
+  "entry points there; an agent that starts at boot is restarted by its service. A log is left in the guest's temp folder (visor-agent-update.log).\n" +
   "\n" +
   "Needs the run started with --allow-guest-exec (or \"guest_exec\": true). An agent that the\n" +
   "guest started without --allow-exec refuses; reinstall the guest tools in the guest then.\n" +

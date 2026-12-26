@@ -272,6 +272,13 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
   let _ = os.tasks.spawn_background(fn() uses clock, env, fs.read, proc, stdio, sync {
     clip.watch(os, shutting_down, clip_out_ch, clip_file_ch)
   })
+  // Commands get the desktop's variables: the boot service has none of its own.
+  let session_env: Mutex[List[Str]] = Mutex.new([])
+  if clip.follows {
+    let _ = os.tasks.spawn_background(fn() uses clock, env, fs.read, proc, stdio, sync {
+      follow_session(os, clip, session_env, shutting_down)
+    })
+  }
 
   while !shutting_down.get() {
     match dial_agent(os, addr) {
@@ -443,8 +450,9 @@ fn run_agent_loop(os: Os, addr: Str, allow_exec: Bool) uses (clock, env, fs, net
                       match agentops.inline_reply(m, allow_exec) {
                         Some(reply) => { let _ = send_frame_locked(conn, write_mu, reply) }
                         None => {
+                          let full_env = session_env.with_read(fn(cur) { cur }) + (env ?? [])
                           let _ = os.tasks.spawn_background(fn() uses (clock, fs, net, proc, sync) {
-                            agentops.run_exec(os.proc, os.fs, os.clock, os.tasks, id, cmd, args, cwd ?? "", env ?? [], stdin_b64 ?? "", timeout_ms ?? 0, send_fn, Some(exec_inputs), input_id, Some(exec_outputs), output_id)
+                            agentops.run_exec(os.proc, os.fs, os.clock, os.tasks, id, cmd, args, cwd ?? "", full_env, stdin_b64 ?? "", timeout_ms ?? 0, send_fn, Some(exec_inputs), input_id, Some(exec_outputs), output_id)
                           })
                         }
                       }
