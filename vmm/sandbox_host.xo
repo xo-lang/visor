@@ -107,6 +107,24 @@ fn forward_client_frames(
   push(last)
 }
 
+// Waits until the guest's daemon has said that it reads its port: what is sent before that is
+// lost, and the client would wait for its answer forever. The empty line, which every client
+// skips, shows whether the client is still there. False when it is gone: a command that somebody
+// gave up on must not run once the guest is up.
+fn wait_for_daemon(clock: Clock, ready: Atomic[Bool], write_line: fn() -> Bool uses net) -> Bool uses (clock, net, sync) {
+  var waits = 0
+  while !ready.get() {
+    clock.sleep(20ms)
+    waits = waits + 1
+    if waits % 10 == 0 && !write_line() { return false }
+  }
+  // The first write after the client has closed still succeeds.
+  if waits == 0 { return true }
+  if !write_line() { return false }
+  clock.sleep(20ms)
+  write_line()
+}
+
 pub fn sandbox_bridge_start(
   os: Os,
   bind_addr: Str,
@@ -201,6 +219,11 @@ pub fn sandbox_bridge_start(
                       }
                       conn.write("${json.encode_str(ev)}\n".bytes()).ignore_err("write ready")
                       return
+                    }
+                    // A guest that hangs while it starts can still be asked to power off.
+                    if req_in.op != "shutdown" {
+                      let there = fn() uses net { conn.write("\n".bytes()).is_ok() }
+                      if !wait_for_daemon(os.clock, ready_flag, there) { return }
                     }
 
                     let ev_ch: Chan[sandboxproto.SandboxEvent] = Chan.new(256)

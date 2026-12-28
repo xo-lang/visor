@@ -2588,6 +2588,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
     let sb = sandbox_bridge_start(os, ucfg.sandbox_rpc_addr, ucfg.sandbox_env, ucfg.sandbox_user, fn(raw: Bytes) uses (ffi, sync) {
       sandbox_rx_ch.send(raw)
     })?
+    // The daemon in a restored guest was running already and does not say again that it is ready.
+    if ucfg.restore_snapshot_dir != "" { sb.ready.set(true) }
     if !ucfg.quiet_serial {
       os.stdio.eprintln("visor: sandbox RPC listening on ${sb.addr}")
     }

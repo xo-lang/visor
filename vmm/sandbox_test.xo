@@ -752,3 +752,48 @@ test "commands end when the sandbox's daemon was killed and started again" {
   let last = ev_ch.try_recv() ?? sandboxproto.SandboxEvent{}
   expect(last.kind == "exit" && last.id == 7 && last.code == 137)
 }
+
+// Sends one request to a bridge, as `visor sandbox exec` does.
+fn send_to_bridge(net: Net, addr: Str, cmd: List[Str]) -> Conn ! Error uses net {
+  let conn = net.dial_timeout(addr, 2s)?
+  conn.write("${json.encode_str(sandboxproto.SandboxReq{op: "exec", cmd: cmd})}\n".bytes())?
+  Ok(conn)
+}
+
+test "a command sent while the guest starts waits for its daemon, unless its client gives up" {
+  let got: Mutex[List[Str]] = Mutex.new([])
+  let r = testing.run_main(fn(o: Os) -> () ! Error {
+    let b = sandbox_bridge_start(o, "127.0.0.1:0", [], "", fn(raw) uses (ffi, sync) {
+      let req = sandboxproto.decode_req_line(raw.to_str_lossy()) ?? sandboxproto.SandboxReq{}
+      got.with(fn(var g) { g.push("${req.op} ${req.cmd.join(" ")}") })
+    })?
+    let stays = send_to_bridge(o.net, b.addr, ["stays"])?
+    defer { stays.close() }
+    send_to_bridge(o.net, b.addr, ["gives-up"])?.close()
+    o.clock.sleep(600ms)
+    expect(got.with_read(fn(g) { g })) == []
+    b.on_guest_tx(sandboxproto.encode_event(sandboxproto.SandboxEvent{kind: "ready", code: 41}).bytes())
+    o.clock.sleep(200ms)
+    expect(got.with_read(fn(g) { g })) == ["exec stays"]
+    let after = send_to_bridge(o.net, b.addr, ["after"])?
+    defer { after.close() }
+    o.clock.sleep(100ms)
+    expect(got.with_read(fn(g) { g })) == ["exec stays", "exec after"]
+    Ok(())
+  }, os)
+  expect(r) == 0
+}
+
+test "a guest that has not started can still be asked to power off" {
+  let got: Mutex[List[Str]] = Mutex.new([])
+  let r = testing.run_main(fn(o: Os) -> () ! Error {
+    let b = sandbox_bridge_start(o, "127.0.0.1:0", [], "", fn(raw) uses (ffi, sync) {
+      let req = sandboxproto.decode_req_line(raw.to_str_lossy()) ?? sandboxproto.SandboxReq{}
+      got.with(fn(var g) { g.push(req.op) })
+    })?
+    sandbox_rpc_shutdown(o.net, o.clock, b.addr, 200ms)
+    expect(got.with_read(fn(g) { g })) == ["shutdown"]
+    Ok(())
+  }, os)
+  expect(r) == 0
+}
