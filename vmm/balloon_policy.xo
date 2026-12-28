@@ -9,6 +9,37 @@ pub struct BalloonPolicy {
   pub auto_enabled: Bool
   pub current_target_pages: UInt32
   pub pressure_level: Int
+  squeeze: Squeeze
+  since_ms: Int  // When `squeeze` last changed
+  asked_seq: Int // The guest's last answer when it was asked again
+  last_ms: Int?  // When the last squeeze ended
+}
+
+// Getting file cache out of a guest that returns free memory by itself. Such a guest first
+// hands the balloon the memory it is not using, which the Mac already has. So the target is
+// its free memory plus the cache wanted, and the balloon lets go as soon as it is reached:
+// the cache is gone then, and the guest may need the memory.
+enum Squeeze { Idle, Asked, Inflating }
+
+const SQUEEZE_ANSWER_MS: Int = 5000
+const SQUEEZE_MAX_MS: Int = 30000
+// The pause between two squeezes at Warn and at Critical.
+const SQUEEZE_PAUSE_WARN_MS: Int = 60000
+const SQUEEZE_PAUSE_CRITICAL_MS: Int = 15000
+
+// What the balloon device knows about the guest.
+pub struct GuestMemory {
+  pub reports: Bool        // Returns free memory by itself and answers questions about it
+  pub target_pages: UInt32 // The device's target now
+  pub actual_pages: UInt32
+  pub seq: Int             // Counts the answers
+  pub free_mb: Int
+  pub avail_mb: Int
+}
+
+pub struct BalloonStep {
+  pub target_pages: UInt32? // A new target, if there is one
+  pub ask: Bool             // Ask the guest about its memory
 }
 
 pub fn balloon_policy_new(ram_mb: Int, auto_enabled: Bool, manual_target_mb: Int) -> BalloonPolicy {
@@ -21,7 +52,88 @@ pub fn balloon_policy_new(ram_mb: Int, auto_enabled: Bool, manual_target_mb: Int
     auto_enabled: auto_enabled,
     current_target_pages: 0,
     pressure_level: hv.MEM_PRESSURE_NORMAL,
+    squeeze: Squeeze.Idle,
+    since_ms: 0,
+    asked_seq: 0,
+    last_ms: None,
   }
+}
+
+// Called a few times per second.
+pub fn (var p: BalloonPolicy) step(level: Int, now_ms: Int, guest: GuestMemory) -> BalloonStep {
+  // A restored snapshot brings its own target.
+  p.current_target_pages = guest.target_pages
+  if !guest.reports || !p.auto_enabled || p.manual_target_mb > 0 {
+    return BalloonStep{target_pages: p.update_pressure(level), ask: false}
+  }
+  p.pressure_level = level
+  if level == hv.MEM_PRESSURE_NORMAL {
+    if let Squeeze.Inflating = p.squeeze { p.squeeze_ended(now_ms) }
+    p.squeeze = Squeeze.Idle
+    return BalloonStep{target_pages: p.retarget(0), ask: false}
+  }
+  match p.squeeze {
+    Squeeze.Idle => {
+      let pause = if level == hv.MEM_PRESSURE_CRITICAL { SQUEEZE_PAUSE_CRITICAL_MS } else { SQUEEZE_PAUSE_WARN_MS }
+      let due = match p.last_ms {
+        Some(t) => now_ms - t >= pause
+        None => true
+      }
+      if due {
+        p.squeeze = Squeeze.Asked
+        p.since_ms = now_ms
+        p.asked_seq = guest.seq
+      }
+      BalloonStep{target_pages: p.retarget(0), ask: due}
+    }
+    Squeeze.Asked => {
+      if guest.seq == p.asked_seq {
+        if now_ms - p.since_ms >= SQUEEZE_ANSWER_MS { p.squeeze_ended(now_ms) }
+        return BalloonStep{target_pages: None, ask: false}
+      }
+      let pages = p.squeeze_pages(guest)
+      if pages == 0 {
+        p.squeeze_ended(now_ms)
+        return BalloonStep{target_pages: None, ask: false}
+      }
+      p.squeeze = Squeeze.Inflating
+      p.since_ms = now_ms
+      BalloonStep{target_pages: p.retarget(pages), ask: false}
+    }
+    Squeeze.Inflating => {
+      if guest.actual_pages < p.current_target_pages && now_ms - p.since_ms < SQUEEZE_MAX_MS {
+        return BalloonStep{target_pages: None, ask: false}
+      }
+      p.squeeze_ended(now_ms)
+      BalloonStep{target_pages: p.retarget(0), ask: false}
+    }
+  }
+}
+
+fn (var p: BalloonPolicy) squeeze_ended(now_ms: Int) {
+  p.squeeze = Squeeze.Idle
+  p.last_ms = Some(now_ms)
+}
+
+fn (var p: BalloonPolicy) retarget(pages: UInt32) -> UInt32? {
+  if pages == p.current_target_pages { return None }
+  p.current_target_pages = pages
+  Some(pages)
+}
+
+// The balloon size that takes half of the guest's file cache at Warn and all of it at
+// Critical, and leaves headroom for its programs. 0 when that is not worth it.
+fn (p: BalloonPolicy) squeeze_pages(guest: GuestMemory) -> UInt32 {
+  // The guest's numbers are only trusted as far as they fit its RAM.
+  if guest.free_mb < 0 || guest.avail_mb > p.ram_mb || guest.free_mb > guest.avail_mb { return 0 }
+  let cache_mb = guest.avail_mb - guest.free_mb
+  let share_mb = if p.pressure_level == hv.MEM_PRESSURE_CRITICAL { cache_mb } else { cache_mb / 2 }
+  let headroom_mb = if p.ram_mb / 16 > p.min_guest_mb { p.ram_mb / 16 } else { p.min_guest_mb }
+  let most_mb = guest.avail_mb - headroom_mb
+  let want_mb = if guest.free_mb + share_mb > most_mb { most_mb } else { guest.free_mb + share_mb }
+  let worth_mb = if p.ram_mb / 32 > 128 { p.ram_mb / 32 } else { 128 }
+  if want_mb - guest.free_mb < worth_mb { return 0 }
+  UInt32(want_mb * 256)
 }
 
 pub fn (var p: BalloonPolicy) update_pressure(level: Int) -> UInt32? {

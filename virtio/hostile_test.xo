@@ -1,3 +1,5 @@
+use std/json
+
 // A guest that breaks the rules: chains that go in circles, sizes and addresses at the top of
 // their range. A device must answer or drop such a request, not end the VM or do endless work.
 const H_DESC: UInt64 = 0x1000
@@ -231,4 +233,65 @@ test "console, vsock, sound, GPU and network drop circling and oversized chains"
     expect(net.process_txq(mem).len()) == 0
     expect(h_used(mem)) == 1
   }
+}
+
+fn h_stat(mem: FakeMem, i: Int, tag: UInt16, value: UInt64) uses ffi {
+  var b = BytesBuilder.new()
+  b.write_le(Int(tag), 2)
+  h_le(b, value)
+  let _ = mem.write_bytes(0x4000 + UInt64(i) * 10, b.freeze())
+}
+
+test "virtio-balloon keeps the guest's statistics buffer until the host asks, and reporting moves to queue 3" {
+  let mem = fake_mem_new(0x10000)
+  let rec = FakeReclaimer{reclaimed: Mutex.new([])}
+  var bal = virtio_balloon_new(3, stats: true)
+  expect(bal.transport.queues.len()) == 4
+  expect(!bal.reports_memory() && !bal.request_stats(mem))
+  bal.transport.driver_features = BALLOON_F_STATS | BALLOON_F_FREE_PAGE_REPORTING
+  expect(bal.reports_memory())
+  let mib: UInt64 = 1024 * 1024
+  h_stat(mem, 0, 5, 28000 * mib)
+  h_stat(mem, 1, 4, 20200 * mib)
+  h_stat(mem, 2, 6, 27500 * mib)
+  h_desc(mem, 0, 0x4000, 30, 0, 0)
+  bal.transport.queues[2] = h_queue(mem)
+  expect(!bal.mmio_write(0x1008, 2, mem, rec))
+  expect(bal.stats.seq == 1 && bal.stats.free_mb == 20200 && bal.stats.avail_mb == 27500)
+  expect(h_used(mem)) == 0
+
+  // The held buffer survives a snapshot.
+  let st = match json.decode[BalloonState](json.encode(bal.save_state())) {
+    Ok(s) => s
+    Err(_) => { expect(false); return }
+  }
+  var back = virtio_balloon_new(3, stats: true)
+  back.load_state(st)
+  expect(back.request_stats(mem))
+  expect(h_used(mem)) == 1
+  expect(back.transport.irq_level())
+  expect(!back.request_stats(mem))
+
+  // Free page reporting comes after the statistics queue.
+  h_desc(mem, 0, 0x5000_0000, 16384, WRITE, 0)
+  bal.transport.queues[3] = h_queue(mem)
+  expect(bal.mmio_write(0x100c, 3, mem, rec))
+  expect(bal.reported_reclaimed_16k_count) == 1
+
+  // A buffer that is cut short, holds huge values or is no memory at all changes nothing bad.
+  h_stat(mem, 1, 4, 0xffff_ffff_ffff_ffff)
+  for (addr, len) in [(UInt64(0x4000), UInt32(15)), (UInt64(0x4000), UInt32(0xffff_ffff)), (TOP, UInt32(30))] {
+    h_desc(mem, 0, addr, len, 0, 0)
+    bal.transport.queues[2] = h_queue(mem)
+    expect(!bal.mmio_write(0x1008, 2, mem, rec))
+    expect(bal.stats.seq) == 1
+  }
+  h_desc(mem, 0, 0x4000, 30, 0, 0)
+  bal.transport.queues[2] = h_queue(mem)
+  expect(!bal.mmio_write(0x1008, 2, mem, rec))
+  expect(bal.stats.free_mb > 1 << 40)
+
+  // A driver that starts over has taken its buffer back.
+  let _ = bal.mmio_write(0x14, 0, mem, rec)
+  expect(!bal.request_stats(mem) && bal.stats_head == -1)
 }

@@ -797,11 +797,26 @@ fn console_rx_backlog(bus_mu: Mutex[MachineBus]) -> Int uses sync {
   bus_mu.with_read(fn(st) { st.console.rx_backlog() })
 }
 
-// target_pages: a new target, if there is one. The device passes it on when the driver is ready.
-fn drive_balloon(bus_mu: Mutex[MachineBus], deps: MachineDeps, target_pages: UInt32?, now_ms: Int) uses (ffi, sync) {
+fn guest_memory(bus_mu: Mutex[MachineBus]) -> GuestMemory uses sync {
+  bus_mu.with_read(fn(st) {
+    let b = st.balloon
+    GuestMemory{
+      reports: b.reports_memory(),
+      target_pages: b.target,
+      actual_pages: b.actual,
+      seq: b.stats.seq,
+      free_mb: b.stats.free_mb,
+      avail_mb: b.stats.avail_mb,
+    }
+  })
+}
+
+// The device passes a new target on when the driver is ready.
+fn drive_balloon(bus_mu: Mutex[MachineBus], deps: MachineDeps, step: BalloonStep, now_ms: Int) uses (ffi, sync) {
   bus_mu.with(fn(var st) {
-    if let Some(pages) = target_pages { st.balloon.set_target_pages(pages) }
-    if st.balloon.settle(now_ms) { deliver_virtio_irq(deps, st.balloon.pci_slot, st.balloon.transport) }
+    if let Some(pages) = step.target_pages { st.balloon.set_target_pages(pages) }
+    let asked = step.ask && st.balloon.request_stats(deps.gmem)
+    if st.balloon.settle(now_ms) || asked { deliver_virtio_irq(deps, st.balloon.pci_slot, st.balloon.transport) }
   })
 }
 
@@ -2271,7 +2286,8 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   pcie.add_xhci_pci(9)
   pcie.add_virtio_pci(12, virtio.VIRTIO_ID_RNG, 0x00ff00)
   let reclaimer = HvPageReclaimer{ram: ram}
-  let balloon = virtio.virtio_balloon_new(4)
+  // Only for Linux: the Windows driver has not been tried with the statistics queue.
+  let balloon = virtio.virtio_balloon_new(4, stats: ucfg.guest_os == "linux" || ucfg.kernel_path != "")
   let kbd = virtio.virtio_input_new(5, "Visor Keyboard", false)
   let tablet = virtio.virtio_input_new(6, "Visor Tablet", true)
   var vsock = virtio.virtio_vsock_new(7, virtio.VSOCK_CID_GUEST)
@@ -4556,11 +4572,12 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
       balloon_poll_ctr = (balloon_poll_ctr + 1) % 30
       if balloon_poll_ctr == 1 {
         let lvl = hv.mem_pressure_level()
-        let new_target = balloon_pol.update_pressure(lvl)
-        if let Some(pages) = new_target {
+        let now_ms = os.clock.now().unix_millis()
+        let step = balloon_pol.step(lvl, now_ms, guest_memory(bus_mu))
+        if let Some(pages) = step.target_pages {
           if ucfg.trace_mmio { os.stdio.eprintln("visor: balloon target=${pages} pages (pressure=${lvl})") }
         }
-        drive_balloon(bus_mu, deps, new_target, os.clock.now().unix_millis())
+        drive_balloon(bus_mu, deps, step, now_ms)
       }
     }
 

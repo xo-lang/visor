@@ -33,3 +33,83 @@ test "balloon policy maps macOS memory pressure to 4K target pages with guest he
     None => expect(false)
   }
 }
+
+// A 28 GiB guest that uses 0.5 GiB, has 7.3 GiB of file cache and 20.2 GiB free.
+fn idle_guest(target_pages: UInt32, seq: Int) -> GuestMemory {
+  GuestMemory{reports: true, target_pages: target_pages, actual_pages: 0, seq: seq, free_mb: 20200, avail_mb: 27500}
+}
+
+test "balloon asks a guest with free memory for more than that, and lets go once it has it" {
+  for (level, want_mb) in [(hv.MEM_PRESSURE_WARN, 20200 + 3650), (hv.MEM_PRESSURE_CRITICAL, 27500 - 1750)] {
+    var p = balloon_policy_new(28000, true, 0)
+    let s0 = p.step(level, 1000, idle_guest(0, 3))
+    expect(s0.ask && s0.target_pages.is_none())
+    // No answer yet.
+    let s1 = p.step(level, 1300, idle_guest(0, 3))
+    expect(!s1.ask && s1.target_pages.is_none())
+    let s2 = p.step(level, 1600, idle_guest(0, 4))
+    expect(s2.target_pages ?? 0) == UInt32(want_mb * 256)
+    let full = UInt32(want_mb * 256)
+    let part = idle_guest(full, 4) with {actual_pages: full - 1}
+    expect(p.step(level, 1900, part).target_pages.is_none())
+    let s3 = p.step(level, 2200, part with {actual_pages: full})
+    expect(s3.target_pages ?? 1) == 0
+    // Then a pause, even when the pressure goes and comes back.
+    expect(!p.step(level, 2500, idle_guest(0, 4)).ask)
+    expect(!p.step(hv.MEM_PRESSURE_NORMAL, 2800, idle_guest(0, 4)).ask)
+    expect(!p.step(level, 3100, idle_guest(0, 4)).ask)
+    expect(p.step(level, 62200, idle_guest(0, 4)).ask)
+  }
+}
+
+test "balloon lets go of a guest that cannot give enough, when the pressure ends, and after a restore" {
+  let warn = hv.MEM_PRESSURE_WARN
+  var p = balloon_policy_new(28000, true, 0)
+  let _ = p.step(warn, 1000, idle_guest(0, 0))
+  let big = p.step(warn, 1300, idle_guest(0, 1)).target_pages ?? 0
+  expect(big > 0)
+  expect(p.step(warn, 1300 + SQUEEZE_MAX_MS - 1, idle_guest(big, 1)).target_pages.is_none())
+  expect(p.step(warn, 1300 + SQUEEZE_MAX_MS, idle_guest(big, 1)).target_pages ?? 1) == 0
+
+  var q = balloon_policy_new(28000, true, 0)
+  let _ = q.step(warn, 1000, idle_guest(0, 0))
+  let _ = q.step(warn, 1300, idle_guest(0, 1))
+  expect(q.step(hv.MEM_PRESSURE_NORMAL, 1600, idle_guest(big, 1)).target_pages ?? 1) == 0
+  expect(!q.step(warn, 1900, idle_guest(0, 1)).ask)
+
+  // A new policy meets a balloon that a snapshot restored.
+  var r = balloon_policy_new(28000, true, 0)
+  expect(r.step(hv.MEM_PRESSURE_NORMAL, 1000, idle_guest(4096, 0)).target_pages ?? 1) == 0
+  var old = balloon_policy_new(28000, true, 0)
+  let quiet = idle_guest(4096, 0) with {reports: false}
+  expect(old.step(hv.MEM_PRESSURE_NORMAL, 1000, quiet).target_pages ?? 1) == 0
+}
+
+test "balloon leaves a guest alone that has little cache, is short of memory, does not answer or makes no sense" {
+  let g = idle_guest(0, 1)
+  for bad in [
+    g with {free_mb: 27000},
+    g with {free_mb: 200, avail_mb: 1500},
+    g with {avail_mb: 1 << 40},
+    g with {free_mb: 27600},
+  ] {
+    var p = balloon_policy_new(28000, true, 0)
+    let _ = p.step(hv.MEM_PRESSURE_CRITICAL, 1000, idle_guest(0, 0))
+    expect(p.step(hv.MEM_PRESSURE_CRITICAL, 1300, bad).target_pages.is_none())
+    expect(!p.step(hv.MEM_PRESSURE_CRITICAL, 1600, bad).ask)
+  }
+  var p = balloon_policy_new(28000, true, 0)
+  let _ = p.step(hv.MEM_PRESSURE_WARN, 1000, idle_guest(0, 0))
+  let _ = p.step(hv.MEM_PRESSURE_WARN, 1000 + SQUEEZE_ANSWER_MS, idle_guest(0, 0))
+  expect(!p.step(hv.MEM_PRESSURE_WARN, 1300 + SQUEEZE_ANSWER_MS, idle_guest(0, 0)).ask)
+}
+
+test "balloon keeps the fixed share for guests that do not report their memory" {
+  let g = idle_guest(0, 0) with {reports: false}
+  var p = balloon_policy_new(4096, true, 0)
+  let s = p.step(hv.MEM_PRESSURE_WARN, 1000, g)
+  expect(!s.ask)
+  expect(s.target_pages ?? 0) == 1024 * 256
+  var man = balloon_policy_new(4096, true, 100)
+  expect(man.step(hv.MEM_PRESSURE_NORMAL, 1000, idle_guest(0, 0)).target_pages ?? 0) == 100 * 256
+}

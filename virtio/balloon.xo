@@ -29,26 +29,88 @@ pub struct VirtioBalloon {
   pub inflated_4k: Set[UInt64]
   pub reclaimed_16k_count: Int
   pub reported_reclaimed_16k_count: Int
+  pub stats_head: Int  // The guest's statistics buffer, held until the host asks; -1: none
+  pub stats: BalloonStats
 }
 
+// What the guest last said about its memory. `seq` counts the answers.
+pub struct BalloonStats {
+  pub seq: Int = 0
+  pub free_mb: Int = 0
+  pub avail_mb: Int = 0 // Free memory plus what the guest can give up, mostly file cache
+}
+
+pub const BALLOON_F_STATS: UInt64 = 1 << 1
 pub const BALLOON_F_DEFLATE_ON_OOM: UInt64 = 1 << 2
 pub const BALLOON_F_FREE_PAGE_REPORTING: UInt64 = 1 << 5
 
-pub fn virtio_balloon_new(pci_slot: Int) -> VirtioBalloon {
-  // VirtIO 1.2 §5.5.2: without STATS_VQ (bit 1) or FREE_PAGE_HINT (bit 3),
-  // queues are contiguous: 0 = inflateq, 1 = deflateq, 2 = reporting_vq.
-  let feats = BALLOON_F_DEFLATE_ON_OOM | BALLOON_F_FREE_PAGE_REPORTING
+const STATS_QUEUE: Int = 2
+const STAT_FREE: Int = 4
+const STAT_AVAILABLE: Int = 6
+
+// stats: offer the statistics queue, which tells how much memory the guest could give up.
+pub fn virtio_balloon_new(pci_slot: Int, stats: Bool = false) -> VirtioBalloon {
+  // VirtIO 1.2 section 5.5.2: queues that were not negotiated leave no gap. 0 = inflateq,
+  // 1 = deflateq, then statsq if there is one, then reporting_vq.
+  let base = BALLOON_F_DEFLATE_ON_OOM | BALLOON_F_FREE_PAGE_REPORTING
+  let feats = if stats { base | BALLOON_F_STATS } else { base }
   VirtioBalloon{
     pci_slot: pci_slot,
     num_pages: 0,
     target: 0,
     ready_ms: 0,
     actual: 0,
-    transport: transport_new(feats, 3, 128),
+    transport: transport_new(feats, if stats { 4 } else { 3 }, 128),
     inflated_4k: #{},
     reclaimed_16k_count: 0,
     reported_reclaimed_16k_count: 0,
+    stats_head: -1,
+    stats: BalloonStats{},
   }
+}
+
+fn (b: VirtioBalloon) has_stats() -> Bool { (b.transport.driver_features & BALLOON_F_STATS) != 0 }
+
+// Whether the guest returns free memory by itself and says how much more it could give up.
+pub fn (b: VirtioBalloon) reports_memory() -> Bool {
+  b.has_stats() && (b.transport.driver_features & BALLOON_F_FREE_PAGE_REPORTING) != 0
+}
+
+// Hands the statistics buffer back, which has the guest fill it again. True when there is an
+// interrupt to deliver.
+pub fn (var b: VirtioBalloon) request_stats(mem: GuestMem) -> Bool uses ffi {
+  if !b.has_stats() || b.stats_head < 0 { return false }
+  var q = b.transport.queues[STATS_QUEUE]
+  q.push_used(mem, UInt16(b.stats_head), 0)
+  b.transport.queues[STATS_QUEUE] = q
+  b.stats_head = -1
+  b.transport.raise_queue_irq(STATS_QUEUE)
+  true
+}
+
+// Reads the guest's statistics and keeps the buffer: giving it back is how the host asks for
+// new ones.
+fn (var b: VirtioBalloon) process_stats_queue(mem: GuestMem) uses ffi {
+  var q = b.transport.queues[STATS_QUEUE]
+  while let Some(head) = q.pop_avail(mem) {
+    b.stats_head = Int(head)
+    // Entries of 10 bytes: tag (u16), value (u64). Linux sends about 16.
+    let data = read_chain_bytes(q.read_chain(mem, head), mem, max: 4096) ?? "".bytes()
+    var free = -1
+    var avail = -1
+    for i in 0..(data.len() / 10) {
+      let tag = Int(data[i * 10]) | (Int(data[i * 10 + 1]) << 8)
+      if tag != STAT_FREE && tag != STAT_AVAILABLE { continue }
+      var v: UInt64 = 0
+      for k in 0..8 { v = v | (UInt64(data[i * 10 + 2 + k]) << UInt64(k * 8)) }
+      let mb = Int(v >> 20)
+      if tag == STAT_FREE { free = mb } else { avail = mb }
+    }
+    if free >= 0 && avail >= 0 {
+      b.stats = BalloonStats{seq: b.stats.seq + 1, free_mb: free, avail_mb: avail}
+    }
+  }
+  b.transport.queues[STATS_QUEUE] = q
 }
 
 pub fn (var b: VirtioBalloon) set_target_pages(num_4k_pages: UInt32) {
@@ -93,12 +155,17 @@ pub fn (var b: VirtioBalloon) mmio_write(bar_off: UInt64, val: UInt64, mem: Gues
     // The driver resets the device when it starts, also after a hibernation: ask again later.
     b.num_pages = 0
     b.ready_ms = 0
+    b.stats_head = -1
   }
   match notified {
     Some(qidx) => {
       if qidx == 0 { return b.process_queue(0, true, mem, reclaimer) }
       if qidx == 1 { return b.process_queue(1, false, mem, reclaimer) }
-      if qidx == 2 { return b.process_reporting_queue(mem, reclaimer) }
+      if qidx == STATS_QUEUE && b.has_stats() {
+        b.process_stats_queue(mem)
+        return false
+      }
+      if qidx == b.reporting_queue() { return b.process_reporting_queue(mem, reclaimer) }
       false
     }
     None => false
@@ -176,11 +243,14 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
   completed
 }
 
-// Processes VirtIO 1.2 §5.5.6.4 free page reporting descriptors on reporting_vq (queue 2).
+fn (b: VirtioBalloon) reporting_queue() -> Int { if b.has_stats() { STATS_QUEUE + 1 } else { STATS_QUEUE } }
+
+// Processes VirtIO 1.2 §5.5.6.4 free page reporting descriptors on reporting_vq.
 // Unlike inflateq/deflateq, each descriptor's (addr, len) directly names a free guest RAM
 // range. Only strictly interior 16 KiB Apple Silicon host pages are reclaimed.
 fn (var b: VirtioBalloon) process_reporting_queue(mem: GuestMem, reclaimer: PageReclaimer) -> Bool uses ffi {
-  var q = b.transport.queues[2]
+  let qidx = b.reporting_queue()
+  var q = b.transport.queues[qidx]
   var completed = false
   let host_mask: UInt64 = 0xffff_ffff_ffff_c000
 
@@ -233,9 +303,9 @@ fn (var b: VirtioBalloon) process_reporting_queue(mem: GuestMem, reclaimer: Page
     completed = true
   }
 
-  b.transport.queues[2] = q
+  b.transport.queues[qidx] = q
   if completed {
-    b.transport.raise_queue_irq(2)
+    b.transport.raise_queue_irq(qidx)
   }
   completed
 }
@@ -248,6 +318,7 @@ pub struct BalloonState {
   pub inflated_4k: List[UInt64]
   pub reclaimed_16k_count: Int
   pub reported_reclaimed_16k_count: Int = 0
+  pub stats_head: Int = -1
 } derive Json
 
 pub fn (b: VirtioBalloon) save_state() -> BalloonState {
@@ -260,6 +331,7 @@ pub fn (b: VirtioBalloon) save_state() -> BalloonState {
     inflated_4k: pages,
     reclaimed_16k_count: b.reclaimed_16k_count,
     reported_reclaimed_16k_count: b.reported_reclaimed_16k_count,
+    stats_head: b.stats_head,
   }
 }
 
@@ -273,4 +345,5 @@ pub fn (var b: VirtioBalloon) load_state(st: BalloonState) {
   b.inflated_4k = s
   b.reclaimed_16k_count = st.reclaimed_16k_count
   b.reported_reclaimed_16k_count = st.reported_reclaimed_16k_count
+  b.stats_head = st.stats_head
 }
