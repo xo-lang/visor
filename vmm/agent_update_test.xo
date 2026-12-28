@@ -82,3 +82,26 @@ test "guest paths join with the guest's separator" {
   expect(guest_join("windows", "C:\\Temp\\", "a.exe") == "C:\\Temp\\a.exe")
   expect(guest_join("linux", "/tmp", "a") == "/tmp/a")
 }
+
+// `/bin/sh` is bash on macOS, Fedora, Arch and openSUSE, dash on Debian and Ubuntu; both are
+// tried where they exist. output() returns when the last holder of the pipe is gone.
+test "the detached update script does not hold the launcher's output open" uses (env, fs, proc, clock) {
+  let script_path = "${temp_dir(os.env)}/visor-launch-${os.proc.pid()}.sh"
+  defer { os.fs.remove_all(script_path).ignore_err("cleanup") }
+  let (_, args) = launch_detached_argv("linux", "sleep 3", script_path)
+  for sh in ["/bin/sh", "/bin/bash", "/bin/dash"] {
+    if !(os.fs.exists(sh) ?? _ => false) { continue }
+    let t0 = os.clock.now().unix_millis()
+    match os.proc.cmd(sh, args).output() {
+      Ok(o) => expect(o.stdout.to_str_lossy() == "started\n")
+      Err(_) => expect(false)
+    }
+    expect(os.clock.now().unix_millis() - t0 < 2000)
+  }
+  // A script that cannot be written is an error, not "started".
+  let (p, bad) = launch_detached_argv("linux", "true", "/nonexistent-visor/u.sh")
+  match os.proc.cmd(p, bad).output() {
+    Ok(o) => expect(!o.stdout.to_str_lossy().contains("started"))
+    Err(_) => ()
+  }
+}

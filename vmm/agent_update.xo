@@ -186,6 +186,9 @@ pub fn linux_update_script(new_path: Str, want_sha: Str) -> Str {
 
 // Writes `script` to `script_path` and starts it detached from the agent (it stops the
 // agent), then prints "started".
+// Nothing in the background may keep the command's stdout open: the agent waits for its end.
+// In `a && (b) >/dev/null &` bash leaves a shell that does (gotcha
+// agent-update-reports-disconnect-with-bash).
 pub fn launch_detached_argv(guest_os: Str, script: Str, script_path: Str) -> (Str, List[Str]) {
   if guest_os == "windows" {
     let launcher =
@@ -196,7 +199,7 @@ pub fn launch_detached_argv(guest_os: Str, script: Str, script_path: Str) -> (St
       "'started'\n"
     return ps_encoded_argv(launcher)
   }
-  ("/bin/sh", ["-c", "printf %s \"$1\" > \"$2\" && (setsid sh \"$2\" || sh \"$2\") </dev/null >/dev/null 2>&1 & echo started", "sh", script, script_path])
+  ("/bin/sh", ["-c", "printf %s \"$1\" > \"$2\" || exit 1; (setsid sh \"$2\" || sh \"$2\") </dev/null >/dev/null 2>&1 & echo started", "sh", script, script_path])
 }
 
 // Splits `data` into base64 chunks of at most `chunk_bytes` raw bytes.
