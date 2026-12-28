@@ -71,6 +71,15 @@ test "balloon lets go of a guest that cannot give enough, when the pressure ends
   expect(p.step(warn, 1300 + SQUEEZE_MAX_MS - 1, idle_guest(big, 1)).target_pages.is_none())
   expect(p.step(warn, 1300 + SQUEEZE_MAX_MS, idle_guest(big, 1)).target_pages ?? 1) == 0
 
+  // A busy guest takes back what the balloon gets.
+  var b = balloon_policy_new(28000, true, 0)
+  let _ = b.step(warn, 1000, idle_guest(0, 0))
+  let _ = b.step(warn, 1300, idle_guest(0, 1))
+  for (ms, pages) in [(1600, 1000), (3000, 5000), (4900, 4000)] {
+    expect(b.step(warn, ms, idle_guest(big, 1) with {actual_pages: UInt32(pages)}).target_pages.is_none())
+  }
+  expect(b.step(warn, 5000, idle_guest(big, 1) with {actual_pages: 5000}).target_pages ?? 1) == 0
+
   var q = balloon_policy_new(28000, true, 0)
   let _ = q.step(warn, 1000, idle_guest(0, 0))
   let _ = q.step(warn, 1300, idle_guest(0, 1))

@@ -13,6 +13,8 @@ pub struct BalloonPolicy {
   since_ms: Int  // When `squeeze` last changed
   asked_seq: Int // The guest's last answer when it was asked again
   last_ms: Int?  // When the last squeeze ended
+  most_pages: UInt32 // The largest balloon in this squeeze, and when it got there
+  most_ms: Int
 }
 
 // Getting file cache out of a guest that returns free memory by itself. Such a guest first
@@ -23,6 +25,8 @@ enum Squeeze { Idle, Asked, Inflating }
 
 const SQUEEZE_ANSWER_MS: Int = 5000
 const SQUEEZE_MAX_MS: Int = 30000
+// A balloon that stopped growing has met a guest that needs its memory.
+const SQUEEZE_STUCK_MS: Int = 2000
 // The pause between two squeezes at Warn and at Critical.
 const SQUEEZE_PAUSE_WARN_MS: Int = 60000
 const SQUEEZE_PAUSE_CRITICAL_MS: Int = 15000
@@ -56,6 +60,8 @@ pub fn balloon_policy_new(ram_mb: Int, auto_enabled: Bool, manual_target_mb: Int
     since_ms: 0,
     asked_seq: 0,
     last_ms: None,
+    most_pages: 0,
+    most_ms: 0,
   }
 }
 
@@ -98,10 +104,16 @@ pub fn (var p: BalloonPolicy) step(level: Int, now_ms: Int, guest: GuestMemory) 
       }
       p.squeeze = Squeeze.Inflating
       p.since_ms = now_ms
+      p.most_pages = 0
       BalloonStep{target_pages: p.retarget(pages), ask: false}
     }
     Squeeze.Inflating => {
-      if guest.actual_pages < p.current_target_pages && now_ms - p.since_ms < SQUEEZE_MAX_MS {
+      if guest.actual_pages > p.most_pages {
+        p.most_pages = guest.actual_pages
+        p.most_ms = now_ms
+      }
+      let stuck = p.most_pages > 0 && now_ms - p.most_ms >= SQUEEZE_STUCK_MS
+      if guest.actual_pages < p.current_target_pages && !stuck && now_ms - p.since_ms < SQUEEZE_MAX_MS {
         return BalloonStep{target_pages: None, ask: false}
       }
       p.squeeze_ended(now_ms)

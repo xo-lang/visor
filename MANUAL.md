@@ -484,7 +484,7 @@ Visor includes a pure-Xo virtual network stack that requires no root privileges 
 ### Memory & Battery Efficiency
 
 - **APFS Sparse Disks & CoW Clones:** Virtual disks allocate host blocks only as written; cloning a 64 GiB VM takes milliseconds and uses zero extra disk space.
-- **VirtIO-Balloon:** Enabled by default (`balloon_auto: true`), reclaiming unused guest pages back to macOS via `madvise`.
+- **VirtIO-Balloon:** Enabled by default (`balloon_auto: true`), reclaiming unused guest pages back to macOS via `madvise`. When the Mac runs low on memory, Linux guests also give up part of their file cache.
 - **Idle Auto-Freeze:** Set `idle_freeze_ms` (e.g. `10000`) to automatically pause vCPUs when the VM window is hidden/occluded, dropping host CPU usage to ~0%.
 
 ---
