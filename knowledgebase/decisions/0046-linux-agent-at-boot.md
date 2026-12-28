@@ -23,7 +23,8 @@ The agent also cannot simply run twice. The console port has one opener, the hos
 - With guest exec allowed on the Mac, commands run as that user without a login in the guest. The installer and the manual say so.
 - `visor vm wait` no longer means that a desktop is up on such a VM.
 - A home folder that is only unlocked at login (systemd-homed, an encrypted home) is not there yet at boot: commands may fail until then, and the agent's own files are out of reach.
-- Verified 2026-12-25 on Debian 12, without a desktop and with LightDM: reboot without a login, a command running through a login, X11 login, logout, second login, a Wayland session (sway), copies in both directions, `update-agent` twice, power off. Not tested: GNOME and KDE sessions, and distributions with SELinux.
+- Verified 2026-12-25 on Debian 12, without a desktop and with LightDM: reboot without a login, a command running through a login, X11 login, logout, second login, a Wayland session (sway), copies in both directions, `update-agent` twice, power off.
+- Verified 2026-12-28 on Fedora 45 with SELinux enforcing (no denials) and GNOME on Wayland: installation, login screen, a command running through the login, copies in both directions, `update-agent` in both start modes, switching modes, reboot, power off, uninstall. The service and the commands it runs are in the `initrc_t` domain there, not in the user's `unconfined_t`. Not tested: KDE sessions.
 
 ## Alternatives
 
