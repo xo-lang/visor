@@ -23,7 +23,7 @@ Observed 2026-12-28 on three 28 GiB sandboxes: an idle one had 20.2 GiB free and
 - A squeeze has to go through all free memory first: about 11 s and one CPU for 25 GiB. With the hash set used before it was 20 s, and the set kept about 700 MiB on the host.
 - The guest reads files again that it still needed.
 - Programs that allocate during a squeeze compete with it for up to a few seconds. Checked with a guest that allocated 1.8 GiB in a loop: no failed allocation, no OOM kill, data unchanged.
-- A snapshot from an older Visor resumes with the features its guest negotiated.
+- A snapshot from an older Visor resumes with the features its guest negotiated, so that guest keeps the fixed share until it restarts. Checked with a snapshot from v0.3.92, with a new one, and with one taken under pressure.
 
 ## Alternatives
 
