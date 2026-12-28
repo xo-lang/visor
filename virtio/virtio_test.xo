@@ -359,6 +359,32 @@ test "virtio-balloon asks for memory only after the driver has settled, and agai
   expect(bal.mmio_read(0x3000) == 8192)
 }
 
+test "virtio-balloon gives neighboring host pages back in one call and forgets deflated pages" {
+  let mem = fake_mem_new(0x10000)
+  let rec = RangeReclaimer{ranges: Mutex.new([])}
+  var bal = virtio_balloon_new(3)
+  let send = fn(var b: VirtioBalloon, queue: Int, pfns: List[Int]) uses (ffi, sync) {
+    for i in 0..pfns.len() { let _ = mem.write_u32(0x4000 + UInt64(i * 4), UInt32(pfns[i])) }
+    h_desc(mem, 0, 0x4000, UInt32(pfns.len() * 4), 0, 0)
+    b.transport.queues[queue] = h_queue(mem)
+    expect(b.process_queue(queue, queue == 0, mem, rec))
+  }
+  // 64 KiB upwards, 32 KiB downwards, and three pages of a host page.
+  var pfns: List[Int] = []
+  for i in 0..16 { pfns.push(0x40000 + i) }
+  for i in 0..8 { pfns.push(0x50007 - i) }
+  for i in 0..3 { pfns.push(0x60000 + i) }
+  send(bal, 0, pfns)
+  expect(rec.ranges.with_read(fn(xs) { xs })) ==
+    [(UInt64(0x4000_0000), UInt64(65536)), (UInt64(0x5000_0000), UInt64(32768))]
+  expect(bal.reclaimed_16k_count == 6 && bal.inflated_4k.len() == 27)
+  send(bal, 1, pfns)
+  expect(bal.inflated_4k.len()) == 0
+  // The fourth page alone must not give the host page back now.
+  send(bal, 0, [0x60003])
+  expect(rec.ranges.with_read(fn(xs) { xs.len() })) == 2
+}
+
 struct RangeReclaimer {
   ranges: Mutex[List[(UInt64, UInt64)]]
 }
@@ -3061,7 +3087,7 @@ test "device-state snapshot: vsock resets live connections, balloon and transpor
   var b = virtio_balloon_new(6)
   b.num_pages = 4096
   b.actual = 128
-  b.inflated_4k.add(0x4000_1000)
+  b.inflated_4k.add(0x4_0001)
   let bst = match json.decode[BalloonState](json.encode(b.save_state())) {
     Ok(s) => s
     Err(_) => { expect(false); return }
@@ -3069,7 +3095,7 @@ test "device-state snapshot: vsock resets live connections, balloon and transpor
   var b2 = virtio_balloon_new(6)
   b2.load_state(bst)
   expect(b2.num_pages == 4096 && b2.actual == 128)
-  expect(b2.inflated_4k.contains(0x4000_1000))
+  expect(b2.inflated_4k.contains(0x4_0001) && b2.inflated_4k.len() == 1)
 }
 
 fn console_setup_queue(var c: VirtioConsole, mem: FakeMem, q: Int) uses ffi {

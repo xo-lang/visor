@@ -3,6 +3,57 @@
 // Tracks inflated 4 KiB guest pages and reclaims aligned 16 KiB Apple Silicon host
 // pages via PageReclaimer (backed by madvise(MADV_DONTNEED) in the real VM).
 
+// A set of page numbers, one bit each: a balloon can hold millions of pages, and a hash set of
+// them kept hundreds of MiB after the balloon was empty.
+pub struct PageSet {
+  words: List[UInt64]
+  count: Int
+}
+
+// Page numbers from here on are ignored (1 TiB of guest addresses).
+const PAGE_SET_MAX: UInt64 = 1 << 28
+
+pub fn page_set_new() -> PageSet { PageSet{words: [], count: 0} }
+
+pub fn (s: PageSet) len() -> Int { s.count }
+
+fn (s: PageSet) word(page: UInt64) -> UInt64 {
+  let i = Int(page >> 6)
+  if i < s.words.len() { s.words[i] } else { 0 }
+}
+
+pub fn (s: PageSet) contains(page: UInt64) -> Bool { (s.word(page) >> (page & 63)) & 1 == 1 }
+
+// Whether all four pages of the 16 KiB host page that `page` lies in are there.
+fn (s: PageSet) has_host_page(page: UInt64) -> Bool { (s.word(page) >> (page & 60)) & 15 == 15 }
+
+pub fn (var s: PageSet) add(page: UInt64) {
+  if page >= PAGE_SET_MAX || s.contains(page) { return }
+  let i = Int(page >> 6)
+  while s.words.len() <= i { s.words.push(0) }
+  s.words[i] = s.words[i] | (UInt64(1) << (page & 63))
+  s.count = s.count + 1
+}
+
+pub fn (var s: PageSet) remove(page: UInt64) {
+  if !s.contains(page) { return }
+  let i = Int(page >> 6)
+  s.words[i] = s.words[i] ^ (UInt64(1) << (page & 63))
+  s.count = s.count - 1
+}
+
+fn (s: PageSet) to_list() -> List[UInt64] {
+  var pages: List[UInt64] = []
+  for i in 0..s.words.len() {
+    if s.words[i] == 0 { continue }
+    for k in 0..64 {
+      let page = UInt64(i * 64 + k)
+      if s.contains(page) { pages.push(page) }
+    }
+  }
+  pages
+}
+
 pub interface PageReclaimer {
   fn reclaim_range(self, gpa: UInt64, len: UInt64) -> Bool uses ffi
   // Whether the 4 KiB guest page at `gpa` is RAM.
@@ -26,7 +77,7 @@ pub struct VirtioBalloon {
   pub ready_ms: Int     // When settle() first saw the driver running; 0: not running
   pub actual: UInt32    // Guest-reported inflated 4 KiB pages
   pub transport: VirtioTransport
-  pub inflated_4k: Set[UInt64]
+  pub inflated_4k: PageSet
   pub reclaimed_16k_count: Int
   pub reported_reclaimed_16k_count: Int
   pub stats_head: Int  // The guest's statistics buffer, held until the host asks; -1: none
@@ -61,7 +112,7 @@ pub fn virtio_balloon_new(pci_slot: Int, stats: Bool = false) -> VirtioBalloon {
     ready_ms: 0,
     actual: 0,
     transport: transport_new(feats, if stats { 4 } else { 3 }, 128),
-    inflated_4k: #{},
+    inflated_4k: page_set_new(),
     reclaimed_16k_count: 0,
     reported_reclaimed_16k_count: 0,
     stats_head: -1,
@@ -177,61 +228,34 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
   var completed = false
 
   while let Some(head) = q.pop_avail(mem) {
-    let chain = q.read_chain(mem, head)
-    let descs = if chain_len(chain, false) <= BALLOON_MAX_PFN_BYTES { chain } else { [] }
-    for d in descs {
-      if (d.flags & VRING_DESC_F_WRITE) != 0 { continue }
-      let count = Int(d.len) / 4
-      let fast_win = if count > 0 && (d.addr & 3) == 0 { mem.mut_bytes_opt(d.addr, count * 4) } else { None }
-      match fast_win {
-        Some(w) => {
-          for i in 0..count {
-            let pfn = UInt64(w.load_relaxed_u32(i * 4))
-            if inflate {
-              if !reclaimer.is_ram(pfn * 4096) { continue }
-              b.inflated_4k.add(pfn)
-              // Apple Silicon host pages are 16 KiB (= four contiguous 4 KiB guest PFNs).
-              // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
-              let base_pfn = pfn & 0xfffffffffffffffc
-              if b.inflated_4k.contains(base_pfn) &&
-                b.inflated_4k.contains(base_pfn + 1) &&
-                b.inflated_4k.contains(base_pfn + 2) &&
-                b.inflated_4k.contains(base_pfn + 3) {
-                let gpa = base_pfn * 4096
-                if reclaimer.reclaim_range(gpa, 16384) {
-                  b.reclaimed_16k_count = b.reclaimed_16k_count + 1
-                }
-              }
-            } else {
-              b.inflated_4k.remove(pfn)
-            }
-          }
-        }
-        None => {
-          for i in 0..count {
-            let pfn = UInt64(mem.read_u32(d.addr + UInt64(i * 4)))
-            if inflate {
-              if !reclaimer.is_ram(pfn * 4096) { continue }
-              b.inflated_4k.add(pfn)
-              // Apple Silicon host pages are 16 KiB (= four contiguous 4 KiB guest PFNs).
-              // Only madvise when all 4 constituent 4 KiB guest pages are inflated!
-              let base_pfn = pfn & 0xfffffffffffffffc
-              if b.inflated_4k.contains(base_pfn) &&
-                b.inflated_4k.contains(base_pfn + 1) &&
-                b.inflated_4k.contains(base_pfn + 2) &&
-                b.inflated_4k.contains(base_pfn + 3) {
-                let gpa = base_pfn * 4096
-                if reclaimer.reclaim_range(gpa, 16384) {
-                  b.reclaimed_16k_count = b.reclaimed_16k_count + 1
-                }
-              }
-            } else {
-              b.inflated_4k.remove(pfn)
-            }
-          }
-        }
+    let pfns = read_chain_bytes(q.read_chain(mem, head), mem, max: BALLOON_MAX_PFN_BYTES) ?? "".bytes()
+    // Host pages next to each other are given back in one call: the guest mostly sends its
+    // pages in order, and each call changes the VM's memory map.
+    var start: UInt64 = 0
+    var end: UInt64 = 0
+    for i in 0..(pfns.len() / 4) {
+      let pfn = UInt64(pfns[i * 4]) | (UInt64(pfns[i * 4 + 1]) << 8) | (UInt64(pfns[i * 4 + 2]) << 16) |
+        (UInt64(pfns[i * 4 + 3]) << 24)
+      if !inflate {
+        b.inflated_4k.remove(pfn)
+        continue
+      }
+      if !reclaimer.is_ram(pfn * 4096) { continue }
+      b.inflated_4k.add(pfn)
+      // A 16 KiB host page can only go when all four guest pages in it are in the balloon.
+      if !b.inflated_4k.has_host_page(pfn) { continue }
+      let gpa = (pfn & 0xfffffffffffffffc) * 4096
+      if end > start && gpa == end {
+        end = end + 16384
+      } else if end > start && gpa + 16384 == start {
+        start = gpa
+      } else {
+        b.reclaim(start, end, reclaimer)
+        start = gpa
+        end = gpa + 16384
       }
     }
+    b.reclaim(start, end, reclaimer)
     q.push_used(mem, head, 0)
     completed = true
   }
@@ -241,6 +265,12 @@ fn (var b: VirtioBalloon) process_queue(qidx: Int, inflate: Bool, mem: GuestMem,
     b.transport.raise_queue_irq(qidx)
   }
   completed
+}
+
+fn (var b: VirtioBalloon) reclaim(start: UInt64, end: UInt64, reclaimer: PageReclaimer) uses ffi {
+  if end > start && reclaimer.reclaim_range(start, end - start) {
+    b.reclaimed_16k_count = b.reclaimed_16k_count + Int((end - start) / 16384)
+  }
 }
 
 fn (b: VirtioBalloon) reporting_queue() -> Int { if b.has_stats() { STATS_QUEUE + 1 } else { STATS_QUEUE } }
@@ -322,13 +352,11 @@ pub struct BalloonState {
 } derive Json
 
 pub fn (b: VirtioBalloon) save_state() -> BalloonState {
-  var pages: List[UInt64] = []
-  for p in b.inflated_4k { pages.push(p) }
   BalloonState{
     num_pages: b.num_pages,
     actual: b.actual,
     transport: b.transport,
-    inflated_4k: pages,
+    inflated_4k: b.inflated_4k.to_list(),
     reclaimed_16k_count: b.reclaimed_16k_count,
     reported_reclaimed_16k_count: b.reported_reclaimed_16k_count,
     stats_head: b.stats_head,
@@ -340,7 +368,7 @@ pub fn (var b: VirtioBalloon) load_state(st: BalloonState) {
   b.target = st.num_pages
   b.actual = st.actual
   b.transport = st.transport
-  var s: Set[UInt64] = #{}
+  var s = page_set_new()
   for p in st.inflated_4k { s.add(p) }
   b.inflated_4k = s
   b.reclaimed_16k_count = st.reclaimed_16k_count
