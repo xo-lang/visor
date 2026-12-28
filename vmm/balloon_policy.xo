@@ -13,6 +13,7 @@ pub struct BalloonPolicy {
   since_ms: Int  // When `squeeze` last changed
   asked_seq: Int // The guest's last answer when it was asked again
   last_ms: Int?  // When the last squeeze ended
+  took_ms: Int?  // When the balloon was last inflated for one
   most_pages: UInt32 // The largest balloon in this squeeze, and when it got there
   most_ms: Int
 }
@@ -30,6 +31,12 @@ const SQUEEZE_STUCK_MS: Int = 2000
 // The pause between two squeezes at Warn and at Critical.
 const SQUEEZE_PAUSE_WARN_MS: Int = 60000
 const SQUEEZE_PAUSE_CRITICAL_MS: Int = 15000
+// A squeeze goes through all of the guest's free memory first, about 9 s of CPU time for
+// 25 GiB. One with a small gain has to wait this long after the one before.
+const SQUEEZE_PAUSE_SMALL_MS: Int = 300000
+// What a large guest keeps for its programs, and the least a squeeze of it has to gain.
+const SQUEEZE_RESERVE_MAX_MB: Int = 1024
+const SQUEEZE_WORTH_MAX_MB: Int = 256
 
 // What the balloon device knows about the guest.
 pub struct GuestMemory {
@@ -60,6 +67,7 @@ pub fn balloon_policy_new(ram_mb: Int, auto_enabled: Bool, manual_target_mb: Int
     since_ms: 0,
     asked_seq: 0,
     last_ms: None,
+    took_ms: None,
     most_pages: 0,
     most_ms: 0,
   }
@@ -97,13 +105,14 @@ pub fn (var p: BalloonPolicy) step(level: Int, now_ms: Int, guest: GuestMemory) 
         if now_ms - p.since_ms >= SQUEEZE_ANSWER_MS { p.squeeze_ended(now_ms) }
         return BalloonStep{target_pages: None, ask: false}
       }
-      let pages = p.squeeze_pages(guest)
+      let pages = p.squeeze_pages(guest, now_ms)
       if pages == 0 {
         p.squeeze_ended(now_ms)
         return BalloonStep{target_pages: None, ask: false}
       }
       p.squeeze = Squeeze.Inflating
       p.since_ms = now_ms
+      p.took_ms = Some(now_ms)
       p.most_pages = 0
       BalloonStep{target_pages: p.retarget(pages), ask: false}
     }
@@ -135,16 +144,24 @@ fn (var p: BalloonPolicy) retarget(pages: UInt32) -> UInt32? {
 
 // The balloon size that takes half of the guest's file cache at Warn and all of it at
 // Critical, and leaves headroom for its programs. 0 when that is not worth it.
-fn (p: BalloonPolicy) squeeze_pages(guest: GuestMemory) -> UInt32 {
+fn (p: BalloonPolicy) squeeze_pages(guest: GuestMemory, now_ms: Int) -> UInt32 {
   // The guest's numbers are only trusted as far as they fit its RAM.
   if guest.free_mb < 0 || guest.avail_mb > p.ram_mb || guest.free_mb > guest.avail_mb { return 0 }
   let cache_mb = guest.avail_mb - guest.free_mb
   let share_mb = if p.pressure_level == hv.MEM_PRESSURE_CRITICAL { cache_mb } else { cache_mb / 2 }
-  let headroom_mb = if p.ram_mb / 16 > p.min_guest_mb { p.ram_mb / 16 } else { p.min_guest_mb }
+  let sixteenth_mb = if p.ram_mb / 16 > SQUEEZE_RESERVE_MAX_MB { SQUEEZE_RESERVE_MAX_MB } else { p.ram_mb / 16 }
+  let headroom_mb = if sixteenth_mb > p.min_guest_mb { sixteenth_mb } else { p.min_guest_mb }
   let most_mb = guest.avail_mb - headroom_mb
   let want_mb = if guest.free_mb + share_mb > most_mb { most_mb } else { guest.free_mb + share_mb }
-  let worth_mb = if p.ram_mb / 32 > 128 { p.ram_mb / 32 } else { 128 }
-  if want_mb - guest.free_mb < worth_mb { return 0 }
+  let gain_mb = want_mb - guest.free_mb
+  let good_mb = if p.ram_mb / 32 > 128 { p.ram_mb / 32 } else { 128 }
+  let worth_mb = if good_mb > SQUEEZE_WORTH_MAX_MB { SQUEEZE_WORTH_MAX_MB } else { good_mb }
+  if gain_mb < worth_mb { return 0 }
+  if gain_mb < good_mb {
+    if let Some(t) = p.took_ms {
+      if now_ms - t < SQUEEZE_PAUSE_SMALL_MS { return 0 }
+    }
+  }
   UInt32(want_mb * 256)
 }
 

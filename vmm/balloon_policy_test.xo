@@ -40,7 +40,7 @@ fn idle_guest(target_pages: UInt32, seq: Int) -> GuestMemory {
 }
 
 test "balloon asks a guest with free memory for more than that, and lets go once it has it" {
-  for (level, want_mb) in [(hv.MEM_PRESSURE_WARN, 20200 + 3650), (hv.MEM_PRESSURE_CRITICAL, 27500 - 1750)] {
+  for (level, want_mb) in [(hv.MEM_PRESSURE_WARN, 20200 + 3650), (hv.MEM_PRESSURE_CRITICAL, 27500 - 1024)] {
     var p = balloon_policy_new(28000, true, 0)
     let s0 = p.step(level, 1000, idle_guest(0, 3))
     expect(s0.ask && s0.target_pages.is_none())
@@ -98,7 +98,7 @@ test "balloon leaves a guest alone that has little cache, is short of memory, do
   let g = idle_guest(0, 1)
   for bad in [
     g with {free_mb: 27000},
-    g with {free_mb: 200, avail_mb: 1500},
+    g with {free_mb: 200, avail_mb: 1400},
     g with {avail_mb: 1 << 40},
     g with {free_mb: 27600},
   ] {
@@ -111,6 +111,43 @@ test "balloon leaves a guest alone that has little cache, is short of memory, do
   let _ = p.step(hv.MEM_PRESSURE_WARN, 1000, idle_guest(0, 0))
   let _ = p.step(hv.MEM_PRESSURE_WARN, 1000 + SQUEEZE_ANSWER_MS, idle_guest(0, 0))
   expect(!p.step(hv.MEM_PRESSURE_WARN, 1300 + SQUEEZE_ANSWER_MS, idle_guest(0, 0)).ask)
+}
+
+// Asks at `ms` and answers with a guest that has `cache_mb` of cache: the target, 0 for none.
+fn squeeze_at(var p: BalloonPolicy, level: Int, ms: Int, seq: Int, cache_mb: Int) -> Int {
+  let g = idle_guest(0, seq) with {free_mb: 25000 - cache_mb, avail_mb: 25000}
+  expect(p.step(level, ms, g).ask)
+  let pages = Int(p.step(level, ms + 300, g with {seq: seq + 1}).target_pages ?? 0)
+  if pages > 0 {
+    // Full, so it lets go.
+    let full = g with {target_pages: UInt32(pages), actual_pages: UInt32(pages), seq: seq + 1}
+    expect(p.step(level, ms + 600, full).target_pages ?? 1) == 0
+  }
+  pages / 256
+}
+
+test "balloon takes a small gain from a large guest, but not again and again" {
+  let warn = hv.MEM_PRESSURE_WARN
+  var p = balloon_policy_new(28672, true, 0)
+  expect(squeeze_at(p, warn, 1000, 0, 2300)) == 22700 + 1150
+  // The guest read some files again. 1.4 GB of cache is a small gain, 3 GB a good one.
+  expect(squeeze_at(p, warn, 100000, 1, 1400)) == 0
+  expect(squeeze_at(p, warn, 200000, 2, 1400)) == 0
+  expect(squeeze_at(p, warn, 290000, 3, 3000)) == 22000 + 1500
+  // The wait counts from the last squeeze that took something.
+  expect(squeeze_at(p, warn, 400000, 4, 1400)) == 0
+  expect(squeeze_at(p, warn, 590400, 5, 1400)) == 23600 + 376
+  // Not worth it at any time.
+  expect(squeeze_at(p, warn, 2000000, 6, 1200)) == 0
+}
+
+test "balloon keeps the limits of guests up to 8 GiB" {
+  for (cache_mb, want) in [(767, 0), (768, 6232 + 256)] {
+    var p = balloon_policy_new(8192, true, 0)
+    let g = idle_guest(0, 0) with {free_mb: 7000 - cache_mb, avail_mb: 7000}
+    let _ = p.step(hv.MEM_PRESSURE_CRITICAL, 1000, g)
+    expect(p.step(hv.MEM_PRESSURE_CRITICAL, 1300, g with {seq: 1}).target_pages ?? 0) == UInt32(want * 256)
+  }
 }
 
 test "balloon keeps the fixed share for guests that do not report their memory" {

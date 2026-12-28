@@ -1,6 +1,6 @@
 # ADR 0047: Under pressure the balloon takes file cache
 
-**Status:** Accepted (2026-12-28). Extends [ADR 0029](0029-virtio-balloon-free-page-reporting.md).
+**Status:** Accepted (2026-12-28), limits for guests over 8 GiB changed by [ADR 0048](0048-smaller-balloon-limits-for-large-guests.md). Extends [ADR 0029](0029-virtio-balloon-free-page-reporting.md).
 
 ## Context
 
