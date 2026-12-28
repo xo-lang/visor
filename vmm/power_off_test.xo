@@ -98,10 +98,22 @@ test "a later request without a grace does not move a deadline back" {
 test "Linux gets its request again every 13.5 s and is cut after the grace" {
   var p = power_off_new(false)
   p.request(0, None)
-  expect(step_name(p.step(0, true, 1)) == "button")
-  expect(step_name(p.step(13000, true, 2)) == "wait")
+  expect(step_name(p.step(0, false, 1)) == "button")
+  expect(step_name(p.step(13000, false, 2)) == "wait")
   expect(step_name(p.step(13500, false, 3)) == "button")
   expect(step_name(p.step(120000, false, 4)) == "cut")
+}
+
+test "Linux gets its power button pressed when its agent was asked and nothing happened" {
+  var p = power_off_new(false)
+  p.request(1000, None)
+  expect(step_name(p.step(1000, true, 1)) == "agent")
+  expect(step_name(p.step(1000 + LINUX_AGENT_MS - 1, true, 1)) == "wait")
+  expect(step_name(p.step(1000 + LINUX_AGENT_MS, true, 1)) == "button")
+  // Then both in turn.
+  expect(step_name(p.step(1000 + LINUX_AGENT_MS + 13000, true, 1)) == "wait")
+  expect(step_name(p.step(1000 + LINUX_AGENT_MS + 13500, true, 1)) == "agent")
+  expect(step_name(p.step(1000 + 2 * LINUX_AGENT_MS + 13500, true, 1)) == "button")
 }
 
 test "an agent whose connection is open but which stopped answering does not count" {

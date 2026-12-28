@@ -25,11 +25,16 @@ pub fn agent_answers(connected: Bool, last_rx_ms: Int, started_ms: Int, now_ms: 
   connected && now_ms - since < POWER_OFF_ANSWER_MS
 }
 
+// How long a Linux guest gets after its agent was asked before its power button is pressed. The
+// agent may not be allowed to power off: it runs as a user, and without polkit or a login the
+// system refuses. Going down already, the guest ignores the button.
+pub const LINUX_AGENT_MS: Int = 6000
+
 pub enum PowerStep {
   Wait
   // Move the pointer: Windows ignores its power button while the display sleeps.
   Nudge
-  // Press the guest's power button (for Linux: its agent or keys do the same).
+  // Press the guest's power button.
   Button
   AskAgent
   // The grace is over and the guest still works: said once.
@@ -104,6 +109,12 @@ pub fn (var p: PowerOff) step(now_ms: Int, agent: Bool, disk_done: Int) -> Power
     p.ask_again_ms = now_ms + 1500
     return PowerStep.Nudge
   }
+  if !p.windows && agent && p.agent_asked_ms == 0 {
+    p.agent_asked_ms = now_ms
+    p.ask_again_ms = now_ms + LINUX_AGENT_MS
+    return PowerStep.AskAgent
+  }
+  if !p.windows { p.agent_asked_ms = 0 }
   // A guest that is still starting up misses the first request.
   p.nudged = false
   p.ask_again_ms = now_ms + if now_ms >= p.deadline_ms { POWER_OFF_PRESS_AGAIN_MS } else { 13500 }

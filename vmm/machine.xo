@@ -2816,6 +2816,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
   var power_off_req = false
   // The next power-off request goes to the guest agent, not to the power button.
   var power_via_agent = false
+  var menu_off_via_agent = false
   var power = power_off_new(ucfg.guest_os == "windows")
   // Running totals for TypeText {"wait": true}: a wait completes once delivered >= its target.
   var keys_enqueued = 0
@@ -4068,7 +4069,10 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
             had_gui_ev = false
           } else if ev.code == ui.MENU_SHUTDOWN {
             power_off_req = true
-            power_via_agent = true
+            // Chosen again: the agent was not allowed to, or somebody in the guest called it
+            // off, so press the power button this time. The next one asks the agent again.
+            menu_off_via_agent = !menu_off_via_agent || ucfg.guest_os == "windows"
+            power_via_agent = menu_off_via_agent
           } else if ev.code == ui.MENU_RESTART {
             shutdown_requested.set(false)
             if agent_ch.is_connected() {
@@ -4505,7 +4509,7 @@ fn boot_uefi_once(os: Os, ucfg: UefiConfig) -> (Bool, Str) ! VmErr uses (ffi, fs
         if ucfg.gui { ui.set_title(win_title) }
       }
       shutdown_requested.set(true)
-      let via_agent = power_via_agent || ucfg.guest_os == "linux"
+      let via_agent = power_via_agent
       power_via_agent = false
       if via_agent && agent_ch.is_connected() {
         os.stdio.eprintln("visor: asking the guest agent to shut down")
