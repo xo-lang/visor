@@ -41,7 +41,7 @@ pub struct SandboxEvent {
   pub id: Int = 0
   pub kind: Str = ""           // "ready" | "pong" | "stdout" | "stderr" | "input" | "exit" | "err"
   pub data_b64: Str = ""       // base64-encoded output chunk
-  pub code: Int = 0            // exit: exit code; input: "stdin" frames that may be sent now
+  pub code: Int = 0            // exit: exit code; ready: the daemon's process id; input: "stdin" frames that may be sent now
   pub msg: Str = ""            // status or error text
   pub ack: Bool = false        // the daemon waits for this event to be confirmed
 } derive Json

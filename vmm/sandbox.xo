@@ -359,7 +359,12 @@ pub fn build_sandbox_init_script() -> Str {
   "  sync\n" +
   "  poweroff -f\n" +
   "else\n" +
-  "  exec /run/visor-sandboxd \"$RPC_DEV\"\n" +
+  "  # This shell stays process 1: a shell collects the ended processes whose parent is gone,\n" +
+  "  # which visor-sandboxd cannot do. In the foreground, or commands would ignore Ctrl-C.\n" +
+  "  while :; do\n" +
+  "    /run/visor-sandboxd \"$RPC_DEV\" || true\n" +
+  "    sleep 0.2\n" +
+  "  done\n" +
   "fi\n" +
   "STAGE2\n" +
   "chmod 0755 /newroot/run/visor-stage2.sh\n" +

@@ -19,6 +19,7 @@ struct SandboxBridgeState {
   line_buf: BytesBuilder
   waiters: Map[Int, SandboxClientWaiter]
   ready_waiters: List[Chan[Bool]]
+  daemon_pid: Int = 0         // visor-sandboxd's process id in the guest; 0: not known
   sessions: Int = 0           // client sessions in flight (exec/tty/ping), excluding idle queries
   last_activity_ms: Int = 0   // unix ms when the last session started or ended
 }
@@ -742,6 +743,28 @@ fn relay_events(
   }
 }
 
+// Ends the commands of a visor-sandboxd that something in the guest killed: the one that took
+// its place knows nothing of them, and their clients would wait forever.
+fn (b: SandboxHostBridge) daemon_started(pid: Int) uses sync {
+  if pid == 0 { return }
+  let lost = b.state_mu.with(fn(var s) -> List[(Int, SandboxClientWaiter)] {
+    let restarted = s.daemon_pid != 0 && s.daemon_pid != pid
+    s.daemon_pid = pid
+    if !restarted { return [] }
+    var out: List[(Int, SandboxClientWaiter)] = []
+    for (id, w) in s.waiters { out.push((id, w)) }
+    out
+  })
+  for (id, w) in lost {
+    let _ = w.ev_ch.try_send(sandboxproto.SandboxEvent{
+      id: id,
+      kind: "stderr",
+      data_b64: base64.encode("visor: the sandbox's command service was killed and has restarted\n".bytes()),
+    })
+    let _ = w.ev_ch.try_send(sandboxproto.SandboxEvent{id: id, kind: "exit", code: 137})
+  }
+}
+
 // Called with what visor-sandboxd wrote to its port: the virtio-console port, or UART1
 // (`/dev/ttyAMA1`) in a guest resumed from an older snapshot.
 pub fn (b: SandboxHostBridge) on_guest_tx(chunk: Bytes) uses sync {
@@ -766,6 +789,7 @@ pub fn (b: SandboxHostBridge) on_guest_tx(chunk: Bytes) uses sync {
       None => {}
       Some(ev) => {
         if ev.kind == "ready" {
+          b.daemon_started(ev.code)
           if !b.ready.get() {
             b.ready.set(true)
             let waiters = b.state_mu.with(fn(var s) -> List[Chan[Bool]] {

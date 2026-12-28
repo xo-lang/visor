@@ -52,7 +52,9 @@ test "SandboxConfig JSON defaults and init script invariants" {
   expect(init.contains("mount -t virtiofs"))
   expect(init.contains("RPC_DEV=/dev/ttyAMA1"))
   expect(init.contains("= ${virtio.CONSOLE_SANDBOX_PORT_NAME} ]"))
-  expect(init.contains("exec /run/visor-sandboxd \"$RPC_DEV\""))
+  // Process 1 has to be a shell with the daemon in its foreground (gotcha sandbox-zombies).
+  expect(!init.contains("exec /run/visor-sandboxd"))
+  expect(init.contains("  while :; do\n    /run/visor-sandboxd \"$RPC_DEV\" || true\n"))
 }
 
 test "sandbox lease args round-trip through the _serve parser" {
@@ -720,4 +722,33 @@ test "a command's input reaches the guest under its id, and ends when the client
     )
     expect(got.with_read(fn(g) { g })) == if last == "" { ["eQ==", "eQ=="] } else { ["eQ==", "eQ==", last] }
   }
+}
+
+test "commands end when the sandbox's daemon was killed and started again" {
+  let ev_ch: Chan[sandboxproto.SandboxEvent] = Chan.new(4)
+  let b = SandboxHostBridge{
+    active: true,
+    addr: "",
+    ready: Atomic.new(true),
+    uart1_tx_req: Chan.new(1),
+    closing: Atomic.new(false),
+    state_mu: Mutex.new(SandboxBridgeState{
+      next_id: 8,
+      line_buf: BytesBuilder.new(),
+      waiters: {7: SandboxClientWaiter{ev_ch: ev_ch}},
+      ready_waiters: [],
+    }),
+  }
+  let ready = fn(pid: Int) uses sync {
+    b.on_guest_tx(sandboxproto.encode_event(sandboxproto.SandboxEvent{kind: "ready", code: pid}).bytes())
+  }
+  // An older daemon names no process id, and one daemon may say several times that it is ready.
+  ready(0)
+  ready(41)
+  ready(41)
+  expect(ev_ch.len()) == 0
+  ready(977)
+  expect(ev_ch.try_recv().map(fn(e) { e.kind }) ?? "") == "stderr"
+  let last = ev_ch.try_recv() ?? sandboxproto.SandboxEvent{}
+  expect(last.kind == "exit" && last.id == 7 && last.code == 137)
 }

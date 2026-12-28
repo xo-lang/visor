@@ -454,11 +454,12 @@ fn main(os: Os) ! {
   let stopping = Atomic.new(false)
 
   // Periodically announce ready until host sends its first ping/exec so there is zero boot race.
-  let beacon = os.tasks.spawn(fn() uses (fs.write, clock, sync) {
+  let beacon = os.tasks.spawn(fn() uses (fs.write, clock, proc, sync) {
     while !host_seen.get() && !stopping.get() {
       write_event(w_mu, sandboxproto.SandboxEvent{
         id: 0,
         kind: "ready",
+        code: os.proc.pid(),
         msg: "visor-sandboxd ready",
       })
       os.clock.sleep(250ms)
