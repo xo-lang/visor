@@ -23,6 +23,9 @@ if [ -f "$root/work/virgl/lib/libvirglrenderer.1.dylib" ]; then
   VISOR_VIRGL_DIR="$root/work/virgl/lib" xo test -v ./hv/...
 fi
 
+echo "==> Released guest memory is clean and not mapped twice"
+./scripts/test-reclaim.sh
+
 echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON + live VM snapshot/restore + HostNat probes"
 ./bin/visor probe
 ./bin/visor smp-probe

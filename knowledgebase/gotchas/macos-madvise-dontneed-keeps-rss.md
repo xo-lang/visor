@@ -2,6 +2,8 @@
 
 - **Status:** Observed 2026-12-19
 
+The current release sequence is in [released-guest-pages-stay-dirty.md](released-guest-pages-stay-dirty.md).
+
 ## Symptom
 
 After enabling `VIRTIO_BALLOON_F_FREE_PAGE_REPORTING` in a 4 GiB Linux sandbox and allocating/freeing 2.25 GiB in the guest, Linux reported >2.4 GiB of freed pages on `reporting_vq` (`balloon_reclaimed_16k` increased from 40,320 to 153,984), and `madvise(addr, len, MADV_DONTNEED)` returned `0`, yet host `visor` RSS (`ps -o rss=`) remained flat at **2,684 MiB** instead of dropping.

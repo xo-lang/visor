@@ -593,6 +593,27 @@ vhv_mut_bytes vhv_mem_mut_bytes(int64_t handle, uint64_t offset, int64_t n) {
   return out;
 }
 
+// Maps the resident host pages of a range into this process. madvise(MADV_FREE_REUSABLE) marks a
+// page clean only through this process's own mapping. A page that only the guest has written has
+// none, stays dirty, and macOS compresses and swaps it although it was released. Pages that are
+// not resident are left alone: reading them would allocate them or bring them back from swap.
+static void map_resident_pages(unsigned char *addr, size_t len) {
+  int disp[256];
+  const size_t page = 0x4000, most = sizeof(disp) / sizeof(disp[0]);
+  for (size_t off = 0; off < len; off += most * page) {
+    size_t n = (len - off) / page;
+    if (n > most) n = most;
+    mach_vm_size_t count = n;
+    if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)(addr + off), n * page,
+                                 (mach_vm_address_t)disp, &count) != KERN_SUCCESS) {
+      return;
+    }
+    for (size_t i = 0; i < count; i++) {
+      if (disp[i] & VM_PAGE_QUERY_PAGE_PRESENT) (void)*(volatile unsigned char *)(addr + off + i * page);
+    }
+  }
+}
+
 int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) {
   mem_region *r = get_mem(handle);
   if (!r || offset > r->size || len > r->size - offset || len == 0) return -1;
@@ -614,10 +635,18 @@ int64_t vhv_mem_madvise_dontneed(int64_t handle, uint64_t offset, uint64_t len) 
     if (r->flags & 4) hv_flags |= HV_MEMORY_EXEC;
     hv_return_t urc = hv_vm_unmap(ipa, (size_t)len);
     if (urc == HV_SUCCESS) {
+      map_resident_pages(addr, (size_t)len);
       int rrc = madvise(addr, (size_t)len, MADV_FREE_REUSABLE);
       if (rrc != 0) {
         // Fallback if MADV_FREE_REUSABLE is unsupported on this kernel.
         (void)madvise(addr, (size_t)len, MADV_FREE);
+      }
+      // Drops this process's mapping again: with it, a page the guest uses later counts twice in
+      // phys_footprint. The guest does not use the range now, so no device thread does either.
+      if (mprotect(addr, (size_t)len, PROT_NONE) != 0 ||
+          mprotect(addr, (size_t)len, PROT_READ | PROT_WRITE) != 0) {
+        set_errno_err("mprotect reclaim", errno);
+        return -1;
       }
       hv_return_t mrc = hv_vm_map(addr, ipa, (size_t)len, hv_flags);
       if (mrc != HV_SUCCESS) {
