@@ -1,0 +1,19 @@
+// The VM ends while a client's streamed command still runs: Visor has to end too. A program of
+// its own, because `xo test` does not wait for the tasks that a real program waits for.
+use github.com/xo-lang/visor/guest/proto
+use github.com/xo-lang/visor/vmm
+
+fn main(os: Os) ! {
+  os.tasks.spawn(fn() { () }).await
+  let srv = vmm.control_server_start("127.0.0.1:0", os, Some(vmm.ExecStreams{
+    router: vmm.win_pty_router_new(1),
+    send_agent: fn(_m: proto.AgentMsg) -> Bool uses (clock, ffi, net, sync) { true },
+  }))?
+  let conn = os.net.dial_timeout(srv.addr, 5s)?
+  defer { conn.close() }
+  conn.write("{\"cmd\":\"GuestExec\",\"program\":\"x\",\"stream\":true}\n".bytes())?
+  // The VM loop has taken the command and ends without an answer.
+  let _ = srv.req_ch.recv()
+  srv.close()
+  Ok(())
+}

@@ -26,6 +26,12 @@ fi
 echo "==> Released guest memory is clean and not mapped twice"
 ./scripts/test-reclaim.sh
 
+echo "==> Visor ends when the VM stops during a command"
+mkdir -p work
+xo build -o work/exec-at-stop ./tests/exec-at-stop
+./work/exec-at-stop
+rm -f work/exec-at-stop
+
 echo "==> EL1 Hypervisor.framework probe + 2-vCPU SMP PSCI CPU_ON + live VM snapshot/restore + HostNat probes"
 ./bin/visor probe
 ./bin/visor smp-probe

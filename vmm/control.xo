@@ -388,16 +388,14 @@ fn control_reply_streamed(
       })
     })
   }
-  let relay = os.tasks.spawn(fn() -> Bool uses (clock, ffi, net, sync) {
-    relay_windows_exec(0, msgs, write, fn(n) uses (clock, ffi, net, sync) {
-      let _ = streams.send_agent(proto.AgentMsg.ExecOutputAck(id: id, count: n))
-    })
+  let relayed = relay_windows_exec_start(os, 0, msgs, write, fn(n) uses (clock, ffi, net, sync) {
+    let _ = streams.send_agent(proto.AgentMsg.ExecOutputAck(id: id, count: n))
   })
   let reply = control_reply(req_ch, live)
   input_done.set(true)
   // The agent's reply comes after all the output, so all of it is in the queue now.
   msgs.close()
-  let _ = relay.await
+  let _ = relayed.recv()
   reply
 }
 
@@ -479,5 +477,7 @@ pub fn (s: ControlServer) close() uses sync {
       None => {}
     }
     s.req_ch.close()
+    // Commands that came after the VM loop had ended.
+    while let Some(r) = s.req_ch.try_recv() { r.reply_ch.send(control_err_json("vm stopped")) }
   }
 }

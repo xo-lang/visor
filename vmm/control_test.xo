@@ -381,3 +381,21 @@ test "an agent that does not ask for input is noticed" {
   }, os)
   expect(code) == 0
 }
+
+// A command that is still in the queue when the VM loop has ended.
+fn exec_after_vm_loop(os: Os) -> () ! Error uses (clock, ffi, net, stdio, sync) {
+  let srv = control_server_start("127.0.0.1:0", os)?
+  let conn = os.net.dial_timeout(srv.addr, 5s)?
+  defer { conn.close() }
+  conn.write("{\"cmd\":\"GuestExec\",\"program\":\"x\"}\n".bytes())?
+  while srv.req_ch.len() == 0 { os.clock.sleep(1ms) }
+  srv.close()
+  conn.set_read_deadline(os.clock, Some(os.clock.now() + 5s))
+  let got = conn.read(4096)? ?? "nothing".bytes()
+  if !got.to_str_lossy().contains("vm stopped") { return Err(VmErr.Io(msg: "reply: ${got.to_str_lossy()}")) }
+  Ok(())
+}
+
+test "a command that the VM loop did not take any more gets an answer" {
+  expect(testing.run_main(fn(o: Os) -> () ! Error { exec_after_vm_loop(o) }, os)) == 0
+}

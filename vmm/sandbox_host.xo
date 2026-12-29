@@ -446,6 +446,23 @@ fn relay_windows_exec(
   streamed
 }
 
+// relay_windows_exec in a task of its own; the channel gives its result. The VM can end while
+// the command runs, and then nobody closes `msgs`. So this has to be a background task: Visor
+// would wait for any other before it ends.
+fn relay_windows_exec_start(
+  os: Os,
+  req_id: Int,
+  msgs: Chan[proto.AgentMsg],
+  send: fn(Bytes) -> Bool uses (net, sync),
+  ack: fn(Int) uses (clock, ffi, net, sync),
+) -> Chan[Bool] uses (clock, ffi, net, sync) {
+  let done: Chan[Bool] = Chan.new(1)
+  let _ = os.tasks.spawn_background(fn() uses (clock, ffi, net, sync) {
+    done.send(relay_windows_exec(req_id, msgs, send, ack))
+  })
+  done
+}
+
 // Host-side Sandbox RPC bridge for headless Windows 11 ARM64 sandboxes (ADR 0031).
 // Speaks the exact same SandboxReq/SandboxEvent TCP protocol as Linux sandboxes, routing
 // wait_ready/exec/shutdown to the VM's control API and interactive --tty/shell sessions
@@ -662,22 +679,21 @@ pub fn sandbox_windows_bridge_start(
                           )
                         })
                       }
-                      let relay = os.tasks.spawn(fn() -> Bool uses (clock, ffi, net, sync) {
-                        relay_windows_exec(
-                          req_in.id,
-                          agent_msgs,
-                          fn(raw) uses net { conn.write(raw).is_ok() },
-                          fn(n) uses (clock, ffi, net, sync) {
-                            let _ = send_agent(proto.AgentMsg.ExecOutputAck(id: stream_id, count: n))
-                          },
-                        )
-                      })
+                      let relayed = relay_windows_exec_start(
+                        os,
+                        req_in.id,
+                        agent_msgs,
+                        fn(raw) uses net { conn.write(raw).is_ok() },
+                        fn(n) uses (clock, ffi, net, sync) {
+                          let _ = send_agent(proto.AgentMsg.ExecOutputAck(id: stream_id, count: n))
+                        },
+                      )
                       let res = send_vm_control_cmd(os, ctl_addr, ctl_req, 0s)
                       input_done.set(true)
                       // Only one task at a time writes to the client.
                       // The agent's reply comes after all the output, so all of it is in the queue now.
                       agent_msgs.close()
-                      let streamed = relay.await
+                      let streamed = relayed.recv() ?? false
                       match res {
                         Err(e) => {
                           let ev = sandboxproto.SandboxEvent{id: req_in.id, kind: "err", msg: "windows GuestExec failed: ${e.display()}"}
