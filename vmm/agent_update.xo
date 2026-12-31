@@ -12,7 +12,7 @@
 // SHA-256, replaces the agent in whichever layout the guest uses, makes the launcher pass
 // --allow-exec, and starts the new agent unelevated as the desktop user.
 use std/base64
-use std/charset
+use github.com/xo-lang/x/asn1/charset
 
 pub const WIN_UPDATE_REG_KEY: Str = "HKCU\\Software\\Visor\\AgentUpdate"
 // 24000 bytes -> 32000 base64 characters, under the 32767-character Windows command line.

@@ -1,0 +1,9 @@
+# xo.lock: content hashes of the module versions this module builds with,
+# and the effects each module may reach (decision 0156).
+# Written by the xo toolchain (xo get, xo mod tidy, xo mod accept-effects); do not edit (core 4.3).
+github.com/xo-lang/x/asn1 v0.1.0 h1:NAdN+fCo4Xx9DudaL+eCfm2LgMK2CqU6BhCwyRTP7kc=
+github.com/xo-lang/x/asn1 v0.1.0/xo.mod h1:T4SFnNGBnCHsfuaYXZJSs+6dqAC4aJ94jjjKdkMsCHw=
+github.com/xo-lang/x/image v0.1.0 h1:obNEzB8mk/R3dzbiwQohfJgjZr+aPuf/Fw1BoE5wHFE=
+github.com/xo-lang/x/image v0.1.0/xo.mod h1:x5CIYtzEn/RkONO1C0R7olAz3DrAYykYYLeUUtfjGOE=
+github.com/xo-lang/x/asn1 effects none
+github.com/xo-lang/x/image effects none

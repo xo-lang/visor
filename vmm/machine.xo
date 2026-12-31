@@ -2,9 +2,9 @@
 // FDT, ACPI 2.0 (fw_cfg), EDK2 flash, PCIe ECAM, VirtIO-PCI devices, vTPM 2.0,
 // PL011 UART, PL031 RTC, PSCI, and interactive Metal NSWindow UI.
 use std/base64
-use std/image
-use std/png
-use std/jpeg
+use github.com/xo-lang/x/image
+use github.com/xo-lang/x/image/png
+use github.com/xo-lang/x/image/jpeg
 use github.com/xo-lang/visor/board
 use github.com/xo-lang/visor/hv
 use github.com/xo-lang/visor/storage
